@@ -351,3 +351,68 @@ export const isPluginsPathPinnedToTopTab = (
   const topTabKey = resolvePluginTopTabKeyForPath(pathname, pages);
   return topTabKey !== null && visibleTabs.includes(topTabKey);
 };
+
+/** Management pages that can open a plugin page with a contextual back button. */
+export type PluginPageReturnSource = 'tools-search' | 'installed' | 'accounts';
+
+export interface PluginPageReturnState {
+  returnTo: string;
+  returnSource: PluginPageReturnSource;
+}
+
+const PLUGIN_PAGE_RETURN_SOURCES: readonly PluginPageReturnSource[] = [
+  'tools-search',
+  'installed',
+  'accounts',
+];
+
+const UNSAFE_RETURN_TARGET_PATTERN = /[\s\u0000-\u001f\u007f\\]/;
+const ENCODED_RETURN_TARGET_SEGMENT_PATTERN = /(?:%2f|%5c|%2e)/i;
+
+/** Build the router state a management page hands to a plugin page. */
+export const buildPluginPageReturnState = (
+  returnTo: string,
+  returnSource: PluginPageReturnSource,
+): PluginPageReturnState => ({ returnTo, returnSource });
+
+/**
+ * Accept only safe internal plugin-center return targets that resolve to a
+ * known management tab. Whitespace/control characters, backslashes,
+ * protocol-relative or encoded traversal segments, dot segments, plugin-page
+ * self-loops and unknown routes all resolve to `null` so no contextual back
+ * button is rendered.
+ */
+export const resolvePluginPageReturnTarget = (
+  state: unknown,
+): PluginPageReturnState | null => {
+  if (!state || typeof state !== 'object' || Array.isArray(state)) {
+    return null;
+  }
+  const { returnTo, returnSource } = state as Record<string, unknown>;
+  if (typeof returnTo !== 'string' || typeof returnSource !== 'string') {
+    return null;
+  }
+  if (!PLUGIN_PAGE_RETURN_SOURCES.includes(returnSource as PluginPageReturnSource)) {
+    return null;
+  }
+  if (UNSAFE_RETURN_TARGET_PATTERN.test(returnTo)) {
+    return null;
+  }
+  const pathname = stripPathQuery(returnTo);
+  if (
+    !returnTo.startsWith('/plugins/')
+    || pathname.includes('//')
+    || ENCODED_RETURN_TARGET_SEGMENT_PATTERN.test(pathname)
+    || pathname.split('/').some((segment) => segment === '.' || segment === '..')
+  ) {
+    return null;
+  }
+  const normalizedPathname = normalizePluginsRoutePathname(pathname);
+  const matchesKnownTab = PLUGIN_TABS.some(
+    (tab) => normalizedPathname === tab.path || normalizedPathname.startsWith(`${tab.path}/`),
+  );
+  if (!matchesKnownTab) {
+    return null;
+  }
+  return { returnTo, returnSource: returnSource as PluginPageReturnSource };
+};

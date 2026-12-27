@@ -1,6 +1,6 @@
 import React from 'react';
 import { Spin, Tooltip } from '@/ui';
-import { RefreshCw, Settings2 } from 'lucide-react';
+import { ArrowLeft, RefreshCw, Settings2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import {
   copyPluginPageImage,
@@ -76,6 +76,8 @@ interface PluginPageFrameProps {
   onTogglePinToTop: (checked: boolean) => void;
   /** Fill the top-bar tab without the plugin-center page top bar. */
   standalone?: boolean;
+  /** Contextual back action shown at the left of the page top bar. */
+  backAction?: { label: string; onBack: () => void } | null;
   /** A `magpie.actions` event to hand to this page once it is ready. */
   pendingAction?: PluginPagePendingAction | null;
   onRetrySession: () => void;
@@ -104,6 +106,7 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
   pinnedToTop,
   onTogglePinToTop,
   standalone = false,
+  backAction = null,
   pendingAction,
   onRetrySession,
   onOptionsChanged,
@@ -925,6 +928,22 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
     >
       {standalone ? null : (
         <header className={styles.topbar}>
+          {backAction ? (
+            <>
+              <Tooltip title={backAction.label}>
+                <button
+                  type="button"
+                  className={`${styles.toolButton} ${styles.backButton}`}
+                  aria-label={backAction.label}
+                  onClick={backAction.onBack}
+                >
+                  <ArrowLeft size={14} aria-hidden="true" />
+                  <span className={styles.toolLabel}>{backAction.label}</span>
+                </button>
+              </Tooltip>
+              <span className={styles.actionsDivider} aria-hidden="true" />
+            </>
+          ) : null}
           <PluginPageGlyph
             iconDataUrl={page.iconDataUrl}
             pluginIcon={page.pluginIcon}

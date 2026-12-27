@@ -75,6 +75,7 @@ import {
 } from '../utils/listSortHelpers';
 import { usePluginBridgeTheme } from '../utils/pluginPageTheme';
 import {
+  buildPluginPageReturnState,
   DEFAULT_PLUGINS_PATH,
   getPluginsAccountsPath,
   getPluginsCustomPagePath,
@@ -83,6 +84,7 @@ import {
   isPluginsPath,
   isStandalonePluginsTabPath,
   rememberLastPluginsPath,
+  resolvePluginPageReturnTarget,
   resolvePluginsRoute,
   resolvePluginToolTabFromPath,
   type PluginsPageTab,
@@ -574,6 +576,17 @@ const PluginsPage: React.FC = () => {
   }, [registeredPages, routeKind, routePageId, routePluginId]);
 
   const activePageKey = routePage ? getPageKey(routePage) : null;
+
+  // A plugin page opened from a management view carries its return target in
+  // router state; only that page shows the contextual back button.
+  const pageReturnTarget = resolvePluginPageReturnTarget(location.state);
+  const pageReturnLabel = pageReturnTarget
+    ? pageReturnTarget.returnSource === 'tools-search'
+      ? t('plugins.pageHost.backToSearchTools')
+      : pageReturnTarget.returnSource === 'installed'
+        ? t('plugins.pageHost.backToInstalled')
+        : t('plugins.pageHost.backToAccounts')
+    : null;
 
   React.useEffect(() => {
     if (
@@ -1148,8 +1161,20 @@ const PluginsPage: React.FC = () => {
         ...(payload.provider ? { provider: payload.provider } : {}),
       },
     }));
-    navigate(getPluginsCustomPagePath(action.pluginId, action.pageId));
-  }, [navigate]);
+    const isPluginPageLocation =
+      isPageRoute
+      || location.pathname === '/plugins/page'
+      || location.pathname === '/plugins/tab/page';
+    const navigateOptions = isPluginPageLocation
+      ? undefined
+      : {
+        state: buildPluginPageReturnState(
+          `${location.pathname}${location.search}`,
+          'accounts',
+        ),
+      };
+    navigate(getPluginsCustomPagePath(action.pluginId, action.pageId), navigateOptions);
+  }, [isPageRoute, location.pathname, location.search, navigate]);
 
   const handleActionDelivered = React.useCallback((pageKey: string, seq: number) => {
     setPendingActions((current) => {
@@ -1332,6 +1357,14 @@ const PluginsPage: React.FC = () => {
                       pinnedToTop={visibleTabs.includes(pageTabKey)}
                       onTogglePinToTop={(checked) => handleTogglePagePin(entry.page, checked)}
                       standalone={isStandaloneTab}
+                      backAction={
+                        pageVisible && pageReturnTarget && pageReturnLabel
+                          ? {
+                            label: pageReturnLabel,
+                            onBack: () => navigate(pageReturnTarget.returnTo),
+                          }
+                          : null
+                      }
                       pendingAction={pendingActions[entry.key] ?? null}
                       onRetrySession={() => void openPageSession(entry.page)}
                       onOptionsChanged={handlePageOptionsChanged}
@@ -1379,7 +1412,15 @@ const PluginsPage: React.FC = () => {
                 onOpenRuntime={() => handleSelectTab('runtime')}
                 onManageAccounts={(providerId) => navigate(getPluginsAccountsPath(providerId))}
                 onEditOptions={setOptionsTarget}
-                onOpenPage={(pluginId, pageId) => navigate(getPluginsCustomPagePath(pluginId, pageId))}
+                onOpenPage={(pluginId, pageId) => navigate(
+                  getPluginsCustomPagePath(pluginId, pageId),
+                  {
+                    state: buildPluginPageReturnState(
+                      getPluginsPathForTab('installed'),
+                      'installed',
+                    ),
+                  },
+                )}
                 onOpenTab={(pluginId, tabId) => navigate(getPluginsWorkbenchPath(pluginId, tabId))}
               />
             </div>

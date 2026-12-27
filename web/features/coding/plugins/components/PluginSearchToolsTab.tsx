@@ -11,6 +11,7 @@ import {
 } from '@/ui';
 import {
   ArrowDown,
+  ArrowRight,
   ArrowUp,
   Copy,
   Download,
@@ -26,7 +27,7 @@ import {
   X,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
-import { useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 import InlineNotice from '@/components/common/InlineNotice';
 import { AppSwitch } from '@/components/common/AppSwitch';
 import { SegmentedTabs } from '@/components/common/SegmentedTabs';
@@ -52,10 +53,15 @@ import { copyTextToClipboard } from '@/services/clipboardApi';
 import { useRuntimeStore } from '@/stores/runtimeStore';
 import { applyPublicUrl } from '@/utils/publicUrl';
 import { formatPluginError } from '../utils/pluginFormatters';
-import { getPluginsCustomPagePath } from '../utils/pluginNavigation';
+import {
+  buildPluginPageReturnState,
+  getPluginsCustomPagePath,
+  getPluginsToolTabPath,
+} from '../utils/pluginNavigation';
 import {
   BUILTIN_SEARCH_X_CONFIG_PAGE_ID,
   BUILTIN_SEARCH_X_SPEC,
+  buildSearchRoutingPreview,
   filterSourceOptions,
   findInstalledPluginForSource,
   getSourceCapabilities,
@@ -63,6 +69,7 @@ import {
   resolveSourceConfigTarget,
   shouldShowSearchXGuide,
   sourceCanSearch,
+  type SearchRoutingSearchSource,
 } from '../utils/searchToolsHelpers';
 import commonStyles from './PluginToolsCenterView.module.less';
 import styles from './PluginSearchToolsTab.module.less';
@@ -153,6 +160,7 @@ const PluginSearchToolsTab: React.FC<PluginSearchToolsTabProps> = ({
   const { t } = useTranslation();
   const { message } = App.useApp();
   const navigate = useNavigate();
+  const location = useLocation();
   const publicUrl = useRuntimeStore((state) => state.capabilities.publicUrl);
 
   const [listing, setListing] = React.useState<PluginSearchListingView | null>(null);
@@ -242,6 +250,11 @@ const PluginSearchToolsTab: React.FC<PluginSearchToolsTabProps> = ({
     [draft, listing],
   );
 
+  const routingPreview = React.useMemo(
+    () => (draft ? buildSearchRoutingPreview(sourceRows, draft) : null),
+    [draft, sourceRows],
+  );
+
   const allChannelKeys = React.useMemo(() => {
     const keys = new Set<string>();
     for (const source of listing?.sources ?? []) {
@@ -267,9 +280,21 @@ const PluginSearchToolsTab: React.FC<PluginSearchToolsTabProps> = ({
     listing && shouldShowSearchXGuide(installedPlugins, listing.sources),
   );
 
+  const isToolsCenterPath =
+    location.pathname === '/plugins/tools'
+    || location.pathname.startsWith('/plugins/tools/')
+    || location.pathname === '/plugins/tab/tools'
+    || location.pathname.startsWith('/plugins/tab/tools/');
+  const currentToolsSearchPath = isToolsCenterPath
+    ? `${location.pathname}${location.search}`
+    : getPluginsToolTabPath('search');
+
   const openSearchXConfig = React.useCallback(() => {
-    navigate(getPluginsCustomPagePath(BUILTIN_SEARCH_X_SPEC, BUILTIN_SEARCH_X_CONFIG_PAGE_ID));
-  }, [navigate]);
+    navigate(
+      getPluginsCustomPagePath(BUILTIN_SEARCH_X_SPEC, BUILTIN_SEARCH_X_CONFIG_PAGE_ID),
+      { state: buildPluginPageReturnState(currentToolsSearchPath, 'tools-search') },
+    );
+  }, [currentToolsSearchPath, navigate]);
 
   const resolvedEndpoint = applyPublicUrl(listing?.endpointUrl ?? '', publicUrl);
   const dirty = React.useMemo(
@@ -547,7 +572,10 @@ const PluginSearchToolsTab: React.FC<PluginSearchToolsTabProps> = ({
     const record = findInstalledPluginForSource(row.view.pluginId, installedPlugins);
     const target = resolveSourceConfigTarget(record);
     if (target.kind === 'page') {
-      navigate(getPluginsCustomPagePath(target.pluginId, target.pageId));
+      navigate(
+        getPluginsCustomPagePath(target.pluginId, target.pageId),
+        { state: buildPluginPageReturnState(currentToolsSearchPath, 'tools-search') },
+      );
       return;
     }
     if (target.kind === 'options') {
@@ -621,15 +649,64 @@ const PluginSearchToolsTab: React.FC<PluginSearchToolsTabProps> = ({
     (channel) => !(draft?.fetchOrder ?? []).includes(channel),
   );
 
+  const renderSearchChain = (
+    items: SearchRoutingSearchSource[],
+    serial: boolean,
+    showTimeout: boolean,
+  ) => (
+    <div className={styles.routingChain}>
+      {items.map((item, index) => {
+        const label = showTimeout
+          ? t('plugins.tools.search.routingPreview.channelTimeout', {
+              name: item.name,
+              secs: item.effectiveTimeoutSecs,
+            })
+          : item.name;
+        return (
+          <React.Fragment key={item.sourceKey}>
+            {index > 0 ? (
+              serial ? (
+                <ArrowRight
+                  size={12}
+                  className={styles.routingChainSeparator}
+                  aria-hidden="true"
+                />
+              ) : (
+                <span className={styles.routingChainSeparator} aria-hidden="true">
+                  +
+                </span>
+              )
+            ) : null}
+            <span className={styles.routingChip} title={label}>
+              <span className={styles.routingChipText}>{label}</span>
+            </span>
+          </React.Fragment>
+        );
+      })}
+    </div>
+  );
+
   const sourceTableHeader = (
     <div
       className={`${commonStyles.tableGrid} ${styles.sourceTableGrid} ${commonStyles.tableHeader}`}
     >
       <span>{t('plugins.tools.search.columnSource')}</span>
       <span>{t('plugins.tools.search.columnCapabilities')}</span>
-      <span>{t('plugins.tools.search.columnModes')}</span>
-      <span>{t('plugins.tools.search.columnFallbackOnly')}</span>
-      <span>{t('plugins.tools.search.columnOrder')}</span>
+      <Tooltip title={t('plugins.tools.search.columnModesTooltip')}>
+        <span className={styles.headerHelpTrigger} tabIndex={0}>
+          {t('plugins.tools.search.columnModes')}
+        </span>
+      </Tooltip>
+      <Tooltip title={t('plugins.tools.search.columnFallbackOnlyTooltip')}>
+        <span className={styles.headerHelpTrigger} tabIndex={0}>
+          {t('plugins.tools.search.columnFallbackOnly')}
+        </span>
+      </Tooltip>
+      <Tooltip title={t('plugins.tools.search.columnOrderTooltip')}>
+        <span className={styles.headerHelpTrigger} tabIndex={0}>
+          {t('plugins.tools.search.columnOrder')}
+        </span>
+      </Tooltip>
       <span>{t('plugins.tools.search.columnTimeout')}</span>
       <span>{t('plugins.tools.search.columnEnabled')}</span>
       <span>{t('plugins.tools.search.columnActions')}</span>
@@ -1167,6 +1244,128 @@ const PluginSearchToolsTab: React.FC<PluginSearchToolsTabProps> = ({
                   })}
                 </div>
               )}
+              {sourceRows.length > 0 && routingPreview ? (
+                <div className={styles.routingPreview}>
+                  <div className={styles.routingPreviewHeader}>
+                    <span className={styles.routingPreviewTitle}>
+                      {t('plugins.tools.search.routingPreview.title')}
+                    </span>
+                    <span className={styles.routingPreviewHint}>
+                      {t('plugins.tools.search.routingPreview.hint')}
+                    </span>
+                  </div>
+
+                  <div className={styles.routingGroup}>
+                    <div className={styles.routingGroupTitle}>
+                      {t('plugins.tools.search.routingPreview.searchGroup')}
+                    </div>
+                    {routingPreview.searchModes.map((modePreview) => {
+                      const hasPrimary = modePreview.primary.length > 0;
+                      const hasFallback = modePreview.fallback.length > 0;
+                      const isFast = modePreview.mode === 'fast';
+                      return (
+                        <div key={modePreview.mode} className={styles.routingRow}>
+                          <span className={styles.routingModeBadge}>
+                            {modePreview.mode}
+                          </span>
+                          {modePreview.isDefault ? (
+                            <span className={styles.routingDefaultTag}>
+                              {t('plugins.tools.search.routingPreview.defaultTag')}
+                            </span>
+                          ) : null}
+                          <span className={styles.routingStrategy}>
+                            {isFast
+                              ? t('plugins.tools.search.routingPreview.strategyFast', {
+                                  secs: modePreview.timeoutCapSecs ?? 1,
+                                })
+                              : t('plugins.tools.search.routingPreview.strategyParallel')}
+                          </span>
+                          <div className={styles.routingChainArea}>
+                            {!hasPrimary && !hasFallback ? (
+                              <span className={styles.routingEmpty}>
+                                {t('plugins.tools.search.routingPreview.noSearchSource')}
+                              </span>
+                            ) : null}
+                            {hasPrimary
+                              ? renderSearchChain(modePreview.primary, isFast, isFast)
+                              : null}
+                            {!hasPrimary && hasFallback ? (
+                              <span className={styles.routingFallbackInline}>
+                                <span className={styles.routingFallbackLabel}>
+                                  {t(
+                                    'plugins.tools.search.routingPreview.fallbackOnlyPrefix',
+                                  )}
+                                </span>
+                                {renderSearchChain(modePreview.fallback, true, isFast)}
+                              </span>
+                            ) : null}
+                            {hasPrimary && hasFallback ? (
+                              <span className={styles.routingFallback}>
+                                <span className={styles.routingFallbackLabel}>
+                                  {t('plugins.tools.search.routingPreview.fallbackLabel')}
+                                </span>
+                                {renderSearchChain(modePreview.fallback, true, isFast)}
+                              </span>
+                            ) : null}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  <div className={styles.routingGroup}>
+                    <div className={styles.routingGroupTitle}>
+                      {t('plugins.tools.search.routingPreview.fetchGroup')}
+                    </div>
+                    <div className={styles.routingRow}>
+                      <span className={styles.routingModeBadge}>fetch</span>
+                      <span className={styles.routingStrategy}>
+                        {t('plugins.tools.search.routingPreview.strategyFetch')}
+                      </span>
+                      <div className={styles.routingChainArea}>
+                        {routingPreview.fetch.length === 0 ? (
+                          <span className={styles.routingEmpty}>
+                            {t('plugins.tools.search.routingPreview.noFetchSource')}
+                          </span>
+                        ) : (
+                          <div className={styles.routingChain}>
+                            {routingPreview.fetch.map((item, index) => (
+                              <React.Fragment key={item.sourceKey}>
+                                {index > 0 ? (
+                                  <ArrowRight
+                                    size={12}
+                                    className={styles.routingChainSeparator}
+                                    aria-hidden="true"
+                                  />
+                                ) : null}
+                                <span className={styles.routingChip} title={item.name}>
+                                  <span className={styles.routingChipText}>{item.name}</span>
+                                  {item.readPriority ? (
+                                    <Tooltip
+                                      title={t(
+                                        'plugins.tools.search.routingPreview.readPriorityTooltip',
+                                      )}
+                                    >
+                                      <span
+                                        className={styles.routingPriorityTag}
+                                        tabIndex={0}
+                                      >
+                                        {t(
+                                          'plugins.tools.search.routingPreview.readPriorityTag',
+                                        )}
+                                      </span>
+                                    </Tooltip>
+                                  ) : null}
+                                </span>
+                              </React.Fragment>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              ) : null}
             </div>
           ) : null}
 

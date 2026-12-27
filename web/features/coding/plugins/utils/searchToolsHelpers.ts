@@ -9,6 +9,9 @@
 
 import type {
   InstalledPluginRecord,
+  PluginSearchConfig,
+  PluginSearchMode,
+  PluginSearchSourceConfig,
   PluginSearchSourceView,
 } from '../../../../services/pluginsApi';
 
@@ -113,3 +116,146 @@ export const filterSourceOptions = (
       value: source.sourceKey,
       label: `${source.name} (${source.sourceKey})`,
     }));
+
+/** One editable source row (discovered view + current draft config). */
+export interface SearchRoutingSourceRow {
+  view: PluginSearchSourceView;
+  config: PluginSearchSourceConfig;
+}
+
+/** Routing fields of the draft config that affect the live preview. */
+export type SearchRoutingDraft = Pick<
+  PluginSearchConfig,
+  'defaultMode' | 'fastTimeoutSecs' | 'fetchOrder'
+>;
+
+export interface SearchRoutingSearchSource {
+  sourceKey: string;
+  name: string;
+  effectiveTimeoutSecs: number;
+}
+
+export interface SearchRoutingModePreview {
+  mode: PluginSearchMode;
+  strategy: 'serial' | 'parallel';
+  isDefault: boolean;
+  timeoutCapSecs: number | null;
+  primary: SearchRoutingSearchSource[];
+  fallback: SearchRoutingSearchSource[];
+}
+
+export interface SearchRoutingFetchSource {
+  sourceKey: string;
+  name: string;
+  readPriority: boolean;
+  timeoutSecs: number;
+}
+
+export interface SearchRoutingPreview {
+  searchModes: SearchRoutingModePreview[];
+  fetch: SearchRoutingFetchSource[];
+}
+
+const ROUTING_SEARCH_MODES: readonly PluginSearchMode[] = ['fast', 'balanced', 'full'];
+
+const sortRowsByOrder = <T extends { config: PluginSearchSourceConfig }>(
+  rows: readonly T[],
+): T[] => [...rows].sort((left, right) => left.config.order - right.config.order);
+
+const effectiveSearchTimeoutSecs = (
+  timeoutSecs: number,
+  mode: PluginSearchMode,
+  fastTimeoutCapSecs: number,
+): number => {
+  const normalized = Math.max(1, timeoutSecs);
+  return mode === 'fast' ? Math.min(normalized, fastTimeoutCapSecs) : normalized;
+};
+
+const buildModePreview = (
+  sourceRows: readonly SearchRoutingSourceRow[],
+  draft: SearchRoutingDraft,
+  mode: PluginSearchMode,
+): SearchRoutingModePreview => {
+  const fastTimeoutCapSecs = Math.max(1, draft.fastTimeoutSecs);
+  const participating = sourceRows.filter(
+    (row) => row.config.enabled
+      && sourceCanSearch(row.view)
+      && row.config.modes.includes(mode),
+  );
+  const toPreviewSource = (row: SearchRoutingSourceRow): SearchRoutingSearchSource => ({
+    sourceKey: row.view.sourceKey,
+    name: row.view.name,
+    effectiveTimeoutSecs: effectiveSearchTimeoutSecs(
+      row.config.timeoutSecs,
+      mode,
+      fastTimeoutCapSecs,
+    ),
+  });
+  return {
+    mode,
+    strategy: mode === 'fast' ? 'serial' : 'parallel',
+    isDefault: draft.defaultMode === mode,
+    timeoutCapSecs: mode === 'fast' ? fastTimeoutCapSecs : null,
+    primary: sortRowsByOrder(participating.filter((row) => !row.config.fallbackOnly))
+      .map(toPreviewSource),
+    fallback: sortRowsByOrder(participating.filter((row) => row.config.fallbackOnly))
+      .map(toPreviewSource),
+  };
+};
+
+/**
+ * Mirrors `router.rs::fetch_candidates`: unlisted `readPriority` readers go
+ * first (by `order`), then the explicitly configured `fetchOrder` entries
+ * (matched by `sourceKey` or `searchId`, deduped), then the remaining ordinary
+ * readers (by `order`).
+ */
+const buildFetchPreview = (
+  sourceRows: readonly SearchRoutingSourceRow[],
+  fetchOrder: readonly string[],
+): SearchRoutingFetchSource[] => {
+  const enabledReaders = sourceRows.filter(
+    (row) => row.config.enabled && sourceCanFetch(row.view),
+  );
+  const configured: SearchRoutingSourceRow[] = [];
+  const seenKeys = new Set<string>();
+  for (const rawName of fetchOrder) {
+    const name = rawName.trim();
+    if (!name) {
+      continue;
+    }
+    const matched = enabledReaders.find(
+      (row) => row.view.sourceKey === name || row.view.searchId === name,
+    );
+    if (!matched || seenKeys.has(matched.view.sourceKey)) {
+      continue;
+    }
+    seenKeys.add(matched.view.sourceKey);
+    configured.push(matched);
+  }
+  const unlisted = enabledReaders.filter((row) => !seenKeys.has(row.view.sourceKey));
+  const unlistedPriority = sortRowsByOrder(
+    unlisted.filter((row) => row.view.readPriority === true),
+  );
+  const unlistedOrdinary = sortRowsByOrder(
+    unlisted.filter((row) => row.view.readPriority !== true),
+  );
+  return [...unlistedPriority, ...configured, ...unlistedOrdinary].map((row) => ({
+    sourceKey: row.view.sourceKey,
+    name: row.view.name,
+    readPriority: row.view.readPriority === true,
+    timeoutSecs: Math.max(1, row.config.timeoutSecs),
+  }));
+};
+
+/**
+ * Live routing preview for the Tools Center web-search tab. Pure mirror of the
+ * backend router (`router.rs`) for `web_search` (fast / balanced / full) and
+ * `web_fetch` (default fetch order, no explicit channels).
+ */
+export const buildSearchRoutingPreview = (
+  sourceRows: readonly SearchRoutingSourceRow[],
+  draft: SearchRoutingDraft,
+): SearchRoutingPreview => ({
+  searchModes: ROUTING_SEARCH_MODES.map((mode) => buildModePreview(sourceRows, draft, mode)),
+  fetch: buildFetchPreview(sourceRows, draft.fetchOrder),
+});

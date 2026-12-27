@@ -6,6 +6,7 @@ import test from 'node:test';
 import type { RegisteredPluginPage } from '../../../../../services/pluginsApi.ts';
 import { buildPluginPageTabKey } from '../../../../../utils/codingTabOrder.ts';
 import {
+  buildPluginPageReturnState,
   DEFAULT_PLUGINS_PATH,
   DEFAULT_PLUGIN_TOOL_TAB,
   getLastPluginsPath,
@@ -30,6 +31,7 @@ import {
   rememberLastPluginsPath,
   resetPluginsNavigationHistoryForTest,
   resolveMatchedPluginPage,
+  resolvePluginPageReturnTarget,
   resolvePluginsRoute,
   resolvePluginsTabFromPath,
   resolvePluginToolTabFromPath,
@@ -353,4 +355,101 @@ test('rememberLastPluginsPath keeps the Tools Center sub-tab', () => {
 
   assert.equal(getLastPluginsPath(), '/plugins/tools/mcp');
   assert.equal(getPluginsButtonTargetPath(), '/plugins/tools/mcp');
+});
+
+test('buildPluginPageReturnState builds a return state', () => {
+  assert.deepEqual(
+    buildPluginPageReturnState('/plugins/tools/search', 'tools-search'),
+    { returnTo: '/plugins/tools/search', returnSource: 'tools-search' },
+  );
+});
+
+test('resolvePluginPageReturnTarget accepts safe internal plugin return targets', () => {
+  assert.deepEqual(
+    resolvePluginPageReturnTarget({
+      returnTo: '/plugins/tools/search',
+      returnSource: 'tools-search',
+    }),
+    { returnTo: '/plugins/tools/search', returnSource: 'tools-search' },
+  );
+  assert.deepEqual(
+    resolvePluginPageReturnTarget({
+      returnTo: '/plugins/tab/tools/search?tab=1',
+      returnSource: 'tools-search',
+    }),
+    { returnTo: '/plugins/tab/tools/search?tab=1', returnSource: 'tools-search' },
+  );
+  assert.deepEqual(
+    resolvePluginPageReturnTarget({
+      returnTo: '/plugins/installed',
+      returnSource: 'installed',
+    }),
+    { returnTo: '/plugins/installed', returnSource: 'installed' },
+  );
+  assert.deepEqual(
+    resolvePluginPageReturnTarget({
+      returnTo: '/plugins/accounts?provider=demo',
+      returnSource: 'accounts',
+    }),
+    { returnTo: '/plugins/accounts?provider=demo', returnSource: 'accounts' },
+  );
+  // Extra keys are dropped from the normalized result.
+  assert.deepEqual(
+    resolvePluginPageReturnTarget({
+      returnTo: '/plugins/accounts',
+      returnSource: 'accounts',
+      extra: true,
+    }),
+    { returnTo: '/plugins/accounts', returnSource: 'accounts' },
+  );
+});
+
+test('resolvePluginPageReturnTarget rejects unsafe, malformed, or self-loop targets', () => {
+  for (const returnTo of [
+    'https://evil.example/plugins/installed',
+    'javascript:alert(1)',
+    '//evil.example/plugins/installed',
+    '/plugins//evil',
+    '/plugins/page/builtin%3Asearch-x/config',
+    '/plugins/page',
+    '/plugins/page?x=1',
+    '/plugins/page#top',
+    '/plugins/tab/page/demo/config',
+    '/plugins/tab/page',
+    '/plugins/../settings',
+    '/plugins/installed/../page/demo/config',
+    '/plugins/\\evil.com',
+    '/plugins/installed\r\n',
+    '/plugins/installed ',
+    '/plugins/%2e%2e/settings',
+    '/plugins/%70age/demo',
+    '/settings',
+    '/plugins',
+    '',
+  ]) {
+    assert.equal(
+      resolvePluginPageReturnTarget({ returnTo, returnSource: 'accounts' }),
+      null,
+      returnTo,
+    );
+  }
+});
+
+test('resolvePluginPageReturnTarget rejects invalid sources and non-object states', () => {
+  assert.equal(
+    resolvePluginPageReturnTarget({ returnTo: '/plugins/installed', returnSource: 'unknown' }),
+    null,
+  );
+  assert.equal(
+    resolvePluginPageReturnTarget({ returnTo: '/plugins/installed' }),
+    null,
+  );
+  assert.equal(
+    resolvePluginPageReturnTarget({ returnTo: 42, returnSource: 'installed' }),
+    null,
+  );
+  assert.equal(resolvePluginPageReturnTarget(null), null);
+  assert.equal(resolvePluginPageReturnTarget(undefined), null);
+  assert.equal(resolvePluginPageReturnTarget('installed'), null);
+  assert.equal(resolvePluginPageReturnTarget(['/plugins/installed']), null);
 });

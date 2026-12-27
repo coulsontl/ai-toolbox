@@ -4,12 +4,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import type {
   InstalledPluginRecord,
+  PluginSearchConfig,
+  PluginSearchMode,
+  PluginSearchSourceConfig,
   PluginSearchSourceView,
 } from '../../../../../services/pluginsApi.ts';
 
 import {
   BUILTIN_SEARCH_X_CONFIG_PAGE_ID,
   BUILTIN_SEARCH_X_SPEC,
+  buildSearchRoutingPreview,
   filterSourceOptions,
   findInstalledPluginForSource,
   getSourceCapabilities,
@@ -231,4 +235,357 @@ test('filterSourceOptions splits searchable and fetchable channels for the drawe
   ]);
   assert.deepEqual(filterSourceOptions([], 'search'), []);
   assert.deepEqual(filterSourceOptions([], 'fetch'), []);
+});
+
+const makeRoutingRow = (
+  viewPatch: Partial<PluginSearchSourceView> = {},
+  configPatch: Partial<PluginSearchSourceConfig> = {},
+) => {
+  const view = makeSource(viewPatch);
+  const config: PluginSearchSourceConfig = {
+    sourceKey: view.sourceKey,
+    enabled: view.enabled,
+    fallbackOnly: view.fallbackOnly,
+    order: view.order,
+    timeoutSecs: view.timeoutSecs,
+    modes: [...view.modes],
+    ...configPatch,
+  };
+  return { key: view.sourceKey, view, config };
+};
+
+const makeRoutingDraft = (
+  patch: Partial<Pick<PluginSearchConfig, 'defaultMode' | 'fastTimeoutSecs' | 'fetchOrder'>> = {},
+) => ({
+  defaultMode: 'balanced' as PluginSearchMode,
+  fastTimeoutSecs: 5,
+  fetchOrder: [] as string[],
+  ...patch,
+});
+
+const searchRow = (
+  searchId: string,
+  name: string,
+  order: number,
+  viewPatch: Partial<PluginSearchSourceView> = {},
+  configPatch: Partial<PluginSearchSourceConfig> = {},
+) => makeRoutingRow(
+  {
+    sourceKey: `builtin:search-x:${searchId}`,
+    searchId,
+    name,
+    reads: true,
+    searches: true,
+    readPriority: false,
+    order,
+    timeoutSecs: 15,
+    modes: ['fast', 'balanced', 'full'],
+    ...viewPatch,
+  },
+  configPatch,
+);
+
+test('buildSearchRoutingPreview sorts fast sources serially and caps timeouts', () => {
+  const rows = [
+    searchRow('exa', 'Exa', 3),
+    searchRow('workbuddy', 'WorkBuddy', 0),
+    searchRow('tavily', 'Tavily', 2),
+    searchRow('keenable', 'Keenable', 1, {}, { timeoutSecs: 2 }),
+    searchRow(
+      'grok',
+      'Grok',
+      4,
+      { fallbackOnly: true },
+      { fallbackOnly: true, timeoutSecs: 20 },
+    ),
+  ];
+  const preview = buildSearchRoutingPreview(
+    rows,
+    makeRoutingDraft({ defaultMode: 'fast', fastTimeoutSecs: 5 }),
+  );
+  const fast = preview.searchModes.find((modePreview) => modePreview.mode === 'fast');
+  assert.ok(fast);
+  assert.equal(fast.strategy, 'serial');
+  assert.equal(fast.isDefault, true);
+  assert.equal(fast.timeoutCapSecs, 5);
+  assert.deepEqual(fast.primary, [
+    {
+      sourceKey: 'builtin:search-x:workbuddy',
+      name: 'WorkBuddy',
+      effectiveTimeoutSecs: 5,
+    },
+    {
+      sourceKey: 'builtin:search-x:keenable',
+      name: 'Keenable',
+      effectiveTimeoutSecs: 2,
+    },
+    {
+      sourceKey: 'builtin:search-x:tavily',
+      name: 'Tavily',
+      effectiveTimeoutSecs: 5,
+    },
+    {
+      sourceKey: 'builtin:search-x:exa',
+      name: 'Exa',
+      effectiveTimeoutSecs: 5,
+    },
+  ]);
+  assert.deepEqual(fast.fallback, [
+    {
+      sourceKey: 'builtin:search-x:grok',
+      name: 'Grok',
+      effectiveTimeoutSecs: 5,
+    },
+  ]);
+});
+
+test('buildSearchRoutingPreview clamps fast timeout cap and preserves equal-order stability', () => {
+  const rows = [
+    searchRow('second', 'Second', 1),
+    searchRow('first', 'First', 1),
+    searchRow('zero', 'Zero', 0, {}, { timeoutSecs: 0 }),
+  ];
+  const preview = buildSearchRoutingPreview(
+    rows,
+    makeRoutingDraft({ defaultMode: 'fast', fastTimeoutSecs: 0 }),
+  );
+  const fast = preview.searchModes.find((modePreview) => modePreview.mode === 'fast');
+  assert.ok(fast);
+  assert.equal(fast.timeoutCapSecs, 1);
+  assert.deepEqual(
+    fast.primary.map((source) => [source.name, source.effectiveTimeoutSecs]),
+    [
+      ['Zero', 1],
+      ['Second', 1],
+      ['First', 1],
+    ],
+  );
+});
+
+test('buildSearchRoutingPreview marks balanced and full parallel and filters by mode', () => {
+  const rows = [
+    searchRow('fast-balanced', 'FastBalanced', 0, { modes: ['fast', 'balanced'] }),
+    searchRow(
+      'balanced-full',
+      'BalancedFull',
+      1,
+      { modes: ['balanced', 'full'] },
+      { timeoutSecs: 0 },
+    ),
+    searchRow('full-only', 'FullOnly', 2, { modes: ['full'] }),
+  ];
+  const balancedPreview = buildSearchRoutingPreview(
+    rows,
+    makeRoutingDraft({ defaultMode: 'balanced' }),
+  );
+  const [fast, balanced, full] = balancedPreview.searchModes;
+  assert.equal(fast.strategy, 'serial');
+  assert.equal(balanced.strategy, 'parallel');
+  assert.equal(full.strategy, 'parallel');
+  assert.equal(fast.isDefault, false);
+  assert.equal(balanced.isDefault, true);
+  assert.equal(full.isDefault, false);
+  assert.equal(fast.timeoutCapSecs, 5);
+  assert.equal(balanced.timeoutCapSecs, null);
+  assert.equal(full.timeoutCapSecs, null);
+  assert.deepEqual(fast.primary.map((source) => source.name), ['FastBalanced']);
+  assert.deepEqual(balanced.primary.map((source) => source.name), [
+    'FastBalanced',
+    'BalancedFull',
+  ]);
+  assert.deepEqual(full.primary.map((source) => source.name), ['BalancedFull', 'FullOnly']);
+  assert.deepEqual(balanced.primary.map((source) => source.effectiveTimeoutSecs), [15, 1]);
+  assert.deepEqual(full.primary.map((source) => source.effectiveTimeoutSecs), [1, 15]);
+  assert.deepEqual(balanced.fallback, []);
+  assert.deepEqual(full.fallback, []);
+
+  const fullPreview = buildSearchRoutingPreview(rows, makeRoutingDraft({ defaultMode: 'full' }));
+  assert.equal(
+    fullPreview.searchModes.find((modePreview) => modePreview.mode === 'full')?.isDefault,
+    true,
+  );
+  assert.equal(
+    fullPreview.searchModes.find((modePreview) => modePreview.mode === 'balanced')?.isDefault,
+    false,
+  );
+});
+
+test('buildSearchRoutingPreview excludes disabled sources and pure readers from web_search', () => {
+  const rows = [
+    searchRow('enabled', 'Enabled', 0, { reads: false }),
+    searchRow('disabled', 'Disabled', 1, {}, { enabled: false }),
+    searchRow('github', 'GitHub', 2, {
+      sourceKey: 'builtin:search-x:github',
+      reads: true,
+      searches: false,
+      readPriority: true,
+    }),
+  ];
+  const preview = buildSearchRoutingPreview(
+    rows,
+    makeRoutingDraft({ defaultMode: 'fast', fastTimeoutSecs: 5 }),
+  );
+  for (const modePreview of preview.searchModes) {
+    assert.deepEqual(modePreview.primary.map((source) => source.name), ['Enabled']);
+    assert.deepEqual(modePreview.fallback, []);
+  }
+  assert.deepEqual(preview.fetch.map((source) => source.name), ['GitHub']);
+});
+
+test('buildSearchRoutingPreview mirrors fetch_candidates ordering and name matching', () => {
+  const rows = [
+    searchRow('github', 'GitHub', 0, {
+      sourceKey: 'builtin:search-x:github',
+      reads: true,
+      searches: false,
+      readPriority: true,
+    }),
+    searchRow('firecrawl', 'Firecrawl', 1),
+    searchRow('keenable', 'Keenable', 2),
+    searchRow('tavily', 'Tavily', 3, {}, { timeoutSecs: 0 }),
+    searchRow('exa', 'Exa', 4),
+    searchRow('disabled-reader', 'DisabledReader', 5, {}, { enabled: false }),
+    searchRow('search-only', 'SearchOnly', 6, { reads: false, searches: true }),
+  ];
+  const preview = buildSearchRoutingPreview(
+    rows,
+    makeRoutingDraft({
+      fetchOrder: [
+        ' keenable ',
+        '',
+        'keenable',
+        'builtin:search-x:exa',
+        'tinyfish',
+        'disabled-reader',
+      ],
+    }),
+  );
+  assert.deepEqual(
+    preview.fetch.map((item) => [item.sourceKey, item.name, item.readPriority, item.timeoutSecs]),
+    [
+      ['builtin:search-x:github', 'GitHub', true, 15],
+      ['builtin:search-x:keenable', 'Keenable', false, 15],
+      ['builtin:search-x:exa', 'Exa', false, 15],
+      ['builtin:search-x:firecrawl', 'Firecrawl', false, 15],
+      ['builtin:search-x:tavily', 'Tavily', false, 1],
+    ],
+  );
+});
+
+test('buildSearchRoutingPreview keeps an explicitly listed priority reader in place', () => {
+  const rows = [
+    searchRow('github', 'GitHub', 0, {
+      sourceKey: 'builtin:search-x:github',
+      reads: true,
+      searches: false,
+      readPriority: true,
+    }),
+    searchRow('firecrawl', 'Firecrawl', 1),
+    searchRow('keenable', 'Keenable', 2),
+  ];
+  const preview = buildSearchRoutingPreview(
+    rows,
+    makeRoutingDraft({ fetchOrder: ['firecrawl', 'builtin:search-x:github'] }),
+  );
+  assert.deepEqual(preview.fetch.map((item) => item.name), [
+    'Firecrawl',
+    'GitHub',
+    'Keenable',
+  ]);
+  assert.equal(preview.fetch[1].readPriority, true);
+  assert.equal(preview.fetch[0].readPriority, false);
+});
+
+test('buildSearchRoutingPreview returns empty chains when nothing is enabled', () => {
+  const emptyPreview = buildSearchRoutingPreview([], makeRoutingDraft({ defaultMode: 'fast' }));
+  assert.deepEqual(emptyPreview.searchModes.map((modePreview) => modePreview.mode), [
+    'fast',
+    'balanced',
+    'full',
+  ]);
+  assert.equal(emptyPreview.searchModes[0].strategy, 'serial');
+  assert.equal(emptyPreview.searchModes[0].isDefault, true);
+  assert.equal(emptyPreview.searchModes[0].timeoutCapSecs, 5);
+  assert.equal(emptyPreview.searchModes[1].timeoutCapSecs, null);
+  for (const modePreview of emptyPreview.searchModes) {
+    assert.deepEqual(modePreview.primary, []);
+    assert.deepEqual(modePreview.fallback, []);
+  }
+  assert.deepEqual(emptyPreview.fetch, []);
+
+  const disabledRows = [
+    searchRow('disabled-search', 'DisabledSearch', 0, {}, { enabled: false }),
+    searchRow('disabled-reader', 'DisabledReader', 1, { reads: true }, { enabled: false }),
+  ];
+  const disabledPreview = buildSearchRoutingPreview(
+    disabledRows,
+    makeRoutingDraft({ defaultMode: 'full', fetchOrder: ['disabled-reader'] }),
+  );
+  for (const modePreview of disabledPreview.searchModes) {
+    assert.deepEqual(modePreview.primary, []);
+    assert.deepEqual(modePreview.fallback, []);
+  }
+  assert.deepEqual(disabledPreview.fetch, []);
+});
+
+test('buildSearchRoutingPreview dedupes fetchOrder entries naming the same source by searchId and sourceKey', () => {
+  const rows = [
+    searchRow('github', 'GitHub', 0, { readPriority: true }),
+    searchRow('firecrawl', 'Firecrawl', 1),
+    searchRow('keenable', 'Keenable', 2),
+  ];
+  const preview = buildSearchRoutingPreview(
+    rows,
+    makeRoutingDraft({
+      fetchOrder: ['keenable', 'builtin:search-x:keenable', 'firecrawl'],
+    }),
+  );
+  assert.deepEqual(
+    preview.fetch.map((item) => item.sourceKey),
+    [
+      'builtin:search-x:github',
+      'builtin:search-x:keenable',
+      'builtin:search-x:firecrawl',
+    ],
+  );
+  assert.equal(
+    preview.fetch.filter((item) => item.sourceKey === 'builtin:search-x:keenable').length,
+    1,
+  );
+});
+
+test('buildSearchRoutingPreview keeps fallbackOnly readers in the fetch chain', () => {
+  const rows = [
+    searchRow(
+      'github',
+      'GitHub',
+      0,
+      { reads: true, searches: false, readPriority: true, fallbackOnly: true },
+      { fallbackOnly: true },
+    ),
+    searchRow('firecrawl', 'Firecrawl', 1),
+    searchRow(
+      'tavily',
+      'Tavily',
+      2,
+      { fallbackOnly: true },
+      { fallbackOnly: true },
+    ),
+  ];
+  const preview = buildSearchRoutingPreview(
+    rows,
+    makeRoutingDraft({ defaultMode: 'balanced', fetchOrder: ['tavily'] }),
+  );
+  assert.deepEqual(
+    preview.fetch.map((item) => [item.sourceKey, item.name]),
+    [
+      ['builtin:search-x:github', 'GitHub'],
+      ['builtin:search-x:tavily', 'Tavily'],
+      ['builtin:search-x:firecrawl', 'Firecrawl'],
+    ],
+  );
+  // fallbackOnly only affects web_search ordering; it never hides a reader from web_fetch.
+  const balanced = preview.searchModes.find((modePreview) => modePreview.mode === 'balanced');
+  assert.deepEqual(balanced?.primary.map((item) => item.name), ['Firecrawl']);
+  assert.deepEqual(balanced?.fallback.map((item) => item.name), ['Tavily']);
 });
