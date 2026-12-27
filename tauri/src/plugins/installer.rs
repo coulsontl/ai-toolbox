@@ -64,6 +64,8 @@ const MAX_GATEWAY_WIDGETS: usize = 32;
 const GATEWAY_WIDGET_REPLACES_SLOTS: [&str; 4] = ["overview", "trend", "breakdown", "heatmap"];
 /// How many scheduled tasks one package may declare.
 const MAX_TASKS: usize = 32;
+/// How many task-scoped network domains one task may declare.
+const MAX_TASK_DOMAINS: usize = 64;
 /// How many declared directories/files one package may ask for.
 const MAX_FS_ROOTS: usize = 64;
 /// How many outbound hosts one package may allow-list.
@@ -2445,6 +2447,21 @@ fn parse_task(root: &Path, raw: &Value) -> Result<PluginTaskManifest, String> {
             task.id
         ));
     }
+    if task.domains.len() > MAX_TASK_DOMAINS {
+        return Err(format!(
+            "task '{}' declares more than {MAX_TASK_DOMAINS} network domains",
+            task.id
+        ));
+    }
+    let mut task_domains = Vec::new();
+    for raw in &task.domains {
+        let domain = super::tasks::types::normalize_domain(raw)
+            .map_err(|error| format!("task '{}' domains: {error}", task.id))?;
+        if !task_domains.contains(&domain) {
+            task_domains.push(domain);
+        }
+    }
+    task.domains = task_domains;
     let mut field_keys = HashSet::new();
     task.fields.retain_mut(|field| {
         field.key = field.key.trim().to_string();
@@ -5203,6 +5220,66 @@ mod tests {
         );
         let error = inspect_installed_package(&invalid).unwrap_err();
         assert!(error.contains("Invalid aiToolbox.tasks"), "{error}");
+    }
+
+    #[test]
+    fn task_domains_allow_wildcard_and_normalize_entries() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("task-domains");
+        write_package(
+            &dir,
+            r#"{
+                "name": "task-domains",
+                "aiToolbox": {
+                    "tasks": [
+                        { "id": "wildcard", "title": "Wildcard", "runner": "host", "domains": ["*"] },
+                        {
+                            "id": "scoped",
+                            "title": "Scoped",
+                            "runner": "host",
+                            "domains": ["API.Example.com", "*.example.org", "api.example.com"]
+                        }
+                    ]
+                }
+            }"#,
+        );
+
+        let inspection = inspect_installed_package(&dir).unwrap();
+        assert_eq!(inspection.tasks.len(), 2);
+        assert_eq!(inspection.tasks[0].domains, vec!["*".to_string()]);
+        assert_eq!(
+            inspection.tasks[1].domains,
+            vec!["api.example.com".to_string(), "*.example.org".to_string()]
+        );
+
+        let invalid = root.path().join("task-bad-domains");
+        write_package(
+            &invalid,
+            r#"{"name":"task-bad-domains","aiToolbox":{"tasks":[
+                {"id":"bad-domains","title":"Bad","runner":"host","domains":["not a domain"]}
+            ]}}"#,
+        );
+        let error = inspect_installed_package(&invalid).unwrap_err();
+        assert!(error.contains("task 'bad-domains' domains:"), "{error}");
+
+        let too_many = root.path().join("task-many-domains");
+        let domains: Vec<String> = (0..=MAX_TASK_DOMAINS)
+            .map(|index| format!("\"host-{index}.example.com\""))
+            .collect();
+        write_package(
+            &too_many,
+            &format!(
+                r#"{{"name":"task-many-domains","aiToolbox":{{"tasks":[
+                    {{"id":"many-domains","title":"Many","runner":"host","domains":[{}]}}
+                ]}}}}"#,
+                domains.join(",")
+            ),
+        );
+        let error = inspect_installed_package(&too_many).unwrap_err();
+        assert!(
+            error.contains("declares more than 64 network domains"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -8400,6 +8477,94 @@ mod tests {
         assert!(store::get_installed_plugin(&db, "builtin:search-x")
             .unwrap()
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn builtin_newapi_checkin_installs_and_syncs_manifest_task_with_duplicates() {
+        use crate::plugins::tasks::store as task_store;
+        use crate::plugins::tasks::types::{TaskSchedule, TaskSource};
+
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(root.path());
+        let runtime = BunRuntime::new(db.clone(), paths.clone());
+
+        let record = install_plugin(&db, &paths, &runtime, None, "builtin:newapi-checkin", None)
+            .await
+            .unwrap();
+        assert_eq!(record.id, "builtin:newapi-checkin");
+        assert_eq!(record.spec, "builtin:newapi-checkin");
+        assert_eq!(record.package_name, "@ai-toolbox/newapi-checkin");
+        assert_eq!(record.display_name, "New API 登录保活与签到");
+        assert_eq!(record.version, "1.0.0");
+        assert_eq!(record.source_type, "builtin");
+        assert_eq!(record.kind, PluginKind::Extension);
+        assert!(!record.has_provider_entry);
+        assert!(record.is_page_only(), "pure task plugins must never start Bun");
+        assert!(!record.has_host_tasks());
+        assert!(record.contributions.has_tasks);
+        assert_eq!(
+            record.permissions,
+            vec!["tasks:notify".to_string(), "tasks:captcha".to_string()]
+        );
+        assert_eq!(record.tasks.len(), 1);
+        let manifest_task = &record.tasks[0];
+        assert_eq!(manifest_task.id, "newapi-checkin");
+        assert_eq!(manifest_task.runner, crate::plugins::tasks::types::TaskRunner::Sandbox);
+        assert_eq!(manifest_task.entry, "task.js");
+        assert!(!manifest_task.default_enabled);
+        assert_eq!(manifest_task.domains, vec!["*".to_string()]);
+        // Built-in packages never touch the Bun workspace.
+        assert!(!paths.packages_dir().exists());
+
+        // The install command syncs manifest tasks right after install_plugin.
+        task_store::sync_manifest_tasks_for_plugin(&db, &paths, &record).unwrap();
+        let tasks = task_store::list_tasks_for_plugin(&db, &paths, &record.id).unwrap();
+        assert_eq!(tasks.len(), 1);
+        let task = &tasks[0];
+        assert_eq!(task.source, TaskSource::Manifest);
+        assert_eq!(task.plugin_id.as_deref(), Some("builtin:newapi-checkin"));
+        assert_eq!(task.plugin_task_id.as_deref(), Some("newapi-checkin"));
+        assert_eq!(task.name, "New API 登录保活与签到");
+        assert!(!task.enabled);
+        assert_eq!(task.domains, vec!["*".to_string()]);
+        assert_eq!(
+            task.schedule,
+            TaskSchedule::Cron {
+                expr: "0 9 * * *".to_string(),
+                timezone: Some("Asia/Shanghai".to_string()),
+            }
+        );
+        // Syncing again is idempotent.
+        task_store::sync_manifest_tasks_for_plugin(&db, &paths, &record).unwrap();
+        assert_eq!(
+            task_store::list_tasks_for_plugin(&db, &paths, &record.id)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Duplicating the manifest task keeps both instances across a re-sync.
+        let copy = task_store::duplicate_task(&db, &paths, &task.id).unwrap();
+        assert_eq!(copy.source, TaskSource::Manifest);
+        assert_eq!(copy.plugin_id.as_deref(), Some("builtin:newapi-checkin"));
+        assert_eq!(copy.plugin_task_id.as_deref(), Some("newapi-checkin"));
+        assert_eq!(copy.domains, vec!["*".to_string()]);
+        task_store::sync_manifest_tasks_for_plugin(&db, &paths, &record).unwrap();
+        let tasks = task_store::list_tasks_for_plugin(&db, &paths, &record.id).unwrap();
+        assert_eq!(tasks.len(), 2, "duplicates must survive a manifest sync");
+        let copy_record = task_store::get_task_record(&db, &copy.id).unwrap().unwrap();
+        assert!(copy_record.name_customized);
+        assert_eq!(copy_record.entry.as_deref(), Some("task.js"));
+        assert_eq!(copy_record.domains, vec!["*".to_string()]);
+
+        // Deleting one duplicate and re-syncing keeps exactly the remaining one.
+        assert!(task_store::delete_task(&db, &paths, &copy.id).unwrap());
+        task_store::sync_manifest_tasks_for_plugin(&db, &paths, &record).unwrap();
+        let tasks = task_store::list_tasks_for_plugin(&db, &paths, &record.id).unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].id, task.id);
+        assert_eq!(tasks[0].plugin_task_id.as_deref(), Some("newapi-checkin"));
     }
 
     #[test]

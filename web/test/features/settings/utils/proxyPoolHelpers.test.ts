@@ -7,6 +7,8 @@ import {
   formatProxyAddress,
   formatProxySelectionBadge,
   parseProxyUrlInput,
+  selectEnabledProxyProfiles,
+  selectProxySelectionModes,
   type ProxySelectionBadgeLabels,
 } from '../../../../features/settings/utils/proxyPoolHelpers.ts';
 
@@ -48,6 +50,33 @@ const profileFixture = (patch: Partial<ProxyProfile> = {}): ProxyProfile => ({
   createdAt: '2026-01-01T00:00:00Z',
   updatedAt: '2026-01-01T00:00:00Z',
   ...patch,
+});
+
+test('selectProxySelectionModes keeps canonical order and honors caller restrictions', () => {
+  assert.deepEqual(selectProxySelectionModes(), ['inherit', 'system', 'direct', 'profile']);
+  assert.deepEqual(
+    selectProxySelectionModes(['profile', 'inherit', 'direct']),
+    ['inherit', 'direct', 'profile'],
+  );
+  assert.deepEqual(selectProxySelectionModes(['inherit']), ['inherit']);
+});
+
+test('selectEnabledProxyProfiles filters disabled profiles and allowed protocols', () => {
+  const profiles = [
+    profileFixture({ id: 'http-on', protocol: 'http', enabled: true }),
+    profileFixture({ id: 'https-on', protocol: 'https', enabled: true }),
+    profileFixture({ id: 'socks-on', protocol: 'socks5', enabled: true }),
+    profileFixture({ id: 'http-off', protocol: 'http', enabled: false }),
+  ];
+
+  assert.deepEqual(
+    selectEnabledProxyProfiles(profiles).map((profile) => profile.id),
+    ['http-on', 'https-on', 'socks-on'],
+  );
+  assert.deepEqual(
+    selectEnabledProxyProfiles(profiles, ['http', 'https']).map((profile) => profile.id),
+    ['http-on', 'https-on'],
+  );
 });
 
 test('parseProxyUrlInput parses supported schemes and fills empty auth fields', () => {

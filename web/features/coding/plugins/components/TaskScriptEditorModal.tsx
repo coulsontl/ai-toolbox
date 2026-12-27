@@ -1471,6 +1471,29 @@ const TaskScriptEditorModal: React.FC<TaskScriptEditorModalProps> = ({
                 />
               </div>
             </div>
+            <div className={styles.formRow}>
+              <span className={styles.formLabel}>{t('plugins.tasks.editor.basic.captcha')}</span>
+              <div className={styles.formControl}>
+                <span className={styles.inlineSwitchRow}>
+                  <Switch
+                    checked={Boolean(draft.declaresCaptcha)}
+                    onChange={(checked) => updateDraft({ declaresCaptcha: checked })}
+                  />
+                  <span className={styles.switchHint}>
+                    {t('plugins.tasks.editor.basic.captchaSwitchHint')}
+                  </span>
+                </span>
+                <InlineNotice
+                  type={draft.declaresCaptcha ? 'info' : 'warning'}
+                  title={draft.declaresCaptcha
+                    ? t('plugins.tasks.editor.basic.captchaHint')
+                    : t('plugins.tasks.editor.basic.captchaOffNotice')}
+                  description={draft.declaresCaptcha
+                    ? undefined
+                    : t('plugins.tasks.editor.basic.captchaHint')}
+                />
+              </div>
+            </div>
           </div>
         </section>
       </>

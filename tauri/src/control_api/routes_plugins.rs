@@ -154,6 +154,15 @@ pub async fn dispatch(
         (_, "test-runs") if segments.len() == 2 => Err(ApiError::not_found(
             "Unknown plugin route '/plugins/test-runs' (only GET is supported)",
         )),
+        (&Method::GET, "market") if is_market_collection_route(segments) => {
+            list_market_listings(context, query).await
+        }
+        // `market` is a reserved read-only namespace. Without this arm a
+        // `DELETE /v1/plugins/market` would fall through to the generic plugin
+        // `:id` uninstall flow and raise an approval prompt.
+        (_, "market") if is_market_collection_route(segments) => {
+            Err(market_route_method_error())
+        }
         (&Method::GET, "providers") if is_provider_listing(segments) => {
             let listing = plugin_commands::plugins_list_providers(manager_state(context))
                 .await
@@ -306,6 +315,85 @@ fn list_test_runs(context: &ServerContext, query: &HashMap<String, String>) -> A
     let runs = test_runs::plugins_list_test_runs(manager_state(context), Some(filter))
         .map_err(ApiError::from)?;
     Ok(redacted(serde_json::to_value(runs)?))
+}
+
+fn is_market_collection_route(segments: &[String]) -> bool {
+    segments.len() == 2
+        && segments.first().map(String::as_str) == Some("plugins")
+        && segments.get(1).map(String::as_str) == Some("market")
+}
+
+fn market_route_method_error() -> ApiError {
+    ApiError::not_found("Unknown plugin route '/plugins/market' (only GET is supported)")
+}
+
+const MARKET_LISTINGS_QUERY_PARAMS: [&str; 3] = ["marketId", "search", "kind"];
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct MarketListingsQuery {
+    market_id: Option<String>,
+    search: Option<String>,
+    kind: Option<String>,
+}
+
+/// `GET /v1/plugins/market` — read-only merged market listings, including the
+/// official built-in plugins. Reuses the desktop command so filtering, npm
+/// metadata enrichment and built-in injection stay in one place.
+async fn list_market_listings(
+    context: &ServerContext,
+    query: &HashMap<String, String>,
+) -> ApiResult<Value> {
+    let filter = parse_market_listings_query(query)?;
+    market_listings_payload(manager_state(context), filter).await
+}
+
+async fn market_listings_payload(
+    manager: crate::host::State<'_, PluginManagerState>,
+    filter: MarketListingsQuery,
+) -> ApiResult<Value> {
+    let listings = plugin_commands::plugins_market_listings(
+        manager,
+        filter.search,
+        filter.kind,
+        filter.market_id,
+        Some(false),
+    )
+    .await
+    .map_err(ApiError::from)?;
+    Ok(redacted(json!({ "listings": listings })))
+}
+
+fn parse_market_listings_query(query: &HashMap<String, String>) -> ApiResult<MarketListingsQuery> {
+    for key in query.keys() {
+        if !MARKET_LISTINGS_QUERY_PARAMS.contains(&key.as_str()) {
+            return Err(ApiError::bad_request(format!(
+                "Unknown market query parameter '{key}'; only marketId, search and kind are accepted"
+            )));
+        }
+    }
+    Ok(MarketListingsQuery {
+        market_id: optional_market_query_param(query, "marketId")?,
+        search: optional_market_query_param(query, "search")?,
+        kind: optional_market_query_param(query, "kind")?,
+    })
+}
+
+fn optional_market_query_param(
+    query: &HashMap<String, String>,
+    key: &str,
+) -> ApiResult<Option<String>> {
+    match query.get(key) {
+        None => Ok(None),
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(ApiError::bad_request(format!(
+                    "'{key}' must not be empty"
+                )));
+            }
+            Ok(Some(trimmed.to_string()))
+        }
+    }
 }
 
 /// Read-only plugin diagnostics. Each route calls the Tauri command the
@@ -2109,6 +2197,7 @@ mod tests {
             "accounts",
             "settings",
             "test-runs",
+            "market",
             "readers",
             "demo",
         ] {
@@ -2260,6 +2349,151 @@ mod tests {
         let plugin = segments(&["plugins", "checkin-tools"]);
         assert!(!crate::control_api::routes_plugins_checkin::is_checkin_route(&plugin));
         assert_eq!(collection_route(&Method::GET, &plugin), None);
+    }
+
+    #[test]
+    fn market_query_parsing_is_strict_and_trims_values() {
+        let query = |entries: &[(&str, &str)]| {
+            entries
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect::<HashMap<String, String>>()
+        };
+
+        assert_eq!(
+            parse_market_listings_query(&query(&[])).unwrap(),
+            MarketListingsQuery::default()
+        );
+        assert_eq!(
+            parse_market_listings_query(&query(&[
+                ("marketId", " magpie-community "),
+                ("search", " newapi "),
+                ("kind", " extension "),
+            ]))
+            .unwrap(),
+            MarketListingsQuery {
+                market_id: Some("magpie-community".to_string()),
+                search: Some("newapi".to_string()),
+                kind: Some("extension".to_string()),
+            }
+        );
+
+        for (bad_query, needle) in [
+            (
+                query(&[("unknown", "x")]),
+                "Unknown market query parameter 'unknown'",
+            ),
+            (query(&[("marketId", "  ")]), "'marketId' must not be empty"),
+            (query(&[("search", "")]), "'search' must not be empty"),
+            (query(&[("kind", "  ")]), "'kind' must not be empty"),
+        ] {
+            let error = parse_market_listings_query(&bad_query).unwrap_err();
+            assert_eq!(error.status, 400, "{}", error.message);
+            assert!(error.message.contains(needle), "{}", error.message);
+        }
+    }
+
+    #[test]
+    fn plugin_market_route_is_reserved_and_rejects_non_get_methods() {
+        assert!(is_market_collection_route(&segments(&[
+            "plugins", "market"
+        ])));
+        for parts in [
+            vec!["plugins", "market", "extra"],
+            vec!["plugins", "marketplace"],
+            vec!["plugins"],
+            vec!["other", "market"],
+        ] {
+            assert!(!is_market_collection_route(&segments(&parts)), "{parts:?}");
+        }
+
+        // The dispatch arm returns this 404 before `dispatch_nested`, so a
+        // `DELETE /v1/plugins/market` never reaches the `:id` uninstall flow
+        // or raises an approval prompt.
+        let error = market_route_method_error();
+        assert_eq!(error.status, 404);
+        assert_eq!(error.code, "not_found");
+        assert!(error.message.contains("only GET is supported"));
+    }
+
+    #[cfg(feature = "desktop")]
+    fn disable_market_sources(db: &SqliteDbState) {
+        for mut source in store::list_market_sources(db).unwrap() {
+            source.enabled = false;
+            store::upsert_market_source(db, &source).unwrap();
+        }
+    }
+
+    #[cfg(feature = "desktop")]
+    #[tokio::test]
+    async fn plugin_market_listings_include_builtin_plugins_and_apply_filters() {
+        let (_dir, db, manager) = test_plugin_app();
+        disable_market_sources(&db);
+        let app = tauri::test::mock_app();
+        app.manage(manager);
+
+        let payload = market_listings_payload(
+            app.state::<PluginManagerState>(),
+            parse_market_listings_query(&HashMap::new()).unwrap(),
+        )
+        .await
+        .unwrap();
+        let listings = payload["listings"].as_array().expect("listings array");
+        assert!(listings
+            .iter()
+            .any(|listing| listing["package"] == "builtin:search-x"));
+        assert!(listings
+            .iter()
+            .any(|listing| listing["package"] == "builtin:newapi-checkin"));
+
+        let search_x = listings
+            .iter()
+            .find(|listing| listing["package"] == "builtin:search-x")
+            .expect("builtin:search-x listing");
+        let expected = crate::plugins::builtin_plugins::find_builtin_plugin("search-x").unwrap();
+        // Response-boundary redaction must keep the data-URL icon and normal
+        // summary text intact.
+        assert_eq!(search_x["icon"], expected.icon_data_url());
+        assert_eq!(search_x["summary"]["zh"], expected.summary_zh);
+        assert_eq!(search_x["summary"]["en"], expected.summary_en);
+        assert_eq!(search_x["kind"], "provider");
+        assert_eq!(search_x["latestVersion"], expected.version);
+
+        let searched = market_listings_payload(
+            app.state::<PluginManagerState>(),
+            parse_market_listings_query(&HashMap::from([(
+                "search".to_string(),
+                "newapi".to_string(),
+            )]))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let searched = searched["listings"].as_array().unwrap();
+        assert!(searched
+            .iter()
+            .any(|listing| listing["package"] == "builtin:newapi-checkin"));
+        assert!(!searched
+            .iter()
+            .any(|listing| listing["package"] == "builtin:search-x"));
+
+        let extensions = market_listings_payload(
+            app.state::<PluginManagerState>(),
+            parse_market_listings_query(&HashMap::from([(
+                "kind".to_string(),
+                "extension".to_string(),
+            )]))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let extensions = extensions["listings"].as_array().unwrap();
+        assert!(extensions
+            .iter()
+            .any(|listing| listing["package"] == "builtin:newapi-checkin"));
+        assert!(extensions
+            .iter()
+            .all(|listing| listing["kind"] == "extension"));
     }
 
     #[test]

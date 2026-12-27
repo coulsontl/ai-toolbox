@@ -20,6 +20,7 @@ import {
   savePluginTask,
   type InstalledPluginRecord,
   type PluginTaskCronPreview,
+  type PluginTaskManifest,
   type PluginTaskSchedule,
   type PluginTaskScript,
   type PluginTaskView,
@@ -29,11 +30,13 @@ import {
   TASK_CRON_PRESETS,
   defaultValuesForFields,
   formatTaskTimestamp,
+  resolveManifestTaskTitle,
   resolveTaskFieldsAndActions,
   taskRunnerLabel,
   taskSourceLabel,
   taskTimezoneOptions,
   validateDeclarativeFields,
+  type ResolvedTaskDefinition,
   type TaskCronPresetId,
 } from '../utils/taskHelpers';
 import TaskDeclarativeForm, { type TaskActionFeedback } from './TaskDeclarativeForm';
@@ -41,7 +44,8 @@ import styles from './TaskOverlays.module.less';
 
 export type TaskConfigTarget =
   | { kind: 'new'; script: PluginTaskScript }
-  | { kind: 'edit'; task: PluginTaskView };
+  | { kind: 'edit'; task: PluginTaskView }
+  | { kind: 'new-manifest'; plugin: InstalledPluginRecord; manifestTask: PluginTaskManifest };
 
 interface TaskConfigDrawerProps {
   open: boolean;
@@ -95,7 +99,9 @@ const TaskConfigDrawer: React.FC<TaskConfigDrawerProps> = ({
   const targetKey = activeTarget
     ? activeTarget.kind === 'new'
       ? `new:${activeTarget.script.id}`
-      : `edit:${activeTarget.task.id}`
+      : activeTarget.kind === 'new-manifest'
+        ? `new-manifest:${activeTarget.plugin.id}:${activeTarget.manifestTask.id}`
+        : `edit:${activeTarget.task.id}`
     : '';
   const initializedKeyRef = React.useRef<string | null>(null);
   const previewSeqRef = React.useRef(0);
@@ -126,8 +132,9 @@ const TaskConfigDrawer: React.FC<TaskConfigDrawerProps> = ({
 
   const editingTask = activeTarget?.kind === 'edit' ? activeTarget.task : null;
   const newScript = activeTarget?.kind === 'new' ? activeTarget.script : null;
+  const newManifest = activeTarget?.kind === 'new-manifest' ? activeTarget : null;
 
-  const resolution = React.useMemo(() => {
+  const resolution = React.useMemo<ResolvedTaskDefinition & { manifestTask?: PluginTaskManifest }>(() => {
     if (activeTarget?.kind === 'edit') {
       return resolveTaskFieldsAndActions(activeTarget.task, scripts, installedPlugins);
     }
@@ -138,6 +145,17 @@ const TaskConfigDrawer: React.FC<TaskConfigDrawerProps> = ({
         statusFields: activeTarget.script.statusFields ?? [],
         script: activeTarget.script,
         plugin: null,
+      };
+    }
+    if (activeTarget?.kind === 'new-manifest') {
+      const { manifestTask, plugin } = activeTarget;
+      return {
+        fields: manifestTask.fields ?? [],
+        actions: manifestTask.actions ?? [],
+        statusFields: manifestTask.statusFields ?? [],
+        script: null,
+        plugin,
+        manifestTask,
       };
     }
     return { fields: [], actions: [], statusFields: [], script: null, plugin: null };
@@ -153,23 +171,43 @@ const TaskConfigDrawer: React.FC<TaskConfigDrawerProps> = ({
 
     const task = target.kind === 'edit' ? target.task : null;
     const script = target.kind === 'new' ? target.script : null;
+    const manifestTarget = target.kind === 'new-manifest' ? target : null;
+    const manifestTask = manifestTarget?.manifestTask ?? null;
     const initialResolution = task
       ? resolveTaskFieldsAndActions(task, scripts, installedPlugins)
-      : {
-        fields: script?.fields ?? [],
-        actions: script?.actions ?? [],
-        statusFields: script?.statusFields ?? [],
-        script,
-        plugin: null,
-      };
+      : manifestTarget
+        ? {
+          fields: manifestTarget.manifestTask.fields ?? [],
+          actions: manifestTarget.manifestTask.actions ?? [],
+          statusFields: manifestTarget.manifestTask.statusFields ?? [],
+          script: null,
+          plugin: manifestTarget.plugin,
+        }
+        : {
+          fields: script?.fields ?? [],
+          actions: script?.actions ?? [],
+          statusFields: script?.statusFields ?? [],
+          script,
+          plugin: null,
+        };
     const schedule: PluginTaskSchedule = task?.schedule
       ?? script?.defaultSchedule
+      ?? manifestTask?.defaultSchedule
       ?? { kind: 'cron', expr: DEFAULT_CRON };
+    const initialNotifyAllowed = manifestTarget
+      ? Boolean(manifestTarget.plugin.permissions?.includes('tasks:notify'))
+      : task?.notifyAllowed ?? script?.notifyAllowed ?? true;
 
-    setName(task?.name ?? script?.name ?? '');
-    setDescription(task?.description ?? script?.description ?? '');
-    setTimeoutSecs(task?.timeoutSecs ?? script?.defaultTimeoutSecs ?? 60);
-    setNotifyAllowed(task?.notifyAllowed ?? script?.notifyAllowed ?? true);
+    setName(
+      task?.name
+      ?? script?.name
+      ?? (manifestTask ? resolveManifestTaskTitle(manifestTask, i18n.language) : ''),
+    );
+    setDescription(task?.description ?? script?.description ?? manifestTask?.description ?? '');
+    setTimeoutSecs(
+      task?.timeoutSecs ?? script?.defaultTimeoutSecs ?? (manifestTask?.timeoutSecs || 60),
+    );
+    setNotifyAllowed(initialNotifyAllowed);
     setNotifyOnFailure(task?.notifyOnFailure ?? true);
     setMaxRetries(Math.min(5, Math.max(0, Math.round(task?.maxRetries ?? 0))));
     setRetryDelayMinutes(Math.min(180, Math.max(1, Math.round(task?.retryDelayMinutes ?? 10))));
@@ -203,7 +241,7 @@ const TaskConfigDrawer: React.FC<TaskConfigDrawerProps> = ({
         setDailyTime('09:00');
       }
     }
-  }, [installedPlugins, open, scripts, target, targetKey]);
+  }, [i18n.language, installedPlugins, open, scripts, target, targetKey]);
 
   const effectiveCron = scheduleMode === 'interval'
     ? ''
@@ -263,8 +301,15 @@ const TaskConfigDrawer: React.FC<TaskConfigDrawerProps> = ({
         newScript.name,
       ].join(' · ');
     }
+    if (newManifest) {
+      return [
+        taskSourceLabel('manifest', t),
+        taskRunnerLabel(newManifest.manifestTask.runner, t),
+        newManifest.plugin.displayName || newManifest.plugin.packageName,
+      ].join(' · ');
+    }
     return '';
-  }, [editingTask, newScript, resolution, t]);
+  }, [editingTask, newManifest, newScript, resolution, t]);
 
   const handleSecretChange = (key: string, value: string) => {
     setSecretValues((current) => ({ ...current, [key]: value }));
@@ -394,8 +439,9 @@ const TaskConfigDrawer: React.FC<TaskConfigDrawerProps> = ({
     setSaving(true);
     setFormError(null);
     try {
-      const saved = target.kind === 'new'
-        ? await savePluginTask({
+      let saved: PluginTaskView;
+      if (target.kind === 'new') {
+        saved = await savePluginTask({
           source: 'script',
           runner: 'sandbox',
           scriptId: target.script.id,
@@ -413,8 +459,34 @@ const TaskConfigDrawer: React.FC<TaskConfigDrawerProps> = ({
           values,
           secrets,
           clearSecrets: clearedKeys,
-        })
-        : await patchPluginTask(target.task.id, {
+        });
+      } else if (target.kind === 'new-manifest') {
+        saved = await savePluginTask({
+          source: 'manifest',
+          runner: target.manifestTask.runner,
+          pluginId: target.plugin.id,
+          pluginTaskId: target.manifestTask.id,
+          entry: target.manifestTask.entry || null,
+          tabId: target.manifestTask.tabId ?? null,
+          domains: target.manifestTask.domains?.length
+            ? target.manifestTask.domains
+            : (target.plugin.netAllowHosts ?? []),
+          name: trimmedName,
+          description: description.trim(),
+          schedule,
+          jitterMinutes,
+          timeoutSecs,
+          enabled: true,
+          notifyAllowed,
+          notifyOnFailure,
+          maxRetries: normalizedMaxRetries,
+          retryDelayMinutes: normalizedRetryDelay,
+          values,
+          secrets,
+          clearSecrets: clearedKeys,
+        });
+      } else {
+        saved = await patchPluginTask(target.task.id, {
           name: trimmedName,
           description: description.trim(),
           schedule,
@@ -428,6 +500,7 @@ const TaskConfigDrawer: React.FC<TaskConfigDrawerProps> = ({
           secrets,
           clearSecrets: clearedKeys,
         });
+      }
       message.success(t('plugins.tasks.config.saveSuccess'));
       onSaved(saved);
       onClose();
@@ -452,7 +525,7 @@ const TaskConfigDrawer: React.FC<TaskConfigDrawerProps> = ({
       rootClassName={styles.drawerRoot}
       closable={!saving}
       mask={{ closable: !saving }}
-      title={activeTarget?.kind === 'new'
+      title={activeTarget?.kind === 'new' || activeTarget?.kind === 'new-manifest'
         ? t('plugins.tasks.config.createTitle')
         : t('plugins.tasks.config.editTitle')}
       styles={{

@@ -19,6 +19,7 @@ use crate::db::schema::{DbTable, OrderDirection, OrderField, OrderSpec, PluginEn
 use crate::db::SqliteDbState;
 use crate::plugins::paths::PluginPaths;
 use crate::plugins::types::InstalledPluginRecord;
+use crate::settings::proxy_pool::{find_proxy_profile_by_id, ProxySelection};
 
 use super::cron;
 use super::crypto;
@@ -26,14 +27,17 @@ use super::notify::validate_http_url;
 use super::runs;
 use super::types::{
     normalize_domain, ScheduledTaskPatchInput, ScheduledTaskRecord, ScheduledTaskUpsertInput,
-    ScheduledTaskView, TaskExecutionOutcome, TaskNotifyChannelKind, TaskNotifyChannelRecord,
-    TaskNotifyChannelView, TaskNotifySettingsPatch, TaskNotifySettingsRecord,
-    TaskNotifySettingsView, TaskRunner, TaskSchedule, TaskScriptRecord, TaskSource,
-    DEFAULT_RETRY_DELAY_MINUTES, MAX_JITTER_MINUTES, MAX_NOTIFY_CHANNELS,
-    MAX_RETRY_DELAY_MINUTES, MAX_TASK_RETRIES, MIN_RETRY_DELAY_MINUTES,
+    ScheduledTaskView, TaskCaptchaSettingsPatch, TaskCaptchaSettingsRecord,
+    TaskCaptchaSettingsView, TaskExecutionOutcome, TaskNotifyChannelKind,
+    TaskNotifyChannelRecord, TaskNotifyChannelView, TaskNotifySettingsPatch,
+    TaskNotifySettingsRecord, TaskNotifySettingsView, TaskRunner, TaskSchedule, TaskScriptRecord,
+    TaskSource, DEFAULT_RETRY_DELAY_MINUTES, MAX_CAPTCHA_TIMEOUT_SECS, MAX_JITTER_MINUTES,
+    MAX_NOTIFY_CHANNELS, MAX_RETRY_DELAY_MINUTES, MAX_TASK_RETRIES, MIN_CAPTCHA_TIMEOUT_SECS,
+    MIN_RETRY_DELAY_MINUTES,
 };
 
 const NOTIFY_SETTINGS_ID: &str = "settings";
+const CAPTCHA_SETTINGS_ID: &str = "settings";
 const MAX_STORAGE_KEYS: usize = 256;
 const MAX_STORAGE_BYTES: usize = 256 * 1024;
 
@@ -310,6 +314,44 @@ fn manifest_secret_keys(
         .unwrap_or_default())
 }
 
+/// Whether a newly created manifest task instance should keep a user-owned name.
+///
+/// A new instance only inherits the manifest-managed name when it is the first
+/// instance of `(pluginId, pluginTaskId)` and its name still matches the
+/// manifest title. Any other case — renamed on creation, an extra instance
+/// alongside existing siblings, or a missing manifest declaration — keeps the
+/// name as user-customized so manifest sync never overwrites it.
+fn new_manifest_task_name_customized(
+    db: &SqliteDbState,
+    plugin_id: Option<&str>,
+    plugin_task_id: Option<&str>,
+    name: &str,
+) -> Result<bool, String> {
+    let (Some(plugin_id), Some(plugin_task_id)) = (plugin_id, plugin_task_id) else {
+        return Ok(true);
+    };
+    let manifest_title = crate::plugins::store::get_installed_plugin(db, plugin_id)?
+        .and_then(|plugin| {
+            plugin
+                .tasks
+                .into_iter()
+                .find(|task| task.id == plugin_task_id)
+        })
+        .map(|task| task.title);
+    let Some(manifest_title) = manifest_title else {
+        return Ok(true);
+    };
+    if name != manifest_title.trim() {
+        return Ok(true);
+    }
+    let has_sibling = list_task_records(db)?.into_iter().any(|task| {
+        task.source == TaskSource::Manifest
+            && task.plugin_id.as_deref() == Some(plugin_id)
+            && task.plugin_task_id.as_deref() == Some(plugin_task_id)
+    });
+    Ok(has_sibling)
+}
+
 /// Create or update a scheduled task.
 ///
 /// Incoming secret values are merged onto the stored map; `clearSecrets`
@@ -493,6 +535,27 @@ pub fn save_task(
             0,
         ),
     };
+    let name_customized = match &existing {
+        Some(record) => {
+            if input.source == TaskSource::Manifest && name != record.name {
+                true
+            } else {
+                record.name_customized
+            }
+        }
+        None => {
+            if input.source == TaskSource::Manifest {
+                new_manifest_task_name_customized(
+                    db,
+                    plugin_id.as_deref(),
+                    plugin_task_id.as_deref(),
+                    &name,
+                )?
+            } else {
+                false
+            }
+        }
+    };
 
     let record = ScheduledTaskRecord {
         id: task_id.clone(),
@@ -504,6 +567,7 @@ pub fn save_task(
         entry,
         tab_id,
         name,
+        name_customized,
         description,
         schedule,
         timeout_secs,
@@ -549,6 +613,9 @@ pub fn patch_task(
         let name: String = name.trim().chars().take(100).collect();
         if name.is_empty() {
             return Err("Task name cannot be empty".to_string());
+        }
+        if record.source == TaskSource::Manifest && name != record.name {
+            record.name_customized = true;
         }
         record.name = name;
     }
@@ -713,12 +780,12 @@ pub fn sync_manifest_tasks_for_plugin(
         })
         .collect();
 
-    let mut domains = Vec::new();
+    let mut plugin_domains = Vec::new();
     for raw in &plugin.net_allow_hosts {
         match normalize_domain(raw) {
             Ok(domain) => {
-                if !domains.contains(&domain) {
-                    domains.push(domain);
+                if !plugin_domains.contains(&domain) {
+                    plugin_domains.push(domain);
                 }
             }
             Err(error) => log::warn!(
@@ -731,21 +798,52 @@ pub fn sync_manifest_tasks_for_plugin(
     for manifest_task in &plugin.tasks {
         let schedule = cron::normalize_schedule(&manifest_task.default_schedule)?;
         let timeout_secs = manifest_task.timeout_secs.clamp(1, 300);
-        let position = existing
-            .iter()
-            .position(|task| task.plugin_task_id.as_deref() == Some(manifest_task.id.as_str()));
+        let domains = if manifest_task.domains.is_empty() {
+            plugin_domains.clone()
+        } else {
+            let mut task_domains = Vec::new();
+            for raw in &manifest_task.domains {
+                match normalize_domain(raw) {
+                    Ok(domain) => {
+                        if !task_domains.contains(&domain) {
+                            task_domains.push(domain);
+                        }
+                    }
+                    Err(error) => log::warn!(
+                        "Plugin '{}' task '{}' declares an invalid network domain: {error}",
+                        plugin.id,
+                        manifest_task.id
+                    ),
+                }
+            }
+            task_domains
+        };
 
-        if let Some(index) = position {
-            let mut record = existing.remove(index);
-            record.name = manifest_task.title.clone();
-            record.description = manifest_task.description.clone();
-            record.runner = manifest_task.runner;
-            record.entry = optional_id(Some(manifest_task.entry.as_str()));
-            record.tab_id = manifest_task.tab_id.clone();
-            record.timeout_secs = timeout_secs;
-            record.domains = domains.clone();
-            record.updated_at = now;
-            insert_record(db, PluginEntityKind::ScheduledTask, &record.id, &record)?;
+        let mut matched = Vec::new();
+        let mut remaining = Vec::new();
+        for task in existing.drain(..) {
+            if task.plugin_task_id.as_deref() == Some(manifest_task.id.as_str()) {
+                matched.push(task);
+            } else {
+                remaining.push(task);
+            }
+        }
+        existing = remaining;
+
+        if !matched.is_empty() {
+            for mut record in matched {
+                if !record.name_customized {
+                    record.name = manifest_task.title.clone();
+                }
+                record.description = manifest_task.description.clone();
+                record.runner = manifest_task.runner;
+                record.entry = optional_id(Some(manifest_task.entry.as_str()));
+                record.tab_id = manifest_task.tab_id.clone();
+                record.timeout_secs = timeout_secs;
+                record.domains = domains.clone();
+                record.updated_at = now;
+                insert_record(db, PluginEntityKind::ScheduledTask, &record.id, &record)?;
+            }
             continue;
         }
 
@@ -766,6 +864,7 @@ pub fn sync_manifest_tasks_for_plugin(
             entry: optional_id(Some(manifest_task.entry.as_str())),
             tab_id: manifest_task.tab_id.clone(),
             name: manifest_task.title.clone(),
+            name_customized: false,
             description: manifest_task.description.clone(),
             schedule: schedule.clone(),
             timeout_secs,
@@ -777,7 +876,7 @@ pub fn sync_manifest_tasks_for_plugin(
             consecutive_failures: 0,
             retry_attempts: 0,
             jitter_minutes: 0,
-            domains: domains.clone(),
+            domains,
             values: BTreeMap::new(),
             secrets_enc: String::new(),
             status_summary: BTreeMap::new(),
@@ -815,6 +914,7 @@ pub fn duplicate_task(
     let record = ScheduledTaskRecord {
         id: new_id.clone(),
         name,
+        name_customized: source.source == TaskSource::Manifest || source.name_customized,
         enabled: false,
         next_run_at: None,
         next_nominal_at: None,
@@ -1403,6 +1503,208 @@ pub fn decrypt_notify_headers(
     }
     crypto::open_json(paths, envelope)
         .map_err(|_| "Webhook headers could not be decrypted; save them again".to_string())
+}
+
+// ---- CF auto-solve (captcha) settings --------------------------------------
+
+pub fn get_captcha_settings_record(
+    db: &SqliteDbState,
+) -> Result<TaskCaptchaSettingsRecord, String> {
+    let value = db.with_conn(|conn| {
+        db_get(
+            conn,
+            table(PluginEntityKind::TaskCaptchaSettings),
+            CAPTCHA_SETTINGS_ID,
+        )
+    })?;
+    match value {
+        None => Ok(TaskCaptchaSettingsRecord::default()),
+        Some(value) => parse_value(value, "CF auto-solve settings"),
+    }
+}
+
+pub fn get_captcha_settings_view(
+    db: &SqliteDbState,
+    _paths: &PluginPaths,
+) -> Result<TaskCaptchaSettingsView, String> {
+    let record = get_captcha_settings_record(db)?;
+    Ok(TaskCaptchaSettingsView {
+        enabled: record.enabled,
+        base_url: record.base_url,
+        has_api_key: !record.api_key_enc.trim().is_empty(),
+        timeout_secs: record.timeout_secs,
+        proxy_selection: record
+            .proxy_selection
+            .unwrap_or_else(ProxySelection::inherit),
+    })
+}
+
+/// Apply a partial update in memory, sealing any plaintext API key.
+///
+/// Validation is deliberately left to [`save_captcha_settings`] and the
+/// connection test command so partially completed drafts can be tested.
+pub fn apply_captcha_patch(
+    paths: &PluginPaths,
+    record: &mut TaskCaptchaSettingsRecord,
+    patch: &TaskCaptchaSettingsPatch,
+) -> Result<(), String> {
+    if let Some(enabled) = patch.enabled {
+        record.enabled = enabled;
+    }
+    if let Some(base_url) = &patch.base_url {
+        record.base_url = base_url.trim().trim_end_matches('/').to_string();
+    }
+    if let Some(timeout_secs) = patch.timeout_secs {
+        record.timeout_secs = timeout_secs;
+    }
+    if let Some(selection) = &patch.proxy_selection {
+        record.proxy_selection = normalize_captcha_proxy_selection(Some(selection.clone()))?;
+    }
+    if patch.clear_api_key == Some(true) {
+        record.api_key_enc.clear();
+    } else if let Some(api_key) = &patch.api_key {
+        let api_key = api_key.trim();
+        if !api_key.is_empty() {
+            record.api_key_enc = crypto::seal_bytes(paths, api_key.as_bytes())?;
+        }
+    }
+    Ok(())
+}
+
+/// Normalize one CF auto-solve proxy selection.
+///
+/// Only `inherit`, `direct` and `profile` are accepted: the cloud solver needs
+/// an explicit HTTP proxy URL, so the application-wide `system` mode has no
+/// wire representation. `inherit` collapses to `None` so it is never persisted.
+pub fn normalize_captcha_proxy_selection(
+    selection: Option<ProxySelection>,
+) -> Result<Option<ProxySelection>, String> {
+    let Some(selection) = selection else {
+        return Ok(None);
+    };
+    let mode = selection.mode.trim().to_ascii_lowercase();
+    let proxy_id = selection
+        .proxy_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    match mode.as_str() {
+        "" | "inherit" => {
+            if proxy_id.is_some() {
+                return Err(
+                    "CF auto-solve proxy mode 'inherit' does not accept a proxyId".to_string(),
+                );
+            }
+            Ok(None)
+        }
+        "direct" => {
+            if proxy_id.is_some() {
+                return Err(
+                    "CF auto-solve proxy mode 'direct' does not accept a proxyId".to_string(),
+                );
+            }
+            Ok(Some(ProxySelection::direct()))
+        }
+        "profile" => {
+            let proxy_id = proxy_id.ok_or_else(|| {
+                "CF auto-solve proxy mode 'profile' requires a proxyId".to_string()
+            })?;
+            Ok(Some(ProxySelection::profile(proxy_id)))
+        }
+        "system" => Err(
+            "CF auto-solve does not support the system proxy mode; choose inherit, direct or a proxy profile"
+                .to_string(),
+        ),
+        other => Err(format!(
+            "Invalid CF auto-solve proxy mode '{other}'; expected inherit, direct or profile"
+        )),
+    }
+}
+
+/// Validate a CF auto-solve proxy selection against the named proxy pool.
+///
+/// A `profile` selection must reference an existing, enabled HTTP(S) profile;
+/// SOCKS5 is rejected because the cloud solver only accepts HTTP proxies.
+pub fn validate_captcha_proxy_selection(
+    db: &SqliteDbState,
+    selection: &ProxySelection,
+) -> Result<(), String> {
+    let Some(selection) = normalize_captcha_proxy_selection(Some(selection.clone()))? else {
+        return Ok(());
+    };
+    if selection.mode != "profile" {
+        return Ok(());
+    }
+    let proxy_id = selection.proxy_id.as_deref().unwrap_or_default();
+    let profile = find_proxy_profile_by_id(db, proxy_id)?.ok_or_else(|| {
+        format!("Selected CF auto-solve proxy profile '{proxy_id}' was not found")
+    })?;
+    if !profile.enabled {
+        return Err(format!(
+            "Selected CF auto-solve proxy profile '{proxy_id}' is disabled"
+        ));
+    }
+    let protocol = profile.protocol.trim().to_ascii_lowercase();
+    if !matches!(protocol.as_str(), "http" | "https") {
+        return Err(format!(
+            "Selected CF auto-solve proxy profile '{proxy_id}' uses '{protocol}'; only HTTP and HTTPS proxies are supported (SOCKS5 cannot be used)"
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_captcha_settings(
+    db: &SqliteDbState,
+    record: &TaskCaptchaSettingsRecord,
+) -> Result<(), String> {
+    validate_http_url(&record.base_url, "CF auto-solve service URL")?;
+    if !(MIN_CAPTCHA_TIMEOUT_SECS..=MAX_CAPTCHA_TIMEOUT_SECS).contains(&record.timeout_secs) {
+        return Err("CF auto-solve timeout must be between 10 and 180 seconds".to_string());
+    }
+    if let Some(selection) = &record.proxy_selection {
+        validate_captcha_proxy_selection(db, selection)?;
+    }
+    if record.enabled && record.api_key_enc.trim().is_empty() {
+        return Err("CF auto-solve is enabled but no API key is configured".to_string());
+    }
+    Ok(())
+}
+
+pub fn save_captcha_settings(
+    db: &SqliteDbState,
+    paths: &PluginPaths,
+    patch: TaskCaptchaSettingsPatch,
+) -> Result<TaskCaptchaSettingsView, String> {
+    let mut record = get_captcha_settings_record(db)?;
+    apply_captcha_patch(paths, &mut record, &patch)?;
+    validate_captcha_settings(db, &record)?;
+    let value = record_to_value(&record)?;
+    db.with_conn(|conn| {
+        db_put(
+            conn,
+            table(PluginEntityKind::TaskCaptchaSettings),
+            CAPTCHA_SETTINGS_ID,
+            &value,
+        )
+    })?;
+    Ok(TaskCaptchaSettingsView {
+        enabled: record.enabled,
+        base_url: record.base_url,
+        has_api_key: !record.api_key_enc.trim().is_empty(),
+        timeout_secs: record.timeout_secs,
+        proxy_selection: record
+            .proxy_selection
+            .unwrap_or_else(ProxySelection::inherit),
+    })
+}
+
+pub fn decrypt_captcha_api_key(paths: &PluginPaths, envelope: &str) -> Result<String, String> {
+    if envelope.trim().is_empty() {
+        return Err("CF auto-solve API key is not configured".to_string());
+    }
+    let bytes = crypto::open_bytes(paths, envelope)
+        .map_err(|_| "CF auto-solve API key could not be decrypted; save it again".to_string())?;
+    String::from_utf8(bytes).map_err(|_| "CF auto-solve API key is not valid UTF-8".to_string())
 }
 
 #[cfg(test)]
@@ -2221,6 +2523,300 @@ mod tests {
     }
 
     #[test]
+    fn manifest_task_duplicates_survive_sync_and_preserve_custom_names() {
+        use crate::plugins::types::{InstalledPluginRecord, PluginKind, PluginTaskManifest};
+
+        let temp = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(temp.path());
+        let db = test_db();
+
+        let mut plugin = InstalledPluginRecord {
+            id: "demo-plugin".to_string(),
+            spec: "demo-plugin".to_string(),
+            package_name: "demo-plugin".to_string(),
+            display_name: "Demo Plugin".to_string(),
+            version: "1.0.0".to_string(),
+            kind: PluginKind::Extension,
+            enabled: true,
+            source_type: "local".to_string(),
+            net_allow_hosts: vec!["api.example.com".to_string()],
+            tasks: vec![PluginTaskManifest {
+                id: "checkin".to_string(),
+                title: "Check-in".to_string(),
+                runner: TaskRunner::Sandbox,
+                entry: "tasks/checkin.js".to_string(),
+                default_schedule: TaskSchedule::Cron {
+                    expr: "0 9 * * *".to_string(),
+                    timezone: None,
+                },
+                timeout_secs: 90,
+                ..PluginTaskManifest::default()
+            }],
+            ..InstalledPluginRecord::default()
+        };
+
+        sync_manifest_tasks_for_plugin(&db, &paths, &plugin).unwrap();
+        let tasks = list_tasks_for_plugin(&db, &paths, "demo-plugin").unwrap();
+        assert_eq!(tasks.len(), 1);
+        let main_id = tasks[0].id.clone();
+
+        let copy = duplicate_task(&db, &paths, &main_id).unwrap();
+        let copy_record = get_task_record(&db, &copy.id).unwrap().unwrap();
+        assert!(copy_record.name_customized);
+        assert_eq!(copy_record.plugin_task_id.as_deref(), Some("checkin"));
+
+        patch_task(
+            &db,
+            &paths,
+            &main_id,
+            ScheduledTaskPatchInput {
+                name: Some("Site A".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        patch_task(
+            &db,
+            &paths,
+            &copy.id,
+            ScheduledTaskPatchInput {
+                name: Some("Site B".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        plugin.tasks[0].title = "Renamed check-in".to_string();
+        plugin.tasks[0].entry = "tasks/checkin-v2.js".to_string();
+        plugin.tasks[0].domains = vec![
+            "API.Example.com".to_string(),
+            "*.example.org".to_string(),
+            "api.example.com".to_string(),
+        ];
+        sync_manifest_tasks_for_plugin(&db, &paths, &plugin).unwrap();
+
+        let records = list_task_records(&db).unwrap();
+        assert_eq!(records.len(), 2, "duplicates must survive a manifest sync");
+        let main = records.iter().find(|task| task.id == main_id).unwrap();
+        let duplicate = records.iter().find(|task| task.id == copy.id).unwrap();
+        assert_eq!(main.name, "Site A");
+        assert_eq!(duplicate.name, "Site B");
+        for task in [main, duplicate] {
+            assert_eq!(task.plugin_task_id.as_deref(), Some("checkin"));
+            assert_eq!(task.entry.as_deref(), Some("tasks/checkin-v2.js"));
+            assert_eq!(task.domains, vec!["api.example.com", "*.example.org"]);
+            assert!(task.name_customized);
+        }
+
+        plugin.tasks.clear();
+        sync_manifest_tasks_for_plugin(&db, &paths, &plugin).unwrap();
+        assert!(list_task_records(&db).unwrap().is_empty());
+    }
+
+    #[test]
+    fn saving_a_new_manifest_task_instance_marks_custom_name_and_survives_sync() {
+        use crate::plugins::store::upsert_installed_plugin;
+        use crate::plugins::types::{InstalledPluginRecord, PluginKind, PluginTaskManifest};
+
+        let temp = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(temp.path());
+        let db = test_db();
+
+        let mut plugin = InstalledPluginRecord {
+            id: "demo-plugin".to_string(),
+            spec: "demo-plugin".to_string(),
+            package_name: "demo-plugin".to_string(),
+            display_name: "Demo Plugin".to_string(),
+            version: "1.0.0".to_string(),
+            kind: PluginKind::Extension,
+            enabled: true,
+            source_type: "local".to_string(),
+            net_allow_hosts: vec!["api.example.com".to_string()],
+            tasks: vec![PluginTaskManifest {
+                id: "checkin".to_string(),
+                title: "Check-in".to_string(),
+                runner: TaskRunner::Sandbox,
+                entry: "tasks/checkin.js".to_string(),
+                default_schedule: TaskSchedule::Cron {
+                    expr: "0 9 * * *".to_string(),
+                    timezone: None,
+                },
+                timeout_secs: 90,
+                ..PluginTaskManifest::default()
+            }],
+            ..InstalledPluginRecord::default()
+        };
+        upsert_installed_plugin(&db, &plugin).unwrap();
+
+        // The manifest sync creates the first managed instance with the default name.
+        sync_manifest_tasks_for_plugin(&db, &paths, &plugin).unwrap();
+        let first = list_tasks_for_plugin(&db, &paths, "demo-plugin").unwrap();
+        assert_eq!(first.len(), 1);
+        let first_id = first[0].id.clone();
+        let first_record = get_task_record(&db, &first_id).unwrap().unwrap();
+        assert!(!first_record.name_customized);
+
+        // A second instance created from the new-task drawer with a custom name.
+        let saved = save_task(
+            &db,
+            &paths,
+            ScheduledTaskUpsertInput {
+                source: TaskSource::Manifest,
+                runner: TaskRunner::Sandbox,
+                plugin_id: Some("demo-plugin".to_string()),
+                plugin_task_id: Some("checkin".to_string()),
+                entry: Some("tasks/checkin.js".to_string()),
+                name: "Site B".to_string(),
+                schedule: TaskSchedule::Cron {
+                    expr: "0 9 * * *".to_string(),
+                    timezone: None,
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let second_record = get_task_record(&db, &saved.id).unwrap().unwrap();
+        assert!(second_record.name_customized);
+
+        // Renaming the manifest title keeps the custom instance name while the
+        // manifest-managed first instance follows the new title.
+        plugin.tasks[0].title = "Renamed check-in".to_string();
+        sync_manifest_tasks_for_plugin(&db, &paths, &plugin).unwrap();
+        let records = list_task_records(&db).unwrap();
+        assert_eq!(records.len(), 2);
+        let first_after = records.iter().find(|task| task.id == first_id).unwrap();
+        let second_after = records.iter().find(|task| task.id == saved.id).unwrap();
+        assert_eq!(first_after.name, "Renamed check-in");
+        assert!(!first_after.name_customized);
+        assert_eq!(second_after.name, "Site B");
+        assert!(second_after.name_customized);
+
+        // A first instance whose name matches the manifest title stays managed.
+        let fresh_temp = tempfile::tempdir().unwrap();
+        let fresh_paths = PluginPaths::new(fresh_temp.path());
+        let fresh_db = test_db();
+        let fresh_plugin = InstalledPluginRecord {
+            id: "fresh-plugin".to_string(),
+            spec: "fresh-plugin".to_string(),
+            package_name: "fresh-plugin".to_string(),
+            display_name: "Fresh Plugin".to_string(),
+            version: "1.0.0".to_string(),
+            kind: PluginKind::Extension,
+            enabled: true,
+            source_type: "local".to_string(),
+            tasks: vec![PluginTaskManifest {
+                id: "checkin".to_string(),
+                title: "Check-in".to_string(),
+                runner: TaskRunner::Sandbox,
+                entry: "tasks/checkin.js".to_string(),
+                default_schedule: TaskSchedule::Cron {
+                    expr: "0 9 * * *".to_string(),
+                    timezone: None,
+                },
+                timeout_secs: 90,
+                ..PluginTaskManifest::default()
+            }],
+            ..InstalledPluginRecord::default()
+        };
+        upsert_installed_plugin(&fresh_db, &fresh_plugin).unwrap();
+        let fresh = save_task(
+            &fresh_db,
+            &fresh_paths,
+            ScheduledTaskUpsertInput {
+                source: TaskSource::Manifest,
+                runner: TaskRunner::Sandbox,
+                plugin_id: Some("fresh-plugin".to_string()),
+                plugin_task_id: Some("checkin".to_string()),
+                entry: Some("tasks/checkin.js".to_string()),
+                name: "Check-in".to_string(),
+                schedule: TaskSchedule::Cron {
+                    expr: "0 9 * * *".to_string(),
+                    timezone: None,
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let fresh_record = get_task_record(&fresh_db, &fresh.id).unwrap().unwrap();
+        assert!(!fresh_record.name_customized);
+    }
+
+    #[test]
+    fn manifest_task_level_domains_override_plugin_allow_hosts() {
+        use crate::plugins::types::{InstalledPluginRecord, PluginKind, PluginTaskManifest};
+
+        let temp = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(temp.path());
+        let db = test_db();
+
+        let plugin = InstalledPluginRecord {
+            id: "demo-plugin".to_string(),
+            spec: "demo-plugin".to_string(),
+            package_name: "demo-plugin".to_string(),
+            display_name: "Demo Plugin".to_string(),
+            version: "1.0.0".to_string(),
+            kind: PluginKind::Extension,
+            enabled: true,
+            source_type: "local".to_string(),
+            net_allow_hosts: vec!["API.example.com".to_string()],
+            tasks: vec![
+                PluginTaskManifest {
+                    id: "any-site".to_string(),
+                    title: "Any site".to_string(),
+                    runner: TaskRunner::Sandbox,
+                    entry: "tasks/checkin.js".to_string(),
+                    default_schedule: TaskSchedule::Interval { minutes: 5 },
+                    domains: vec!["*".to_string()],
+                    ..PluginTaskManifest::default()
+                },
+                PluginTaskManifest {
+                    id: "scoped".to_string(),
+                    title: "Scoped".to_string(),
+                    runner: TaskRunner::Sandbox,
+                    entry: "tasks/checkin.js".to_string(),
+                    default_schedule: TaskSchedule::Interval { minutes: 5 },
+                    domains: vec![
+                        "Other.Example.net".to_string(),
+                        "*.example.org".to_string(),
+                        "other.example.net".to_string(),
+                    ],
+                    ..PluginTaskManifest::default()
+                },
+                PluginTaskManifest {
+                    id: "inherit".to_string(),
+                    title: "Inherit".to_string(),
+                    runner: TaskRunner::Sandbox,
+                    entry: "tasks/checkin.js".to_string(),
+                    default_schedule: TaskSchedule::Interval { minutes: 5 },
+                    ..PluginTaskManifest::default()
+                },
+            ],
+            ..InstalledPluginRecord::default()
+        };
+
+        sync_manifest_tasks_for_plugin(&db, &paths, &plugin).unwrap();
+        let records = list_task_records(&db).unwrap();
+        let wildcard = records
+            .iter()
+            .find(|task| task.plugin_task_id.as_deref() == Some("any-site"))
+            .unwrap();
+        assert_eq!(wildcard.domains, vec!["*".to_string()]);
+        let scoped = records
+            .iter()
+            .find(|task| task.plugin_task_id.as_deref() == Some("scoped"))
+            .unwrap();
+        assert_eq!(
+            scoped.domains,
+            vec!["other.example.net".to_string(), "*.example.org".to_string()]
+        );
+        let inherited = records
+            .iter()
+            .find(|task| task.plugin_task_id.as_deref() == Some("inherit"))
+            .unwrap();
+        assert_eq!(inherited.domains, vec!["api.example.com".to_string()]);
+    }
+
+    #[test]
     fn binding_requirements_are_enforced() {
         let temp = tempfile::tempdir().unwrap();
         let paths = PluginPaths::new(temp.path());
@@ -2917,5 +3513,306 @@ mod tests {
         let record = get_task_record(&db, &saved.id).unwrap().unwrap();
         assert_eq!(record.next_nominal_at, Some(nominal + 10 * 60_000));
         assert!(record.next_run_at.unwrap() > nominal);
+    }
+
+    #[test]
+    fn captcha_settings_defaults_to_disabled_with_the_service_url() {
+        let db = test_db();
+        let record = get_captcha_settings_record(&db).unwrap();
+        assert_eq!(record, TaskCaptchaSettingsRecord::default());
+        assert!(!record.enabled);
+        assert_eq!(record.base_url, super::super::types::DEFAULT_CAPTCHA_BASE_URL);
+        assert!(record.api_key_enc.is_empty());
+        assert_eq!(record.timeout_secs, 60);
+        assert!(record.proxy_selection.is_none());
+    }
+
+    #[test]
+    fn captcha_settings_ignore_the_legacy_proxy_field_and_views_expose_only_selection() {
+        let record: TaskCaptchaSettingsRecord = serde_json::from_value(serde_json::json!({
+            "enabled": true,
+            "baseUrl": "https://captcha.example.com",
+            "apiKeyEnc": "enc:v1:abc",
+            "timeoutSecs": 30,
+            "proxy": "http://user:secret-pass@legacy-proxy.example:8080"
+        }))
+        .unwrap();
+        assert!(record.proxy_selection.is_none());
+
+        let view = TaskCaptchaSettingsView {
+            enabled: true,
+            base_url: "https://captcha.example.com".to_string(),
+            has_api_key: true,
+            timeout_secs: 30,
+            proxy_selection: ProxySelection::inherit(),
+        };
+        let value = serde_json::to_value(view).unwrap();
+        assert_eq!(value["proxySelection"]["mode"], "inherit");
+        assert!(value["proxySelection"].get("proxyId").is_none());
+        assert!(value.get("proxy").is_none());
+        assert!(!value.to_string().contains("secret-pass"));
+    }
+
+    #[test]
+    fn saving_captcha_settings_encrypts_the_api_key_and_keeps_it_when_blank() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(temp.path());
+        let db = test_db();
+        let profile = crate::settings::proxy_pool::save_proxy_profile(
+            &db,
+            crate::settings::proxy_pool::SaveProxyProfileInput {
+                id: None,
+                name: "Corp".to_string(),
+                protocol: "http".to_string(),
+                host: "127.0.0.1".to_string(),
+                port: 7890,
+                username: Some("proxy-user".to_string()),
+                password: Some("proxy-secret-pass".to_string()),
+                enabled: Some(true),
+            },
+        )
+        .unwrap();
+
+        let view = save_captcha_settings(
+            &db,
+            &paths,
+            TaskCaptchaSettingsPatch {
+                enabled: Some(true),
+                base_url: Some("  https://captcha.example.com///  ".to_string()),
+                api_key: Some("  cf-secret-key  ".to_string()),
+                timeout_secs: Some(45),
+                proxy_selection: Some(ProxySelection::profile(profile.id.clone())),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(view.enabled);
+        assert_eq!(view.base_url, "https://captcha.example.com");
+        assert!(view.has_api_key);
+        assert_eq!(view.timeout_secs, 45);
+        assert_eq!(view.proxy_selection, ProxySelection::profile(profile.id.clone()));
+
+        let raw = db
+            .with_conn(|conn| {
+                db_get(
+                    conn,
+                    table(PluginEntityKind::TaskCaptchaSettings),
+                    CAPTCHA_SETTINGS_ID,
+                )
+            })
+            .unwrap()
+            .expect("stored captcha row");
+        let raw_text = raw.to_string();
+        assert!(!raw_text.contains("cf-secret-key"), "{raw_text}");
+        assert!(!raw_text.contains("proxy-user"), "{raw_text}");
+        assert!(!raw_text.contains("proxy-secret-pass"), "{raw_text}");
+        assert_eq!(raw["proxySelection"]["mode"], "profile");
+        assert_eq!(raw["proxySelection"]["proxyId"], profile.id);
+        assert!(raw.get("proxy").is_none(), "{raw_text}");
+        let api_key_enc = raw["apiKeyEnc"].as_str().expect("apiKeyEnc field");
+        assert!(api_key_enc.starts_with("enc:v1:"), "{api_key_enc}");
+        assert_eq!(
+            decrypt_captcha_api_key(&paths, api_key_enc).unwrap(),
+            "cf-secret-key"
+        );
+
+        // Updating other fields with a blank key keeps the stored envelope and
+        // the proxy selection.
+        let view = save_captcha_settings(
+            &db,
+            &paths,
+            TaskCaptchaSettingsPatch {
+                timeout_secs: Some(90),
+                api_key: Some("   ".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(view.has_api_key);
+        assert_eq!(view.timeout_secs, 90);
+        assert_eq!(view.base_url, "https://captcha.example.com");
+        assert_eq!(view.proxy_selection, ProxySelection::profile(profile.id.clone()));
+        let record = get_captcha_settings_record(&db).unwrap();
+        assert_eq!(record.api_key_enc, api_key_enc);
+
+        // `inherit` clears the stored selection.
+        let view = save_captcha_settings(
+            &db,
+            &paths,
+            TaskCaptchaSettingsPatch {
+                proxy_selection: Some(ProxySelection::inherit()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(view.proxy_selection, ProxySelection::inherit());
+        assert!(get_captcha_settings_record(&db).unwrap().proxy_selection.is_none());
+
+        // clearApiKey drops it; disabling is required before saving without a key.
+        let view = save_captcha_settings(
+            &db,
+            &paths,
+            TaskCaptchaSettingsPatch {
+                enabled: Some(false),
+                clear_api_key: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!view.has_api_key);
+        assert!(get_captcha_settings_record(&db).unwrap().api_key_enc.is_empty());
+        let view = get_captcha_settings_view(&db, &paths).unwrap();
+        assert!(!view.has_api_key);
+        assert_eq!(view.timeout_secs, 90);
+    }
+
+    #[test]
+    fn captcha_settings_validation_rejects_bad_inputs() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(temp.path());
+        let db = test_db();
+
+        let error = save_captcha_settings(
+            &db,
+            &paths,
+            TaskCaptchaSettingsPatch {
+                base_url: Some("ftp://captcha.example.com".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("CF auto-solve service URL"), "{error}");
+
+        for timeout in [9, 181] {
+            let error = save_captcha_settings(
+                &db,
+                &paths,
+                TaskCaptchaSettingsPatch {
+                    timeout_secs: Some(timeout),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+            assert!(
+                error.contains("between 10 and 180 seconds"),
+                "{timeout}: {error}"
+            );
+        }
+
+        // The system proxy mode cannot be forwarded to the cloud solver.
+        let error = save_captcha_settings(
+            &db,
+            &paths,
+            TaskCaptchaSettingsPatch {
+                proxy_selection: Some(ProxySelection::system()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("system proxy mode"), "{error}");
+
+        // inherit / direct must not carry a stray profile id.
+        for mode in ["inherit", "direct"] {
+            let error = save_captcha_settings(
+                &db,
+                &paths,
+                TaskCaptchaSettingsPatch {
+                    proxy_selection: Some(ProxySelection {
+                        mode: mode.to_string(),
+                        proxy_id: Some("corp".to_string()),
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+            assert!(error.contains("does not accept a proxyId"), "{mode}: {error}");
+        }
+
+        // A profile must exist.
+        let error = save_captcha_settings(
+            &db,
+            &paths,
+            TaskCaptchaSettingsPatch {
+                proxy_selection: Some(ProxySelection::profile("missing")),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("was not found"), "{error}");
+
+        let input = |name: &str, protocol: &str, enabled: bool| {
+            crate::settings::proxy_pool::SaveProxyProfileInput {
+                id: None,
+                name: name.to_string(),
+                protocol: protocol.to_string(),
+                host: "127.0.0.1".to_string(),
+                port: 1080,
+                username: None,
+                password: None,
+                enabled: Some(enabled),
+            }
+        };
+        let disabled = crate::settings::proxy_pool::save_proxy_profile(
+            &db,
+            input("Disabled", "http", false),
+        )
+        .unwrap();
+        let error = save_captcha_settings(
+            &db,
+            &paths,
+            TaskCaptchaSettingsPatch {
+                proxy_selection: Some(ProxySelection::profile(disabled.id)),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("is disabled"), "{error}");
+
+        let socks = crate::settings::proxy_pool::save_proxy_profile(
+            &db,
+            input("Socks", "socks5", true),
+        )
+        .unwrap();
+        let error = save_captcha_settings(
+            &db,
+            &paths,
+            TaskCaptchaSettingsPatch {
+                proxy_selection: Some(ProxySelection::profile(socks.id)),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("SOCKS5"), "{error}");
+        assert!(error.contains("only HTTP and HTTPS"), "{error}");
+
+        let error = save_captcha_settings(
+            &db,
+            &paths,
+            TaskCaptchaSettingsPatch {
+                enabled: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("no API key is configured"), "{error}");
+
+        // Failed saves never persist anything.
+        assert_eq!(
+            get_captcha_settings_record(&db).unwrap(),
+            TaskCaptchaSettingsRecord::default()
+        );
+    }
+
+    #[test]
+    fn captcha_api_key_decryption_reports_missing_and_corrupt_envelopes() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(temp.path());
+        let sealed = crypto::seal_bytes(&paths, b"key-123").unwrap();
+        assert_eq!(decrypt_captcha_api_key(&paths, &sealed).unwrap(), "key-123");
+
+        let error = decrypt_captcha_api_key(&paths, "  ").unwrap_err();
+        assert!(error.contains("not configured"), "{error}");
+        let error = decrypt_captcha_api_key(&paths, "enc:v1:not-base64!").unwrap_err();
+        assert!(error.contains("could not be decrypted"), "{error}");
     }
 }

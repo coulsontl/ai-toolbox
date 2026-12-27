@@ -39,6 +39,7 @@ export const createBlankTaskScript = (): PluginTaskScript => ({
   defaultTimeoutSecs: 60,
   domains: [],
   declaresNotify: false,
+  declaresCaptcha: false,
   notifyAllowed: true,
   fields: [],
   actions: [],
@@ -61,6 +62,7 @@ export const createLoginCheckinTemplate = (): PluginTaskScript => ({
   defaultTimeoutSecs: 30,
   domains: ['httpbin.org'],
   declaresNotify: true,
+  declaresCaptcha: false,
   notifyAllowed: true,
   fields: [
     {
@@ -220,6 +222,7 @@ export const createWebWatchTemplate = (): PluginTaskScript => ({
   defaultTimeoutSecs: 30,
   domains: ['httpbin.org'],
   declaresNotify: true,
+  declaresCaptcha: false,
   notifyAllowed: true,
   fields: [
     {
@@ -312,6 +315,7 @@ export const serializeTaskScriptHeader = (script: PluginTaskScript): string => {
     permissions: {
       domains: script.domains ?? [],
       notify: script.declaresNotify === true,
+      captcha: script.declaresCaptcha === true,
     },
     fields: script.fields ?? [],
     actions: script.actions ?? [],

@@ -341,6 +341,7 @@ mod tests {
             entry: None,
             tab_id: Some("board".to_string()),
             name: "Refresh".to_string(),
+            name_customized: false,
             description: String::new(),
             schedule: TaskSchedule::Interval { minutes: 5 },
             timeout_secs,

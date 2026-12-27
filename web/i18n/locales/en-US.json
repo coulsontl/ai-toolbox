@@ -7373,7 +7373,8 @@
         "disable": "Disable",
         "update": "Update",
         "refreshSource": "Refresh",
-        "reload": "Reload"
+        "reload": "Reload",
+        "newTask": "New task"
       },
       "confirmUninstallTitle": "Uninstall plugin",
       "confirmUninstallContent": "Uninstall \"{{name}}\". The plugin's local data (KV and files) is kept by default and stays available after reinstalling.",
@@ -9870,7 +9871,11 @@
           "notify": "System & external notifications",
           "notifySwitchHint": "Allow this script to send notifications",
           "notifyHint": "When declared, the script may call ctx.notify.send; delivery is still gated by each task’s user switch and the global notification channels.",
-          "notifyOffNotice": "Notification permission is not declared; ctx.notify.send will fail."
+          "notifyOffNotice": "Notification permission is not declared; ctx.notify.send will fail.",
+          "captcha": "Auto-solve Cloudflare",
+          "captchaSwitchHint": "Allow this script to call the Cloudflare auto-solve service",
+          "captchaHint": "When declared, the script may solve Turnstile or full-page Cloudflare challenges via ctx.captcha; configure the service and outbound proxy under Tasks → CF Auto-Solve first.",
+          "captchaOffNotice": "Auto-solve permission is not declared; challenge solving calls in the script will be rejected."
         },
         "code": {
           "sync": "Sync code to visual",
@@ -9937,7 +9942,10 @@
         "importFailed": "Import failed: {{error}}",
         "cancel": "Cancel",
         "submit": "Import script",
-        "importing": "Importing…"
+        "importing": "Importing…",
+        "captcha": "Auto-solve permission",
+        "captchaYes": "Declared",
+        "captchaNo": "Not declared"
       },
       "title": "Scheduled Tasks",
       "subtitle": "Run tasks from scripts, plugin manifests or page-registered entries, with manual runs and full run history.",
@@ -9945,7 +9953,7 @@
       "loadFailed": "Failed to load scheduled tasks: {{error}}",
       "tabs": {
         "instances": "Task instances",
-        "scripts": "Task scripts"
+        "scripts": "Templates & Scripts"
       },
       "actions": {
         "notify": "Notification channels",
@@ -9963,11 +9971,16 @@
         "more": "More actions",
         "duplicate": "Duplicate task",
         "deleteTask": "Delete task",
-        "deleteManifest": "Managed by the plugin"
+        "deleteManifest": "Managed by the plugin",
+        "manifestTemplates": "Plugin task templates",
+        "taskScripts": "Task scripts",
+        "writeNewScript": "New script...",
+        "createTask": "New task",
+        "cfSolve": "CF Auto-Solve"
       },
       "filters": {
         "taskSearchPlaceholder": "Search task name, source or script",
-        "scriptSearchPlaceholder": "Search script name, ID or domain",
+        "scriptSearchPlaceholder": "Search templates or scripts by name, ID or description",
         "allSources": "All sources",
         "allStatuses": "All statuses",
         "enabled": "Enabled",
@@ -10014,7 +10027,7 @@
       },
       "summary": {
         "instances": "{{shown}} / {{total}} tasks",
-        "scripts": "{{shown}} / {{total}} scripts"
+        "scripts": "{{shown}} / {{total}} templates & scripts"
       },
       "table": {
         "task": "Task & source",
@@ -10048,13 +10061,13 @@
       "empty": {
         "tasksTitle": "No scheduled tasks yet",
         "tasksDesc": "Create a task from a task script, or import a .task.js file to run it on a schedule.",
-        "scriptsTitle": "No task scripts yet",
-        "scriptsDesc": "Task scripts declare their form, actions and execution logic. Import a .task.js file to get started.",
+        "scriptsTitle": "No task templates or scripts yet",
+        "scriptsDesc": "Install a plugin with task templates, or import a .task.js file that declares its form, actions and execution logic.",
         "filteredTasks": "No tasks match the current filters",
-        "filteredScripts": "No scripts match the current filters",
-        "viewScripts": "View task scripts",
+        "filteredScripts": "No templates or scripts match the current filters",
+        "viewScripts": "View templates & scripts",
         "importScriptFirst": "No task scripts yet. Import a .task.js file first.",
-        "enableScriptFirst": "Enable a script under Task scripts first."
+        "enableScriptFirst": "Enable a script under Templates & Scripts first."
       },
       "deleteConfirm": {
         "title": "Delete scheduled task",
@@ -10253,6 +10266,74 @@
         "exportFailed": "Failed to export the script: {{error}}",
         "scriptDeleted": "Script deleted",
         "scriptDeleteFailed": "Failed to delete the script: {{error}}"
+      },
+      "captcha": {
+        "title": "Cloudflare Auto-Solve",
+        "loading": "Loading Cloudflare auto-solve settings…",
+        "loadFailed": "Failed to load Cloudflare auto-solve settings: {{error}}",
+        "retry": "Retry",
+        "saveFailed": "Failed to save Cloudflare auto-solve settings: {{error}}",
+        "saveSuccess": "Cloudflare auto-solve settings saved",
+        "cancel": "Cancel",
+        "save": "Save",
+        "saving": "Saving…",
+        "test": "Test connection",
+        "testing": "Testing…",
+        "testSuccess": "Connection succeeded",
+        "testFailed": "Connection test failed",
+        "balance": "Current balance: {{balance}}",
+        "dailyUsage": "Daily usage: {{used}} / {{limit}}",
+        "serviceSection": "Solving service",
+        "enabled": "Enable Cloudflare auto-solve",
+        "enabledHint": "When enabled, script tasks declaring the auto-solve permission (tasks:captcha) can call the solving service when they hit a Cloudflare challenge.",
+        "baseUrl": "Service URL",
+        "baseUrlPlaceholder": "https://cloudflare.pigeonw.com",
+        "baseUrlHint": "Base URL of the Cloudflare auto-solve service; must start with http:// or https://.",
+        "apiKey": "API token",
+        "apiKeyPlaceholder": "Enter API token",
+        "apiKeySavedPlaceholder": "Saved (leave blank to keep)",
+        "apiKeyHint": "The token is encrypted on this device and never sent to scripts or exported files; testing the connection does not consume solving quota.",
+        "clearSecret": "Clear token",
+        "undoClearSecret": "Undo clear",
+        "secretClearedHint": "The saved token will be cleared after saving",
+        "timeout": "Per-solve timeout",
+        "timeoutUnit": "s",
+        "timeoutHint": "Maximum wait time for a single challenge solve, from 10 to 180 seconds.",
+        "proxy": "Outbound proxy",
+        "proxyHint": "Only HTTP/HTTPS proxies are supported; SOCKS5 profiles are hidden. The selected proxy is used for both clearance solving and tasks that declare tasks:captcha. Follow app proxy uses the global proxy from Settings → Network Proxy; direct uses no proxy at all.",
+        "baseUrlRequired": "Service URL is required",
+        "baseUrlInvalid": "Service URL must be a valid address starting with http:// or https://",
+        "timeoutInvalid": "Per-solve timeout must be an integer between 10 and 180 seconds",
+        "apiKeyRequired": "An API token is required when Cloudflare auto-solve is enabled",
+        "errors": {
+          "keyDoesNotExist": "API key is invalid, disabled, or expired",
+          "keyDeniedAccess": "The account that owns this API key has been disabled",
+          "accountExpired": "The account has expired",
+          "zeroBalance": "Insufficient balance",
+          "dailyLimit": "Daily limit reached",
+          "rateLimit": "Too many requests",
+          "concurrencyLimit": "Concurrency limit reached",
+          "noSlotAvailable": "No solving slot is available",
+          "serviceUnavailable": "Solving service is temporarily unavailable",
+          "proxyRequired": "Full-page challenges require an outbound proxy",
+          "cfClearanceFailed": "Cloudflare full-page verification failed",
+          "timeout": "Solving timed out",
+          "captchaUnsolvable": "Unrecognized challenge",
+          "wrongPageUrl": "Invalid captcha page URL",
+          "wrongCaptchaId": "Captcha task ID does not exist or does not belong to this account"
+        },
+        "proxyModeInherit": "Follow app proxy (default)",
+        "proxyProfileRequired": "Select an enabled HTTP/HTTPS proxy, or switch to follow app proxy / direct"
+      },
+      "sort": {
+        "action": "Reorder",
+        "done": "Done",
+        "reorderBarHint": "Drag the left handle to reorder; changes are saved automatically",
+        "resetDefault": "Reset to default order",
+        "saveFailed": "Failed to save order: {{error}}",
+        "reorderFailed": "Failed to reorder: {{error}}",
+        "disabledHint": "At least two items are needed to reorder",
+        "dragHandleLabel": "Drag to reorder"
       }
     },
     "channelProxy": {
@@ -10270,7 +10351,8 @@
       "loadFailed": "Failed to load proxy profiles.",
       "goToNetworkSettings": "Open Network Proxy settings",
       "inheritBadgeChannel": "Follow channel",
-      "missingCurrent": "The selected proxy is disabled or missing. Pick another one."
+      "missingCurrent": "The selected proxy is disabled or missing. Pick another one.",
+      "noCompatibleProfiles": "No enabled proxy in the list matches the required protocol."
     },
     "tools": {
       "title": "Tools",

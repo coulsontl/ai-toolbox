@@ -877,6 +877,32 @@ pub fn plugins_set_page_sort(
     Ok(saved)
 }
 
+/// Persist the scheduled-task instance list sort mode and/or custom order.
+///
+/// The state is backend-owned; a generic settings save preserves the stored
+/// values.
+#[ai_toolbox_rpc_macros::command]
+pub fn plugins_set_task_sort(
+    manager: State<'_, PluginManagerState>,
+    sort_mode: Option<String>,
+    order: Option<Vec<String>>,
+) -> Result<PluginListSortState, String> {
+    store::set_task_sort(manager.db(), sort_mode.as_deref(), order.as_deref())
+}
+
+/// Persist the task template & script list sort mode and/or custom order.
+///
+/// The state is backend-owned; a generic settings save preserves the stored
+/// values.
+#[ai_toolbox_rpc_macros::command]
+pub fn plugins_set_task_template_sort(
+    manager: State<'_, PluginManagerState>,
+    sort_mode: Option<String>,
+    order: Option<Vec<String>>,
+) -> Result<PluginListSortState, String> {
+    store::set_task_template_sort(manager.db(), sort_mode.as_deref(), order.as_deref())
+}
+
 // ---- custom pages ----------------------------------------------------------
 
 #[ai_toolbox_rpc_macros::command]

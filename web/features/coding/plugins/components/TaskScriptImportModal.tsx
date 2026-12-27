@@ -260,6 +260,14 @@ const TaskScriptImportModal: React.FC<TaskScriptImportModalProps> = ({
                   </span>
                 </div>
                 <div className={styles.previewRow}>
+                  <span className={styles.previewLabel}>{t('plugins.tasks.import.captcha')}</span>
+                  <span className={styles.previewValue}>
+                    {parsed.declaresCaptcha
+                      ? t('plugins.tasks.import.captchaYes')
+                      : t('plugins.tasks.import.captchaNo')}
+                  </span>
+                </div>
+                <div className={styles.previewRow}>
                   <span className={styles.previewLabel}>{t('plugins.tasks.import.domains')}</span>
                   <div className={styles.domainList}>
                     {(parsed.domains ?? []).length === 0 ? (

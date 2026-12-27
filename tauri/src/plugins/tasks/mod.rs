@@ -2,9 +2,10 @@
 //!
 //! The module is deliberately independent from the Magpie background tasks:
 //! it owns its own storage kinds (`task_script`, `scheduled_task`,
-//! `task_notify_settings`), key file, run logs and scheduler. See
-//! `tauri/src/plugins/AGENTS.md` for the design constraints.
+//! `task_notify_settings`, `task_captcha_settings`), key file, run logs and
+//! scheduler. See `tauri/src/plugins/AGENTS.md` for the design constraints.
 
+pub mod captcha;
 pub mod commands;
 pub mod cron;
 pub mod crypto;
@@ -23,7 +24,8 @@ pub use scheduler::{
 };
 pub use types::{
     ScheduledTaskPatchInput, ScheduledTaskRecord, ScheduledTaskUpsertInput, ScheduledTaskView,
-    TaskActionDef, TaskExecutionOutcome, TaskFieldDef, TaskNotifySettingsPatch,
-    TaskNotifySettingsRecord, TaskNotifySettingsView, TaskRunRecord, TaskRunner, TaskSchedule,
-    TaskScriptRecord, TaskSource, TaskStatusFieldDef,
+    TaskActionDef, TaskCaptchaBalance, TaskCaptchaSettingsPatch, TaskCaptchaSettingsRecord,
+    TaskCaptchaSettingsView, TaskCaptchaTestResponse, TaskExecutionOutcome, TaskFieldDef,
+    TaskNotifySettingsPatch, TaskNotifySettingsRecord, TaskNotifySettingsView, TaskRunRecord,
+    TaskRunner, TaskSchedule, TaskScriptRecord, TaskSource, TaskStatusFieldDef,
 };

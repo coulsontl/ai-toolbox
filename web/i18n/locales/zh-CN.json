@@ -7370,7 +7370,8 @@
         "disable": "停用",
         "update": "更新",
         "refreshSource": "更新源码",
-        "reload": "重载"
+        "reload": "重载",
+        "newTask": "建任务"
       },
       "confirmUninstallTitle": "卸载插件",
       "confirmUninstallContent": "将卸载「{{name}}」。插件保存的本地数据（KV 与文件）默认保留，重新安装后可继续使用。",
@@ -9867,7 +9868,11 @@
           "notify": "系统与外部通知",
           "notifySwitchHint": "允许该脚本发送通知",
           "notifyHint": "声明后脚本可调用 ctx.notify.send；实际是否外发仍受任务实例的用户开关与全局通知渠道设置门控。",
-          "notifyOffNotice": "未声明通知权限；脚本调用 ctx.notify.send 会失败。"
+          "notifyOffNotice": "未声明通知权限；脚本调用 ctx.notify.send 会失败。",
+          "captcha": "自动求解验证",
+          "captchaSwitchHint": "允许该脚本调用 CF 自动求解服务",
+          "captchaHint": "声明后脚本可通过 ctx.captcha 求解 Turnstile 或整页 Cloudflare 验证；需先在「定时任务 → CF 自动求解」中完成全局配置。",
+          "captchaOffNotice": "未声明自动求解权限；脚本中的验证求解调用会被拒绝。"
         },
         "code": {
           "sync": "从代码同步到可视化",
@@ -9934,7 +9939,10 @@
         "importFailed": "导入失败：{{error}}",
         "cancel": "取消",
         "submit": "导入脚本",
-        "importing": "导入中…"
+        "importing": "导入中…",
+        "captcha": "自动求解权限",
+        "captchaYes": "已声明",
+        "captchaNo": "未声明"
       },
       "title": "定时任务",
       "subtitle": "按脚本、插件清单或页面动态注册执行定时任务，支持手动运行与完整运行记录。",
@@ -9942,7 +9950,7 @@
       "loadFailed": "加载定时任务失败：{{error}}",
       "tabs": {
         "instances": "任务实例",
-        "scripts": "任务脚本"
+        "scripts": "任务模板与脚本"
       },
       "actions": {
         "notify": "通知渠道",
@@ -9960,11 +9968,16 @@
         "more": "更多操作",
         "duplicate": "复制任务",
         "deleteTask": "删除任务",
-        "deleteManifest": "随插件管理删除"
+        "deleteManifest": "随插件管理删除",
+        "manifestTemplates": "插件任务模板",
+        "taskScripts": "任务脚本",
+        "writeNewScript": "编写新脚本…",
+        "createTask": "建任务",
+        "cfSolve": "CF 自动求解"
       },
       "filters": {
         "taskSearchPlaceholder": "搜索任务名称、来源或脚本",
-        "scriptSearchPlaceholder": "搜索脚本名称、ID 或域名",
+        "scriptSearchPlaceholder": "搜索模板或脚本名称、ID 或说明",
         "allSources": "全部来源",
         "allStatuses": "全部状态",
         "enabled": "已启用",
@@ -10011,7 +10024,7 @@
       },
       "summary": {
         "instances": "{{shown}} / {{total}} 个任务",
-        "scripts": "{{shown}} / {{total}} 个脚本"
+        "scripts": "{{shown}} / {{total}} 个模板与脚本"
       },
       "table": {
         "task": "任务与来源",
@@ -10045,13 +10058,13 @@
       "empty": {
         "tasksTitle": "还没有定时任务",
         "tasksDesc": "从任务脚本创建任务，或导入 .task.js 后按计划自动运行。",
-        "scriptsTitle": "还没有任务脚本",
-        "scriptsDesc": "任务脚本声明表单、动作与执行逻辑；导入 .task.js 即可开始。",
+        "scriptsTitle": "还没有任务模板或脚本",
+        "scriptsDesc": "安装带任务模板的插件，或导入 .task.js 声明表单、动作与执行逻辑。",
         "filteredTasks": "没有匹配当前筛选的任务",
-        "filteredScripts": "没有匹配当前筛选的脚本",
-        "viewScripts": "查看任务脚本",
+        "filteredScripts": "没有匹配当前筛选的模板或脚本",
+        "viewScripts": "查看任务模板与脚本",
         "importScriptFirst": "还没有任务脚本，请先导入 .task.js",
-        "enableScriptFirst": "请先在「任务脚本」中启用一个脚本"
+        "enableScriptFirst": "请先在「任务模板与脚本」中启用一个脚本"
       },
       "deleteConfirm": {
         "title": "删除定时任务",
@@ -10250,6 +10263,74 @@
         "exportFailed": "导出脚本失败：{{error}}",
         "scriptDeleted": "脚本已删除",
         "scriptDeleteFailed": "删除脚本失败：{{error}}"
+      },
+      "captcha": {
+        "title": "CF 自动求解",
+        "loading": "加载 CF 自动求解设置…",
+        "loadFailed": "读取 CF 自动求解设置失败：{{error}}",
+        "retry": "重试",
+        "saveFailed": "保存 CF 自动求解设置失败：{{error}}",
+        "saveSuccess": "CF 自动求解设置已保存",
+        "cancel": "取消",
+        "save": "保存",
+        "saving": "保存中…",
+        "test": "测试连接",
+        "testing": "测试中…",
+        "testSuccess": "连接成功",
+        "testFailed": "连接测试失败",
+        "balance": "当前余额：{{balance}}",
+        "dailyUsage": "今日已用 {{used}} / {{limit}}",
+        "serviceSection": "求解服务",
+        "enabled": "启用 CF 自动求解",
+        "enabledHint": "开启后，声明自动求解权限（tasks:captcha）的脚本任务在遇到 Cloudflare 验证时可调用求解服务。",
+        "baseUrl": "服务地址",
+        "baseUrlPlaceholder": "https://cloudflare.pigeonw.com",
+        "baseUrlHint": "CF 自动求解服务的基础地址，需以 http:// 或 https:// 开头。",
+        "apiKey": "API 令牌",
+        "apiKeyPlaceholder": "输入 API 令牌",
+        "apiKeySavedPlaceholder": "已保存（留空保持不变）",
+        "apiKeyHint": "令牌加密保存在本机，不会下发到脚本或导出文件；测试连接不会消耗求解额度。",
+        "clearSecret": "清除令牌",
+        "undoClearSecret": "撤销清除",
+        "secretClearedHint": "保存后将清除已保存的令牌",
+        "timeout": "单次求解超时",
+        "timeoutUnit": "秒",
+        "timeoutHint": "单次验证求解的最长等待时间，范围为 10–180 秒。",
+        "proxy": "出口代理",
+        "proxyHint": "仅支持 HTTP/HTTPS 代理，SOCKS5 代理不会出现在列表中；选定代理会同时用于云验求解和声明 tasks:captcha 的任务请求，跟随应用代理时使用「设置 → 网络代理」中的全局代理，直连则完全不使用代理。",
+        "baseUrlRequired": "请填写服务地址",
+        "baseUrlInvalid": "服务地址必须是 http:// 或 https:// 开头的有效地址",
+        "timeoutInvalid": "单次求解超时必须是 10–180 之间的整数秒",
+        "apiKeyRequired": "启用 CF 自动求解需要填写 API 令牌",
+        "errors": {
+          "keyDoesNotExist": "令牌无效、已停用或已过期",
+          "keyDeniedAccess": "令牌所属账号已被禁用",
+          "accountExpired": "账号已过有效期",
+          "zeroBalance": "余额不足",
+          "dailyLimit": "已达每日限额",
+          "rateLimit": "请求过于频繁",
+          "concurrencyLimit": "并发数已达上限",
+          "noSlotAvailable": "暂无可用求解槽位",
+          "serviceUnavailable": "求解服务暂不可用",
+          "proxyRequired": "整页挑战需要配置出口代理",
+          "cfClearanceFailed": "Cloudflare 整页验证失败",
+          "timeout": "求解超时",
+          "captchaUnsolvable": "无法识别的验证",
+          "wrongPageUrl": "验证页面 URL 错误，无法识别目标页面",
+          "wrongCaptchaId": "验证码 ID 不存在或不属于当前账号"
+        },
+        "proxyModeInherit": "跟随应用代理（默认）",
+        "proxyProfileRequired": "请选择一个已启用的 HTTP/HTTPS 代理，或改为跟随应用代理 / 直连"
+      },
+      "sort": {
+        "action": "排序",
+        "done": "完成排序",
+        "reorderBarHint": "拖拽左侧手柄调整顺序，调整后自动保存",
+        "resetDefault": "恢复默认顺序",
+        "saveFailed": "保存排序失败：{{error}}",
+        "reorderFailed": "调整顺序失败：{{error}}",
+        "disabledHint": "至少需要 2 项才能调整顺序",
+        "dragHandleLabel": "拖拽调整顺序"
       }
     },
     "channelProxy": {
@@ -10267,7 +10348,8 @@
       "loadFailed": "加载代理列表失败。",
       "goToNetworkSettings": "前往网络代理设置",
       "inheritBadgeChannel": "跟随渠道",
-      "missingCurrent": "当前指定的代理已停用或不存在，请重新选择。"
+      "missingCurrent": "当前指定的代理已停用或不存在，请重新选择。",
+      "noCompatibleProfiles": "代理列表中没有符合协议要求的已启用代理。"
     },
     "tools": {
       "title": "工具中心",

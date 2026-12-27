@@ -8,22 +8,33 @@ import type { TFunction } from 'i18next';
 import type {
   InstalledPluginRecord,
   PluginTaskFieldDef,
+  PluginTaskManifest,
   PluginTaskScript,
   PluginTaskView,
 } from '../../../../../services/pluginsApi.ts';
 import {
   TASK_CRON_PRESETS,
   TASK_TIMEZONE_PRESETS,
+  canDeletePluginTask,
+  collectManifestTaskTemplates,
+  collectTemplateScriptItems,
+  countManifestTaskInstances,
   defaultValuesForFields,
+  filterManifestTaskTemplates,
   filterScheduledTasks,
   filterTaskScripts,
   formatTaskDuration,
   formatTaskScheduleSummary,
   formatTaskTimestamp,
   isFieldVisible,
+  manifestTaskItemKey,
   nonSecretTaskValues,
+  normalizeTaskListSortMode,
+  resolveManifestTaskTitle,
   resolveTaskFieldsAndActions,
+  scriptTaskItemKey,
   selectTaskRowStatusChips,
+  sortTaskInstances,
   taskHasSecretFields,
   taskRunnerLabel,
   taskSourceLabel,
@@ -423,6 +434,101 @@ test('filterTaskScripts searches ids, names and declared domains', () => {
   assert.equal(filterTaskScripts(scripts, '').length, 2);
 });
 
+test('canDeletePluginTask always allows script and dynamic tasks', () => {
+  const scriptTask = makeTask({ id: 'script-1', source: 'script' });
+  const dynamicTask = makeTask({
+    id: 'dynamic-1',
+    source: 'dynamic',
+    scriptId: null,
+    pluginId: 'plugin-a',
+  });
+  const tasks = [scriptTask, dynamicTask];
+  assert.equal(canDeletePluginTask(scriptTask, tasks), true);
+  assert.equal(canDeletePluginTask(dynamicTask, tasks), true);
+});
+
+test('canDeletePluginTask keeps a single manifest instance protected', () => {
+  const manifestTask = makeTask({
+    id: 'manifest-1',
+    source: 'manifest',
+    scriptId: null,
+    pluginId: 'plugin-a',
+    pluginTaskId: 'checkin',
+  });
+  assert.equal(canDeletePluginTask(manifestTask, [manifestTask]), false);
+});
+
+test('canDeletePluginTask allows deleting duplicated manifest instances', () => {
+  const original = makeTask({
+    id: 'manifest-1',
+    source: 'manifest',
+    scriptId: null,
+    pluginId: 'plugin-a',
+    pluginTaskId: 'checkin',
+  });
+  const copy = makeTask({
+    ...original,
+    id: 'manifest-2',
+    name: 'Check in (copy)',
+  });
+  const tasks = [original, copy];
+  assert.equal(canDeletePluginTask(original, tasks), true);
+  assert.equal(canDeletePluginTask(copy, tasks), true);
+});
+
+test('canDeletePluginTask counts only manifest instances with the same pluginId and pluginTaskId', () => {
+  const target = makeTask({
+    id: 'manifest-1',
+    source: 'manifest',
+    scriptId: null,
+    pluginId: 'plugin-a',
+    pluginTaskId: 'checkin',
+  });
+  const otherPlugin = makeTask({
+    ...target,
+    id: 'manifest-other-plugin',
+    pluginId: 'plugin-b',
+  });
+  const otherTask = makeTask({
+    ...target,
+    id: 'manifest-other-task',
+    pluginTaskId: 'other',
+  });
+  const scriptTask = makeTask({ id: 'script-1', source: 'script' });
+  const tasks = [target, otherPlugin, otherTask, scriptTask];
+  assert.equal(canDeletePluginTask(target, tasks), false);
+  assert.equal(canDeletePluginTask(otherPlugin, tasks), false);
+  assert.equal(canDeletePluginTask(otherTask, tasks), false);
+});
+
+test('canDeletePluginTask allows deleting orphan manifest records missing ids', () => {
+  const missingPluginId = makeTask({
+    id: 'orphan-1',
+    source: 'manifest',
+    scriptId: null,
+    pluginId: null,
+    pluginTaskId: 'checkin',
+  });
+  const missingPluginTaskId = makeTask({
+    id: 'orphan-2',
+    source: 'manifest',
+    scriptId: null,
+    pluginId: 'plugin-a',
+    pluginTaskId: null,
+  });
+  const blankIds = makeTask({
+    id: 'orphan-3',
+    source: 'manifest',
+    scriptId: null,
+    pluginId: '   ',
+    pluginTaskId: '   ',
+  });
+  const tasks = [missingPluginId, missingPluginTaskId, blankIds];
+  assert.equal(canDeletePluginTask(missingPluginId, tasks), true);
+  assert.equal(canDeletePluginTask(missingPluginTaskId, tasks), true);
+  assert.equal(canDeletePluginTask(blankIds, tasks), true);
+});
+
 test('resolveTaskFieldsAndActions resolves scripts, manifest tasks and dynamic tasks', () => {
   const scripted = resolveTaskFieldsAndActions(
     makeTask({ source: 'script', scriptId: 'demo' }),
@@ -570,4 +676,337 @@ test('label helpers use literal translation keys', () => {
   assert.equal(taskStatusLabel(null, fakeT), 'plugins.tasks.status.never');
   assert.equal(taskTriggerLabel('action', fakeT), 'plugins.tasks.trigger.action');
   assert.equal(taskTriggerLabel('custom', fakeT), 'custom');
+});
+
+const makeManifestTask = (
+  overrides: Partial<PluginTaskManifest> = {},
+): PluginTaskManifest => ({
+  id: 'checkin',
+  title: 'Check in',
+  titles: {},
+  description: '',
+  runner: 'sandbox',
+  entry: 'tasks/checkin.js',
+  defaultSchedule: { kind: 'cron', expr: '0 9 * * *' },
+  defaultEnabled: true,
+  timeoutSecs: 60,
+  fields: [],
+  actions: [],
+  statusFields: [],
+  ...overrides,
+});
+
+const makePluginWithTasks = (
+  id: string,
+  overrides: Partial<InstalledPluginRecord> = {},
+): InstalledPluginRecord => ({
+  ...manifestPlugin,
+  id,
+  tasks: [makeManifestTask()],
+  ...overrides,
+});
+
+test('collectManifestTaskTemplates only includes enabled plugins with tasks', () => {
+  const disabledPlugin = makePluginWithTasks('disabled-plugin', { enabled: false });
+  const emptyTasksPlugin = makePluginWithTasks('empty-tasks-plugin', { tasks: [] });
+  const missingTasksPlugin = makePluginWithTasks('missing-tasks-plugin', { tasks: undefined });
+  const enabledPlugin = makePluginWithTasks('enabled-plugin', {
+    tasks: [
+      makeManifestTask({ id: 'checkin', title: 'Check in' }),
+      makeManifestTask({ id: 'refresh', title: 'Refresh' }),
+    ],
+  });
+
+  const templates = collectManifestTaskTemplates([
+    disabledPlugin,
+    emptyTasksPlugin,
+    missingTasksPlugin,
+    enabledPlugin,
+  ]);
+
+  assert.deepEqual(
+    templates.map((template) => template.key),
+    ['enabled-plugin:checkin', 'enabled-plugin:refresh'],
+  );
+  assert.equal(templates[0].plugin.id, 'enabled-plugin');
+  assert.equal(templates[0].manifestTask.id, 'checkin');
+  assert.equal(templates[0].title, 'Check in');
+  assert.equal(templates[1].title, 'Refresh');
+});
+
+test('collectManifestTaskTemplates resolves localized titles by language prefix', () => {
+  const plugin = makePluginWithTasks('localized-plugin', {
+    tasks: [makeManifestTask({
+      id: 'checkin',
+      title: 'Default title',
+      titles: { zh: '默认标题', en: 'English title' },
+    })],
+  });
+
+  assert.equal(collectManifestTaskTemplates([plugin], 'zh-CN')[0].title, '默认标题');
+  assert.equal(collectManifestTaskTemplates([plugin], 'zh')[0].title, '默认标题');
+  assert.equal(collectManifestTaskTemplates([plugin], 'en-US')[0].title, 'English title');
+  assert.equal(collectManifestTaskTemplates([plugin], 'fr-FR')[0].title, 'Default title');
+});
+
+test('resolveManifestTaskTitle falls back to title then id', () => {
+  const withEmptyTitles = makeManifestTask({ title: 'Fallback title', titles: {} });
+  assert.equal(resolveManifestTaskTitle(withEmptyTitles, 'zh-CN'), 'Fallback title');
+
+  const withBlankLocalized = makeManifestTask({
+    title: 'Fallback title',
+    titles: { zh: '', en: '' },
+  });
+  assert.equal(resolveManifestTaskTitle(withBlankLocalized, 'en-US'), 'Fallback title');
+
+  const withBlankTitle = makeManifestTask({ id: 'checkin', title: '', titles: {} });
+  assert.equal(resolveManifestTaskTitle(withBlankTitle, 'zh-CN'), 'checkin');
+
+  const withoutTitlesMap = {
+    ...makeManifestTask({ title: 'No titles map' }),
+    titles: undefined,
+  } as unknown as PluginTaskManifest;
+  assert.equal(resolveManifestTaskTitle(withoutTitlesMap, 'zh-CN'), 'No titles map');
+});
+
+const templatePlugin = makePluginWithTasks('template-plugin', {
+  displayName: 'Template Plugin',
+  packageName: '@scope/template-plugin',
+  tasks: [
+    makeManifestTask({
+      id: 'checkin',
+      title: 'Daily Checkin',
+      description: 'Sign in every morning',
+    }),
+    makeManifestTask({
+      id: 'sync',
+      title: 'Sync Data',
+      description: '',
+    }),
+  ],
+});
+
+test('filterManifestTaskTemplates returns the original array for an empty or blank query', () => {
+  const templates = collectManifestTaskTemplates([templatePlugin], 'en-US');
+  assert.equal(templates.length, 2);
+  assert.equal(filterManifestTaskTemplates(templates, ''), templates);
+  assert.equal(filterManifestTaskTemplates(templates, '   '), templates);
+});
+
+test('filterManifestTaskTemplates matches title, task id, description, plugin display name, package and id', () => {
+  const templates = collectManifestTaskTemplates([templatePlugin], 'en-US');
+  const keysFor = (query: string) => filterManifestTaskTemplates(templates, query)
+    .map((template) => template.key);
+
+  assert.deepEqual(keysFor('daily checkin'), ['template-plugin:checkin']);
+  assert.deepEqual(keysFor('CHECKIN'), ['template-plugin:checkin']);
+  assert.deepEqual(keysFor('  sync  '), ['template-plugin:sync']);
+  assert.deepEqual(keysFor('every morning'), ['template-plugin:checkin']);
+  assert.deepEqual(keysFor('template plugin'), ['template-plugin:checkin', 'template-plugin:sync']);
+  assert.deepEqual(keysFor('@scope/template'), ['template-plugin:checkin', 'template-plugin:sync']);
+  assert.deepEqual(keysFor('TEMPLATE-PLUGIN'), ['template-plugin:checkin', 'template-plugin:sync']);
+});
+
+test('filterManifestTaskTemplates returns no templates when nothing matches', () => {
+  const templates = collectManifestTaskTemplates([templatePlugin], 'en-US');
+  assert.deepEqual(filterManifestTaskTemplates(templates, 'no-such-template'), []);
+  assert.deepEqual(filterManifestTaskTemplates([], 'anything'), []);
+});
+
+test('countManifestTaskInstances counts only manifest instances with exact plugin and task ids', () => {
+  const tasks = [
+    makeTask({
+      id: 'm-1',
+      source: 'manifest',
+      scriptId: null,
+      pluginId: 'plugin-a',
+      pluginTaskId: 'checkin',
+    }),
+    makeTask({
+      id: 'm-2',
+      source: 'manifest',
+      scriptId: null,
+      pluginId: 'plugin-a',
+      pluginTaskId: 'checkin',
+    }),
+    makeTask({
+      id: 'm-other-plugin',
+      source: 'manifest',
+      scriptId: null,
+      pluginId: 'plugin-b',
+      pluginTaskId: 'checkin',
+    }),
+    makeTask({
+      id: 'm-other-task',
+      source: 'manifest',
+      scriptId: null,
+      pluginId: 'plugin-a',
+      pluginTaskId: 'refresh',
+    }),
+    makeTask({
+      id: 'm-prefix-plugin',
+      source: 'manifest',
+      scriptId: null,
+      pluginId: 'plugin-ab',
+      pluginTaskId: 'checkin',
+    }),
+    makeTask({
+      id: 's-1',
+      source: 'script',
+      scriptId: 'demo',
+      pluginId: 'plugin-a',
+      pluginTaskId: 'checkin',
+    }),
+    makeTask({
+      id: 'd-1',
+      source: 'dynamic',
+      scriptId: null,
+      pluginId: 'plugin-a',
+      pluginTaskId: 'checkin',
+    }),
+    makeTask({
+      id: 'null-ids',
+      source: 'manifest',
+      scriptId: null,
+      pluginId: null,
+      pluginTaskId: null,
+    }),
+  ];
+
+  assert.equal(countManifestTaskInstances(tasks, 'plugin-a', 'checkin'), 2);
+  assert.equal(countManifestTaskInstances(tasks, 'plugin-b', 'checkin'), 1);
+  assert.equal(countManifestTaskInstances(tasks, 'plugin-a', 'refresh'), 1);
+  assert.equal(countManifestTaskInstances(tasks, 'plugin-missing', 'checkin'), 0);
+  assert.equal(countManifestTaskInstances(tasks, '', ''), 0);
+  assert.equal(countManifestTaskInstances([], 'plugin-a', 'checkin'), 0);
+});
+
+test('normalizeTaskListSortMode keeps only custom and falls back to default', () => {
+  assert.equal(normalizeTaskListSortMode('custom'), 'custom');
+  assert.equal(normalizeTaskListSortMode('default'), 'default');
+  assert.equal(normalizeTaskListSortMode('name_asc'), 'default');
+  assert.equal(normalizeTaskListSortMode('name_desc'), 'default');
+  assert.equal(normalizeTaskListSortMode(''), 'default');
+  assert.equal(normalizeTaskListSortMode(' CUSTOM '), 'default');
+  assert.equal(normalizeTaskListSortMode(undefined), 'default');
+  assert.equal(normalizeTaskListSortMode(null), 'default');
+  assert.equal(normalizeTaskListSortMode(42), 'default');
+});
+
+test('sortTaskInstances keeps default order and applies custom order with unlisted appended', () => {
+  const tasks = [
+    makeTask({ id: 'new-a' }),
+    makeTask({ id: 'second' }),
+    makeTask({ id: 'first' }),
+    makeTask({ id: 'new-b' }),
+  ];
+
+  const defaultResult = sortTaskInstances(tasks, 'default', ['first', 'second']);
+  assert.deepEqual(
+    defaultResult.map((task) => task.id),
+    ['new-a', 'second', 'first', 'new-b'],
+  );
+  assert.notEqual(defaultResult, tasks);
+
+  assert.deepEqual(
+    sortTaskInstances(tasks, 'custom', [' first ', 'second', 'first', 'missing'])
+      .map((task) => task.id),
+    ['first', 'second', 'new-a', 'new-b'],
+  );
+  assert.deepEqual(
+    sortTaskInstances(tasks, 'name_asc', ['first']).map((task) => task.id),
+    ['new-a', 'second', 'first', 'new-b'],
+  );
+});
+
+test('task template and script item keys use the unified manifest:/script: format', () => {
+  assert.equal(manifestTaskItemKey('plugin-a', 'checkin'), 'manifest:plugin-a:checkin');
+  assert.equal(scriptTaskItemKey('demo'), 'script:demo');
+});
+
+test('collectTemplateScriptItems orders templates before scripts by default and mixes them in custom mode', () => {
+  const templates = collectManifestTaskTemplates([templatePlugin], 'en-US');
+  const scripts = [
+    { ...demoScript, id: 'second-script', name: 'Second Script' },
+    { ...demoScript, id: 'demo', name: 'Demo Script' },
+  ];
+  const templateKeys = templates.map(
+    (template) => manifestTaskItemKey(template.plugin.id, template.manifestTask.id),
+  );
+  assert.deepEqual(templateKeys, [
+    'manifest:template-plugin:checkin',
+    'manifest:template-plugin:sync',
+  ]);
+
+  // Default mode ignores the saved custom order.
+  const defaultItems = collectTemplateScriptItems(
+    templates,
+    scripts,
+    'default',
+    ['script:demo', 'manifest:template-plugin:sync'],
+  );
+  assert.deepEqual(defaultItems.map((item) => item.key), [
+    'manifest:template-plugin:checkin',
+    'manifest:template-plugin:sync',
+    'script:second-script',
+    'script:demo',
+  ]);
+  assert.equal(defaultItems[0].kind, 'manifest');
+  assert.equal(defaultItems[2].kind, 'script');
+
+  // Custom mode can interleave templates and scripts.
+  const customItems = collectTemplateScriptItems(templates, scripts, 'custom', [
+    'script:demo',
+    'manifest:template-plugin:sync',
+    'script:second-script',
+  ]);
+  assert.deepEqual(customItems.map((item) => item.key), [
+    'script:demo',
+    'manifest:template-plugin:sync',
+    'script:second-script',
+    'manifest:template-plugin:checkin',
+  ]);
+  assert.equal(customItems[1].kind, 'manifest');
+  assert.equal(customItems[3].kind, 'manifest');
+});
+
+test('collectTemplateScriptItems appends unlisted rows in template-first order and respects full order for filtered subsets', () => {
+  const templates = collectManifestTaskTemplates([templatePlugin], 'en-US');
+  const scripts = [
+    { ...demoScript, id: 'second-script', name: 'Second Script' },
+    { ...demoScript, id: 'demo', name: 'Demo Script' },
+  ];
+
+  const partialItems = collectTemplateScriptItems(templates, scripts, 'custom', [
+    'manifest:template-plugin:sync',
+    'script:demo',
+  ]);
+  assert.deepEqual(partialItems.map((item) => item.key), [
+    'manifest:template-plugin:sync',
+    'script:demo',
+    'manifest:template-plugin:checkin',
+    'script:second-script',
+  ]);
+
+  const filteredTemplates = filterManifestTaskTemplates(templates, 'sync');
+  const filteredScripts = filterTaskScripts(scripts, 'demo');
+  assert.deepEqual(
+    filteredTemplates.map((template) => template.key),
+    ['template-plugin:sync'],
+  );
+  assert.deepEqual(
+    filteredScripts.map((script) => script.id),
+    ['demo'],
+  );
+
+  const filteredItems = collectTemplateScriptItems(
+    filteredTemplates,
+    filteredScripts,
+    'custom',
+    ['script:demo', 'manifest:template-plugin:sync', 'script:second-script'],
+  );
+  assert.deepEqual(filteredItems.map((item) => item.key), [
+    'script:demo',
+    'manifest:template-plugin:sync',
+  ]);
 });

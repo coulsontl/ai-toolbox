@@ -1815,6 +1815,7 @@ export function collectSessionUsage({ cursor, pageSize, sinceMs }) {
 | `tasks:notify` | 沙箱任务 `ctx.notify.send`、`host` 任务 `ctx.notify.send`、Provider 插件 `input.magpie.notify` 与页面 `window.aiToolbox.notify.send`（含 `page.service` / Bun 插件经内部通道 `/v1/magpie/notify` 发起的通知）发送通知 | 需插件已启用；通知渠道与模板由用户在任务设置中启用；`host` 任务还遵守任务实例 `notifyAllowed` 开关；沙箱任务预览只写日志、不真正发送；载荷 `title` ≤120、`body` ≤2000、不能同空、`data` ≤32 KiB |
 | `tasks:read` | `window.aiToolbox.tasks` 的 `list` / `get` / `getRuns` | 只返回本插件自己的任务；全部只读 |
 | `tasks:manage` | `register` / `update` / `unregister` / `runNow` / `stop`（并蕴含 `tasks:read`） | 写操作；单插件动态任务上限 32 条；`unregister` 只允许删除动态任务 |
+| `tasks:captcha` | 沙箱任务 `ctx.captcha.solveTurnstile` / `ctx.captcha.solveCfClearance`（等价于 `.task.js` 头部 `permissions.captcha: true`） | 宿主使用用户全局「CF 自动求解」设置（云验服务）、加密保存的云验 API 令牌与「设置 → 网络代理」列表中选定的出口代理，密钥不暴露给脚本；需插件已安装启用、全局「CF 自动求解」已启用并配置令牌；预览模式拒绝且不触网；每次求解消耗云验额度；不声明该权限时 `ctx.captcha` 不注入（为 `undefined`）；`.task.js` 以 `permissions.captcha: true` 声明，等价展开 `tasks:captcha`；脚本头部在导入/保存脚本时解析并写入脚本记录，运行时使用已保存记录的权限（不会重读脚本头部），修改头部权限后需在界面重新保存/导入脚本 |
 | `channels:quota:read` | `window.aiToolbox.channels.listQuotas()` 读取已登录插件账号与自定义渠道的额度快照 | 只读；插件必须已启用；只返回脱敏快照，不含插件账号凭据或自定义渠道 Key |
 | `channels:quota:write` | `window.aiToolbox.channels.reportQuota(channelId, payload)` 写入本插件上报的自定义渠道额度快照 | 写操作；插件必须已启用；目标自定义渠道必须存在；`source` 固定为 `plugin` + 本插件 id；payload ≤ 256 KiB、最多 64 条 item；沙箱任务需额外声明该权限 |
 | `gateway:stats:read` | `window.aiToolbox.gateway` 的只读网关统计方法（`getSummary` / `getTrends` / `getProviderStats` / `getModelStats` / `getProjectStats` / `getSummaryByCli` / `getTools`） | 只读；插件必须已启用；与网关首页统计使用同一套 SQLite 统计口径；不返回凭据、请求明细或配置；`onFilterChange` / `resize` 不需要额外权限 |
@@ -2374,7 +2375,7 @@ console.log(await aiToolbox.tray.getItems());
 
 插件定时任务有三个入口，共用同一套任务实例：`package.json` 的 `aiToolbox.tasks[]`（清单任务）、桌面端「插件中心 → 定时任务」（`/plugins/tasks`）里的「任务实例 / 任务脚本」双视图，以及 CLI `aitoolbox plugin tasks`（任务实例、脚本、通知渠道全量管理；命令树与参数见 `references/control-cli.md` §2.2）。任务实例按来源分为 `script` / `manifest` / `dynamic` 三种；只有 `dynamic` 任务由插件页面在运行时创建。
 
-- 「任务实例」视图：搜索与来源/状态筛选、启用停用、改排期与超时、填写声明式表单、立即运行、查看/清空运行记录、配置通知渠道。`manifest` 任务由清单同步，界面不提供删除。
+- 「任务实例」视图：搜索与来源/状态筛选、启用停用、改排期与超时、填写声明式表单、立即运行、查看/清空运行记录、配置通知渠道。`manifest` 任务由清单同步：同一 `(pluginId, pluginTaskId)` 只有 1 条实例时界面禁用删除并提示随插件管理；复制出多条实例后允许删除多余副本（保留最后 1 条受清单托管）。
 - 「任务脚本」视图：新建/编辑 `.task.js` 单文件脚本、导入/导出 `.task.js`、可视化 ↔ 代码双向同步、沙箱试跑。试跑不写任务实例、不真实外发通知，但 `ctx.http` 仍会真实请求脚本允许的域名（见 §8.8.5 与 §8.8.9）；CLI 可用 `aitoolbox plugin tasks scripts preview --source-task-id <id>` 在后端安全复用已有任务密钥。
 
 #### 8.8.1 三种来源与生命周期
@@ -2382,7 +2383,7 @@ console.log(await aiToolbox.tray.getItems());
 | 来源 | 创建方式 | 关键语义 |
 | --- | --- | --- |
 | `script` | 在「任务脚本」创建 `.task.js`，再创建实例引用它（`scriptId`） | 实例保存自己的启用状态、排期、表单值、密钥与运行历史；编辑脚本正文/字段不会回写这些实例状态 |
-| `manifest` | `package.json` 的 `aiToolbox.tasks[]`，安装或 `plugin reload` 时同步 | 按 `(pluginId, pluginTaskId)` 幂等匹配；清单删掉的任务连同运行记录与任务存储一起删除 |
+| `manifest` | `package.json` 的 `aiToolbox.tasks[]`，安装或 `plugin reload` 时同步 | 按 `(pluginId, pluginTaskId)` 幂等匹配，同一任务可复制出多条独立实例（用于同一模板配置多个站点/账号）；同步时覆盖同一 `(pluginId, pluginTaskId)` 下全部实例的契约字段，仅在清单移除该任务 id 时连同运行记录与任务存储一起清理 |
 | `dynamic` | 插件页面调用 `window.aiToolbox.tasks.register(spec)` | 单插件最多 32 条；只有动态任务可以 `unregister` |
 
 `script` 任务的细节：
@@ -2395,13 +2396,15 @@ console.log(await aiToolbox.tray.getItems());
 
 | 字段 | 安装 / `plugin reload` 时 |
 | --- | --- |
-| `name` / `description` / `runner` / `entry` / `tabId` / `timeoutSecs` / `domains` | 用清单当前值覆盖；`timeoutSecs` clamp 到 `1..=300`，`domains` 取插件当前的 `net.allowHosts` |
+| `name` | 未改名的默认实例随清单 `title` 同步；用户手动改名或复制出的副本（`name_customized`）保留自定义名称，不被覆盖 |
+| `description` / `runner` / `entry` / `tabId` / `timeoutSecs` / `domains` | 用清单当前值覆盖同一 `(pluginId, pluginTaskId)` 下的全部实例；`timeoutSecs` clamp 到 `1..=300`；`domains` 在任务声明自身 `domains` 时取任务级列表（允许 `"*"`），未声明时取插件当前的 `net.allowHosts` |
 | `enabled` / `schedule` / `values` / `secretsEnc` / `notifyAllowed` | 保留用户值 |
 | `statusSummary` / `lastRunAt` / `nextRunAt` / `lastStatus` / `lastDurationMs` / `lastMessage` / `lastError` / `createdAt` | 保留 |
 | 新建任务 | `enabled = defaultEnabled`、`schedule = defaultSchedule`、`notifyAllowed = true`，表单值与密钥为空 |
-| 清单中已删除的任务 | 删除任务记录、运行日志与任务存储 |
+| 复制实例 | 同一 `(pluginId, pluginTaskId)` 可存在多条独立实例（用于同一模板配置多个站点/账号）；`plugin reload` 同步全部实例的契约字段，仅在清单移除该任务 id 时连同运行记录与任务存储一起清理；存在多条副本时允许删除多余副本（保留最后 1 条受清单托管） |
+| 清单中已删除的任务 | 删除该任务 id 下全部实例的任务记录、运行日志与任务存储 |
 
-清单任务在运行时的域名列表：实例的 `domains` 非空时，会与插件当前的 `net.allowHosts` 取交集；实例为空时直接用插件当前的 allow-list。因此插件收紧 `net.allowHosts` 后，旧任务也不会再访问被移除的 host。
+清单任务在运行时的域名列表：任务在清单中声明自身 `domains` 时优先使用任务级 `domains`（允许 `"*"`，仍受沙箱 SSRF 守卫保护，会拒绝私网 / 回环地址）；未声明时沿用插件 `aiToolbox.net.allowHosts`。`aiToolbox.net.allowHosts` 本身仍不允许 `"*"`。
 
 清单中单条任务校验失败时，该条任务跳过并记录原因；混合插件继续安装其它能力，纯任务包若没有任何合法任务则安装失败。
 
@@ -2424,6 +2427,7 @@ console.log(await aiToolbox.tray.getItems());
 | `defaultSchedule` | 默认排期；省略时为 `{ "kind": "cron", "expr": "0 9 * * *" }`；安装时写入任务，用户可再修改 |
 | `defaultEnabled` | 默认 `true`；任务仍受插件启用状态约束 |
 | `timeoutSecs` | 默认 60；`0` 归一为 60，最终 clamp 到 `1..=300` |
+| `domains` | 可选字符串数组，最多 64 条；支持精确域名、`*.domain` 或 `*`（经 `normalize_domain` 校验；仍受沙箱 SSRF 守卫拒绝私网/回环）；省略时继承插件 `aiToolbox.net.allowHosts` |
 | `fields[]` | 任务表单字段，最多 64 条；见 §8.8.3 |
 | `actions[]` | 手动动作，最多 16 条；见 §8.8.3 |
 | `statusFields[]` | 状态摘要字段，最多 16 条；见 §8.8.3 |
@@ -2530,6 +2534,7 @@ console.log(await aiToolbox.tray.getItems());
 | `ctx.storage.keys()` | `async` → `string[]` | 列出键 |
 | `ctx.notify.send(title, body, data?)` | `async` → `{ sent, channels?, errors?, reason?, preview? }` | 发送通知；见 §8.8.6 |
 | `ctx.channels.reportQuota(channelId, payload)` | `async` → `{ reported, preview, snapshot? }` | 仅当插件声明 `channels:quota:write` 时注入；为存在的自定义渠道保存本插件上报的额度快照（`source` 固定 `plugin` + 本插件 id，payload 规则同 §8.4.6）。必须是插件自有任务（`pluginId` 非空）；试跑/预览只校验 payload 并写日志，不落盘、返回 `preview: true`；payload ≤ 256 KiB |
+| `ctx.captcha.solveTurnstile(options)` / `ctx.captcha.solveCfClearance(options)` | `async` → 结果对象 | 仅当任务声明 `tasks:captcha`（`.task.js` 为 `permissions.captcha: true`）时注入；使用用户全局「CF 自动求解」设置，见 §8.8.6「CF 自动求解（`ctx.captcha`）」 |
 | `ctx.crypto.md5(value)` | `string` | MD5 十六进制 |
 | `ctx.crypto.sha1(value)` | `string` | SHA-1 十六进制 |
 | `ctx.crypto.sha256(value)` | `string` | SHA-256 十六进制 |
@@ -2590,6 +2595,14 @@ console.log(await aiToolbox.tray.getItems());
 - 真正发送时返回 `{ sent: boolean, channels: string[], errors: string[] }`；`title` 最多 120 字符，`body` 最多 2000 字符，二者不能同时为空，`data` 为 JSON 对象且 ≤32 KiB。通知渠道在「插件中心 → 定时任务 → 通知渠道」或 CLI `aitoolbox plugin tasks notify get|set|test` 配置：桌面系统通知、企业微信、钉钉（可选加签）、自定义 Webhook（自定义 Headers）、Telegram、Bark；密钥与请求头经 AES-256-GCM 加密存储。
 - 统一通知通道：除沙箱任务外，`host` 任务的 `ctx.notify.send`、Provider 插件的 `input.magpie.notify(title, body, data?)`（§3.6）与页面 `window.aiToolbox.notify.send(title, body, data?)`（§8.4.8）都复用 `tasks:notify` 权限与同一套用户通知设置，并共享相同的载荷校验与 `{ sent, channels, errors }` 返回结构；`host` 任务遵守任务实例 `notifyAllowed`，页面与 Provider 通道不读取任务实例开关。CLI 可用 `aitoolbox plugin tasks notify send --title <text> [--body <text>] [--body-stdin] [--json-body <path|->]`（L1 `plugin.task_notify.send`，`POST /v1/plugins/tasks/notify/send`）直接发送一条自定义通知。
 - 企业微信与钉钉渠道支持单渠道 `messageFormat`：`markdown`（默认，发送 `{"msgtype":"markdown",...}`，内容为 `### <title>\n<body>`）或 `text`（发送 `{"msgtype":"text","text":{"content":"<title>\n<body>"}}`）。`stripMarkdown`（默认 `true`）只在 `text` 格式生效：开启时自动清理 Markdown 块标记（代码围栏、分隔线、引用、标题、列表转 `•`）、`<font>` 标签、链接/图片、强调/反引号并折叠空行；关闭时原样发送文本。其它渠道使用各自固定格式（Webhook JSON 的 `title` / `body` / `event` / `timestamp` / `source` / `data`，Telegram 的 `【title】\nbody`，Bark 的 `title` / `body` / `group` / `sound`）。
+
+CF 自动求解（`ctx.captcha`）：
+
+- 全局配置：定时任务页工具栏「CF 自动求解」按钮（弹窗）、CLI `aitoolbox plugin tasks captcha get|set|test` 或 Control API `GET|PUT /v1/plugins/tasks/captcha`、`POST /v1/plugins/tasks/captcha/test`。字段：`enabled`、`baseUrl`（默认 `https://cloudflare.pigeonw.com`）、`apiKey`（AES-256-GCM 加密保存，视图只返回 `hasApiKey`）、`timeoutSecs`（`10..=180`，默认 60）、`proxySelection`（出口代理从「设置 → 网络代理」代理列表选择，JSON 为 `{ mode, proxyId? }`，仅 `inherit` / `direct` / `profile` 三种模式：`inherit` 跟随应用全局自定义代理，`direct` 直连，`profile` 使用所选代理 profile；`system` 模式不可选，所选 profile 必须存在、已启用且为 HTTP/HTTPS，SOCKS5 不可选；视图与响应只返回 `mode` / `proxyId`，绝不返回代理 URL 或凭据）。测试前会校验代理设置；连接测试只请求 `/balance` 检查令牌与连通性（不触发求解），不消耗求解额度、不落库；保存后启用却无密钥会在授权前被拒绝。
+- 权限与注入：插件需在 `aiToolbox.permissions` / `magpie.permissions` 声明 `tasks:captcha`；`.task.js` 脚本在头部写 `permissions.captcha: true`（等价展开 `tasks:captcha`）：头部在导入/保存脚本时解析并写入脚本记录，运行时使用已保存记录的权限（不会重读脚本头部），修改权限后需在界面重新保存/导入脚本；清单/动态任务使用已安装插件清单声明的权限。未声明权限时 `ctx.captcha` 为 `undefined`；插件停用、全局「CF 自动求解」未启用或未配置 API 密钥时调用抛错。宿主用全局设置与加密保存的云验 API 令牌发起请求，密钥不暴露给脚本。
+- `await ctx.captcha.solveTurnstile({ url, sitekey, action?, cdata? })`：`url` 是需要过验证的站点页面 URL（如 `https://站点/login`），`sitekey` 是 Turnstile site key，`action` / `cdata` 可选。返回 `{ token, userAgent, cfClearance }`（`userAgent` 可能为 `null`；组合模式下 `cfClearance` 为 `{ cookie, name, value, domain, path, httpOnly, secure }` 或 `null`）。`token` 一次性、约 300 秒有效，需作为查询参数或表单字段传给目标站点（如 New API 的 `?turnstile=<token>`）。消耗云验额度：普通 1 次，带整页前置 clearance 的组合 2 次。
+- `await ctx.captcha.solveCfClearance({ url })`：返回 `{ cookie, name, value, domain, path, httpOnly, secure, userAgent, proxy }`，`cookie` 形如 `cf_clearance=...`。**`cf_clearance` 绑定解题出口 IP 与 User-Agent**，必须经同一出口 IP（代理）并用返回的 `userAgent` 请求目标站点，否则 403；要在自己环境复用该 cookie，必须在全局「CF 自动求解」中从「设置 → 网络代理」代理列表选择 HTTP/HTTPS 出口代理（`inherit` 跟随全局自定义代理、`direct` 直连、`profile` 使用所选代理；SOCKS5 不可选），选定代理同时用于云验求解与声明了 `tasks:captcha` 的沙箱任务请求，以保证出口一致（未声明该权限的任务不受影响；`direct` 为直连；`inherit` 在全局无自定义代理时保持原应用代理）。若所选 profile 在运行前被停用或删除，该次任务会以配置错误失败而不会静默直连。
+- 错误与预览：错误为英文消息并含云验错误码（如 `ERROR_KEY_DOES_NOT_EXIST`、`ERROR_ZERO_BALANCE`、`ERROR_PROXY_REQUIRED`、`ERROR_CAPTCHA_UNSOLVABLE`、`ERROR_TIMEOUT` 等），脚本用 `try/catch` 读取 `error.message`。`scripts preview` 与试跑处于预览模式，调用会被拒绝并提示保存后手动运行，不访问外部服务、不消耗额度；任务被停止时等待中的求解立即中断。运行日志与响应不包含 API key、token 或 cookie 值（token 仅返回给脚本给目标站点使用）；日志只记录求解完成的通用行。
 
 失败重试与宿主级失败告警：
 
@@ -2756,7 +2769,7 @@ aiToolbox.tasks.onStatusChange(({ taskId, status, change }) => {
   "version": "0.1.0",
   "defaultSchedule": { "kind": "cron", "expr": "0 9 * * *" },
   "defaultTimeoutSecs": 60,
-  "permissions": { "domains": ["api.example.com"], "notify": true },
+  "permissions": { "domains": ["api.example.com"], "notify": true, "captcha": true },
   "fields": [],
   "actions": [],
   "statusFields": []
@@ -2770,8 +2783,8 @@ export async function onSchedule(ctx) {
 
 - 头部标记同时接受 `@ai-toolbox-task-plugin` 与 `@agent2api-task-plugin`，导出时统一写前者。
 - 头部必须是文件中的 `/* ... */` 块；JSON 字符串里出现 `*/`（例如 `*/15 * * * *`）时解析器会继续尝试后续 `*/`，直到 JSON 解析成功，所以不必手工转义 cron。
-- 头部字段：`id`（slug）、`name`（必需）、`version`（默认 `0.1.0`）、`description`、`icon`、`defaultSchedule`、`defaultTimeoutSecs`、`permissions.domains`、`permissions.notify`、`fields`、`actions`、`statusFields`。
-- 兼容旧格式：`defaultCron` / `defaultTimezone` / `defaultTimeout`，以及顶层 `domains` / `declaresNotify`。
+- 头部字段：`id`（slug）、`name`（必需）、`version`（默认 `0.1.0`）、`description`、`icon`、`defaultSchedule`、`defaultTimeoutSecs`、`permissions.domains`、`permissions.notify`、`permissions.captcha`（布尔，默认 `false`；等价于插件级 `tasks:captcha`）、`fields`、`actions`、`statusFields`。导出时 `serialize` 会写出 `permissions.captcha`。
+- 兼容旧格式：`defaultCron` / `defaultTimezone` / `defaultTimeout`，以及顶层 `domains` / `declaresNotify` / `declaresCaptcha`（解析时与 `permissions.captcha` 兼容）。
 - 正文可导出 `onSchedule(ctx)` / `onAction(action, ctx)`，也可以直接写顶层语句；`export` 前缀会被剥离后执行。
 - 导出 `.task.js` 时只写声明形状，**不会**包含任何实例表单值、密钥或运行状态；导入会重新校验并保存为新的任务脚本，不会自动创建实例（编辑器里可勾选「保存后同步创建一条默认定时任务」）。
 - 内置编辑器支持可视化字段/动作/状态指标编辑、8 种控件、`options`、`when` 联动、Cron/间隔、域名与通知开关，以及「从代码同步到可视化」；试跑不会写库、不会真实发送通知，但试跑中的 `ctx.http` 会真实请求脚本白名单域名，可用 `ctx.task.trigger === "preview"` 区分。CLI/接口试跑可用 `--source-task-id` / `sourceTaskId` 在后端安全复用已有任务的加密密钥（明文不出后端）。
@@ -2812,6 +2825,8 @@ export async function onSchedule(ctx) {
   }
 }
 ```
+
+清单的 `aiToolbox.permissions` 声明插件能力；需要在沙箱任务里调用 `ctx.captcha.solveTurnstile` / `solveCfClearance` 时加入 `"tasks:captcha"`（与 `"tasks:notify"` 同级）。
 
 `tasks/sandbox.js`：
 
@@ -2960,6 +2975,7 @@ export async function onAction(action, ctx) {
 - 实际触发时间与 cron 表达式不完全一致：检查任务 `jitterMinutes`（`0..=60`，默认 `0`）；`> 0` 时每次定时触发会在计划时间前后随机偏移 ±N 分钟，需要准点执行时设为 `0`。
 - 企业微信/钉钉纯文本仍出现 Markdown 符号：确认渠道 `messageFormat` 为 `text` 且 `stripMarkdown` 未被设为 `false`（默认 `true` 会清理 Markdown 与 `<font>` 标签）。
 - 卸载/删除边界：卸载插件默认保留任务日志与任务存储，只有「清除数据」才删除；删除任务脚本则总是级联删除实例、运行记录与任务存储。
+- **内置任务插件 `builtin:newapi-checkin`（「New API 登录保活与签到」）**：零 Bun 依赖的内置任务插件。支持账号密码、TOTP 2FA、RSA-OAEP 加密登录与 Dashboard Auth 刷新、访问令牌、浏览器 Cookie 登录；覆盖 New API / Veloera / AnyRouter / WONG 多协议「先查后签」与退出重登兜底；支持复制任务实例管理多个站点。已接入 CF 自动求解（清单声明 `tasks:captcha`）：登录页 Turnstile 自动调用 `ctx.captcha.solveTurnstile` 并带 `?turnstile=<token>` 提交；访问令牌模式或接口协议签到在站点要求一次性 Turnstile token 时：已确认或显式指定协议的签到请求会主动求解并附带 token，自动协议探测（依次试探 AnyRouter / Veloera / New API 候选接口）不会预先求解，只有探测接口返回 Turnstile 错误时才按需求解一次并重试；整页 Cloudflare 挑战自动调用 `ctx.captcha.solveCfClearance` 并复用返回的 `cf_clearance` 与 `User-Agent`（Turnstile 组合返回的 `cfClearance` 也会缓存复用）；未启用、预览模式或旧版本宿主未注入 `ctx.captcha` 时保留原有错误提示并引导到「CF 自动求解」配置。
 
 ## 9. 本地调试闭环（Agent 优先用 `aitoolbox`）
 

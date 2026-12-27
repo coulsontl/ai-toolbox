@@ -12,6 +12,7 @@ import type {
   InstalledPluginRecord,
   PluginTaskActionDef,
   PluginTaskFieldDef,
+  PluginTaskManifest,
   PluginTaskRunner,
   PluginTaskSchedule,
   PluginTaskScript,
@@ -19,6 +20,10 @@ import type {
   PluginTaskStatusFieldDef,
   PluginTaskView,
 } from '@/services';
+import {
+  normalizePluginListSortMode,
+  sortItemsByCustomOrder,
+} from './listSortHelpers';
 
 /** Ready-made cron expressions shown in the schedule editor. */
 export type TaskCronPresetId =
@@ -304,12 +309,204 @@ export const filterTaskScripts = (
   ].join('\n').toLowerCase().includes(needle));
 };
 
+/** Sort modes offered by the task list reorder UI. */
+export type TaskListSortMode = 'default' | 'custom';
+
+/**
+ * Normalize a persisted task list sort mode. Only `custom` is kept; every
+ * other value (including `name_asc` / `name_desc`, blanks and unknowns) falls
+ * back to `default`.
+ */
+export const normalizeTaskListSortMode = (raw: unknown): TaskListSortMode => (
+  normalizePluginListSortMode(raw) === 'custom' ? 'custom' : 'default'
+);
+
+/**
+ * Sort task instances for display.
+ *
+ * `default` keeps the backend order and ignores `order`; `custom` follows the
+ * saved task-id order and appends unlisted (new) tasks in their original
+ * relative order.
+ */
+export const sortTaskInstances = <T extends { id: string }>(
+  tasks: readonly T[],
+  sortMode: TaskListSortMode | string,
+  order: readonly string[] | undefined,
+): T[] => {
+  if (normalizeTaskListSortMode(sortMode) !== 'custom') {
+    return [...tasks];
+  }
+  return sortItemsByCustomOrder(tasks, (task) => task.id, order ?? []);
+};
+
+/**
+ * Whether a task instance may be deleted from the task table.
+ *
+ * Script and dynamic tasks are always deletable. Manifest tasks are owned by
+ * the plugin manifest, but duplicating one creates extra instances under the
+ * same `(pluginId, pluginTaskId)`; deleting is allowed only while more than
+ * one instance remains so the manifest keeps at least one managed task.
+ * Manifest records missing either id are orphans and may always be deleted.
+ */
+export const canDeletePluginTask = (
+  task: PluginTaskView,
+  allTasks: PluginTaskView[],
+): boolean => {
+  if (task.source !== 'manifest') return true;
+  const pluginId = (task.pluginId ?? '').trim();
+  const pluginTaskId = (task.pluginTaskId ?? '').trim();
+  if (!pluginId || !pluginTaskId) return true;
+  const siblingCount = allTasks.filter((candidate) => (
+    candidate.source === 'manifest'
+    && (candidate.pluginId ?? '').trim() === pluginId
+    && (candidate.pluginTaskId ?? '').trim() === pluginTaskId
+  )).length;
+  return siblingCount > 1;
+};
+
 export interface ResolvedTaskDefinition {
   fields: PluginTaskFieldDef[];
   actions: PluginTaskActionDef[];
   statusFields: PluginTaskStatusFieldDef[];
   script: PluginTaskScript | null;
   plugin: InstalledPluginRecord | null;
+}
+
+/** One manifest task declaration offered as a template in the new-task menu. */
+export interface ManifestTaskTemplate {
+  /** Stable `${plugin.id}:${manifestTask.id}` identifier. */
+  key: string;
+  plugin: InstalledPluginRecord;
+  manifestTask: PluginTaskManifest;
+  /** Localized title resolved for the active UI language. */
+  title: string;
+}
+
+/**
+ * Localized manifest task title.
+ *
+ * Uses the same language fallback as `getPluginPageTitle`: exact locale first,
+ * then its base language (`zh-CN` → `zh`), then the manifest default title and
+ * finally the task id.
+ */
+export const resolveManifestTaskTitle = (
+  manifestTask: PluginTaskManifest,
+  language = 'zh',
+): string => {
+  const titles = manifestTask.titles ?? {};
+  return titles[language]
+    || titles[language.split('-')[0]]
+    || manifestTask.title
+    || manifestTask.id;
+};
+
+/** Manifest task declarations from enabled plugins, ready for the new-task menu. */
+export const collectManifestTaskTemplates = (
+  installedPlugins: InstalledPluginRecord[],
+  language = 'zh',
+): ManifestTaskTemplate[] => {
+  const templates: ManifestTaskTemplate[] = [];
+  for (const plugin of installedPlugins) {
+    if (!plugin.enabled || !Array.isArray(plugin.tasks) || plugin.tasks.length === 0) {
+      continue;
+    }
+    for (const manifestTask of plugin.tasks) {
+      templates.push({
+        key: `${plugin.id}:${manifestTask.id}`,
+        plugin,
+        manifestTask,
+        title: resolveManifestTaskTitle(manifestTask, language),
+      });
+    }
+  }
+  return templates;
+};
+
+/** Query filter for manifest task template rows in the templates & scripts table. */
+export const filterManifestTaskTemplates = (
+  templates: ManifestTaskTemplate[],
+  query: string,
+): ManifestTaskTemplate[] => {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return templates;
+  return templates.filter((template) => [
+    template.title,
+    template.manifestTask.id,
+    template.manifestTask.description ?? '',
+    template.plugin.displayName ?? '',
+    template.plugin.packageName ?? '',
+    template.plugin.id,
+  ].join('\n').toLowerCase().includes(needle));
+};
+
+const MANIFEST_TASK_ITEM_PREFIX = 'manifest:';
+const SCRIPT_TASK_ITEM_PREFIX = 'script:';
+
+/** Unified sortable key for one manifest task template row. */
+export const manifestTaskItemKey = (pluginId: string, manifestTaskId: string): string => (
+  `${MANIFEST_TASK_ITEM_PREFIX}${pluginId}:${manifestTaskId}`
+);
+
+/** Unified sortable key for one task script row. */
+export const scriptTaskItemKey = (scriptId: string): string => (
+  `${SCRIPT_TASK_ITEM_PREFIX}${scriptId}`
+);
+
+/** One row of the mixed template + script list. */
+export type TaskTemplateScriptItem =
+  | { kind: 'manifest'; key: string; template: ManifestTaskTemplate }
+  | { kind: 'script'; key: string; script: PluginTaskScript };
+
+/**
+ * Merge manifest task templates and local scripts into one ordered row list.
+ *
+ * `default` keeps templates first and scripts after (each in the given order).
+ * `custom` follows the unified key order; unlisted (new) rows keep the
+ * template-first relative order and are appended at the end.
+ */
+export const collectTemplateScriptItems = (
+  manifestTemplates: readonly ManifestTaskTemplate[],
+  scripts: readonly PluginTaskScript[],
+  sortMode: TaskListSortMode | string,
+  order: readonly string[] | undefined,
+): TaskTemplateScriptItem[] => {
+  const items: TaskTemplateScriptItem[] = [
+    ...manifestTemplates.map((template) => ({
+      kind: 'manifest' as const,
+      key: manifestTaskItemKey(template.plugin.id, template.manifestTask.id),
+      template,
+    })),
+    ...scripts.map((script) => ({
+      kind: 'script' as const,
+      key: scriptTaskItemKey(script.id),
+      script,
+    })),
+  ];
+  if (normalizeTaskListSortMode(sortMode) !== 'custom') {
+    return items;
+  }
+  return sortItemsByCustomOrder(items, (item) => item.key, order ?? []);
+};
+
+/** Number of task instances created from one manifest task declaration. */
+export const countManifestTaskInstances = (
+  tasks: PluginTaskView[],
+  pluginId: string,
+  pluginTaskId: string,
+): number => tasks.filter((task) => (
+  task.source === 'manifest'
+  && task.pluginId === pluginId
+  && task.pluginTaskId === pluginTaskId
+)).length;
+
+/**
+ * Cross-page handoff for creating a task directly from the installed-plugin
+ * card. `seq` lets the tasks view consume each request exactly once.
+ */
+export interface PendingNewPluginTask {
+  pluginId: string;
+  taskId: string;
+  seq: number;
 }
 
 export interface TaskRowStatusChip {

@@ -114,3 +114,82 @@ test('config drawer uses 720px width and narrow viewports stay within the screen
   );
   assert.doesNotMatch(overlaysStyles, /@media \(max-width: 720px\)/);
 });
+
+test('task config target supports creating from a plugin manifest task', () => {
+  assert.match(
+    drawerSource,
+    /\|\s*\{ kind: 'new-manifest'; plugin: InstalledPluginRecord; manifestTask: PluginTaskManifest \};/,
+  );
+  assert.match(
+    drawerSource,
+    /activeTarget\.kind === 'new-manifest'\s*\?\s*`new-manifest:\$\{activeTarget\.plugin\.id\}:\$\{activeTarget\.manifestTask\.id\}`/,
+  );
+});
+
+test('new-manifest resolution uses the manifest task fields and plugin', () => {
+  assert.match(
+    drawerSource,
+    /if \(activeTarget\?\.kind === 'new-manifest'\) \{\s*const \{ manifestTask, plugin \} = activeTarget;\s*return \{\s*fields: manifestTask\.fields \?\? \[\],\s*actions: manifestTask\.actions \?\? \[\],\s*statusFields: manifestTask\.statusFields \?\? \[\],\s*script: null,\s*plugin,\s*manifestTask,\s*\};/,
+  );
+});
+
+test('new-manifest initialization seeds defaults from the manifest task and plugin permissions', () => {
+  assert.match(
+    drawerSource,
+    /const schedule: PluginTaskSchedule = task\?\.schedule\s*\?\? script\?\.defaultSchedule\s*\?\? manifestTask\?\.defaultSchedule\s*\?\? \{ kind: 'cron', expr: DEFAULT_CRON \};/,
+  );
+  assert.match(
+    drawerSource,
+    /resolveManifestTaskTitle\(manifestTask, i18n\.language\)/,
+  );
+  assert.match(
+    drawerSource,
+    /setDescription\(task\?\.description \?\? script\?\.description \?\? manifestTask\?\.description \?\? ''\);/,
+  );
+  assert.match(
+    drawerSource,
+    /setTimeoutSecs\(\s*task\?\.timeoutSecs \?\? script\?\.defaultTimeoutSecs \?\? \(manifestTask\?\.timeoutSecs \|\| 60\),?\s*\);/,
+  );
+  assert.match(
+    drawerSource,
+    /Boolean\(manifestTarget\.plugin\.permissions\?\.includes\('tasks:notify'\)\)/,
+  );
+  assert.match(
+    drawerSource,
+    /setValues\(\{\s*\.\.\.defaultValuesForFields\(initialResolution\.fields\),\s*\.\.\.\(task\?\.values \?\? \{\}\),\s*\}\);/,
+  );
+  assert.match(drawerSource, /setNotifyOnFailure\(task\?\.notifyOnFailure \?\? true\);/);
+  assert.match(drawerSource, /setMaxRetries\(Math\.min\(5, Math\.max\(0, Math\.round\(task\?\.maxRetries \?\? 0\)\)\)\);/);
+  assert.match(drawerSource, /setRetryDelayMinutes\(Math\.min\(180, Math\.max\(1, Math\.round\(task\?\.retryDelayMinutes \?\? 10\)\)\)\);/);
+  assert.match(drawerSource, /setJitterMinutes\(Math\.min\(60, Math\.max\(0, Math\.round\(task\?\.jitterMinutes \?\? 0\)\)\)\);/);
+  assert.match(drawerSource, /setSecretValues\(\{\}\);/);
+  assert.match(drawerSource, /setClearSecrets\(\[\]\);/);
+});
+
+test('new-manifest source label combines manifest source, runner and plugin name', () => {
+  assert.match(
+    drawerSource,
+    /if \(newManifest\) \{\s*return \[\s*taskSourceLabel\('manifest', t\),\s*taskRunnerLabel\(newManifest\.manifestTask\.runner, t\),\s*newManifest\.plugin\.displayName \|\| newManifest\.plugin\.packageName,\s*\]\.join\(' · '\);\s*\}/,
+  );
+});
+
+test('new-manifest save posts manifest source, runner, plugin ids and fallback domains', () => {
+  assert.match(
+    drawerSource,
+    /\} else if \(target\.kind === 'new-manifest'\) \{\s*saved = await savePluginTask\(\{\s*source: 'manifest',\s*runner: target\.manifestTask\.runner,\s*pluginId: target\.plugin\.id,\s*pluginTaskId: target\.manifestTask\.id,\s*entry: target\.manifestTask\.entry \|\| null,\s*tabId: target\.manifestTask\.tabId \?\? null,\s*domains: target\.manifestTask\.domains\?\.length\s*\?\s*target\.manifestTask\.domains\s*:\s*\(target\.plugin\.netAllowHosts \?\? \[\]\),\s*name: trimmedName,\s*description: description\.trim\(\),\s*schedule,\s*jitterMinutes,\s*timeoutSecs,\s*enabled: true,\s*notifyAllowed,\s*notifyOnFailure,\s*maxRetries: normalizedMaxRetries,\s*retryDelayMinutes: normalizedRetryDelay,\s*values,\s*secrets,\s*clearSecrets: clearedKeys,\s*\}\);/,
+  );
+});
+
+test('script new-task save keeps script source and sandbox runner', () => {
+  assert.match(
+    drawerSource,
+    /if \(target\.kind === 'new'\) \{\s*saved = await savePluginTask\(\{\s*source: 'script',\s*runner: 'sandbox',\s*scriptId: target\.script\.id,\s*domains: target\.script\.domains \?\? \[\],/,
+  );
+});
+
+test('new-manifest uses the create title', () => {
+  assert.match(
+    drawerSource,
+    /title=\{activeTarget\?\.kind === 'new' \|\| activeTarget\?\.kind === 'new-manifest'\s*\?\s*t\('plugins\.tasks\.config\.createTitle'\)\s*:\s*t\('plugins\.tasks\.config\.editTitle'\)\}/,
+  );
+});

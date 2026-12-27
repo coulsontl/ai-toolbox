@@ -1,3 +1,5 @@
+@import '../styles/pluginTheme.less';
+
 .view {
   display: flex;
   min-width: 0;
@@ -70,12 +72,58 @@
   flex: 0 0 auto;
 }
 
+// Keep sort/import buttons aligned with the 28px theme Select controls.
+.filterBar .actionButton {
+  min-height: 28px;
+  padding: 0 10px;
+}
+
 .summaryText {
   margin-left: auto;
   color: var(--pl-text-muted);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+}
+
+.sortButtonWrap {
+  display: inline-flex;
+  flex: 0 0 auto;
+}
+
+.reorderBar {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--pl-border);
+  border-radius: var(--pl-radius-control);
+  background: var(--pl-surface);
+}
+
+.reorderBarHint {
+  display: inline-flex;
+  min-width: 0;
+  align-items: center;
+  gap: 6px;
+  color: var(--pl-text-secondary);
+  font-size: 12px;
+  line-height: 1.4;
+
+  svg {
+    flex: 0 0 auto;
+    color: var(--pl-text-muted);
+  }
+}
+
+.reorderBarActions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-left: auto;
 }
 
 // ---- buttons ---------------------------------------------------------------
@@ -160,6 +208,17 @@
   &:hover:not(:disabled) {
     border-color: var(--pl-accent-hover);
     background: var(--pl-accent-hover);
+  }
+}
+
+.actionButtonActive {
+  border-color: var(--pl-accent-border);
+  background: var(--pl-accent-bg);
+  color: var(--pl-accent-text);
+
+  &:hover:not(:disabled) {
+    border-color: var(--pl-accent-border);
+    background: var(--pl-accent-bg-hover);
   }
 }
 
@@ -388,6 +447,67 @@
 
   &:hover {
     background: color-mix(in srgb, var(--pl-surface-raised) 55%, var(--pl-surface));
+  }
+}
+
+.taskTableHeaderSortable,
+.taskTableRowSortable {
+  min-width: 928px;
+  grid-template-columns:
+    28px
+    minmax(240px, 2fr)
+    minmax(210px, 1.7fr)
+    minmax(170px, 1.35fr)
+    58px
+    minmax(128px, auto);
+}
+
+.taskTableRow.tableRowDragging,
+.taskTableRow.tableRowDragging:hover,
+.scriptTableRow.tableRowDragging,
+.scriptTableRow.tableRowDragging:hover {
+  position: relative;
+  z-index: 2;
+  border-radius: var(--pl-radius-control);
+  background: var(--pl-surface-raised);
+  box-shadow: var(--pl-shadow-card-hover);
+}
+
+.rowDragHandle {
+  display: inline-flex;
+  width: 28px;
+  height: 28px;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--pl-radius-tag);
+  background: transparent;
+  color: var(--pl-text-muted);
+  cursor: grab;
+  touch-action: none;
+  transition:
+    background-color 150ms var(--pl-ease),
+    color 150ms var(--pl-ease);
+
+  &:hover:not(:disabled) {
+    background: var(--pl-surface-hover);
+    color: var(--pl-text-secondary);
+  }
+
+  &:active {
+    cursor: grabbing;
+  }
+
+  &:disabled {
+    cursor: default;
+    opacity: 0.45;
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--pl-accent-border);
+    outline-offset: 1px;
   }
 }
 
@@ -706,6 +826,19 @@
   }
 }
 
+.scriptTableHeaderSortable,
+.scriptTableRowSortable {
+  min-width: 888px;
+  grid-template-columns:
+    28px
+    minmax(250px, 2.2fr)
+    minmax(160px, 1.3fr)
+    82px
+    58px
+    58px
+    minmax(172px, auto);
+}
+
 .scriptMainCell {
   min-width: 0;
 }
@@ -826,6 +959,41 @@
   line-height: 1.2;
 }
 
+.templateIcon {
+  display: inline-flex;
+  width: 20px;
+  height: 20px;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  border: 1px solid var(--pl-border);
+  border-radius: 5px;
+  background: var(--pl-surface-raised);
+  color: var(--pl-text-secondary);
+}
+
+.templateIconImage {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.templateActionsCell {
+  grid-column: 4 / -1;
+}
+
+.templateActionsCellSortable {
+  grid-column: 5 / -1;
+}
+
+.compactActionButton {
+  min-height: 26px;
+  padding: 0 9px;
+  font-size: 11.5px;
+}
+
 @media (max-width: 720px) {
   .headerActions {
     margin-left: 0;
@@ -834,4 +1002,139 @@
   .summaryText {
     margin-left: 0;
   }
+}
+
+// ---- new-task dropdown -----------------------------------------------------
+//
+// The "new task" menu renders into an antd portal outside the PluginsPage
+// subtree, so the portal root mounts the same `--pl-*` light/dark pair. The
+// nested global selectors mirror antd v6's `.ant-dropdown .ant-dropdown-menu …`
+// specificity so the flat 10px hit area and micro-label group titles win.
+
+.newTaskDropdown {
+  .pluginThemeLight();
+
+  :global(.ant-dropdown-menu) {
+    min-width: 220px;
+    max-width: min(320px, calc(100vw - 32px));
+    padding: 4px;
+    border: 1px solid var(--pl-border);
+    border-radius: var(--pl-radius-card);
+    background: var(--color-bg-dialog);
+  }
+
+  :global(.ant-dropdown-menu .ant-dropdown-menu-item-group-title) {
+    padding: 0;
+    color: var(--pl-text-muted);
+  }
+
+  :global(.ant-dropdown-menu .ant-dropdown-menu-item-group-list) {
+    margin: 0;
+  }
+
+  :global(.ant-dropdown-menu .ant-dropdown-menu-item) {
+    min-height: 32px;
+    padding: 5px 10px;
+    border-radius: var(--pl-radius-tag);
+    color: var(--pl-text-primary);
+    font-size: 13px;
+    line-height: 1.4;
+  }
+
+  :global(.ant-dropdown-menu .ant-dropdown-menu-item-icon) {
+    min-width: 16px;
+    margin-inline-end: 8px;
+    color: var(--pl-text-muted);
+    font-size: 14px;
+  }
+
+  :global(.ant-dropdown-menu .ant-dropdown-menu-title-content) {
+    min-width: 0;
+  }
+
+  :global(.ant-dropdown-menu .ant-dropdown-menu-item-divider) {
+    margin: 4px 6px;
+    background: var(--pl-divider);
+  }
+}
+
+:global([data-theme='dark']) .newTaskDropdown {
+  .pluginThemeDark();
+}
+
+.newTaskGroupHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 10px 2px;
+  color: var(--pl-text-muted);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  line-height: 1.4;
+  user-select: none;
+}
+
+.newTaskGroupCount {
+  display: inline-flex;
+  min-width: 16px;
+  height: 16px;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--pl-surface-hover);
+  color: var(--pl-text-secondary);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+  line-height: 16px;
+}
+
+.newTaskMenuItem {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 8px;
+  color: var(--pl-text-primary);
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.newTaskMenuIcon {
+  display: inline-flex;
+  width: 16px;
+  height: 16px;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  border: 1px solid var(--pl-border);
+  border-radius: 4px;
+  background: var(--pl-surface-raised);
+  color: var(--pl-text-secondary);
+}
+
+.newTaskMenuIconScript {
+  border-color: transparent;
+  background: transparent;
+  color: var(--pl-text-muted);
+}
+
+.newTaskMenuIconImage {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.newTaskMenuLabel {
+  overflow: hidden;
+  min-width: 0;
+  flex: 1 1 auto;
+  line-height: 20px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }

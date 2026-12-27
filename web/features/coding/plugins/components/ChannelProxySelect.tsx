@@ -2,16 +2,26 @@ import React from 'react';
 import { Select } from '@/ui';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
-import type { ProxyProfile, ProxySelection, ProxySelectionMode } from '@/services';
+import type {
+  ProxyProfile,
+  ProxyProtocol,
+  ProxySelection,
+  ProxySelectionMode,
+} from '@/services';
 import { useProxyProfiles } from '@/features/settings/hooks/useProxyProfiles';
-import { formatProxyAddress } from '@/features/settings/utils/proxyPoolHelpers';
+import {
+  formatProxyAddress,
+  selectEnabledProxyProfiles,
+  selectProxySelectionModes,
+} from '@/features/settings/utils/proxyPoolHelpers';
 import styles from './ChannelProxySelect.module.less';
 
 export type ChannelProxyContext =
   | 'custom-channel'
   | 'plugin-channel'
   | 'plugin-account'
-  | 'login';
+  | 'login'
+  | 'task-captcha';
 
 interface ChannelProxySelectProps {
   value?: ProxySelection | null;
@@ -23,12 +33,17 @@ interface ChannelProxySelectProps {
   profiles?: ProxyProfile[];
   profilesLoading?: boolean;
   profilesLoadFailed?: boolean;
+  /** Restrict selectable modes; omitted means every mode. */
+  allowedModes?: readonly ProxySelectionMode[];
+  /** Restrict the named-profile list; omitted means every protocol. */
+  allowedProtocols?: readonly ProxyProtocol[];
 }
 
 /**
  * Shared proxy selector for channels, plugin accounts and login attempts.
  *
- * Mode choices are inherit / system / direct / named profile. The named
+ * Mode choices are inherit / system / direct / named profile by default;
+ * callers can narrow both the modes and the profile protocols. The named
  * profile list only shows enabled pool entries; an empty pool links straight
  * to the Network Proxy settings section.
  */
@@ -41,6 +56,8 @@ const ChannelProxySelect: React.FC<ChannelProxySelectProps> = ({
   profiles,
   profilesLoading,
   profilesLoadFailed,
+  allowedModes,
+  allowedProtocols,
 }) => {
   const { t } = useTranslation();
   const navigate = useNavigate();
@@ -56,7 +73,11 @@ const ChannelProxySelect: React.FC<ChannelProxySelectProps> = ({
   const loadFailed = profilesLoadFailed ?? hookLoadFailed;
 
   const enabledProfiles = React.useMemo(
-    () => profileList.filter((profile) => profile.enabled),
+    () => selectEnabledProxyProfiles(profileList, allowedProtocols),
+    [allowedProtocols, profileList],
+  );
+  const hasEnabledProfile = React.useMemo(
+    () => profileList.some((profile) => profile.enabled),
     [profileList],
   );
 
@@ -71,20 +92,34 @@ const ChannelProxySelect: React.FC<ChannelProxySelectProps> = ({
     ? t('plugins.channelProxy.modeInheritChannel')
     : context === 'login'
       ? t('plugins.channelProxy.modeInheritLogin')
-      : t('plugins.channelProxy.modeInheritApp');
+      : context === 'task-captcha'
+        ? t('plugins.tasks.captcha.proxyModeInherit')
+        : t('plugins.channelProxy.modeInheritApp');
+
+  const modeChoices = React.useMemo(
+    () => selectProxySelectionModes(allowedModes),
+    [allowedModes],
+  );
 
   const modeOptions = React.useMemo(
-    () => [
-      { value: 'inherit' as ProxySelectionMode, label: inheritLabel },
-      { value: 'system' as ProxySelectionMode, label: t('plugins.channelProxy.modeSystem') },
-      { value: 'direct' as ProxySelectionMode, label: t('plugins.channelProxy.modeDirect') },
-      {
-        value: 'profile' as ProxySelectionMode,
-        label: t('plugins.channelProxy.modeProfile'),
-        disabled: enabledProfiles.length === 0,
-      },
-    ],
-    [enabledProfiles.length, inheritLabel, t],
+    () => modeChoices.map((modeChoice) => {
+      switch (modeChoice) {
+        case 'system':
+          return { value: modeChoice, label: t('plugins.channelProxy.modeSystem') };
+        case 'direct':
+          return { value: modeChoice, label: t('plugins.channelProxy.modeDirect') };
+        case 'profile':
+          return {
+            value: modeChoice,
+            label: t('plugins.channelProxy.modeProfile'),
+            disabled: enabledProfiles.length === 0,
+          };
+        case 'inherit':
+        default:
+          return { value: modeChoice, label: inheritLabel };
+      }
+    }),
+    [enabledProfiles.length, inheritLabel, modeChoices, t],
   );
 
   const handleModeChange = (nextMode: ProxySelectionMode) => {
@@ -151,7 +186,9 @@ const ChannelProxySelect: React.FC<ChannelProxySelectProps> = ({
         <span className={styles.emptyHint}>
           {loadFailed
             ? t('plugins.channelProxy.loadFailed')
-            : t('plugins.channelProxy.noProfiles')}
+            : hasEnabledProfile
+              ? t('plugins.channelProxy.noCompatibleProfiles')
+              : t('plugins.channelProxy.noProfiles')}
           {' '}
           <button
             type="button"

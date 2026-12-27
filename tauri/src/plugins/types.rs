@@ -361,6 +361,10 @@ pub struct PluginTaskManifest {
     pub actions: Vec<TaskActionDef>,
     #[serde(default)]
     pub status_fields: Vec<TaskStatusFieldDef>,
+    /// Optional task-scoped network allow-list (`example.com`, `*.example.com`, `*`).
+    /// When empty, manifest tasks inherit `aiToolbox.net.allowHosts`.
+    #[serde(default)]
+    pub domains: Vec<String>,
 }
 
 fn default_task_timeout_secs() -> u32 {
@@ -383,6 +387,7 @@ impl Default for PluginTaskManifest {
             fields: Vec::new(),
             actions: Vec::new(),
             status_fields: Vec::new(),
+            domains: Vec::new(),
         }
     }
 }
@@ -1678,6 +1683,25 @@ pub struct PluginSettings {
     /// by `store::set_page_sort`; preserved by the generic settings save.
     #[serde(default)]
     pub page_order: Vec<String>,
+    /// Sort mode of the scheduled-task instance list (`default` / `custom`).
+    /// Written only by `store::set_task_sort`; the generic settings save
+    /// preserves the stored value.
+    #[serde(default = "default_list_sort_mode")]
+    pub task_sort_mode: String,
+    /// Explicit custom task instance order (task ids). Written only by
+    /// `store::set_task_sort`; preserved by the generic settings save.
+    #[serde(default)]
+    pub task_order: Vec<String>,
+    /// Sort mode of the task template & script list (`default` / `custom`).
+    /// Written only by `store::set_task_template_sort`; the generic settings
+    /// save preserves the stored value.
+    #[serde(default = "default_list_sort_mode")]
+    pub task_template_sort_mode: String,
+    /// Explicit custom template & script order (`manifest:<plugin_id>:<task_id>`
+    /// / `script:<script_id>` keys). Written only by
+    /// `store::set_task_template_sort`; preserved by the generic settings save.
+    #[serde(default)]
+    pub task_template_order: Vec<String>,
 }
 
 impl Default for PluginSettings {
@@ -1708,6 +1732,10 @@ impl Default for PluginSettings {
             channel_order: Vec::new(),
             page_sort_mode: default_list_sort_mode(),
             page_order: Vec::new(),
+            task_sort_mode: default_list_sort_mode(),
+            task_order: Vec::new(),
+            task_template_sort_mode: default_list_sort_mode(),
+            task_template_order: Vec::new(),
         }
     }
 }

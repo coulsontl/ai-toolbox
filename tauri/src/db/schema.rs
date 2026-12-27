@@ -296,6 +296,8 @@ pub enum PluginEntityKind {
     ScheduledTask,
     /// The singleton scheduled-task notification settings record.
     TaskNotifySettings,
+    /// The singleton CF auto-solve settings record for scheduled tasks.
+    TaskCaptchaSettings,
     /// One generated gateway API key that can authenticate plugin routes.
     ApiKey,
     /// The singleton plugin check-in orchestration schedule record.
@@ -320,6 +322,7 @@ impl PluginEntityKind {
             Self::TaskScript => "task_script",
             Self::ScheduledTask => "scheduled_task",
             Self::TaskNotifySettings => "task_notify_settings",
+            Self::TaskCaptchaSettings => "task_captcha_settings",
             Self::ApiKey => "api_key",
             Self::CheckinSchedule => "checkin_schedule",
             Self::VideoTask => "video_task",
@@ -938,6 +941,7 @@ mod tests {
                     DbTable::PluginEntity(PluginEntityKind::TaskScript),
                     DbTable::PluginEntity(PluginEntityKind::ScheduledTask),
                     DbTable::PluginEntity(PluginEntityKind::TaskNotifySettings),
+                    DbTable::PluginEntity(PluginEntityKind::TaskCaptchaSettings),
                     DbTable::PluginEntity(PluginEntityKind::CheckinSchedule),
                     DbTable::PluginEntity(PluginEntityKind::VideoTask),
                 ],

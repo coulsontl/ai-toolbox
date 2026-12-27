@@ -9,6 +9,7 @@ import type {
   ProxyProfile,
   ProxyProtocol,
   ProxySelection,
+  ProxySelectionMode,
 } from '../../../services/proxyPoolApi';
 
 export interface ParsedProxyUrlInput {
@@ -17,6 +18,35 @@ export interface ParsedProxyUrlInput {
   port: number;
   username: string;
   password: string;
+}
+
+/** Canonical display order for proxy selection modes. */
+export const ALL_PROXY_SELECTION_MODES: readonly ProxySelectionMode[] = [
+  'inherit',
+  'system',
+  'direct',
+  'profile',
+];
+
+/** Keep only the caller-allowed modes, preserving canonical order. */
+export function selectProxySelectionModes(
+  allowedModes?: readonly ProxySelectionMode[],
+): ProxySelectionMode[] {
+  if (!allowedModes) {
+    return [...ALL_PROXY_SELECTION_MODES];
+  }
+  return ALL_PROXY_SELECTION_MODES.filter((mode) => allowedModes.includes(mode));
+}
+
+/** Enabled profiles, optionally narrowed to the allowed protocols. */
+export function selectEnabledProxyProfiles(
+  profiles: readonly ProxyProfile[],
+  allowedProtocols?: readonly ProxyProtocol[],
+): ProxyProfile[] {
+  return profiles.filter(
+    (profile) => profile.enabled
+      && (!allowedProtocols || allowedProtocols.includes(profile.protocol)),
+  );
 }
 
 const PROTOCOL_BY_SCHEME: Readonly<Record<string, ProxyProtocol>> = {

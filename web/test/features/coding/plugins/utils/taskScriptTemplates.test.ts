@@ -21,6 +21,7 @@ const readHeader = (raw: string): Record<string, unknown> => {
 test('login template declares a conditional form, inline action and both entry points', () => {
   const template = createLoginCheckinTemplate();
   assert.equal(template.declaresNotify, true);
+  assert.equal(template.declaresCaptcha, false);
   assert.deepEqual(template.domains, ['httpbin.org']);
   assert.ok(template.fields?.some((field) => field.key === 'loginMode' && field.type === 'segmented'));
   assert.ok(template.fields?.some((field) => field.key === 'password' && field.secret));
@@ -32,6 +33,7 @@ test('login template declares a conditional form, inline action and both entry p
 
 test('web watch template uses http, sha256, storage and notification helpers', () => {
   const template = createWebWatchTemplate();
+  assert.equal(template.declaresCaptcha, false);
   assert.equal(template.defaultSchedule?.kind, 'cron');
   assert.ok(template.actions?.some((action) => action.id === 'reset_hash'));
   assert.match(template.scriptBody ?? '', /ctx\.http\.getText/);
@@ -49,6 +51,7 @@ test('serializeTaskScriptHeader produces the backend header shape and preserves 
     version: '1.2.3',
     domains: ['api.example.com'],
     declaresNotify: true,
+    declaresCaptcha: true,
     defaultSchedule: { kind: 'interval', minutes: 30 },
     defaultTimeoutSecs: 45,
     scriptBody: '\nrun();\n',
@@ -66,6 +69,7 @@ test('serializeTaskScriptHeader produces the backend header shape and preserves 
   assert.deepEqual(header.permissions, {
     domains: ['api.example.com'],
     notify: true,
+    captcha: true,
   });
 });
 
@@ -78,6 +82,11 @@ test('serializeTaskScriptHeader fills defaults for omitted optional fields', () 
   assert.equal(header.version, '0.1.0');
   assert.equal(header.defaultTimeoutSecs, 60);
   assert.deepEqual(header.defaultSchedule, { kind: 'cron', expr: '0 9 * * *' });
+  assert.deepEqual(header.permissions, {
+    domains: [],
+    notify: false,
+    captcha: false,
+  });
   assert.deepEqual(header.fields, []);
   assert.deepEqual(header.actions, []);
   assert.deepEqual(header.statusFields, []);
@@ -102,6 +111,7 @@ test('parseScriptDomainsInput splits commas, Chinese commas and newlines then de
 test('blank starter is a valid slug with an immediately runnable body', () => {
   const blank = createBlankTaskScript();
   assert.match(blank.id, /^task-[a-z0-9]+$/);
+  assert.equal(blank.declaresCaptcha, false);
   assert.equal(blank.fields?.length, 0);
   assert.match(blank.scriptBody ?? '', /onSchedule/);
 });

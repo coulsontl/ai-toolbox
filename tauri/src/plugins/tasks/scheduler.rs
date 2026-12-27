@@ -19,14 +19,15 @@ use crate::plugins::store as plugin_store;
 use crate::plugins::types::InstalledPluginRecord;
 use crate::plugins::PluginManagerState;
 
+use super::captcha;
 use super::event_runner;
 use super::notify;
 use super::runs;
-use super::sandbox::{self, SandboxInput, SandboxNotifyContext};
+use super::sandbox::{self, SandboxCaptchaContext, SandboxInput, SandboxNotifyContext};
 use super::store;
 use super::types::{
-    normalize_domain, ScheduledTaskRecord, TaskExecutionOutcome, TaskFieldDef, TaskRunRecord,
-    TaskRunner, TaskSource,
+    normalize_domain, ScheduledTaskRecord, TaskCaptchaSettingsRecord, TaskExecutionOutcome,
+    TaskFieldDef, TaskRunRecord, TaskRunner, TaskSource,
 };
 
 const TICK_INTERVAL: Duration = Duration::from_secs(15);
@@ -571,34 +572,105 @@ struct SandboxRunPrep {
     domains: Vec<String>,
     declares_notify: bool,
     declares_channels_quota_write: bool,
+    declares_captcha: bool,
     notify_allowed: bool,
+}
+
+/// The CF auto-solve proxy override applies only to a sandbox task that
+/// declares the captcha permission and has CF auto-solve enabled; every other
+/// task keeps the app proxy URL.
+///
+/// `resolved` is the result of [`captcha::resolve_captcha_proxy_url`] for that
+/// task. `direct` forces no proxy, `profile` must resolve (a disabled or
+/// missing profile fails the run instead of silently going direct), and
+/// `inherit` prefers the resolved global proxy, then falls back to the app
+/// proxy URL.
+fn effective_sandbox_proxy_url(
+    declares_captcha: bool,
+    settings: &TaskCaptchaSettingsRecord,
+    app_proxy_url: String,
+    resolved: Result<Option<String>, String>,
+) -> Result<String, String> {
+    if !declares_captcha || !settings.enabled {
+        return Ok(app_proxy_url);
+    }
+    let mode = settings
+        .proxy_selection
+        .as_ref()
+        .map(|selection| selection.mode.trim().to_ascii_lowercase());
+    match mode.as_deref() {
+        Some("direct") => Ok(String::new()),
+        Some("profile") => match resolved {
+            Ok(Some(url)) if !url.trim().is_empty() => Ok(url),
+            Ok(_) => Err(
+                "The selected CF auto-solve proxy profile could not be resolved; check the proxy settings"
+                    .to_string(),
+            ),
+            Err(error) => Err(error),
+        },
+        None | Some("") | Some("inherit") => match resolved {
+            Ok(Some(url)) if !url.trim().is_empty() => Ok(url),
+            _ => Ok(app_proxy_url),
+        },
+        Some(other) => Err(format!(
+            "Invalid CF auto-solve proxy mode '{other}'; expected inherit, direct or profile"
+        )),
+    }
+}
+
+fn normalize_declared_hosts(raw_hosts: &[String], context: &str) -> Vec<String> {
+    let mut hosts = Vec::new();
+    for raw in raw_hosts {
+        match normalize_domain(raw) {
+            Ok(domain) => {
+                if !hosts.contains(&domain) {
+                    hosts.push(domain);
+                }
+            }
+            Err(error) => log::warn!("{context}: {error}"),
+        }
+    }
+    hosts
 }
 
 fn prepared_manifest_domains(
     record: &ScheduledTaskRecord,
     plugin: &InstalledPluginRecord,
 ) -> Vec<String> {
-    let mut plugin_hosts = Vec::new();
-    for raw in &plugin.net_allow_hosts {
-        match normalize_domain(raw) {
-            Ok(domain) => {
-                if !plugin_hosts.contains(&domain) {
-                    plugin_hosts.push(domain);
-                }
-            }
-            Err(error) => log::warn!(
-                "Plugin '{}' declares an invalid network host: {error}",
-                plugin.id
+    // Task-level domains belong to manifest tasks only. Dynamic tasks are
+    // plugin-registered and must stay confined to `plugin.net_allow_hosts`,
+    // even when they reuse a manifest task id as their `pluginTaskId`.
+    let manifest_task = if record.source == TaskSource::Manifest {
+        record
+            .plugin_task_id
+            .as_deref()
+            .and_then(|task_id| plugin.tasks.iter().find(|task| task.id == task_id))
+    } else {
+        None
+    };
+    let allowed_hosts = match manifest_task {
+        Some(task) if !task.domains.is_empty() => normalize_declared_hosts(
+            &task.domains,
+            &format!(
+                "Plugin '{}' task '{}' declares an invalid network domain",
+                plugin.id, task.id
             ),
-        }
-    }
+        ),
+        _ => normalize_declared_hosts(
+            &plugin.net_allow_hosts,
+            &format!("Plugin '{}' declares an invalid network host", plugin.id),
+        ),
+    };
     if record.domains.is_empty() {
-        return plugin_hosts;
+        return allowed_hosts;
+    }
+    if allowed_hosts.iter().any(|host| host == "*") {
+        return record.domains.clone();
     }
     record
         .domains
         .iter()
-        .filter(|domain| plugin_hosts.contains(domain))
+        .filter(|domain| allowed_hosts.contains(domain))
         .cloned()
         .collect()
 }
@@ -628,6 +700,7 @@ fn prepare_sandbox_run(
                 },
                 declares_notify: script.declares_notify,
                 declares_channels_quota_write: false,
+                declares_captcha: script.declares_captcha,
                 notify_allowed: record.notify_allowed && script.notify_allowed,
             })
         }
@@ -666,6 +739,10 @@ fn prepare_sandbox_run(
                     .permissions
                     .iter()
                     .any(|permission| permission == "channels:quota:write"),
+                declares_captcha: plugin
+                    .permissions
+                    .iter()
+                    .any(|permission| permission == "tasks:captcha"),
                 notify_allowed: record.notify_allowed,
             })
         }
@@ -820,8 +897,38 @@ async fn dispatch_runner(
             let form_values =
                 build_form_values(&prep.fields, &record.values, secrets, draft_values);
             let settings = store::get_notify_settings_record(manager.db()).unwrap_or_default();
+            let captcha_settings =
+                store::get_captcha_settings_record(manager.db()).unwrap_or_default();
             let client = manager.http_client().await.ok();
-            let proxy_url = manager.proxy_url().await.unwrap_or_default();
+            let captcha_client = crate::plugins::http_client_for(
+                manager.db(),
+                u64::from(captcha_settings.timeout_secs.clamp(10, 180)) + 5,
+            )
+            .await
+            .ok();
+            let app_proxy_url = manager.proxy_url().await.unwrap_or_default();
+            let resolved_captcha_proxy = if prep.declares_captcha && captcha_settings.enabled {
+                captcha::resolve_captcha_proxy_url(manager.db(), &captcha_settings).await
+            } else {
+                Ok(None)
+            };
+            let proxy_url = match effective_sandbox_proxy_url(
+                prep.declares_captcha,
+                &captcha_settings,
+                app_proxy_url,
+                resolved_captcha_proxy,
+            ) {
+                Ok(proxy_url) => proxy_url,
+                Err(error) => return failed_outcome(started, error),
+            };
+            let captcha_proxy_url = if prep.declares_captcha
+                && captcha_settings.enabled
+                && !proxy_url.trim().is_empty()
+            {
+                Some(proxy_url.clone())
+            } else {
+                None
+            };
             let input = SandboxInput {
                 task_id: record.id.clone(),
                 task_name: record.name.clone(),
@@ -833,6 +940,7 @@ async fn dispatch_runner(
                 domains: prep.domains,
                 declares_notify: prep.declares_notify,
                 declares_channels_quota_write: prep.declares_channels_quota_write,
+                declares_captcha: prep.declares_captcha,
                 manager: Some(manager.clone()),
                 notify_allowed: prep.notify_allowed,
                 proxy_url,
@@ -844,6 +952,12 @@ async fn dispatch_runner(
                     client,
                     paths: Some(manager.paths().clone()),
                     settings: Some(settings),
+                },
+                captcha: SandboxCaptchaContext {
+                    client: captcha_client,
+                    paths: Some(manager.paths().clone()),
+                    settings: Some(captcha_settings),
+                    proxy_url: captcha_proxy_url,
                 },
                 abort,
                 abort_notify: notify,
@@ -886,6 +1000,7 @@ mod tests {
     use super::*;
     use crate::db::SqliteDbState;
     use crate::plugins::tasks::types::{ScheduledTaskUpsertInput, TaskSchedule, TaskScriptRecord};
+    use crate::plugins::types::PluginTaskManifest;
     use crate::plugins::PluginManager;
 
     fn test_manager() -> (PluginManagerState, tempfile::TempDir) {
@@ -950,6 +1065,197 @@ mod tests {
         // network access instead of widening back to the plugin list.
         record.domains = vec!["evil.example.net".to_string()];
         assert!(prepared_manifest_domains(&record, &plugin).is_empty());
+    }
+
+    #[test]
+    fn manifest_task_level_domains_can_allow_wildcard_and_fall_back_to_plugin_hosts() {
+        let plugin = InstalledPluginRecord {
+            id: "demo-plugin".to_string(),
+            net_allow_hosts: vec!["api.example.com".to_string()],
+            tasks: vec![
+                PluginTaskManifest {
+                    id: "any".to_string(),
+                    domains: vec!["*".to_string()],
+                    ..PluginTaskManifest::default()
+                },
+                PluginTaskManifest {
+                    id: "inherit".to_string(),
+                    ..PluginTaskManifest::default()
+                },
+                PluginTaskManifest {
+                    id: "scoped".to_string(),
+                    domains: vec!["*.example.org".to_string()],
+                    ..PluginTaskManifest::default()
+                },
+            ],
+            ..InstalledPluginRecord::default()
+        };
+        let mut record: ScheduledTaskRecord = serde_json::from_value(serde_json::json!({
+            "id": "task-1",
+            "name": "Task",
+            "source": "manifest",
+            "pluginTaskId": "any",
+            "schedule": { "kind": "interval", "minutes": 5 }
+        }))
+        .expect("record");
+
+        record.domains = vec![
+            "first.example.net".to_string(),
+            "second.example.com".to_string(),
+        ];
+        assert_eq!(
+            prepared_manifest_domains(&record, &plugin),
+            record.domains
+        );
+
+        record.plugin_task_id = Some("inherit".to_string());
+        record.domains = vec![
+            "api.example.com".to_string(),
+            "evil.example.net".to_string(),
+        ];
+        assert_eq!(
+            prepared_manifest_domains(&record, &plugin),
+            vec!["api.example.com".to_string()]
+        );
+        record.domains.clear();
+        assert_eq!(
+            prepared_manifest_domains(&record, &plugin),
+            vec!["api.example.com".to_string()]
+        );
+
+        record.plugin_task_id = Some("scoped".to_string());
+        record.domains = vec![
+            "*.example.org".to_string(),
+            "api.example.com".to_string(),
+        ];
+        assert_eq!(
+            prepared_manifest_domains(&record, &plugin),
+            vec!["*.example.org".to_string()]
+        );
+
+        // Dynamic tasks never inherit a manifest task's wildcard domains, even
+        // when they reuse its id as `pluginTaskId`.
+        let dynamic_record: ScheduledTaskRecord = serde_json::from_value(serde_json::json!({
+            "id": "task-dynamic",
+            "name": "Dynamic",
+            "source": "dynamic",
+            "pluginTaskId": "any",
+            "schedule": { "kind": "interval", "minutes": 5 }
+        }))
+        .expect("dynamic record");
+        assert_eq!(
+            prepared_manifest_domains(&dynamic_record, &plugin),
+            vec!["api.example.com".to_string()]
+        );
+        let mut narrowed_dynamic = dynamic_record;
+        narrowed_dynamic.domains = vec![
+            "api.example.com".to_string(),
+            "evil.example.net".to_string(),
+        ];
+        assert_eq!(
+            prepared_manifest_domains(&narrowed_dynamic, &plugin),
+            vec!["api.example.com".to_string()]
+        );
+    }
+
+    #[test]
+    fn captcha_proxy_override_applies_only_to_declaring_enabled_tasks() {
+        let profile_settings = TaskCaptchaSettingsRecord {
+            enabled: true,
+            proxy_selection: Some(crate::settings::proxy_pool::ProxySelection::profile("corp")),
+            ..TaskCaptchaSettingsRecord::default()
+        };
+        let app_proxy = "http://app-proxy.example:7890".to_string();
+        assert_eq!(
+            effective_sandbox_proxy_url(
+                true,
+                &profile_settings,
+                app_proxy.clone(),
+                Ok(Some("http://captcha-proxy.example:8080".to_string())),
+            ),
+            Ok("http://captcha-proxy.example:8080".to_string())
+        );
+        // A profile that fails to resolve (deleted/disabled/SOCKS5) must fail
+        // the run instead of silently going direct.
+        let error = effective_sandbox_proxy_url(
+            true,
+            &profile_settings,
+            app_proxy.clone(),
+            Err("Selected CF auto-solve proxy profile 'corp' is disabled".to_string()),
+        )
+        .unwrap_err();
+        assert!(error.contains("disabled"), "{error}");
+        assert!(effective_sandbox_proxy_url(
+            true,
+            &profile_settings,
+            app_proxy.clone(),
+            Ok(None),
+        )
+        .is_err());
+
+        // direct forces no proxy.
+        let direct_settings = TaskCaptchaSettingsRecord {
+            enabled: true,
+            proxy_selection: Some(crate::settings::proxy_pool::ProxySelection::direct()),
+            ..TaskCaptchaSettingsRecord::default()
+        };
+        assert_eq!(
+            effective_sandbox_proxy_url(true, &direct_settings, app_proxy.clone(), Ok(None)),
+            Ok(String::new())
+        );
+
+        // inherit prefers the resolved global proxy, then the app proxy.
+        let inherit_settings = TaskCaptchaSettingsRecord {
+            enabled: true,
+            ..TaskCaptchaSettingsRecord::default()
+        };
+        assert_eq!(
+            effective_sandbox_proxy_url(
+                true,
+                &inherit_settings,
+                app_proxy.clone(),
+                Ok(Some("http://global-proxy.example:8000".to_string())),
+            ),
+            Ok("http://global-proxy.example:8000".to_string())
+        );
+        assert_eq!(
+            effective_sandbox_proxy_url(true, &inherit_settings, app_proxy.clone(), Ok(None)),
+            Ok(app_proxy.clone())
+        );
+        assert_eq!(
+            effective_sandbox_proxy_url(
+                true,
+                &inherit_settings,
+                app_proxy.clone(),
+                Err("global proxy profile is disabled".to_string()),
+            ),
+            Ok(app_proxy.clone())
+        );
+
+        // Tasks that do not declare captcha, or have CF auto-solve disabled,
+        // keep the app proxy untouched.
+        assert_eq!(
+            effective_sandbox_proxy_url(
+                false,
+                &profile_settings,
+                app_proxy.clone(),
+                Ok(Some("http://captcha-proxy.example:8080".to_string())),
+            ),
+            Ok(app_proxy.clone())
+        );
+        let disabled = TaskCaptchaSettingsRecord {
+            enabled: false,
+            ..profile_settings.clone()
+        };
+        assert_eq!(
+            effective_sandbox_proxy_url(
+                true,
+                &disabled,
+                app_proxy.clone(),
+                Ok(Some("http://captcha-proxy.example:8080".to_string())),
+            ),
+            Ok(app_proxy)
+        );
     }
 
     #[test]

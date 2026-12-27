@@ -9,6 +9,8 @@ use std::collections::{BTreeMap, HashSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::settings::proxy_pool::ProxySelection;
+
 use super::cron;
 
 pub const HEADER_MARKER: &str = "@ai-toolbox-task-plugin";
@@ -23,6 +25,10 @@ pub const MAX_DOMAINS: usize = 32;
 pub const DEFAULT_TIMEOUT_SECS: u32 = 60;
 pub const DEFAULT_TELEGRAM_API_BASE: &str = "https://api.telegram.org";
 pub const DEFAULT_BARK_SERVER_URL: &str = "https://api.day.app";
+pub const DEFAULT_CAPTCHA_BASE_URL: &str = "https://cloudflare.pigeonw.com";
+pub const DEFAULT_CAPTCHA_TIMEOUT_SECS: u32 = 60;
+pub const MIN_CAPTCHA_TIMEOUT_SECS: u32 = 10;
+pub const MAX_CAPTCHA_TIMEOUT_SECS: u32 = 180;
 /// Upper bound for the user-managed notification channel list.
 pub const MAX_NOTIFY_CHANNELS: usize = 30;
 /// Upper bound for automatic retries after a scheduled failure.
@@ -70,6 +76,14 @@ fn default_telegram_api_base() -> String {
 
 fn default_bark_server_url() -> String {
     DEFAULT_BARK_SERVER_URL.to_string()
+}
+
+fn default_captcha_base_url() -> String {
+    DEFAULT_CAPTCHA_BASE_URL.to_string()
+}
+
+fn default_captcha_timeout_secs() -> u32 {
+    DEFAULT_CAPTCHA_TIMEOUT_SECS
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -208,6 +222,8 @@ pub struct TaskScriptRecord {
     pub domains: Vec<String>,
     #[serde(default)]
     pub declares_notify: bool,
+    #[serde(default)]
+    pub declares_captcha: bool,
     #[serde(default = "default_true")]
     pub notify_allowed: bool,
     #[serde(default)]
@@ -237,6 +253,7 @@ impl Default for TaskScriptRecord {
             default_timeout_secs: DEFAULT_TIMEOUT_SECS,
             domains: Vec::new(),
             declares_notify: false,
+            declares_captcha: false,
             notify_allowed: true,
             fields: Vec::new(),
             actions: Vec::new(),
@@ -502,6 +519,7 @@ pub fn serialize_single_file(script: &TaskScriptRecord) -> String {
         "permissions": {
             "domains": script.domains,
             "notify": script.declares_notify,
+            "captcha": script.declares_captcha,
         },
         "fields": script.fields,
         "actions": script.actions,
@@ -601,6 +619,11 @@ pub fn parse_single_file(raw: &str) -> Result<TaskScriptRecord, String> {
         .or_else(|| meta.get("declaresNotify"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let declares_captcha = meta
+        .pointer("/permissions/captcha")
+        .or_else(|| meta.get("declaresCaptcha"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
 
     let default_schedule = match meta.get("defaultSchedule") {
         Some(value) if !value.is_null() => serde_json::from_value(value.clone())
@@ -641,6 +664,7 @@ pub fn parse_single_file(raw: &str) -> Result<TaskScriptRecord, String> {
         default_timeout_secs,
         domains,
         declares_notify,
+        declares_captcha,
         notify_allowed: true,
         fields,
         actions,
@@ -673,6 +697,10 @@ pub struct ScheduledTaskRecord {
     #[serde(default)]
     pub tab_id: Option<String>,
     pub name: String,
+    /// Whether the user renamed or duplicated a manifest task so manifest sync
+    /// preserves their chosen title instead of resetting it to the default.
+    #[serde(default)]
+    pub name_customized: bool,
     #[serde(default)]
     pub description: String,
     #[serde(default)]
@@ -1268,6 +1296,88 @@ pub struct TaskNotifySettingsPatch {
     pub channels: Option<Vec<TaskNotifyChannelPatch>>,
 }
 
+// ---- CF auto-solve (captcha) settings --------------------------------------
+
+/// Persisted CF auto-solve settings. `api_key_enc` is an AES-256-GCM envelope
+/// and never leaves the backend.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TaskCaptchaSettingsRecord {
+    pub enabled: bool,
+    pub base_url: String,
+    pub api_key_enc: String,
+    pub timeout_secs: u32,
+    /// `None` means inherit the global app proxy. Only `direct` and `profile`
+    /// are ever persisted; `inherit` is normalized away on save.
+    #[serde(default)]
+    pub proxy_selection: Option<ProxySelection>,
+}
+
+impl Default for TaskCaptchaSettingsRecord {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            base_url: default_captcha_base_url(),
+            api_key_enc: String::new(),
+            timeout_secs: default_captcha_timeout_secs(),
+            proxy_selection: None,
+        }
+    }
+}
+
+/// Public CF auto-solve settings DTO; the API key is reduced to a flag.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskCaptchaSettingsView {
+    pub enabled: bool,
+    pub base_url: String,
+    pub has_api_key: bool,
+    pub timeout_secs: u32,
+    /// Always present; `inherit` when no explicit selection is stored.
+    pub proxy_selection: ProxySelection,
+}
+
+/// Partial update for the CF auto-solve settings singleton.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TaskCaptchaSettingsPatch {
+    pub enabled: Option<bool>,
+    pub base_url: Option<String>,
+    pub api_key: Option<String>,
+    pub clear_api_key: Option<bool>,
+    pub timeout_secs: Option<u32>,
+    /// Omitted keeps the stored selection; `inherit` clears it.
+    pub proxy_selection: Option<ProxySelection>,
+}
+
+/// Balance snapshot returned by the CF auto-solve service.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskCaptchaBalance {
+    #[serde(default)]
+    pub balance: Option<f64>,
+    #[serde(default)]
+    pub quota_total: Option<f64>,
+    #[serde(default)]
+    pub quota_used: Option<f64>,
+    #[serde(default)]
+    pub daily_limit: Option<f64>,
+    #[serde(default)]
+    pub daily_used: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskCaptchaTestResponse {
+    pub ok: bool,
+    #[serde(default)]
+    pub error_code: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub balance: Option<TaskCaptchaBalance>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1379,7 +1489,15 @@ mod tests {
         assert_eq!(parsed.default_timeout_secs, script.default_timeout_secs);
         assert_eq!(parsed.domains, script.domains);
         assert!(parsed.declares_notify);
+        assert!(!parsed.declares_captcha);
         assert_eq!(parsed.script_body, script.script_body.trim_start());
+
+        let mut with_captcha = script;
+        with_captcha.declares_captcha = true;
+        let text = serialize_single_file(&with_captcha);
+        assert!(text.contains("\"captcha\": true"), "{text}");
+        let parsed = parse_single_file(&text).expect("captcha roundtrip");
+        assert!(parsed.declares_captcha);
     }
 
     #[test]

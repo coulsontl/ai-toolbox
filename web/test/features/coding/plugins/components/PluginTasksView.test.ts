@@ -1,0 +1,562 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+
+const readSource = (relativePath: string) =>
+  readFileSync(new URL(relativePath, import.meta.url), 'utf8');
+
+const tasksViewSource = readSource(
+  '../../../../../features/coding/plugins/components/PluginTasksView.tsx',
+);
+const tasksStylesSource = readSource(
+  '../../../../../features/coding/plugins/components/PluginTasksView.module.less',
+);
+
+const templateRowSource = (() => {
+  const start = tasksViewSource.indexOf('const renderTemplateRow = ');
+  const end = tasksViewSource.indexOf('const renderScriptRow = ');
+  assert.ok(start >= 0 && end > start, 'renderTemplateRow should exist before renderScriptRow');
+  return tasksViewSource.slice(start, end);
+})();
+
+test('task count callback always reports total instances, not enabled-only count', () => {
+  assert.match(
+    tasksViewSource,
+    /setTasks\(taskResult\.value\);\s*onCountChangeRef\.current\?\.\(taskResult\.value\.length\);/,
+  );
+  assert.match(
+    tasksViewSource,
+    /const next = tasks\.map\(\(item\) => \(item\.id === saved\.id \? saved : item\)\);\s*setTasks\(next\);\s*onCountChangeRef\.current\?\.\(next\.length\);/,
+  );
+  assert.match(
+    tasksViewSource,
+    /setTasks\(next\);\s*onCountChangeRef\.current\?\.\(next\.length\);\s*\};/,
+  );
+  assert.equal((tasksViewSource.match(/onCountChangeRef\.current\?\.\(/g) ?? []).length, 3);
+  assert.equal(/onCountChangeRef\.current\?\.\([^;]*filter\(/.test(tasksViewSource), false);
+});
+
+test('templates and scripts subview counts, filters and summarizes templates plus scripts', () => {
+  assert.match(
+    tasksViewSource,
+    /const filteredManifestTemplates = React\.useMemo\(\(\) => \(\s*filterManifestTaskTemplates\(manifestTemplates, query\)\s*\), \[manifestTemplates, query\]\);/,
+  );
+  assert.match(
+    tasksViewSource,
+    /const filteredScripts = React\.useMemo\(\(\) => \(\s*filterTaskScripts\(scripts, query\)\s*\), \[query, scripts\]\);/,
+  );
+  assert.match(
+    tasksViewSource,
+    /value: 'scripts',\s*label: t\('plugins\.tasks\.tabs\.scripts'\),\s*count: manifestTemplates\.length \+ scripts\.length,/,
+  );
+  assert.match(
+    tasksViewSource,
+    /t\('plugins\.tasks\.summary\.scripts', \{\s*shown: filteredManifestTemplates\.length \+ filteredScripts\.length,\s*total: manifestTemplates\.length \+ scripts\.length,\s*\}\)/,
+  );
+  assert.match(
+    tasksViewSource,
+    /const manifestInstanceCountByKey = React\.useMemo\(\(\) => \{[\s\S]*?countManifestTaskInstances\(tasks, template\.plugin\.id, template\.manifestTask\.id\)/,
+  );
+});
+
+test('template rows render plugin icon, labels, schedule, instance link and create-task action', () => {
+  assert.equal(
+    tasksViewSource.includes('/^(data:|https?:\\/\\/)/i'),
+    true,
+    'template icon URLs should match data:/http(s) sources',
+  );
+  assert.match(tasksViewSource, /TEMPLATE_ICON_URL_PATTERN\.test\(trimmed\) \? trimmed : null;/);
+  assert.match(
+    templateRowSource,
+    /const iconUrl = resolveTemplateIconUrl\(plugin\.icon\);/,
+  );
+  assert.match(
+    templateRowSource,
+    /iconUrl \? \(\s*<img className=\{styles\.templateIconImage\} src=\{iconUrl\} alt="" \/>\s*\) : \(\s*<Clock size=\{12\} aria-hidden="true" \/>\s*\)/,
+  );
+  assert.match(
+    templateRowSource,
+    /<span className=\{styles\.scriptName\} title=\{template\.title\}>\{template\.title\}<\/span>/,
+  );
+  assert.match(templateRowSource, /taskSourceLabel\('manifest', t\)/);
+  assert.match(templateRowSource, /taskRunnerLabel\(manifestTask\.runner, t\)/);
+  assert.match(
+    templateRowSource,
+    /const pluginName = plugin\.displayName \|\| plugin\.packageName \|\| plugin\.id;/,
+  );
+  assert.match(
+    templateRowSource,
+    /const description = \(manifestTask\.description \?\? ''\)\.trim\(\);/,
+  );
+  assert.match(
+    templateRowSource,
+    /const metaText = description \? `\$\{pluginName\} · \$\{description\}` : pluginName;/,
+  );
+  assert.match(
+    templateRowSource,
+    /<div className=\{styles\.taskMeta\} title=\{metaText\}>\{metaText\}<\/div>/,
+  );
+  assert.match(
+    templateRowSource,
+    /formatTaskScheduleSummary\(manifestTask\.defaultSchedule, t\)/,
+  );
+  assert.match(
+    templateRowSource,
+    /const instances = manifestInstanceCountByKey\.get\(template\.key\) \?\? 0;/,
+  );
+  assert.match(
+    templateRowSource,
+    /onClick=\{\(\) => handleViewTemplateInstances\(template\)\}/,
+  );
+  assert.match(templateRowSource, /t\('plugins\.tasks\.scripts\.instancesUnit'\)/);
+  assert.match(tasksViewSource, /styles\.actionsCell\} \$\{styles\.templateActionsCell\}/);
+  assert.match(templateRowSource, /styles\.compactActionButton/);
+  assert.match(templateRowSource, /<Plus size=\{13\} aria-hidden="true" \/>/);
+  assert.match(templateRowSource, /t\('plugins\.tasks\.actions\.createTask'\)/);
+  assert.match(
+    templateRowSource,
+    /setConfigTarget\(\{\s*kind: 'new-manifest',\s*plugin,\s*manifestTask,\s*\}\)/,
+  );
+  assert.match(
+    tasksViewSource,
+    /const handleViewTemplateInstances = \(template: ManifestTaskTemplate\) => \{\s*setSubview\('instances'\);\s*setSourceFilter\('manifest'\);\s*setStatusFilter\('all'\);\s*setQuery\(template\.plugin\.displayName \|\| template\.plugin\.id\);\s*\};/,
+  );
+});
+
+test('scripts table keeps the big empty state only when both templates and scripts are empty', () => {
+  assert.match(
+    tasksViewSource,
+    /\) : manifestTemplates\.length === 0 && scripts\.length === 0 \? \(/,
+  );
+  assert.match(
+    tasksViewSource,
+    /filteredManifestTemplates\.length === 0 && filteredScripts\.length === 0 \? \(\s*<div className=\{styles\.inlineEmpty\}>\{t\('plugins\.tasks\.empty\.filteredScripts'\)\}<\/div>/,
+  );
+  assert.match(
+    tasksViewSource,
+    /const filteredTemplateScriptItems = React\.useMemo\(\(\) => \(\s*collectTemplateScriptItems\(\s*filteredManifestTemplates,\s*filteredScripts,\s*taskTemplateSortMode,\s*taskTemplateOrder,\s*\)\s*\), \[/,
+  );
+  assert.match(
+    tasksViewSource,
+    /filteredTemplateScriptItems\.map\(\(item\) => \(\s*item\.kind === 'manifest'\s*\? renderTemplateRow\(item\.template(?:, item\.key)?\)\s*: renderScriptRow\(item\.script(?:, item\.key)?\)\s*\)\)/,
+  );
+  const templateRowsIndex = tasksViewSource.indexOf('renderTemplateRow(item.template');
+  const scriptRowsIndex = tasksViewSource.indexOf('renderScriptRow(item.script');
+  assert.ok(templateRowsIndex > 0 && scriptRowsIndex > templateRowsIndex);
+});
+
+test('pendingNewTask is consumed once per seq when active and cleared even when missing', () => {
+  assert.match(tasksViewSource, /pendingNewTask\?: PendingNewPluginTask \| null;/);
+  assert.match(tasksViewSource, /onPendingNewTaskConsumed\?: \(\) => void;/);
+  assert.match(
+    tasksViewSource,
+    /const consumedPendingTaskSeqRef = React\.useRef<number \| null>\(null\);/,
+  );
+  assert.match(
+    tasksViewSource,
+    /const onPendingNewTaskConsumedRef = React\.useRef\(onPendingNewTaskConsumed\);/,
+  );
+  assert.match(
+    tasksViewSource,
+    /if \(!active \|\| !pendingNewTask\) return;\s*if \(consumedPendingTaskSeqRef\.current === pendingNewTask\.seq\) return;\s*consumedPendingTaskSeqRef\.current = pendingNewTask\.seq;/,
+  );
+  assert.match(
+    tasksViewSource,
+    /const plugin = installedPlugins\.find\(\(item\) => item\.id === pendingNewTask\.pluginId\);/,
+  );
+  assert.match(
+    tasksViewSource,
+    /const manifestTask = plugin\?\.tasks\?\.find\(\(item\) => item\.id === pendingNewTask\.taskId\);/,
+  );
+  assert.match(
+    tasksViewSource,
+    /if \(plugin && manifestTask\) \{\s*setSubview\('instances'\);\s*setQuery\(''\);\s*setSourceFilter\('all'\);\s*setStatusFilter\('all'\);\s*setConfigTarget\(\{ kind: 'new-manifest', plugin, manifestTask \}\);\s*\}\s*onPendingNewTaskConsumedRef\.current\?\.\(\);/,
+  );
+  assert.match(tasksViewSource, /\}, \[active, installedPlugins, pendingNewTask\]\);/);
+});
+
+test('template row styles stay compact and use plugin tokens', () => {
+  assert.match(
+    tasksStylesSource,
+    /\.templateIcon\s*\{[\s\S]*?width: 20px;[\s\S]*?height: 20px;[\s\S]*?border-radius: 5px;/,
+  );
+  assert.match(tasksStylesSource, /\.templateIconImage\s*\{[\s\S]*?object-fit: cover;/);
+  assert.match(
+    tasksStylesSource,
+    /\.templateActionsCell\s*\{[\s\S]*?grid-column: 4 \/ -1;/,
+  );
+  assert.match(
+    tasksStylesSource,
+    /\.compactActionButton\s*\{[\s\S]*?min-height: 26px;[\s\S]*?font-size: 11\.5px;/,
+  );
+});
+
+test('tasks view imports UI through the shared gateway and never uses antd Alert', () => {
+  assert.equal(/from ['"]antd['"]/.test(tasksViewSource), false);
+  assert.equal(/<Alert\b/.test(tasksViewSource), false);
+  assert.match(tasksViewSource, /from '@\/ui'/);
+});
+
+test('header offers a CF auto-solve button before notification channels and mounts its modal', () => {
+  assert.match(tasksViewSource, /\bShieldCheck,/);
+  assert.match(tasksViewSource, /ShieldCheck,\s*Square,/);
+  assert.match(tasksViewSource, /import TaskCfSolveModal from '\.\/TaskCfSolveModal';/);
+  assert.match(tasksViewSource, /const \[cfSolveOpen, setCfSolveOpen\] = React\.useState\(false\);/);
+
+  const headerActionsStart = tasksViewSource.indexOf('<div className={styles.headerActions}>');
+  const headerActionsEnd = tasksViewSource.indexOf('<div className={styles.filterBar}>');
+  assert.ok(
+    headerActionsStart >= 0 && headerActionsEnd > headerActionsStart,
+    'header actions should precede the filter bar',
+  );
+  const headerActionsSource = tasksViewSource.slice(headerActionsStart, headerActionsEnd);
+  assert.match(
+    headerActionsSource,
+    /<button\s+type="button"\s+className=\{styles\.actionButton\}\s+onClick=\{\(\) => setCfSolveOpen\(true\)\}\s*>\s*<ShieldCheck size=\{14\} aria-hidden="true" \/>\s*<span>\{t\('plugins\.tasks\.actions\.cfSolve'\)\}<\/span>\s*<\/button>/,
+  );
+  const cfSolveButtonIndex = headerActionsSource.indexOf("t('plugins.tasks.actions.cfSolve')");
+  const notifyButtonIndex = headerActionsSource.indexOf("t('plugins.tasks.actions.notify')");
+  assert.ok(
+    cfSolveButtonIndex >= 0 && notifyButtonIndex > cfSolveButtonIndex,
+    'the CF auto-solve button should be rendered before notification channels',
+  );
+  assert.match(
+    tasksViewSource,
+    /<TaskCfSolveModal\s+open=\{cfSolveOpen\}\s+onClose=\{\(\) => setCfSolveOpen\(false\)\}\s*\/>/,
+  );
+});
+
+test('header omits the standalone write-script button while keeping other script entry points', () => {
+  const headerActionsStart = tasksViewSource.indexOf('<div className={styles.headerActions}>');
+  const headerActionsEnd = tasksViewSource.indexOf('<div className={styles.filterBar}>');
+  assert.ok(
+    headerActionsStart >= 0 && headerActionsEnd > headerActionsStart,
+    'header actions should precede the filter bar',
+  );
+  const headerActionsSource = tasksViewSource.slice(headerActionsStart, headerActionsEnd);
+  assert.equal(headerActionsSource.includes('plugins.tasks.actions.writeScript'), false);
+  assert.equal(headerActionsSource.includes('handleWriteScript'), false);
+  assert.match(headerActionsSource, /t\('plugins\.tasks\.actions\.notify'\)/);
+  assert.match(headerActionsSource, /renderNewTaskControl\('primary'\)/);
+  assert.match(headerActionsSource, /t\('plugins\.tasks\.actions\.refresh'\)/);
+
+  assert.match(tasksViewSource, /\bFileCode2,/);
+  assert.match(
+    tasksViewSource,
+    /const handleWriteScript = \(\) => \{\s*setScriptEditorTarget\(null\);\s*setScriptEditorOpen\(true\);\s*\};/,
+  );
+  assert.match(
+    tasksViewSource,
+    /key: 'write-new-script',\s*icon: <Plus size=\{14\} aria-hidden="true" \/>,\s*label: t\('plugins\.tasks\.actions\.writeNewScript'\),\s*onClick: handleWriteScript,/,
+  );
+  assert.equal(
+    (tasksViewSource.match(/plugins\.tasks\.actions\.writeScript/g) ?? []).length,
+    1,
+    'only the scripts empty state should still reference the writeScript label',
+  );
+  assert.match(
+    tasksViewSource,
+    /<div className=\{styles\.emptyActions\}>\s*<button\s+type="button"\s+className=\{`\$\{styles\.actionButton\} \$\{styles\.actionButtonPrimary\}`\}\s+onClick=\{handleImportScript\}\s*>\s*<Upload size=\{14\} aria-hidden="true" \/>\s*<span>\{t\('plugins\.tasks\.actions\.importScript'\)\}<\/span>\s*<\/button>\s*<button\s+type="button"\s+className=\{styles\.actionButton\}\s+onClick=\{handleWriteScript\}\s*>\s*<FileCode2 size=\{14\} aria-hidden="true" \/>\s*<span>\{t\('plugins\.tasks\.actions\.writeScript'\)\}<\/span>\s*<\/button>\s*<\/div>/,
+  );
+});
+
+test('filter bar action buttons align with the 28px filter controls', () => {
+  assert.match(
+    tasksStylesSource,
+    /\.filterBar \.actionButton\s*\{[^}]*min-height: 28px;[^}]*padding: 0 10px;[^}]*\}/,
+  );
+  assert.match(tasksStylesSource, /\n\.actionButton\s*\{[^}]*min-height: 32px;/);
+});
+
+const newTaskControlSource = (() => {
+  const start = tasksViewSource.indexOf('const renderNewTaskControl = ');
+  const end = tasksViewSource.indexOf('const firstFailure = ');
+  assert.ok(start >= 0 && end > start, 'renderNewTaskControl should exist before firstFailure');
+  return tasksViewSource.slice(start, end);
+})();
+
+test('new-task dropdown renders micro-label group headers with counts and a divider between groups', () => {
+  assert.match(newTaskControlSource, /rootClassName=\{styles\.newTaskDropdown\}/);
+  assert.match(
+    newTaskControlSource,
+    /const renderGroupHeader = \(groupLabel: string, count: number\) => \(\s*<span className=\{styles\.newTaskGroupHeader\}>\s*<span>\{groupLabel\}<\/span>\s*<span className=\{styles\.newTaskGroupCount\}>\{count\}<\/span>\s*<\/span>\s*\);/,
+  );
+  assert.match(
+    newTaskControlSource,
+    /label: renderGroupHeader\(\s*t\('plugins\.tasks\.actions\.manifestTemplates'\),\s*manifestTemplates\.length,\s*\)/,
+  );
+  assert.match(
+    newTaskControlSource,
+    /label: renderGroupHeader\(\s*t\('plugins\.tasks\.actions\.taskScripts'\),\s*enabledScripts\.length,\s*\)/,
+  );
+  const manifestGroupIndex = newTaskControlSource.indexOf("key: 'manifest-templates'");
+  const betweenGroupsDividerIndex = newTaskControlSource.indexOf(
+    "if (manifestTemplates.length > 0 && enabledScripts.length > 0) {\n      items.push({ type: 'divider' });\n    }",
+  );
+  const scriptsGroupIndex = newTaskControlSource.indexOf("key: 'task-scripts'");
+  assert.ok(
+    manifestGroupIndex >= 0
+      && betweenGroupsDividerIndex > manifestGroupIndex
+      && scriptsGroupIndex > betweenGroupsDividerIndex,
+    'a divider should be inserted between the manifest templates and task scripts groups',
+  );
+  assert.match(
+    tasksStylesSource,
+    /\.newTaskGroupHeader\s*\{[^}]*display: flex;[^}]*align-items: center;[^}]*justify-content: space-between;[^}]*padding: 4px 10px 2px;[^}]*color: var\(--pl-text-muted\);[^}]*font-size: 11px;[^}]*font-weight: 600;[^}]*letter-spacing: 0\.02em;[^}]*line-height: 1\.4;[^}]*user-select: none;/,
+  );
+  assert.match(
+    tasksStylesSource,
+    /\.newTaskGroupCount\s*\{[^}]*color: var\(--pl-text-secondary\);[^}]*font-size: 11px;[^}]*font-variant-numeric: tabular-nums;/,
+  );
+});
+
+test('new-task dropdown items render plugin icons, script icons and a plus action', () => {
+  assert.match(
+    newTaskControlSource,
+    /const iconUrl = resolveTemplateIconUrl\(template\.plugin\.icon\);/,
+  );
+  assert.match(
+    newTaskControlSource,
+    /<span className=\{styles\.newTaskMenuIcon\} aria-hidden="true">\s*\{iconUrl \? \(\s*<img className=\{styles\.newTaskMenuIconImage\} src=\{iconUrl\} alt="" \/>\s*\) : \(\s*<Clock size=\{14\} aria-hidden="true" \/>\s*\)\}\s*<\/span>/,
+  );
+  assert.match(
+    newTaskControlSource,
+    /<span className=\{styles\.newTaskMenuItem\}>\s*<span className=\{styles\.newTaskMenuIcon\} aria-hidden="true">/,
+  );
+  assert.match(newTaskControlSource, /<span className=\{styles\.newTaskMenuLabel\} title=\{template\.title\}>/);
+  assert.match(
+    newTaskControlSource,
+    /className=\{`\$\{styles\.newTaskMenuIcon\} \$\{styles\.newTaskMenuIconScript\}`\}\s*aria-hidden="true"\s*>\s*<FileCode2 size=\{14\} aria-hidden="true" \/>/,
+  );
+  assert.match(newTaskControlSource, /<span className=\{styles\.newTaskMenuLabel\} title=\{script\.name\}>/);
+  assert.match(
+    newTaskControlSource,
+    /key: 'write-new-script',\s*icon: <Plus size=\{14\} aria-hidden="true" \/>,\s*label: t\('plugins\.tasks\.actions\.writeNewScript'\),/,
+  );
+  assert.match(
+    tasksStylesSource,
+    /\.newTaskMenuItem\s*\{[^}]*display: flex;[^}]*align-items: center;[^}]*gap: 8px;[^}]*color: var\(--pl-text-primary\);[^}]*font-size: 13px;/,
+  );
+  assert.match(
+    tasksStylesSource,
+    /\.newTaskMenuIcon\s*\{[^}]*width: 16px;[^}]*height: 16px;[^}]*border-radius: 4px;/,
+  );
+  assert.match(tasksStylesSource, /\.newTaskMenuIconImage\s*\{[^}]*object-fit: cover;/);
+  assert.match(tasksStylesSource, /\.newTaskMenuIconScript\s*\{[^}]*color: var\(--pl-text-muted\);/);
+  assert.match(
+    tasksStylesSource,
+    /\.newTaskMenuLabel\s*\{[^}]*overflow: hidden;[^}]*text-overflow: ellipsis;[^}]*white-space: nowrap;/,
+  );
+});
+
+test('new-task dropdown portal mounts plugin theme tokens and flattens antd group indentation', () => {
+  assert.match(tasksStylesSource, /@import '\.\.\/styles\/pluginTheme\.less';/);
+  assert.match(
+    tasksStylesSource,
+    /\.newTaskDropdown\s*\{\s*\.pluginThemeLight\(\);/,
+  );
+  assert.match(
+    tasksStylesSource,
+    /:global\(\[data-theme='dark'\]\) \.newTaskDropdown\s*\{\s*\.pluginThemeDark\(\);\s*\}/,
+  );
+  assert.match(
+    tasksStylesSource,
+    /\.newTaskDropdown\s*\{[\s\S]*?:global\(\.ant-dropdown-menu\)\s*\{[^}]*background: var\(--color-bg-dialog\);/,
+  );
+  assert.match(
+    tasksStylesSource,
+    /:global\(\.ant-dropdown-menu \.ant-dropdown-menu-item-group-title\)\s*\{\s*padding: 0;/,
+  );
+  assert.match(
+    tasksStylesSource,
+    /:global\(\.ant-dropdown-menu \.ant-dropdown-menu-item-group-list\)\s*\{\s*margin: 0;/,
+  );
+  assert.match(
+    tasksStylesSource,
+    /:global\(\.ant-dropdown-menu \.ant-dropdown-menu-item\)\s*\{[^}]*padding: 5px 10px;/,
+  );
+  for (const className of [
+    'newTaskDropdown',
+    'newTaskGroupHeader',
+    'newTaskGroupCount',
+    'newTaskMenuItem',
+    'newTaskMenuIcon',
+    'newTaskMenuIconScript',
+    'newTaskMenuIconImage',
+    'newTaskMenuLabel',
+  ]) {
+    assert.match(
+      tasksViewSource,
+      new RegExp(`styles\\.${className}\\b`),
+      `styles.${className} should be referenced by the component`,
+    );
+    assert.match(
+      tasksStylesSource,
+      new RegExp(`\\.${className}\\b`),
+      `.${className} should be defined in the stylesheet`,
+    );
+  }
+});
+
+test('task lists load persisted sort state and expose the reorder toggle and bar', () => {
+  assert.match(tasksViewSource, /getPluginSettings\(\)/);
+  assert.match(
+    tasksViewSource,
+    /const taskSortSeqAtStart = taskSortRequestSeqRef\.current;\s*const taskTemplateSortSeqAtStart = taskTemplateSortRequestSeqRef\.current;\s*const \[taskResult, scriptResult, settingsResult\] = await Promise\.allSettled\(\[/,
+  );
+  assert.match(
+    tasksViewSource,
+    /const settings = settingsResult\.value;\s*if \(\s*taskSortSeqAtStart === taskSortRequestSeqRef\.current\s*&& !taskSortSavingRef\.current\s*\) \{\s*setTaskSortMode\(normalizeTaskListSortMode\(settings\.taskSortMode\)\);\s*setTaskOrder\(normalizePluginOrderIds\(settings\.taskOrder\)\);\s*\}/,
+  );
+  assert.match(
+    tasksViewSource,
+    /if \(\s*taskTemplateSortSeqAtStart === taskTemplateSortRequestSeqRef\.current\s*&& !taskTemplateSortSavingRef\.current\s*\) \{\s*setTaskTemplateSortMode\(normalizeTaskListSortMode\(settings\.taskTemplateSortMode\)\);\s*setTaskTemplateOrder\(normalizePluginOrderIds\(settings\.taskTemplateOrder\)\);\s*\}/,
+  );
+  assert.match(tasksViewSource, /taskSortSeqAtStart === taskSortRequestSeqRef\.current/);
+  assert.match(tasksViewSource, /!taskSortSavingRef\.current/);
+  assert.match(tasksViewSource, /taskTemplateSortSeqAtStart === taskTemplateSortRequestSeqRef\.current/);
+  assert.match(tasksViewSource, /!taskTemplateSortSavingRef\.current/);
+  assert.match(tasksViewSource, /aria-pressed=\{reorderMode\}/);
+  assert.match(tasksViewSource, /disabled=\{!canReorder\}/);
+  assert.match(
+    tasksViewSource,
+    /<Tooltip title=\{canReorder \? undefined : t\('plugins\.tasks\.sort\.disabledHint'\)\}>/,
+  );
+  assert.match(tasksViewSource, /t\('plugins\.tasks\.sort\.action'\)/);
+  assert.match(tasksViewSource, /t\('plugins\.tasks\.sort\.done'\)/);
+  assert.match(tasksViewSource, /t\('plugins\.tasks\.sort\.reorderBarHint'\)/);
+  assert.match(tasksViewSource, /t\('plugins\.tasks\.sort\.resetDefault'\)/);
+  assert.match(tasksViewSource, /t\('plugins\.tasks\.sort\.dragHandleLabel'\)/);
+  assert.match(tasksViewSource, /t\('plugins\.tasks\.sort\.saveFailed', \{ error: formatPluginError\(error\) \}\)/);
+  assert.match(tasksViewSource, /t\('plugins\.tasks\.sort\.reorderFailed', \{ error: formatPluginError\(error\) \}\)/);
+  assert.match(tasksViewSource, /styles\.reorderBar\b/);
+  assert.match(tasksViewSource, /styles\.reorderBarHint\b/);
+  assert.match(tasksViewSource, /styles\.actionButtonActive\b/);
+  assert.match(tasksViewSource, /currentSortMode === 'custom'/);
+  assert.match(
+    tasksViewSource,
+    /if \(!active\) \{\s*setInstancesReorderMode\(false\);\s*setScriptsReorderMode\(false\);\s*return;\s*\}/,
+  );
+  assert.ok(
+    (tasksViewSource.match(/setInstancesReorderMode\(false\);\s*setScriptsReorderMode\(false\);/g) ?? [])
+      .length >= 2,
+    'subview switching and inactive state should exit both reorder modes',
+  );
+  assert.match(
+    tasksViewSource,
+    /\{showReorderControls \? \(\s*<div\s+className=\{styles\.reorderBar\}/,
+  );
+});
+
+test('drag reorder mounts dnd kit only in reorder mode and persists full-list order', () => {
+  assert.match(tasksViewSource, /DndContext,/);
+  assert.match(tasksViewSource, /SortableContext,/);
+  assert.match(tasksViewSource, /useSortable\(/);
+  assert.match(tasksViewSource, /const SortableTaskRow: React\.FC<SortableTaskRowProps> = /);
+  assert.match(
+    tasksViewSource,
+    /disabled: \{ draggable: !draggable, droppable: !draggable \}/,
+  );
+  assert.match(
+    tasksViewSource,
+    /ref=\{setActivatorNodeRef\}[\s\S]*?className=\{styles\.rowDragHandle\}[\s\S]*?onClick=\{\(event\) => event\.stopPropagation\(\)\}/,
+  );
+  assert.match(tasksViewSource, /<GripVertical size=\{14\} aria-hidden="true" \/>/);
+  assert.equal((tasksViewSource.match(/<DndContext/g) ?? []).length, 2);
+  assert.equal((tasksViewSource.match(/<SortableContext/g) ?? []).length, 2);
+  assert.match(tasksViewSource, /: showReorderControls \? \(\s*<DndContext/);
+
+  assert.match(
+    tasksViewSource,
+    /const fullOrderedIds = sortTaskInstances\(tasks, taskSortMode, taskOrder\)\s*\.map\(\(task\) => task\.id\);/,
+  );
+  assert.match(
+    tasksViewSource,
+    /const fullOrderedIds = collectTemplateScriptItems\(\s*manifestTemplates,\s*scripts,\s*taskTemplateSortMode,\s*taskTemplateOrder,\s*\)\.map\(\(item\) => item\.key\);/,
+  );
+  assert.match(
+    tasksViewSource,
+    /const nextOrder = reorderIdsByDrag\(fullOrderedIds, String\(dragged\.id\), String\(over\.id\)\);/,
+  );
+  assert.match(tasksViewSource, /setPluginTaskSort\(\{ sortMode: 'custom', order: nextOrder \}\)/);
+  assert.match(tasksViewSource, /setPluginTaskTemplateSort\(\{ sortMode: 'custom', order: nextOrder \}\)/);
+  assert.match(tasksViewSource, /setPluginTaskSort\(\{ sortMode: 'default', order: \[\] \}\)/);
+  assert.match(
+    tasksViewSource,
+    /setPluginTaskTemplateSort\(\{ sortMode: 'default', order: \[\] \}\)/,
+  );
+  assert.match(
+    tasksViewSource,
+    /const orderedFilteredTasks = React\.useMemo\(\(\) => \(\s*sortTaskInstances\(filteredTasks, taskSortMode, taskOrder\)\s*\), \[filteredTasks, taskOrder, taskSortMode\]\);/,
+  );
+  assert.match(
+    tasksViewSource,
+    /orderedFilteredTasks\.map\(\(task\) => renderTaskRow\(task, task\.id\)\)/,
+  );
+  assert.match(
+    tasksViewSource,
+    /items=\{filteredTemplateScriptItems\.map\(\(item\) => item\.key\)\}/,
+  );
+  assert.match(
+    tasksViewSource,
+    /rowId=\{manifestTaskItemKey\(plugin\.id, manifestTask\.id\)\}/,
+  );
+  assert.match(tasksViewSource, /rowId=\{scriptTaskItemKey\(script\.id\)\}/);
+});
+
+test('sortable task tables add the drag column grid and template actions span override', () => {
+  assert.match(tasksViewSource, /styles\.taskTableHeaderSortable/);
+  assert.match(tasksViewSource, /styles\.taskTableRowSortable/);
+  assert.match(tasksViewSource, /styles\.scriptTableHeaderSortable/);
+  assert.match(tasksViewSource, /styles\.scriptTableRowSortable/);
+  assert.match(tasksViewSource, /styles\.templateActionsCellSortable/);
+  assert.match(tasksViewSource, /styles\.tableRowDragging/);
+  assert.match(tasksViewSource, /styles\.rowDragHandle/);
+
+  assert.match(
+    tasksStylesSource,
+    /\.taskTableHeaderSortable,\s*\.taskTableRowSortable\s*\{[\s\S]*?min-width: 928px;[\s\S]*?grid-template-columns:\s*28px/,
+  );
+  assert.match(
+    tasksStylesSource,
+    /\.scriptTableHeaderSortable,\s*\.scriptTableRowSortable\s*\{[\s\S]*?min-width: 888px;[\s\S]*?grid-template-columns:\s*28px/,
+  );
+  assert.match(
+    tasksStylesSource,
+    /\.templateActionsCellSortable\s*\{[\s\S]*?grid-column: 5 \/ -1;/,
+  );
+  assert.match(
+    tasksStylesSource,
+    /\.taskTableRow\.tableRowDragging,\s*\.taskTableRow\.tableRowDragging:hover,\s*\.scriptTableRow\.tableRowDragging,\s*\.scriptTableRow\.tableRowDragging:hover\s*\{/,
+  );
+  assert.match(
+    tasksStylesSource,
+    /\.rowDragHandle\s*\{[\s\S]*?width: 28px;[\s\S]*?height: 28px;[\s\S]*?cursor: grab;[\s\S]*?touch-action: none;/,
+  );
+  assert.match(tasksStylesSource, /\.reorderBar\s*\{/);
+  assert.match(tasksStylesSource, /\.reorderBarHint\s*\{/);
+  assert.match(tasksStylesSource, /\.reorderBarActions\s*\{/);
+  assert.match(tasksStylesSource, /\.actionButtonActive\s*\{/);
+  assert.match(tasksStylesSource, /\.sortButtonWrap\s*\{/);
+});
+
+test('tasks sort i18n keys exist in both locales with matching structure', () => {
+  const zh = JSON.parse(readSource('../../../../../i18n/locales/zh-CN.json'));
+  const en = JSON.parse(readSource('../../../../../i18n/locales/en-US.json'));
+  const zhSort = zh.plugins.tasks.sort;
+  const enSort = en.plugins.tasks.sort;
+  assert.deepEqual(Object.keys(zhSort).sort(), Object.keys(enSort).sort());
+  for (const key of [
+    'action',
+    'done',
+    'reorderBarHint',
+    'resetDefault',
+    'saveFailed',
+    'reorderFailed',
+    'disabledHint',
+    'dragHandleLabel',
+  ]) {
+    assert.equal(typeof zhSort[key], 'string');
+    assert.equal(typeof enSort[key], 'string');
+  }
+});

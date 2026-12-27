@@ -196,6 +196,18 @@ pub enum PluginCommand {
         #[arg(long, default_value_t = 50)]
         limit: usize,
     },
+    /// Browse plugin market listings (including official built-in plugins)
+    Market {
+        /// Limit to a single market source id
+        #[arg(long, value_name = "MARKET_ID")]
+        market_id: Option<String>,
+        /// Filter listings by package, name, provider or summary
+        #[arg(long, value_name = "TEXT")]
+        search: Option<String>,
+        /// Filter by plugin kind (e.g. provider, middleware, page, agent, extension)
+        #[arg(long, value_name = "KIND")]
+        kind: Option<String>,
+    },
     /// Show middleware states
     Middleware,
     /// List plugin providers
@@ -636,6 +648,11 @@ pub enum PluginTasksCommand {
         #[command(subcommand)]
         command: PluginTaskNotifyCommand,
     },
+    /// Read or update CF auto-solve settings
+    Captcha {
+        #[command(subcommand)]
+        command: PluginTaskCaptchaCommand,
+    },
 }
 
 /// Flags for `aitoolbox plugin tasks create`. `--json-body` is the base object
@@ -869,6 +886,68 @@ pub enum PluginTaskNotifyCommand {
         #[arg(long, conflicts_with = "body")]
         body_stdin: bool,
         /// Notification request JSON object (file path or - for stdin); explicit flags override its fields
+        #[arg(long, value_name = "PATH|-")]
+        json_body: Option<String>,
+    },
+}
+
+/// Egress proxy mode for CF auto-solve. The cloud solver needs a concrete HTTP
+/// proxy URL, so the application-wide `system` mode is not offered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum TaskCaptchaProxyMode {
+    Inherit,
+    Direct,
+    Profile,
+}
+
+impl TaskCaptchaProxyMode {
+    pub fn as_api_str(self) -> &'static str {
+        match self {
+            TaskCaptchaProxyMode::Inherit => "inherit",
+            TaskCaptchaProxyMode::Direct => "direct",
+            TaskCaptchaProxyMode::Profile => "profile",
+        }
+    }
+}
+
+/// Subcommands of `aitoolbox plugin tasks captcha`.
+#[derive(Debug, Subcommand)]
+pub enum PluginTaskCaptchaCommand {
+    /// Show CF auto-solve settings
+    Get,
+    /// Update CF auto-solve settings
+    Set {
+        /// Enable or disable CF auto-solve
+        #[arg(long, value_name = "true|false", action = clap::ArgAction::Set)]
+        enabled: Option<bool>,
+        /// CF auto-solve service base URL
+        #[arg(long, value_name = "URL")]
+        base_url: Option<String>,
+        /// Per-solve timeout in seconds (10..=180)
+        #[arg(long, value_name = "SECS")]
+        timeout_secs: Option<u32>,
+        /// CF auto-solve egress proxy mode
+        #[arg(long, value_enum, value_name = "inherit|direct|profile")]
+        proxy_mode: Option<TaskCaptchaProxyMode>,
+        /// Named proxy profile id from Settings -> Network Proxy
+        #[arg(long, value_name = "ID")]
+        proxy_profile_id: Option<String>,
+        /// Clear the stored API key
+        #[arg(long)]
+        clear_api_key: bool,
+        /// Read the API key from an environment variable (never pass keys in argv)
+        #[arg(long, value_name = "ENV")]
+        api_key_env: Option<String>,
+        /// Read the API key from stdin (cannot share stdin with --json-body -)
+        #[arg(long, conflicts_with = "api_key_env")]
+        api_key_stdin: bool,
+        /// Partial CF auto-solve settings JSON object (file path or - for stdin); explicit flags override its fields
+        #[arg(long, value_name = "PATH|-")]
+        json_body: Option<String>,
+    },
+    /// Test the CF auto-solve connection with stored or draft settings
+    Test {
+        /// Optional draft CF auto-solve settings patch JSON object (file path or - for stdin)
         #[arg(long, value_name = "PATH|-")]
         json_body: Option<String>,
     },
@@ -3339,6 +3418,287 @@ mod tests {
     }
 
     #[test]
+    fn parses_plugin_task_captcha_commands() {
+        let parsed =
+            Cli::try_parse_from(["aitoolbox", "plugin", "tasks", "captcha", "get"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Plugin {
+                command: PluginCommand::Tasks {
+                    command: PluginTasksCommand::Captcha {
+                        command: PluginTaskCaptchaCommand::Get
+                    }
+                }
+            }
+        ));
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "tasks",
+            "captcha",
+            "set",
+            "--enabled",
+            "true",
+            "--base-url",
+            "https://cloudflare.pigeonw.com",
+            "--timeout-secs",
+            "90",
+            "--proxy-mode",
+            "profile",
+            "--proxy-profile-id",
+            "corp",
+            "--clear-api-key",
+            "--api-key-env",
+            "CAPTCHA_API_KEY",
+            "--json-body",
+            "captcha.json",
+        ])
+        .unwrap();
+        let Command::Plugin {
+            command:
+                PluginCommand::Tasks {
+                    command:
+                        PluginTasksCommand::Captcha {
+                            command:
+                                PluginTaskCaptchaCommand::Set {
+                                    enabled,
+                                    base_url,
+                                    timeout_secs,
+                                    proxy_mode,
+                                    proxy_profile_id,
+                                    clear_api_key,
+                                    api_key_env,
+                                    api_key_stdin,
+                                    json_body,
+                                },
+                        },
+                },
+        } = parsed.command
+        else {
+            panic!("expected `plugin tasks captcha set`");
+        };
+        assert_eq!(enabled, Some(true));
+        assert_eq!(base_url.as_deref(), Some("https://cloudflare.pigeonw.com"));
+        assert_eq!(timeout_secs, Some(90));
+        assert_eq!(proxy_mode, Some(TaskCaptchaProxyMode::Profile));
+        assert_eq!(proxy_profile_id.as_deref(), Some("corp"));
+        assert!(clear_api_key);
+        assert_eq!(api_key_env.as_deref(), Some("CAPTCHA_API_KEY"));
+        assert!(!api_key_stdin);
+        assert_eq!(json_body.as_deref(), Some("captcha.json"));
+
+        let parsed =
+            Cli::try_parse_from(["aitoolbox", "plugin", "tasks", "captcha", "set"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Plugin {
+                command: PluginCommand::Tasks {
+                    command: PluginTasksCommand::Captcha {
+                        command: PluginTaskCaptchaCommand::Set {
+                            enabled: None,
+                            base_url: None,
+                            timeout_secs: None,
+                            proxy_mode: None,
+                            proxy_profile_id: None,
+                            clear_api_key: false,
+                            api_key_env: None,
+                            api_key_stdin: false,
+                            json_body: None,
+                        }
+                    }
+                }
+            }
+        ));
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "tasks",
+            "captcha",
+            "set",
+            "--enabled",
+            "false",
+            "--api-key-env",
+            "CAPTCHA_API_KEY",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Plugin {
+                command: PluginCommand::Tasks {
+                    command: PluginTasksCommand::Captcha {
+                        command: PluginTaskCaptchaCommand::Set {
+                            enabled: Some(false),
+                            api_key_env: Some(ref env),
+                            api_key_stdin: false,
+                            ..
+                        }
+                    }
+                }
+            } if env == "CAPTCHA_API_KEY"
+        ));
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "tasks",
+            "captcha",
+            "set",
+            "--api-key-stdin",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Plugin {
+                command: PluginCommand::Tasks {
+                    command: PluginTasksCommand::Captcha {
+                        command: PluginTaskCaptchaCommand::Set {
+                            api_key_env: None,
+                            api_key_stdin: true,
+                            ..
+                        }
+                    }
+                }
+            }
+        ));
+
+        let parsed =
+            Cli::try_parse_from(["aitoolbox", "plugin", "tasks", "captcha", "test"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Plugin {
+                command: PluginCommand::Tasks {
+                    command: PluginTasksCommand::Captcha {
+                        command: PluginTaskCaptchaCommand::Test { json_body: None }
+                    }
+                }
+            }
+        ));
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "tasks",
+            "captcha",
+            "test",
+            "--json-body",
+            "draft.json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Plugin {
+                command: PluginCommand::Tasks {
+                    command: PluginTasksCommand::Captcha {
+                        command: PluginTaskCaptchaCommand::Test { json_body: Some(ref path) }
+                    }
+                }
+            } if path == "draft.json"
+        ));
+
+        // API keys are never accepted as plaintext argv flags.
+        assert!(Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "tasks",
+            "captcha",
+            "set",
+            "--api-key",
+            "test-key",
+        ])
+        .is_err());
+        // --api-key-env and --api-key-stdin are mutually exclusive.
+        assert!(Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "tasks",
+            "captcha",
+            "set",
+            "--api-key-env",
+            "CAPTCHA_API_KEY",
+            "--api-key-stdin",
+        ])
+        .is_err());
+
+        // --api-key-stdin and --json-body - both read stdin; validation rejects them.
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "tasks",
+            "captcha",
+            "set",
+            "--api-key-stdin",
+            "--json-body",
+            "-",
+        ])
+        .unwrap();
+        let Command::Plugin {
+            command: PluginCommand::Tasks { command },
+        } = parsed.command
+        else {
+            panic!("expected `plugin tasks captcha set`");
+        };
+        let error = crate::validate_plugin_tasks_command(&command)
+            .expect_err("stdin conflicts must fail locally");
+        assert_eq!(error.exit_code(), 2);
+
+        // --proxy-mode only accepts inherit / direct / profile; `system` and
+        // the removed plaintext `--proxy <URL>` flag are rejected by clap.
+        for argv in [
+            vec!["--proxy-mode", "system"],
+            vec!["--proxy", "http://127.0.0.1:7890"],
+        ] {
+            let mut full = vec!["aitoolbox", "plugin", "tasks", "captcha", "set"];
+            full.extend(argv);
+            assert!(Cli::try_parse_from(full).is_err());
+        }
+
+        let validate_set = |extra: &[&str]| -> Result<(), i32> {
+            let mut argv = vec!["aitoolbox", "plugin", "tasks", "captcha", "set"];
+            argv.extend_from_slice(extra);
+            let parsed = Cli::try_parse_from(argv).expect("parse captcha set");
+            let Command::Plugin {
+                command:
+                    PluginCommand::Tasks {
+                        command: inner_command,
+                    },
+            } = parsed.command
+            else {
+                panic!("expected `plugin tasks captcha set`");
+            };
+            crate::validate_plugin_tasks_command(&inner_command).map_err(|error| error.exit_code())
+        };
+        // Clearing the key conflicts with supplying a new env/stdin key.
+        assert_eq!(
+            validate_set(&["--clear-api-key", "--api-key-env", "CAPTCHA_API_KEY"]).unwrap_err(),
+            2
+        );
+        assert_eq!(
+            validate_set(&["--clear-api-key", "--api-key-stdin"]).unwrap_err(),
+            2
+        );
+        assert_eq!(validate_set(&["--clear-api-key"]), Ok(()));
+        // profile requires an id; inherit / direct reject a stray id.
+        assert_eq!(validate_set(&["--proxy-mode", "profile"]).unwrap_err(), 2);
+        assert_eq!(
+            validate_set(&["--proxy-mode", "inherit", "--proxy-profile-id", "corp"]).unwrap_err(),
+            2
+        );
+        assert_eq!(
+            validate_set(&["--proxy-mode", "direct", "--proxy-profile-id", "corp"]).unwrap_err(),
+            2
+        );
+        // A profile id alone implies profile mode.
+        assert_eq!(validate_set(&["--proxy-profile-id", "corp"]), Ok(()));
+        assert_eq!(validate_set(&["--proxy-mode", "direct"]), Ok(()));
+        assert_eq!(
+            validate_set(&["--proxy-mode", "profile", "--proxy-profile-id", "corp"]),
+            Ok(())
+        );
+    }
+
+    #[test]
     fn parses_plugin_page_policy_commands() {
         let parsed =
             Cli::try_parse_from(["aitoolbox", "plugin", "page-policy", "get", "demo-plugin"])
@@ -3724,6 +4084,51 @@ mod tests {
         assert_eq!(model.as_deref(), Some("gpt-5"));
         assert!(failed);
         assert_eq!(limit, 20);
+    }
+
+    #[test]
+    fn parses_plugin_market_filters() {
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "market",
+            "--market-id",
+            "magpie-community",
+            "--search",
+            "newapi",
+            "--kind",
+            "extension",
+        ])
+        .unwrap();
+        let Command::Plugin {
+            command:
+                PluginCommand::Market {
+                    market_id,
+                    search,
+                    kind,
+                },
+        } = parsed.command
+        else {
+            panic!("expected `plugin market`");
+        };
+        assert_eq!(market_id.as_deref(), Some("magpie-community"));
+        assert_eq!(search.as_deref(), Some("newapi"));
+        assert_eq!(kind.as_deref(), Some("extension"));
+
+        let Command::Plugin {
+            command:
+                PluginCommand::Market {
+                    market_id,
+                    search,
+                    kind,
+                },
+        } = Cli::try_parse_from(["aitoolbox", "plugin", "market"]).unwrap().command
+        else {
+            panic!("expected `plugin market`");
+        };
+        assert!(market_id.is_none());
+        assert!(search.is_none());
+        assert!(kind.is_none());
     }
 
     #[test]

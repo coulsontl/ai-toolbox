@@ -36,8 +36,10 @@ use url::Url;
 
 use crate::plugins::paths::PluginPaths;
 
+use super::captcha::{self, CaptchaCancel};
 use super::notify;
-use super::types::{TaskExecutionOutcome, TaskNotifySettingsRecord};
+use super::store;
+use super::types::{TaskCaptchaSettingsRecord, TaskExecutionOutcome, TaskNotifySettingsRecord};
 
 const MEMORY_LIMIT: usize = 32 * 1024 * 1024;
 const STACK_LIMIT: usize = 512 * 1024;
@@ -75,6 +77,16 @@ pub struct SandboxNotifyContext {
     pub settings: Option<TaskNotifySettingsRecord>,
 }
 
+/// Host services a sandbox run may use for CF auto-solve (`ctx.captcha`).
+#[derive(Clone, Default)]
+pub struct SandboxCaptchaContext {
+    pub client: Option<reqwest::Client>,
+    pub paths: Option<PluginPaths>,
+    pub settings: Option<TaskCaptchaSettingsRecord>,
+    /// Egress proxy handed to the cloud solver; `None` solves directly.
+    pub proxy_url: Option<String>,
+}
+
 /// One sandbox execution request.
 #[derive(Clone)]
 pub struct SandboxInput {
@@ -91,6 +103,7 @@ pub struct SandboxInput {
     pub domains: Vec<String>,
     pub declares_notify: bool,
     pub declares_channels_quota_write: bool,
+    pub declares_captcha: bool,
     pub manager: Option<crate::plugins::PluginManagerState>,
     pub notify_allowed: bool,
     pub proxy_url: String,
@@ -98,6 +111,7 @@ pub struct SandboxInput {
     pub preview_mode: bool,
     pub script_body: String,
     pub notify: SandboxNotifyContext,
+    pub captcha: SandboxCaptchaContext,
     pub abort: Arc<AtomicBool>,
     pub abort_notify: Arc<Notify>,
 }
@@ -115,6 +129,7 @@ impl Default for SandboxInput {
             domains: Vec::new(),
             declares_notify: false,
             declares_channels_quota_write: false,
+            declares_captcha: false,
             manager: None,
             notify_allowed: true,
             proxy_url: String::new(),
@@ -122,6 +137,7 @@ impl Default for SandboxInput {
             preview_mode: false,
             script_body: String::new(),
             notify: SandboxNotifyContext::default(),
+            captcha: SandboxCaptchaContext::default(),
             abort: Arc::new(AtomicBool::new(false)),
             abort_notify: Arc::new(Notify::new()),
         }
@@ -172,6 +188,7 @@ struct SandboxHost {
     domains: Vec<String>,
     declares_notify: bool,
     declares_channels_quota_write: bool,
+    declares_captcha: bool,
     manager: Option<crate::plugins::PluginManagerState>,
     notify_allowed: bool,
     proxy_url: String,
@@ -180,6 +197,7 @@ struct SandboxHost {
     abort: Arc<AtomicBool>,
     abort_notify: Arc<Notify>,
     notify: SandboxNotifyContext,
+    captcha: SandboxCaptchaContext,
     logs: Arc<Mutex<OutputBuffer>>,
     storage: Arc<Mutex<StorageState>>,
 }
@@ -382,6 +400,155 @@ impl SandboxHost {
             "channels": sent_channels,
             "errors": errors,
         }))
+    }
+
+    /// `ctx.captcha.solveTurnstile` / `solveCfClearance` host half.
+    async fn captcha_solve(&self, payload: Value) -> Result<Value, String> {
+        if !self.declares_captcha {
+            return Err("This task does not declare the 'tasks:captcha' permission".to_string());
+        }
+        if self.preview_mode {
+            self.append_log("warn", "CF auto-solve skipped in preview mode");
+            return Err(
+                "CF auto-solve is not available in preview mode; save the task and run it manually"
+                    .to_string(),
+            );
+        }
+        let settings = self.captcha.settings.as_ref().ok_or_else(|| {
+            "CF auto-solve settings are not available in this context".to_string()
+        })?;
+        if !settings.enabled {
+            return Err(
+                "CF auto-solve is disabled; enable it in the Tasks page CF auto-solve settings"
+                    .to_string(),
+            );
+        }
+        let paths = self
+            .captcha
+            .paths
+            .as_ref()
+            .ok_or_else(|| "CF auto-solve settings are not available in this context".to_string())?;
+        let api_key = store::decrypt_captcha_api_key(paths, &settings.api_key_enc)?;
+
+        let kind = payload
+            .get("kind")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if !matches!(kind, "turnstile" | "cf_clearance") {
+            return Err("Unsupported captcha task kind".to_string());
+        }
+        let raw_url = payload
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if raw_url.is_empty() {
+            return Err("The captcha request requires a url".to_string());
+        }
+        let parsed_url = Url::parse(raw_url)
+            .map_err(|_| "The captcha URL is not a valid URL".to_string())?;
+        let has_host = parsed_url
+            .host_str()
+            .map(|host| !host.trim().is_empty())
+            .unwrap_or(false);
+        if !matches!(parsed_url.scheme(), "http" | "https") || !has_host {
+            return Err("The captcha URL must be an http:// or https:// URL with a host".to_string());
+        }
+        let optional_text = |key: &str| -> Option<String> {
+            payload
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_string)
+        };
+        match kind {
+            "turnstile" => {
+                let sitekey = payload
+                    .get("sitekey")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    .ok_or_else(|| "Turnstile solving requires a sitekey".to_string())?;
+                let action = optional_text("action");
+                let cdata = optional_text("cdata");
+                let cancel = CaptchaCancel {
+                    flag: self.abort.clone(),
+                    notify: self.abort_notify.clone(),
+                };
+                let solution = captcha::solve_turnstile(
+                    self.captcha
+                        .client
+                        .as_ref()
+                        .ok_or_else(|| {
+                            "CF auto-solve network client is not available".to_string()
+                        })?,
+                    settings,
+                    &api_key,
+                    self.captcha.proxy_url.as_deref(),
+                    raw_url,
+                    sitekey,
+                    action.as_deref(),
+                    cdata.as_deref(),
+                    Some(cancel),
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+                self.append_log("info", "CF Turnstile token solved");
+                let cf_clearance = match &solution.cf_clearance {
+                    Some(cookie) => json!({
+                        "cookie": format!("{}={}", cookie.name, cookie.value),
+                        "name": cookie.name,
+                        "value": cookie.value,
+                        "domain": cookie.domain,
+                        "path": cookie.path,
+                        "httpOnly": cookie.http_only,
+                        "secure": cookie.secure,
+                    }),
+                    None => Value::Null,
+                };
+                Ok(json!({
+                    "token": solution.token,
+                    "userAgent": solution.user_agent,
+                    "cfClearance": cf_clearance,
+                }))
+            }
+            "cf_clearance" => {
+                let cancel = CaptchaCancel {
+                    flag: self.abort.clone(),
+                    notify: self.abort_notify.clone(),
+                };
+                let solution = captcha::solve_cf_clearance(
+                    self.captcha
+                        .client
+                        .as_ref()
+                        .ok_or_else(|| {
+                            "CF auto-solve network client is not available".to_string()
+                        })?,
+                    settings,
+                    &api_key,
+                    self.captcha.proxy_url.as_deref(),
+                    raw_url,
+                    Some(cancel),
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+                self.append_log("info", "Cloudflare cf_clearance solved");
+                Ok(json!({
+                    "cookie": format!("{}={}", solution.name, solution.value),
+                    "name": solution.name,
+                    "value": solution.value,
+                    "domain": solution.domain,
+                    "path": solution.path,
+                    "httpOnly": solution.http_only,
+                    "secure": solution.secure,
+                    "userAgent": solution.user_agent,
+                    "proxy": solution.proxy,
+                }))
+            }
+            _ => Err("Unsupported captcha task kind".to_string()),
+        }
     }
 
     /// Validate a URL against the scheme, the SSRF guard and the allow-list.
@@ -781,6 +948,7 @@ const JS_BOOTSTRAP: &str = r#"
   const hostStorageKeys = globalThis.__host_storage_keys;
   const hostCrypto = globalThis.__host_crypto;
   const hostChannelsReport = globalThis.__host_channels_report;
+  const hostCaptchaSolve = globalThis.__host_captcha_solve;
   delete globalThis.__host_http;
   delete globalThis.__host_sleep;
   delete globalThis.__host_notify;
@@ -791,6 +959,7 @@ const JS_BOOTSTRAP: &str = r#"
   delete globalThis.__host_storage_keys;
   delete globalThis.__host_crypto;
   delete globalThis.__host_channels_report;
+  delete globalThis.__host_captcha_solve;
 
   function printable(value) {
     if (typeof value === 'string') return value;
@@ -930,6 +1099,30 @@ const JS_BOOTSTRAP: &str = r#"
     },
   });
 
+  const captchaHelper = Object.freeze({
+    async solveTurnstile(options = {}) {
+      const raw = await hostCaptchaSolve(JSON.stringify({
+        kind: 'turnstile',
+        url: String(options.url || ''),
+        sitekey: String(options.sitekey || ''),
+        action: options.action ? String(options.action) : '',
+        cdata: options.cdata ? String(options.cdata) : '',
+      }));
+      const parsed = JSON.parse(raw);
+      if (parsed && parsed.__err) throw new Error(parsed.__err);
+      return parsed;
+    },
+    async solveCfClearance(options = {}) {
+      const raw = await hostCaptchaSolve(JSON.stringify({
+        kind: 'cf_clearance',
+        url: String(options.url || ''),
+      }));
+      const parsed = JSON.parse(raw);
+      if (parsed && parsed.__err) throw new Error(parsed.__err);
+      return parsed;
+    },
+  });
+
   globalThis.__buildCtx = (metaJson) => {
     const meta = JSON.parse(metaJson);
     const clientCtx = {
@@ -944,6 +1137,9 @@ const JS_BOOTSTRAP: &str = r#"
     };
     if (meta.channelsQuota === true) {
       clientCtx.channels = channelsHelper;
+    }
+    if (meta.captcha === true) {
+      clientCtx.captcha = captchaHelper;
     }
     return clientCtx;
   };
@@ -1021,6 +1217,7 @@ pub async fn execute_sandbox(input: SandboxInput) -> TaskExecutionOutcome {
         domains: input.domains.clone(),
         declares_notify: input.declares_notify,
         declares_channels_quota_write: input.declares_channels_quota_write,
+        declares_captcha: input.declares_captcha,
         manager: input.manager.clone(),
         notify_allowed: input.notify_allowed,
         proxy_url: input.proxy_url.clone(),
@@ -1029,6 +1226,7 @@ pub async fn execute_sandbox(input: SandboxInput) -> TaskExecutionOutcome {
         abort: input.abort.clone(),
         abort_notify: input.abort_notify.clone(),
         notify: input.notify.clone(),
+        captcha: input.captcha.clone(),
         logs: Arc::new(Mutex::new(OutputBuffer::new())),
         storage: Arc::new(Mutex::new(StorageState {
             map: input.initial_storage.clone(),
@@ -1038,6 +1236,7 @@ pub async fn execute_sandbox(input: SandboxInput) -> TaskExecutionOutcome {
 
     let meta_json = serde_json::to_string(&json!({
         "channelsQuota": input.declares_channels_quota_write,
+        "captcha": input.declares_captcha,
         "form": input.form_values,
         "task": {
             "id": input.task_id,
@@ -1348,6 +1547,28 @@ async fn run_in_quickjs(
             .map_err(|error| error.to_string())?;
             globals
                 .set("__host_channels_report", channels_report)
+                .map_err(|error| error.to_string())?;
+
+            let captcha_host = host.clone();
+            let captcha_solve = Function::new(
+                js.clone(),
+                Async(move |request_json: String| {
+                    let captcha_host = captcha_host.clone();
+                    async move {
+                        let Ok(payload) = serde_json::from_str::<Value>(&request_json) else {
+                            return json!({ "__err": "The captcha request is not valid JSON" })
+                                .to_string();
+                        };
+                        match captcha_host.captcha_solve(payload).await {
+                            Ok(value) => value.to_string(),
+                            Err(error) => json!({ "__err": error }).to_string(),
+                        }
+                    }
+                }),
+            )
+            .map_err(|error| error.to_string())?;
+            globals
+                .set("__host_captcha_solve", captcha_solve)
                 .map_err(|error| error.to_string())?;
 
             js.eval::<(), _>(JS_BOOTSTRAP)
@@ -1799,6 +2020,91 @@ try {
             .message
             .unwrap()
             .contains("does not declare the 'tasks:notify' permission"));
+    }
+
+    #[tokio::test]
+    async fn captcha_context_is_undefined_without_the_declaration() {
+        let outcome = execute_sandbox(fast_timeout(input(
+            "return { message: String(typeof ctx.captcha) };",
+        )))
+        .await;
+        assert!(outcome.success, "{:?}", outcome.error);
+        assert_eq!(outcome.message.as_deref(), Some("undefined"));
+    }
+
+    #[tokio::test]
+    async fn captcha_solve_is_rejected_in_preview_mode_without_network() {
+        let mut task = fast_timeout(input(
+            r#"
+try {
+  await ctx.captcha.solveTurnstile({ url: 'https://example.com', sitekey: 'site' });
+  return { message: 'solved' };
+} catch (error) {
+  return { message: String(error.message) };
+}
+"#,
+        ));
+        task.declares_captcha = true;
+        task.preview_mode = true;
+
+        let outcome = execute_sandbox(task).await;
+        assert!(outcome.success, "{:?}", outcome.error);
+        let message = outcome.message.unwrap();
+        assert!(message.contains("preview"), "{message}");
+        assert!(
+            outcome.output.contains("CF auto-solve skipped in preview mode"),
+            "{}",
+            outcome.output
+        );
+    }
+
+    #[tokio::test]
+    async fn captcha_solve_requires_enabled_settings_and_a_saved_key() {
+        let script = r#"
+try {
+  await ctx.captcha.solveCfClearance({ url: 'https://example.com' });
+  return { message: 'solved' };
+} catch (error) {
+  return { message: String(error.message) };
+}
+"#;
+        let mut disabled = fast_timeout(input(script));
+        disabled.declares_captcha = true;
+        disabled.captcha.settings = Some(TaskCaptchaSettingsRecord {
+            enabled: false,
+            ..TaskCaptchaSettingsRecord::default()
+        });
+        let outcome = execute_sandbox(disabled).await;
+        assert!(outcome.success, "{:?}", outcome.error);
+        let message = outcome.message.unwrap();
+        assert!(message.contains("disabled"), "{message}");
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut missing_key = fast_timeout(input(script));
+        missing_key.declares_captcha = true;
+        missing_key.captcha.paths = Some(PluginPaths::new(temp.path()));
+        missing_key.captcha.settings = Some(TaskCaptchaSettingsRecord {
+            enabled: true,
+            api_key_enc: String::new(),
+            ..TaskCaptchaSettingsRecord::default()
+        });
+        let outcome = execute_sandbox(missing_key).await;
+        assert!(outcome.success, "{:?}", outcome.error);
+        let message = outcome.message.unwrap();
+        assert!(message.contains("not configured"), "{message}");
+
+        let mut corrupt_key = fast_timeout(input(script));
+        corrupt_key.declares_captcha = true;
+        corrupt_key.captcha.paths = Some(PluginPaths::new(temp.path()));
+        corrupt_key.captcha.settings = Some(TaskCaptchaSettingsRecord {
+            enabled: true,
+            api_key_enc: "enc:v1:not-base64!".to_string(),
+            ..TaskCaptchaSettingsRecord::default()
+        });
+        let outcome = execute_sandbox(corrupt_key).await;
+        assert!(outcome.success, "{:?}", outcome.error);
+        let message = outcome.message.unwrap();
+        assert!(message.contains("could not be decrypted"), "{message}");
     }
 
     #[tokio::test]

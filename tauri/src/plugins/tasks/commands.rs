@@ -24,17 +24,19 @@ use crate::plugins::store as plugin_store;
 use crate::plugins::types::InstalledPluginRecord;
 use crate::plugins::PluginManagerState;
 
+use super::captcha;
 use super::cron;
 use super::event_runner;
 use super::notify;
 use super::runs;
-use super::sandbox::{self, SandboxInput, SandboxNotifyContext};
+use super::sandbox::{self, SandboxCaptchaContext, SandboxInput, SandboxNotifyContext};
 use super::scheduler;
 use super::store;
 use super::types::{
     normalize_domain, ScheduledTaskPatchInput, ScheduledTaskRecord, ScheduledTaskUpsertInput,
-    ScheduledTaskView, TaskExecutionOutcome, TaskFieldDef, TaskNotifySettingsPatch,
-    TaskNotifySettingsView, TaskRunRecord, TaskRunner, TaskSchedule, TaskScriptRecord, TaskSource,
+    ScheduledTaskView, TaskCaptchaSettingsPatch, TaskCaptchaSettingsView, TaskCaptchaTestResponse,
+    TaskExecutionOutcome, TaskFieldDef, TaskNotifySettingsPatch, TaskNotifySettingsView,
+    TaskRunRecord, TaskRunner, TaskSchedule, TaskScriptRecord, TaskSource,
 };
 
 /// How many dynamic tasks one plugin page may own at once.
@@ -240,6 +242,7 @@ pub async fn plugins_task_scripts_preview(
         values,
     );
     let settings = store::get_notify_settings_record(manager.db()).unwrap_or_default();
+    let captcha_settings = store::get_captcha_settings_record(manager.db()).unwrap_or_default();
     let client = manager.http_client().await.ok();
     let proxy_url = manager.proxy_url().await.unwrap_or_default();
     let outcome = sandbox::preview_script(SandboxInput {
@@ -253,6 +256,7 @@ pub async fn plugins_task_scripts_preview(
         domains: script.domains.clone(),
         declares_notify: script.declares_notify,
         declares_channels_quota_write: false,
+        declares_captcha: script.declares_captcha,
         manager: None,
         notify_allowed: script.notify_allowed,
         proxy_url,
@@ -261,9 +265,15 @@ pub async fn plugins_task_scripts_preview(
         script_body: script.script_body,
         notify: SandboxNotifyContext {
             app: None,
-            client,
+            client: client.clone(),
             paths: Some(manager.paths().clone()),
             settings: Some(settings),
+        },
+        captcha: SandboxCaptchaContext {
+            client,
+            paths: Some(manager.paths().clone()),
+            settings: Some(captcha_settings),
+            proxy_url: None,
         },
         abort: Default::default(),
         abort_notify: Default::default(),
@@ -515,6 +525,83 @@ pub async fn plugins_task_notify_send(
             .await?;
     serde_json::to_value(result)
         .map_err(|error| format!("Failed to serialize notification result: {error}"))
+}
+
+// ---- CF auto-solve settings -------------------------------------------------
+
+#[ai_toolbox_rpc_macros::command]
+pub fn plugins_task_captcha_get(
+    manager: State<'_, PluginManagerState>,
+) -> Result<TaskCaptchaSettingsView, String> {
+    store::get_captcha_settings_view(manager.db(), manager.paths())
+}
+
+#[ai_toolbox_rpc_macros::command]
+pub fn plugins_task_captcha_save(
+    app: AppHandle,
+    manager: State<'_, PluginManagerState>,
+    patch: TaskCaptchaSettingsPatch,
+) -> Result<TaskCaptchaSettingsView, String> {
+    let view = store::save_captcha_settings(manager.db(), manager.paths(), patch)?;
+    emit_tasks_changed(&app, json!({ "change": "captcha-settings" }));
+    Ok(view)
+}
+
+#[ai_toolbox_rpc_macros::command]
+pub async fn plugins_task_captcha_test(
+    manager: State<'_, PluginManagerState>,
+    draft_patch: Option<TaskCaptchaSettingsPatch>,
+) -> Result<TaskCaptchaTestResponse, String> {
+    let manager = manager.inner().clone();
+    let failure = |error_code: Option<String>, message: String| TaskCaptchaTestResponse {
+        ok: false,
+        error_code,
+        message: Some(message),
+        balance: None,
+    };
+    let stored = match store::get_captcha_settings_record(manager.db()) {
+        Ok(record) => record,
+        Err(error) => return Ok(failure(None, error)),
+    };
+    let mut record = stored;
+    if let Err(error) = store::apply_captcha_patch(
+        manager.paths(),
+        &mut record,
+        &draft_patch.unwrap_or_default(),
+    ) {
+        return Ok(failure(None, error));
+    }
+    // The connection test must work before the feature is enabled.
+    let mut validation_record = record.clone();
+    validation_record.enabled = false;
+    if let Err(error) = store::validate_captcha_settings(manager.db(), &validation_record) {
+        return Ok(failure(None, error));
+    }
+    let api_key = match store::decrypt_captcha_api_key(manager.paths(), &record.api_key_enc) {
+        Ok(api_key) => api_key,
+        Err(error) => return Ok(failure(None, error)),
+    };
+    if let Err(error) = captcha::resolve_captcha_proxy_url(manager.db(), &record).await {
+        return Ok(failure(None, error));
+    }
+    let client = match crate::plugins::http_client_for(
+        manager.db(),
+        u64::from(record.timeout_secs.clamp(10, 180)) + 5,
+    )
+    .await
+    {
+        Ok(client) => client,
+        Err(error) => return Ok(failure(None, error)),
+    };
+    match captcha::fetch_balance(&client, &record, &api_key).await {
+        Ok(balance) => Ok(TaskCaptchaTestResponse {
+            ok: true,
+            error_code: None,
+            message: None,
+            balance: Some(balance),
+        }),
+        Err(error) => Ok(failure(error.code, error.message)),
+    }
 }
 
 // ---- Bridge: plugin pages and extension tabs ---------------------------------

@@ -459,6 +459,11 @@ export interface PluginTaskManifest {
   defaultSchedule: PluginTaskSchedule;
   defaultEnabled: boolean;
   timeoutSecs: number;
+  /**
+   * Task-level network allowlist; supports exact hosts, `*.domain` and `*`.
+   * Falls back to the plugin's `aiToolbox.net.allowHosts` when omitted.
+   */
+  domains?: string[];
   fields: PluginTaskFieldDef[];
   actions: PluginTaskActionDef[];
   statusFields: PluginTaskStatusFieldDef[];
@@ -603,6 +608,14 @@ export interface PluginSettings {
   pageSortMode?: PluginListSortMode;
   /** Persisted custom plugin-page order (`pluginId:pageId` keys). */
   pageOrder?: string[];
+  /** Scheduled-task instance list sort mode; defaults to `'default'`. */
+  taskSortMode?: PluginListSortMode;
+  /** Persisted custom task instance order (task ids). */
+  taskOrder?: string[];
+  /** Task template & script list sort mode; defaults to `'default'`. */
+  taskTemplateSortMode?: PluginListSortMode;
+  /** Persisted custom template/script order (`manifest:<pluginId>:<taskId>` / `script:<scriptId>` keys). */
+  taskTemplateOrder?: string[];
   /**
    * When the last full update check ran. Backend-owned: never send a value,
    * `savePluginSettings` clears it before invoking the command.
@@ -1816,6 +1829,10 @@ export const savePluginSettings = (settings: PluginSettings): Promise<PluginSett
   delete payload.channelOrder;
   delete payload.pageSortMode;
   delete payload.pageOrder;
+  delete payload.taskSortMode;
+  delete payload.taskOrder;
+  delete payload.taskTemplateSortMode;
+  delete payload.taskTemplateOrder;
   return invoke<PluginSettings>('plugins_save_settings', { settings: payload });
 };
 
@@ -1835,6 +1852,26 @@ export const setPluginPageSort = (params: {
   order?: string[];
 }): Promise<PluginListSortState> =>
   invoke<PluginListSortState>('plugins_set_page_sort', {
+    sortMode: params.sortMode ?? null,
+    order: params.order ?? null,
+  });
+
+/** Persist the scheduled-task instance list sort mode and/or custom order. */
+export const setPluginTaskSort = (params: {
+  sortMode?: PluginListSortMode;
+  order?: string[];
+}): Promise<PluginListSortState> =>
+  invoke<PluginListSortState>('plugins_set_task_sort', {
+    sortMode: params.sortMode ?? null,
+    order: params.order ?? null,
+  });
+
+/** Persist the task template & script list sort mode and/or custom order. */
+export const setPluginTaskTemplateSort = (params: {
+  sortMode?: PluginListSortMode;
+  order?: string[];
+}): Promise<PluginListSortState> =>
+  invoke<PluginListSortState>('plugins_set_task_template_sort', {
     sortMode: params.sortMode ?? null,
     order: params.order ?? null,
   });
@@ -3557,6 +3594,7 @@ export interface PluginTaskScript {
   defaultTimeoutSecs?: number;
   domains?: string[];
   declaresNotify?: boolean;
+  declaresCaptcha?: boolean;
   notifyAllowed?: boolean;
   fields?: PluginTaskFieldDef[];
   actions?: PluginTaskActionDef[];
@@ -3929,6 +3967,56 @@ export const testPluginTaskNotifyChannel = (
   invoke<PluginTaskNotifyTestResult>('plugins_task_notify_test', {
     channel,
     channelId: channelId ?? null,
+    draftPatch: draftPatch ?? null,
+  });
+
+// Cloudflare auto-solve settings
+
+/** Balance summary returned by the solving service probe; all fields are optional. */
+export interface PluginTaskCaptchaBalance {
+  balance?: number | null;
+  quotaTotal?: number | null;
+  quotaUsed?: number | null;
+  dailyLimit?: number | null;
+  dailyUsed?: number | null;
+}
+
+export interface PluginTaskCaptchaTestResult {
+  ok: boolean;
+  errorCode?: string | null;
+  message?: string | null;
+  balance?: PluginTaskCaptchaBalance | null;
+}
+
+export interface PluginTaskCaptchaSettings {
+  enabled: boolean;
+  baseUrl: string;
+  hasApiKey: boolean;
+  timeoutSecs: number;
+  proxySelection: ProxySelection;
+}
+
+export interface PluginTaskCaptchaSettingsPatch {
+  enabled?: boolean;
+  baseUrl?: string;
+  apiKey?: string;
+  clearApiKey?: boolean;
+  timeoutSecs?: number;
+  proxySelection?: ProxySelection;
+}
+
+export const getPluginTaskCaptchaSettings = (): Promise<PluginTaskCaptchaSettings> =>
+  invoke<PluginTaskCaptchaSettings>('plugins_task_captcha_get');
+
+export const savePluginTaskCaptchaSettings = (
+  patch: PluginTaskCaptchaSettingsPatch,
+): Promise<PluginTaskCaptchaSettings> =>
+  invoke<PluginTaskCaptchaSettings>('plugins_task_captcha_save', { patch });
+
+export const testPluginTaskCaptchaSettings = (
+  draftPatch?: PluginTaskCaptchaSettingsPatch | null,
+): Promise<PluginTaskCaptchaTestResult> =>
+  invoke<PluginTaskCaptchaTestResult>('plugins_task_captcha_test', {
     draftPatch: draftPatch ?? null,
   });
 

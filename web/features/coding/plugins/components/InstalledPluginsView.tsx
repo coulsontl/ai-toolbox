@@ -4,6 +4,7 @@ import {
   ArrowDownAZ,
   ArrowUpAZ,
   Bot,
+  CalendarPlus,
   CircleAlert,
   Combine,
   Copy,
@@ -79,6 +80,7 @@ import {
 } from '../utils/installedPluginMarket';
 import { GITHUB_DISCOVER_MARKET_ID, isBuiltinMarketListing } from '../utils/marketHelpers';
 import { loadPluginMarketListingsShared } from '../utils/marketCache';
+import { resolveManifestTaskTitle } from '../utils/taskHelpers';
 import ChannelFacetedFilter, {
   type FacetedFilterOption,
 } from './ChannelFacetedFilter';
@@ -117,6 +119,8 @@ interface InstalledPluginsViewProps {
   onOpenPage: (pluginId: string, pageId?: string) => void;
   /** Opens one custom tab in the full-window workbench. */
   onOpenTab: (pluginId: string, tabId: string) => void;
+  /** Opens the task config drawer for one manifest task of an enabled plugin. */
+  onCreateTask?: (pluginId: string, taskId: string) => void;
 }
 
 const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
@@ -141,6 +145,7 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
   onEditOptions,
   onOpenPage,
   onOpenTab,
+  onCreateTask,
 }) => {
   const { t, i18n } = useTranslation();
   const publicUrl = useRuntimeStore((state) => state.capabilities.publicUrl);
@@ -983,6 +988,9 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
             const openablePages = plugin.enabled ? plugin.pages ?? [] : [];
             const declaredTabs = plugin.tabs ?? [];
             const openableTabs = plugin.enabled ? declaredTabs : [];
+            const creatableTasks = plugin.enabled && Array.isArray(plugin.tasks)
+              ? plugin.tasks
+              : [];
             const extensionCapable = hasExtensionCapabilities(plugin);
             const hasFsAccess = hasPluginFsAccess(plugin);
             const hasPagePolicy = hasPluginPagePolicy(plugin);
@@ -1210,6 +1218,34 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
                             <span>{t('plugins.installed.actions.openWorkbench')}</span>
                           </button>
                         </Dropdown>
+                      ) : null}
+                      {onCreateTask ? (
+                        creatableTasks.length === 1 ? (
+                          <button
+                            type="button"
+                            className={styles.textButton}
+                            onClick={() => onCreateTask(plugin.id, creatableTasks[0].id)}
+                          >
+                            <CalendarPlus size={14} aria-hidden="true" />
+                            <span>{t('plugins.installed.actions.newTask')}</span>
+                          </button>
+                        ) : creatableTasks.length > 1 ? (
+                          <Dropdown
+                            trigger={['click']}
+                            menu={{
+                              items: creatableTasks.map((task) => ({
+                                key: task.id,
+                                label: resolveManifestTaskTitle(task, i18n.language),
+                              })),
+                              onClick: ({ key }) => onCreateTask(plugin.id, key),
+                            }}
+                          >
+                            <button type="button" className={styles.textButton}>
+                              <CalendarPlus size={14} aria-hidden="true" />
+                              <span>{t('plugins.installed.actions.newTask')}</span>
+                            </button>
+                          </Dropdown>
+                        ) : null
                       ) : null}
                       {hasPermissionEntry ? (
                         <button

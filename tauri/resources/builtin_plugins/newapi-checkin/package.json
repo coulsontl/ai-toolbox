@@ -1,0 +1,250 @@
+{
+  "name": "@ai-toolbox/newapi-checkin",
+  "version": "1.0.0",
+  "type": "module",
+  "private": true,
+  "magpie": {
+    "name": "New API 登录保活与签到",
+    "icon": "./icon.png",
+    "summary": {
+      "zh": "内置 New API 登录保活与签到插件：支持 New API / One API / Veloera / AnyRouter / WONG / Rix API 等站点的密码加密登录、TOTP 2FA、多协议签到与余额变动核对",
+      "en": "Built-in New API keep-alive & check-in plugin: encrypted password login, TOTP 2FA, multi-protocol check-in and balance verification for New API / One API / Veloera / AnyRouter / WONG / Rix API sites"
+    }
+  },
+  "aiToolbox": {
+    "permissions": ["tasks:notify", "tasks:captcha"],
+    "tasks": [
+      {
+        "id": "newapi-checkin",
+        "title": "New API 登录保活与签到",
+        "titles": {
+          "zh": "New API 登录保活与签到",
+          "en": "New API Keep-Alive & Check-In"
+        },
+        "description": "面向 New API / One API / Veloera / AnyRouter / WONG 等站点的登录保活、2FA 自动登录、多协议签到与余额变动核对（支持复制本任务以管理多个站点）。",
+        "runner": "sandbox",
+        "entry": "task.js",
+        "defaultSchedule": {
+          "kind": "cron",
+          "expr": "0 9 * * *",
+          "timezone": "Asia/Shanghai"
+        },
+        "defaultEnabled": false,
+        "timeoutSecs": 180,
+        "domains": ["*"],
+        "fields": [
+          {
+            "key": "baseUrl",
+            "label": "站点网址",
+            "type": "text",
+            "required": true,
+            "placeholder": "https://example.com",
+            "description": "填写站点根地址，不要包含 /api 路径"
+          },
+          {
+            "key": "authType",
+            "label": "认证方式",
+            "type": "segmented",
+            "defaultValue": "password",
+            "description": "开启 Turnstile 的站点可在任务页配置并启用「CF 自动求解」后继续使用账号密码登录；未配置或仅支持 OAuth/Passkey 登录的站点，请选择「访问令牌」或「浏览器 Cookie」",
+            "options": [
+              { "value": "password", "label": "账号密码" },
+              { "value": "token", "label": "访问令牌" },
+              { "value": "cookie", "label": "浏览器 Cookie" }
+            ]
+          },
+          {
+            "key": "username",
+            "label": "登录账号",
+            "type": "text",
+            "required": true,
+            "placeholder": "用户名或邮箱",
+            "when": { "key": "authType", "equals": "password" }
+          },
+          {
+            "key": "password",
+            "label": "登录密码",
+            "type": "password",
+            "required": true,
+            "secret": true,
+            "placeholder": "密码将自动加密保存",
+            "when": { "key": "authType", "equals": "password" }
+          },
+          {
+            "key": "totpSecret",
+            "label": "2FA TOTP 密钥（选填）",
+            "type": "password",
+            "required": false,
+            "secret": true,
+            "placeholder": "Base32 密钥，未开启两步验证可留空",
+            "description": "站点开启登录 2FA 时自动生成 6 位动态验证码完成登录",
+            "when": { "key": "authType", "equals": "password" }
+          },
+          {
+            "key": "accessToken",
+            "label": "系统访问令牌",
+            "type": "password",
+            "required": true,
+            "secret": true,
+            "placeholder": "在站点「个人设置 → 系统访问令牌」中生成，将加密保存",
+            "description": "无需登录且长期有效；若少数站点签到接口不支持令牌认证，请改用「浏览器 Cookie」",
+            "when": { "key": "authType", "equals": "token" }
+          },
+          {
+            "key": "userId",
+            "label": "用户 ID",
+            "type": "text",
+            "required": true,
+            "placeholder": "在站点「个人设置」中查看的数字 ID",
+            "description": "站点个人设置中的数字 ID，将按多分支兼容头发送",
+            "when": { "key": "authType", "equals": "token" }
+          },
+          {
+            "key": "cookie",
+            "label": "浏览器 Cookie",
+            "type": "password",
+            "required": true,
+            "secret": true,
+            "placeholder": "在浏览器登录后，从开发者工具复制完整 Cookie（将加密保存）",
+            "description": "适合 OAuth 登录或无法使用 CF 自动求解的站点，插件会自动保存站点刷新的会话 Cookie",
+            "when": { "key": "authType", "equals": "cookie" }
+          },
+          {
+            "key": "cookieUserId",
+            "label": "用户 ID（选填）",
+            "type": "text",
+            "required": false,
+            "placeholder": "留空将自动探测，部分站点需手动填写数字 ID",
+            "description": "部分站点请求需要携带用户 ID 请求头，自动探测失败时可在此补充",
+            "when": { "key": "authType", "equals": "cookie" }
+          },
+          {
+            "key": "mode",
+            "label": "定时执行模式",
+            "type": "segmented",
+            "defaultValue": "login_and_checkin",
+            "description": "「自动签到」会先尝试签到接口，无签到接口时自动退出重登；仅靠退出重登领额度的站点可直接选「退出重登」",
+            "options": [
+              { "value": "login_and_checkin", "label": "自动签到" },
+              { "value": "relogin_daily", "label": "退出重登" },
+              { "value": "login_keepalive", "label": "仅保活" }
+            ]
+          },
+          {
+            "key": "notifyPolicy",
+            "label": "系统通知策略",
+            "type": "select",
+            "defaultValue": "on_error",
+            "options": [
+              { "value": "on_error", "label": "仅执行失败时通知" },
+              { "value": "always", "label": "每次定时执行都通知" },
+              { "value": "on_reward", "label": "仅签到成功或余额增加时通知" },
+              { "value": "off", "label": "不发送系统通知" }
+            ]
+          },
+          {
+            "key": "siteProtocol",
+            "label": "站点协议类型",
+            "type": "select",
+            "group": "advanced",
+            "defaultValue": "auto",
+            "description": "自动识别会结合 /api/status 与接口响应形态选择协议；自定义路径仅使用下方签到接口路径",
+            "options": [
+              { "value": "auto", "label": "自动识别（推荐）" },
+              { "value": "new_api", "label": "New API 标准" },
+              { "value": "veloera", "label": "Veloera" },
+              { "value": "wong", "label": "WONG 公益站" },
+              { "value": "anyrouter", "label": "AnyRouter" },
+              { "value": "custom", "label": "自定义路径" }
+            ]
+          },
+          {
+            "key": "forceRelogin",
+            "label": "每次定时都退出并重新登录",
+            "type": "switch",
+            "group": "advanced",
+            "defaultValue": false,
+            "description": "在「自动签到」或「仅保活」模式下强制每次先退出旧会话再重新登录；选择「退出重登」模式时默认已生效"
+          },
+          {
+            "key": "loginPath",
+            "label": "登录接口路径",
+            "type": "text",
+            "group": "advanced",
+            "defaultValue": "/api/user/login?turnstile=",
+            "placeholder": "/api/user/login?turnstile=",
+            "description": "支持预留 turnstile 查询参数（如默认值）；使用 CF 自动求解时会把一次性令牌写入该参数"
+          },
+          {
+            "key": "logoutPath",
+            "label": "退出接口路径",
+            "type": "text",
+            "group": "advanced",
+            "defaultValue": "/api/user/logout",
+            "placeholder": "/api/user/logout"
+          },
+          {
+            "key": "selfPath",
+            "label": "用户信息接口路径",
+            "type": "text",
+            "group": "advanced",
+            "defaultValue": "/api/user/self",
+            "placeholder": "/api/user/self"
+          },
+          {
+            "key": "checkinPath",
+            "label": "签到接口路径",
+            "type": "text",
+            "group": "advanced",
+            "defaultValue": "/api/user/checkin",
+            "placeholder": "/api/user/checkin",
+            "description": "自定义路径或 New API 分支改名路径；默认留空/标准值时自动探测兼容路径"
+          },
+          {
+            "key": "quotaPerUnit",
+            "label": "额度换算比例",
+            "type": "number",
+            "group": "advanced",
+            "defaultValue": 0,
+            "min": 0,
+            "max": 100000000,
+            "unit": "额度 = $1",
+            "description": "设为 0 时自动从 /api/status 读取站点 quota_per_unit（读不到回落 500000）；手动填写正数可覆盖站点倍率"
+          }
+        ],
+        "actions": [
+          {
+            "id": "test_login",
+            "label": "立即登录验证",
+            "variant": "default",
+            "placement": "footer"
+          },
+          {
+            "id": "check_status",
+            "label": "查询余额与状态",
+            "variant": "outline",
+            "placement": "footer"
+          },
+          {
+            "id": "run_checkin",
+            "label": "立即签到一次",
+            "variant": "outline",
+            "placement": "footer"
+          },
+          {
+            "id": "clear_session",
+            "label": "清除登录态",
+            "variant": "destructive",
+            "placement": "footer",
+            "confirm": "确定退出并清除当前任务缓存的会话吗？"
+          }
+        ],
+        "statusFields": [
+          { "key": "account", "label": "账号状态" },
+          { "key": "quota", "label": "剩余额度" },
+          { "key": "todayCheckin", "label": "今日签到" }
+        ]
+      }
+    ]
+  }
+}

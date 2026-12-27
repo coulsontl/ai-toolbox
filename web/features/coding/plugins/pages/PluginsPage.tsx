@@ -73,6 +73,7 @@ import {
   normalizePluginListSortMode,
   normalizePluginOrderIds,
 } from '../utils/listSortHelpers';
+import type { PendingNewPluginTask } from '../utils/taskHelpers';
 import { usePluginBridgeTheme } from '../utils/pluginPageTheme';
 import {
   buildPluginPageReturnState,
@@ -170,6 +171,7 @@ const PluginsPage: React.FC = () => {
   const [pendingActions, setPendingActions] = React.useState<
     Record<string, PluginPagePendingAction>
   >({});
+  const [pendingNewTask, setPendingNewTask] = React.useState<PendingNewPluginTask | null>(null);
   const [pagesLoaded, setPagesLoaded] = React.useState(false);
   const [pagesError, setPagesError] = React.useState<string | null>(null);
   const [mountedPages, setMountedPages] = React.useState<MountedPageEntry[]>([]);
@@ -215,6 +217,7 @@ const PluginsPage: React.FC = () => {
   const mountedKeysRef = React.useRef(new Set<string>());
   const recycleTimersRef = React.useRef(new Map<string, number>());
   const actionSeqRef = React.useRef(0);
+  const pendingNewTaskSeqRef = React.useRef(0);
   const pageSortRequestSeqRef = React.useRef(0);
   const toolBadgeSeqRef = React.useRef(0);
   const prefetchTimerRef = React.useRef<number | null>(null);
@@ -412,10 +415,10 @@ const PluginsPage: React.FC = () => {
     } else if (!options.silent) {
       setPersonasCount(0);
     }
-    // Scheduled tasks live behind a newer command group too; only the enabled
-    // instance count feeds the sidebar badge.
+    // Scheduled tasks live behind a newer command group too; the sidebar badge
+    // shows the total task instance count, matching the in-page "instances" total.
     if (slotResults[5].status === 'fulfilled') {
-      setTasksCount(slotResults[5].value.filter((task) => task.enabled).length);
+      setTasksCount(slotResults[5].value.length);
     } else if (!options.silent) {
       setTasksCount(0);
     }
@@ -952,7 +955,7 @@ const PluginsPage: React.FC = () => {
   const refreshTaskCount = React.useCallback(async () => {
     try {
       const tasks = await listPluginTasks();
-      setTasksCount(tasks.filter((task) => task.enabled).length);
+      setTasksCount(tasks.length);
     } catch {
       setTasksCount(0);
     }
@@ -1243,6 +1246,16 @@ const PluginsPage: React.FC = () => {
     navigate(getPluginsPathForTab(tab));
   };
 
+  const handleCreatePluginTask = React.useCallback((pluginId: string, taskId: string) => {
+    pendingNewTaskSeqRef.current += 1;
+    setPendingNewTask({ pluginId, taskId, seq: pendingNewTaskSeqRef.current });
+    navigate(getPluginsPathForTab('tasks'));
+  }, [navigate]);
+
+  const handlePendingNewTaskConsumed = React.useCallback(() => {
+    setPendingNewTask(null);
+  }, []);
+
   const handleSelectPage = (page: RegisteredPluginPage) => {
     setNarrowOpen(false);
     navigate(getPluginsCustomPagePath(page.pluginId, page.pageId));
@@ -1422,6 +1435,7 @@ const PluginsPage: React.FC = () => {
                   },
                 )}
                 onOpenTab={(pluginId, tabId) => navigate(getPluginsWorkbenchPath(pluginId, tabId))}
+                onCreateTask={handleCreatePluginTask}
               />
             </div>
           ) : null}
@@ -1505,6 +1519,8 @@ const PluginsPage: React.FC = () => {
                 installedPlugins={installedPlugins}
                 refreshKey={refreshKey + tasksRefreshKey}
                 onCountChange={setTasksCount}
+                pendingNewTask={pendingNewTask}
+                onPendingNewTaskConsumed={handlePendingNewTaskConsumed}
               />
             </div>
           ) : null}

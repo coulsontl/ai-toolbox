@@ -397,12 +397,16 @@ pub fn save_plugin_settings(
         // The search hub config is owned by `save_search_config`; the generic
         // settings form must never wipe it with a stale snapshot.
         next.search_config = existing.search_config;
-        // Channel and page list sort state is written by `set_channel_sort` /
-        // `set_page_sort`; a generic save must never roll it back.
+        // Channel, page and task list sort state is written by the dedicated
+        // `set_*_sort` writers; a generic save must never roll it back.
         next.channel_sort_mode = existing.channel_sort_mode;
         next.channel_order = existing.channel_order;
         next.page_sort_mode = existing.page_sort_mode;
         next.page_order = existing.page_order;
+        next.task_sort_mode = existing.task_sort_mode;
+        next.task_order = existing.task_order;
+        next.task_template_sort_mode = existing.task_template_sort_mode;
+        next.task_template_order = existing.task_template_order;
         next.auto_update_interval_hours = next.auto_update_interval_hours.clamp(1, 720);
         // Reader limits are part of the runtime settings form. Normalize them
         // here so every writer (desktop, Control API, import) persists the same
@@ -439,7 +443,7 @@ pub fn set_channel_sort(
     sort_mode: Option<&str>,
     order: Option<&[String]>,
 ) -> Result<PluginListSortState, String> {
-    set_list_sort(db, sort_mode, order, true)
+    set_list_sort(db, sort_mode, order, ListSortTarget::Channel)
 }
 
 /// Persist the plugin page list sort mode and/or custom order.
@@ -453,38 +457,92 @@ pub fn set_page_sort(
     sort_mode: Option<&str>,
     order: Option<&[String]>,
 ) -> Result<PluginListSortState, String> {
-    set_list_sort(db, sort_mode, order, false)
+    set_list_sort(db, sort_mode, order, ListSortTarget::Page)
+}
+
+/// Persist the scheduled-task instance list sort mode and/or custom order.
+///
+/// This is the only writer of `PluginSettings.task_sort_mode` and
+/// `PluginSettings.task_order`; the generic settings save preserves whatever
+/// is stored here. `None` keeps the current value, while `Some` values are
+/// normalized before they are stored.
+pub fn set_task_sort(
+    db: &SqliteDbState,
+    sort_mode: Option<&str>,
+    order: Option<&[String]>,
+) -> Result<PluginListSortState, String> {
+    set_list_sort(db, sort_mode, order, ListSortTarget::Task)
+}
+
+/// Persist the task template & script list sort mode and/or custom order.
+///
+/// This is the only writer of `PluginSettings.task_template_sort_mode` and
+/// `PluginSettings.task_template_order`; the generic settings save preserves
+/// whatever is stored here. `None` keeps the current value, while `Some`
+/// values are normalized before they are stored.
+pub fn set_task_template_sort(
+    db: &SqliteDbState,
+    sort_mode: Option<&str>,
+    order: Option<&[String]>,
+) -> Result<PluginListSortState, String> {
+    set_list_sort(db, sort_mode, order, ListSortTarget::TaskTemplate)
+}
+
+/// Which plugin list pair of settings fields a sort write targets.
+enum ListSortTarget {
+    Channel,
+    Page,
+    Task,
+    TaskTemplate,
 }
 
 fn set_list_sort(
     db: &SqliteDbState,
     sort_mode: Option<&str>,
     order: Option<&[String]>,
-    channel: bool,
+    target: ListSortTarget,
 ) -> Result<PluginListSortState, String> {
     db.with_conn(|conn| {
         let mut settings = read_plugin_settings_from_conn(conn)?;
-        let (current_mode, current_order) = if channel {
-            (
+        let (current_mode, current_order) = match target {
+            ListSortTarget::Channel => (
                 settings.channel_sort_mode.clone(),
                 settings.channel_order.clone(),
-            )
-        } else {
-            (
+            ),
+            ListSortTarget::Page => (
                 settings.page_sort_mode.clone(),
                 settings.page_order.clone(),
-            )
+            ),
+            ListSortTarget::Task => (
+                settings.task_sort_mode.clone(),
+                settings.task_order.clone(),
+            ),
+            ListSortTarget::TaskTemplate => (
+                settings.task_template_sort_mode.clone(),
+                settings.task_template_order.clone(),
+            ),
         };
         let state = PluginListSortState {
             sort_mode: normalize_list_sort_mode(sort_mode.unwrap_or(&current_mode)),
             order: normalize_order_ids(order.unwrap_or(current_order.as_slice())),
         };
-        if channel {
-            settings.channel_sort_mode = state.sort_mode.clone();
-            settings.channel_order = state.order.clone();
-        } else {
-            settings.page_sort_mode = state.sort_mode.clone();
-            settings.page_order = state.order.clone();
+        match target {
+            ListSortTarget::Channel => {
+                settings.channel_sort_mode = state.sort_mode.clone();
+                settings.channel_order = state.order.clone();
+            }
+            ListSortTarget::Page => {
+                settings.page_sort_mode = state.sort_mode.clone();
+                settings.page_order = state.order.clone();
+            }
+            ListSortTarget::Task => {
+                settings.task_sort_mode = state.sort_mode.clone();
+                settings.task_order = state.order.clone();
+            }
+            ListSortTarget::TaskTemplate => {
+                settings.task_template_sort_mode = state.sort_mode.clone();
+                settings.task_template_order = state.order.clone();
+            }
         }
         let value = record_to_value(&settings)?;
         db_put(
@@ -2086,5 +2144,127 @@ mod tests {
         assert_eq!(stored.channel_order, vec!["beta", "alpha"]);
         assert_eq!(stored.page_sort_mode, "name_desc");
         assert_eq!(stored.page_order, vec!["demo:pages"]);
+    }
+
+    #[test]
+    fn task_list_sort_settings_update_independently_and_normalize() {
+        let db = test_db();
+        let defaults = get_plugin_settings(&db).unwrap();
+        assert_eq!(defaults.task_sort_mode, "default");
+        assert!(defaults.task_order.is_empty());
+        assert_eq!(defaults.task_template_sort_mode, "default");
+        assert!(defaults.task_template_order.is_empty());
+
+        // Task instance sort: mode only keeps the stored order.
+        let state = set_task_sort(&db, Some(" custom "), None).unwrap();
+        assert_eq!(
+            state,
+            PluginListSortState {
+                sort_mode: "custom".to_string(),
+                order: Vec::new(),
+            }
+        );
+        // Order only keeps the stored mode; entries are trimmed, blanks are
+        // dropped and duplicates collapse in first-seen order.
+        let state = set_task_sort(
+            &db,
+            None,
+            Some(&[
+                " task-b ".to_string(),
+                String::new(),
+                "   ".to_string(),
+                "task-a".to_string(),
+                "task-b".to_string(),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(state.sort_mode, "custom");
+        assert_eq!(state.order, vec!["task-b", "task-a"]);
+        // An invalid mode falls back to default.
+        let state = set_task_sort(&db, Some("size_desc"), None).unwrap();
+        assert_eq!(state.sort_mode, "default");
+        assert_eq!(state.order, vec!["task-b", "task-a"]);
+
+        // Template & script sort is independent from task instance sort.
+        let state = set_task_template_sort(&db, Some("custom"), None).unwrap();
+        assert_eq!(
+            state,
+            PluginListSortState {
+                sort_mode: "custom".to_string(),
+                order: Vec::new(),
+            }
+        );
+        let state = set_task_template_sort(
+            &db,
+            None,
+            Some(&[
+                " script:one ".to_string(),
+                "manifest:plugin:task".to_string(),
+                "script:one".to_string(),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(state.sort_mode, "custom");
+        assert_eq!(state.order, vec!["script:one", "manifest:plugin:task"]);
+        let state = set_task_template_sort(&db, Some("   "), None).unwrap();
+        assert_eq!(state.sort_mode, "default");
+        assert_eq!(state.order, vec!["script:one", "manifest:plugin:task"]);
+
+        let settings = get_plugin_settings(&db).unwrap();
+        assert_eq!(settings.task_sort_mode, "default");
+        assert_eq!(settings.task_order, vec!["task-b", "task-a"]);
+        assert_eq!(settings.task_template_sort_mode, "default");
+        assert_eq!(
+            settings.task_template_order,
+            vec!["script:one", "manifest:plugin:task"]
+        );
+        assert_eq!(settings.channel_sort_mode, "default");
+        assert!(settings.channel_order.is_empty());
+        assert_eq!(settings.page_sort_mode, "default");
+        assert!(settings.page_order.is_empty());
+    }
+
+    #[test]
+    fn generic_settings_save_preserves_task_list_sort_state() {
+        let db = test_db();
+        set_task_sort(
+            &db,
+            Some("custom"),
+            Some(&["task-b".to_string(), "task-a".to_string()]),
+        )
+        .unwrap();
+        set_task_template_sort(
+            &db,
+            Some("custom"),
+            Some(&["script:one".to_string(), "manifest:plugin:task".to_string()]),
+        )
+        .unwrap();
+
+        // A stale snapshot (for example the runtime settings form) must not
+        // overwrite the backend-owned sort state.
+        let mut stale = PluginSettings::default();
+        stale.npm_registry = "https://registry.npmmirror.com".to_string();
+        stale.task_sort_mode = "default".to_string();
+        stale.task_order = vec!["stale-task".to_string()];
+        stale.task_template_sort_mode = "default".to_string();
+        stale.task_template_order = vec!["stale-template".to_string()];
+        let saved = save_plugin_settings(&db, &stale).unwrap();
+        assert_eq!(saved.npm_registry, "https://registry.npmmirror.com");
+        assert_eq!(saved.task_sort_mode, "custom");
+        assert_eq!(saved.task_order, vec!["task-b", "task-a"]);
+        assert_eq!(saved.task_template_sort_mode, "custom");
+        assert_eq!(
+            saved.task_template_order,
+            vec!["script:one", "manifest:plugin:task"]
+        );
+
+        let stored = get_plugin_settings(&db).unwrap();
+        assert_eq!(stored.task_sort_mode, "custom");
+        assert_eq!(stored.task_order, vec!["task-b", "task-a"]);
+        assert_eq!(stored.task_template_sort_mode, "custom");
+        assert_eq!(
+            stored.task_template_order,
+            vec!["script:one", "manifest:plugin:task"]
+        );
     }
 }
