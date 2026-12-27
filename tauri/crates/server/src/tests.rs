@@ -17,6 +17,7 @@ use ai_toolbox_lib::db::SqliteDbState;
 use ai_toolbox_lib::host::{
     AppHandle, HeadlessAppHandle, RuntimeCapabilities, RuntimeMode,
 };
+use ai_toolbox_lib::plugins::types::{origin_from_url, PluginPageCspManifest};
 use ai_toolbox_lib::plugins::{PluginManager, PluginManagerState};
 use ai_toolbox_lib::startup_recovery::StartupRecovery;
 use axum::body::Body;
@@ -38,7 +39,9 @@ use tower::ServiceExt;
 use crate::auth::{
     AuthState, AuthTiming, ChangePasswordOutcome, LoginOutcome, RefreshOutcome, SetupOutcome,
 };
-use crate::config::{AdminSeed, ControlApiMode, ServerConfig, ENV_DATA_DIR};
+use crate::config::{
+    AdminSeed, ControlApiMode, ServerConfig, ENV_DATA_DIR, ENV_PLUGIN_ORIGIN, ENV_PLUGIN_PORT,
+};
 use crate::gateway_proxy::is_gateway_path;
 use crate::state::AppState;
 use crate::trusted_proxies::TrustedProxies;
@@ -70,6 +73,8 @@ struct TestServerOptions {
     trusted_proxies_raw: String,
     panel_port: Option<u16>,
     gateway_port: Option<u16>,
+    plugin_port: Option<u16>,
+    plugin_origin: Option<String>,
     public_url: Option<String>,
     is_docker: bool,
     allow_no_key: bool,
@@ -87,6 +92,7 @@ struct TestServer {
     db: SqliteDbState,
     plugin_manager: PluginManagerState,
     router: Router,
+    plugin_router: Option<Router>,
 }
 
 impl TestServer {
@@ -138,6 +144,8 @@ impl TestServer {
             host: IpAddr::V4(Ipv4Addr::LOCALHOST),
             gateway_port: options.gateway_port.unwrap_or(37123),
             panel_port: options.panel_port,
+            plugin_port: options.plugin_port,
+            plugin_origin: options.plugin_origin.clone(),
             ui_dir: ui_dir.clone(),
             public_url: options.public_url.clone(),
             is_docker: options.is_docker,
@@ -173,6 +181,16 @@ impl TestServer {
             started_at: std::time::Instant::now(),
         };
         let router = crate::http::build_router(state.clone());
+        let plugin_router = if state.config.plugin_port.is_some() {
+            Some(crate::http::build_plugin_router(state.clone()))
+        } else {
+            None
+        };
+        plugin_manager.page_server().set_headless_origin_config(
+            state.config.plugin_port,
+            state.config.plugin_origin.clone(),
+            state.config.public_url.as_deref().and_then(origin_from_url),
+        );
         Self {
             tempdir,
             data_dir,
@@ -182,6 +200,7 @@ impl TestServer {
             db,
             plugin_manager,
             router,
+            plugin_router,
         }
     }
 
@@ -360,6 +379,8 @@ fn config_parses_defaults_and_env_overrides() {
         ("AI_TOOLBOX_HOST", "localhost"),
         ("AI_TOOLBOX_GATEWAY_PORT", "40000"),
         ("AI_TOOLBOX_PANEL_PORT", "40001"),
+        (ENV_PLUGIN_PORT, "40002"),
+        (ENV_PLUGIN_ORIGIN, "https://plugin.example.com"),
         ("AI_TOOLBOX_UI_DIR", "custom-ui"),
         ("AI_TOOLBOX_PUBLIC_URL", " https://toolbox.example.com "),
         ("AI_TOOLBOX_IS_DOCKER", "1"),
@@ -380,6 +401,11 @@ fn config_parses_defaults_and_env_overrides() {
     assert_eq!(custom.host, IpAddr::V4(Ipv4Addr::LOCALHOST));
     assert_eq!(custom.gateway_port, 40000);
     assert_eq!(custom.panel_port, Some(40001));
+    assert_eq!(custom.plugin_port, Some(40002));
+    assert_eq!(
+        custom.plugin_origin.as_deref(),
+        Some("https://plugin.example.com")
+    );
     assert!(!custom.single_port());
     assert_eq!(custom.effective_panel_port(), 40001);
     assert!(custom.ui_dir.is_absolute());
@@ -424,6 +450,46 @@ fn config_rejects_invalid_values() {
     )
     .expect_err("panel/gateway port conflict");
     assert!(error.contains("must differ"), "{error}");
+
+    for (values, expected) in [
+        (
+            HashMap::from([(ENV_PLUGIN_PORT, "37123")]),
+            ENV_PLUGIN_PORT,
+        ),
+        (
+            HashMap::from([
+                ("AI_TOOLBOX_PANEL_PORT", "40001"),
+                (ENV_PLUGIN_PORT, "40001"),
+            ]),
+            ENV_PLUGIN_PORT,
+        ),
+        (
+            HashMap::from([(ENV_PLUGIN_ORIGIN, "https://plugin.example.com/path")]),
+            ENV_PLUGIN_ORIGIN,
+        ),
+        (
+            HashMap::from([(ENV_PLUGIN_ORIGIN, "https://plugin.example.com?x=1")]),
+            ENV_PLUGIN_ORIGIN,
+        ),
+        (
+            HashMap::from([(ENV_PLUGIN_ORIGIN, "https://user@plugin.example.com")]),
+            ENV_PLUGIN_ORIGIN,
+        ),
+        (
+            HashMap::from([
+                ("AI_TOOLBOX_PUBLIC_URL", "https://panel.example.com/"),
+                (ENV_PLUGIN_ORIGIN, "https://panel.example.com"),
+            ]),
+            ENV_PLUGIN_ORIGIN,
+        ),
+    ] {
+        let error = ServerConfig::from_lookup(
+            |name| values.get(name).map(|entry| (*entry).to_string()),
+            resolved.clone(),
+        )
+        .expect_err("plugin config conflict");
+        assert!(error.contains(expected), "{values:?}: {error}");
+    }
 
     for (key, value, expected) in [
         ("AI_TOOLBOX_HOST", "not-an-ip", "AI_TOOLBOX_HOST"),
@@ -3476,4 +3542,276 @@ async fn router_plugin_page_csp_for_headless_service_allows_the_token_proxy() {
         "{csp}"
     );
     assert!(!csp.contains("127.0.0.1:4555"), "{csp}");
+}
+
+#[tokio::test]
+async fn router_plugin_port_listener_serves_only_plugin_pages() {
+    let server = TestServer::start(TestServerOptions {
+        plugin_port: Some(40002),
+        public_url: Some("https://panel.example.com".to_string()),
+        ..Default::default()
+    })
+    .await;
+    let plugin_router = server
+        .plugin_router
+        .as_ref()
+        .expect("dedicated plugin listener router");
+    let entry = proxy_page_entry(&server);
+    let token = server
+        .plugin_manager
+        .page_server()
+        .register_page_with_policy(
+            "plugin-a",
+            "default",
+            &entry,
+            None,
+            Some(PluginPageCspManifest {
+                script_src: vec!["https://cdn.example.com".to_string()],
+                connect_src: vec!["https://api.example.com".to_string()],
+                img_src: Vec::new(),
+                frame_src: vec!["https://frame.example.com".to_string()],
+            }),
+            true,
+            Some("https://panel.example.com".to_string()),
+        )
+        .unwrap();
+    let page_path = format!("/_plugin/{token}/index.html");
+
+    // The panel listener no longer serves plugin pages when a plugin listener exists.
+    let (status, _headers, _body) = send(
+        &server.router,
+        request_builder(Method::GET, &page_path)
+            .header(HOST, "panel.example.com")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // The plugin listener serves the page with its policy-driven CSP, deriving
+    // the plugin origin from the request Host because no explicit origin is set.
+    let (status, headers, body) = send(
+        plugin_router,
+        request_builder(Method::GET, &page_path)
+            .header(HOST, "plugin.example.com:40002")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let csp = headers
+        .get("content-security-policy")
+        .and_then(|value| value.to_str().ok())
+        .expect("page CSP header");
+    assert!(
+        csp.starts_with("sandbox allow-scripts allow-same-origin;"),
+        "{csp}"
+    );
+    assert!(
+        csp.contains(&format!(
+            "http://plugin.example.com:40002/_plugin/{token}/"
+        )),
+        "{csp}"
+    );
+    assert!(csp.contains("https://cdn.example.com"), "{csp}");
+    assert!(csp.contains("connect-src https://api.example.com"), "{csp}");
+    assert!(
+        csp.contains("frame-src https://frame.example.com"),
+        "{csp}"
+    );
+    assert!(
+        csp.contains("frame-ancestors 'self' https://panel.example.com"),
+        "{csp}"
+    );
+
+    // Nothing else is mounted on the dedicated listener.
+    for path in [
+        "/health",
+        "/api/panel/status",
+        "/_rpc/invoke/plugins_list_installed",
+        "/",
+    ] {
+        let (status, _headers, body) = send(
+            plugin_router,
+            request_builder(Method::GET, path)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+        assert_eq!(body_json(&body)["code"], "not_found", "{path}");
+    }
+    let (status, _headers, _body) = send(
+        &server.router,
+        request_builder(Method::GET, "/health")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // The plugin listener port is internal and cannot be targeted by a page's service proxy.
+    let internal = server
+        .plugin_manager
+        .page_server()
+        .register_page("plugin-a", "default", &entry, Some(40002))
+        .unwrap();
+    let (status, _headers, _body) = send(
+        plugin_router,
+        request_builder(
+            Method::GET,
+            &format!("/_plugin/{internal}/_magpie/service"),
+        )
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn router_plugin_origin_config_drives_page_and_service_same_origin_policy() {
+    let server = TestServer::start(TestServerOptions {
+        plugin_port: Some(40003),
+        plugin_origin: Some("https://plugins.example.com".to_string()),
+        public_url: Some("https://panel.example.com".to_string()),
+        ..Default::default()
+    })
+    .await;
+    let plugin_router = server
+        .plugin_router
+        .as_ref()
+        .expect("dedicated plugin listener router");
+    let (port, _recorded) = spawn_mock_http(|_| {
+        (
+            200,
+            vec![
+                (
+                    "Content-Type".to_string(),
+                    "text/html; charset=utf-8".to_string(),
+                ),
+                (
+                    "Content-Security-Policy".to_string(),
+                    "default-src 'self'".to_string(),
+                ),
+            ],
+            b"<h1>service</h1>".to_vec(),
+        )
+    })
+    .await;
+    let entry = proxy_page_entry(&server);
+    let token = server
+        .plugin_manager
+        .page_server()
+        .register_page_with_policy(
+            "plugin-a",
+            "default",
+            &entry,
+            Some(port),
+            Some(PluginPageCspManifest {
+                script_src: vec!["https://cdn.example.com".to_string()],
+                ..PluginPageCspManifest::default()
+            }),
+            true,
+            Some("https://panel.example.com".to_string()),
+        )
+        .unwrap();
+
+    // Page CSP uses the configured isolated origin and lets the panel frame it.
+    let (status, headers, _body) = send(
+        plugin_router,
+        request_builder(Method::GET, &format!("/_plugin/{token}/index.html"))
+            .header(HOST, "plugins.example.com:40003")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let csp = headers
+        .get("content-security-policy")
+        .and_then(|value| value.to_str().ok())
+        .expect("page CSP header");
+    assert!(
+        csp.starts_with("sandbox allow-scripts allow-same-origin;"),
+        "{csp}"
+    );
+    assert!(
+        csp.contains(&format!(
+            "https://plugins.example.com/_plugin/{token}/"
+        )),
+        "{csp}"
+    );
+    assert!(csp.contains("https://cdn.example.com"), "{csp}");
+    assert!(
+        csp.contains("frame-ancestors 'self' https://panel.example.com"),
+        "{csp}"
+    );
+
+    let service_path = format!("/_plugin/{token}/_magpie/service/ui");
+    // The page's own origin is accepted and the service keeps allow-same-origin
+    // with the panel allowed as frame ancestor.
+    let (status, headers, body) = send(
+        plugin_router,
+        request_builder(Method::GET, &service_path)
+            .header(HOST, "plugins.example.com:40003")
+            .header(ORIGIN, "https://plugins.example.com")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let csp_values: Vec<&str> = headers
+        .get_all("content-security-policy")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .collect();
+    assert_eq!(csp_values.len(), 2, "{csp_values:?}");
+    assert!(
+        csp_values[0].contains(&format!(
+            "https://plugins.example.com/_plugin/{token}/_magpie/service/"
+        )),
+        "{}",
+        csp_values[0]
+    );
+    assert_eq!(
+        csp_values[1],
+        "sandbox allow-scripts allow-same-origin; frame-ancestors 'self' https://panel.example.com"
+    );
+
+    // The opaque sandbox Origin and an absent Origin remain accepted.
+    for origin in [None, Some("null")] {
+        let mut builder = request_builder(Method::GET, &service_path)
+            .header(HOST, "plugins.example.com:40003");
+        if let Some(origin) = origin {
+            builder = builder.header(ORIGIN, origin);
+        }
+        let (status, _headers, _body) = send(
+            plugin_router,
+            builder.body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{origin:?}");
+    }
+
+    // The panel origin and look-alike origins are rejected.
+    for origin in [
+        "https://panel.example.com",
+        "https://plugins.example.com.evil.com",
+        "http://plugins.example.com",
+    ] {
+        let (status, _headers, body) = send(
+            plugin_router,
+            request_builder(Method::GET, &service_path)
+                .header(HOST, "plugins.example.com:40003")
+                .header(ORIGIN, origin)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{origin}");
+        assert_eq!(
+            body.as_ref(),
+            b"this is a plugin page's service: only its page asks it"
+        );
+    }
 }

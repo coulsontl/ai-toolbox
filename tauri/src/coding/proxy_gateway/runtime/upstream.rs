@@ -3750,6 +3750,225 @@ fn route_magpie_session_request(
     response
 }
 
+fn magpie_notify_error_response(status: u16, code: &str, message: &str) -> DebugHttpResponse {
+    let mut response = json_response(
+        status,
+        status_text_for(status),
+        json!({
+            "error": {
+                "code": code,
+                "message": message,
+            }
+        }),
+        MAGPIE_ROUTE_NAME,
+        None,
+        message,
+    );
+    response.error_category = Some(code.to_string());
+    response
+}
+
+/// `POST /v1/magpie/notify`: internal notification dispatch for the Bun host.
+///
+/// The route is never reachable with a user API key or from a remote peer: it
+/// requires a loopback connection carrying the process-local host token.
+async fn route_magpie_notify_request(
+    request: &DebugHttpRequest,
+    context: &GatewayRuntimeContext,
+    options: &GatewayRequestOptions,
+) -> DebugHttpResponse {
+    if request.method != "POST" {
+        return magpie_notify_error_response(
+            405,
+            "method_not_allowed",
+            "This Magpie endpoint only accepts POST.",
+        );
+    }
+    let host_token_ok = options.is_loopback_peer
+        && header_value_ci(&request.headers, "x-ai-toolbox-host-token")
+            .map(str::trim)
+            .is_some_and(crate::plugins::verify_gateway_host_token);
+    if !host_token_ok {
+        return magpie_notify_error_response(
+            403,
+            "forbidden",
+            "Internal plugin host token required on loopback",
+        );
+    }
+
+    let body: Value = match serde_json::from_slice(&request.body) {
+        Ok(value) => value,
+        Err(_) => {
+            return magpie_notify_error_response(
+                400,
+                "invalid_request",
+                "Request body must be valid JSON.",
+            );
+        }
+    };
+    let Some(object) = body.as_object() else {
+        return magpie_notify_error_response(
+            400,
+            "invalid_request",
+            "Request body must be a JSON object.",
+        );
+    };
+    for key in object.keys() {
+        if !matches!(
+            key.as_str(),
+            "pluginSpec" | "taskId" | "title" | "body" | "data"
+        ) {
+            return magpie_notify_error_response(
+                400,
+                "invalid_request",
+                &format!("Unknown notify request field '{key}'."),
+            );
+        }
+    }
+    let Some(plugin_spec) = object
+        .get("pluginSpec")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return magpie_notify_error_response(
+            400,
+            "invalid_request",
+            "The 'pluginSpec' field is required.",
+        );
+    };
+    let task_id = match object.get("taskId") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => Some(value.trim().to_string()).filter(|value| !value.is_empty()),
+        Some(_) => {
+            return magpie_notify_error_response(
+                400,
+                "invalid_request",
+                "The 'taskId' field must be a string.",
+            );
+        }
+    };
+    let title = match object.get("title") {
+        None | Some(Value::Null) => "",
+        Some(Value::String(value)) => value.as_str(),
+        Some(_) => {
+            return magpie_notify_error_response(
+                400,
+                "invalid_request",
+                "The 'title' field must be a string.",
+            );
+        }
+    };
+    let body_text = match object.get("body") {
+        None | Some(Value::Null) => "",
+        Some(Value::String(value)) => value.as_str(),
+        Some(_) => {
+            return magpie_notify_error_response(
+                400,
+                "invalid_request",
+                "The 'body' field must be a string.",
+            );
+        }
+    };
+    let data = match object.get("data") {
+        None | Some(Value::Null) => None,
+        Some(value @ Value::Object(_)) => Some(value),
+        Some(_) => {
+            return magpie_notify_error_response(
+                400,
+                "invalid_request",
+                "The 'data' field must be a JSON object.",
+            );
+        }
+    };
+    let (title, body_text, data) =
+        match crate::plugins::tasks::notify::validate_notification_payload(title, body_text, data) {
+            Ok(validated) => validated,
+            Err(error) => return magpie_notify_error_response(400, "invalid_payload", &error),
+        };
+
+    let Some(manager) = context.plugin_manager.as_ref() else {
+        return magpie_notify_error_response(
+            503,
+            "unavailable",
+            "The plugin runtime is not available.",
+        );
+    };
+    let plugins = match crate::plugins::store::list_installed_plugins(manager.db()) {
+        Ok(plugins) => plugins,
+        Err(error) => {
+            return magpie_notify_error_response(
+                500,
+                "notify_failed",
+                &format!("Failed to read installed plugins: {error}"),
+            );
+        }
+    };
+    let Some(plugin) = plugins
+        .iter()
+        .find(|plugin| plugin.spec == plugin_spec || plugin.id == plugin_spec)
+    else {
+        return magpie_notify_error_response(
+            403,
+            "forbidden",
+            "No installed plugin matches this pluginSpec.",
+        );
+    };
+    if !plugin.enabled {
+        return magpie_notify_error_response(403, "forbidden", "This plugin is disabled.");
+    }
+    if !plugin
+        .permissions
+        .iter()
+        .any(|permission| permission == "tasks:notify")
+    {
+        return magpie_notify_error_response(
+            403,
+            "forbidden",
+            "This plugin does not declare the 'tasks:notify' permission.",
+        );
+    }
+
+    match crate::plugins::tasks::notify::send_plugin_notification(
+        context.app_handle.as_ref(),
+        manager,
+        &plugin.id,
+        task_id.as_deref(),
+        "plugin",
+        &title,
+        &body_text,
+        Some(&data),
+    )
+    .await
+    {
+        Ok(result) => json_response(
+            200,
+            "OK",
+            result,
+            MAGPIE_ROUTE_NAME,
+            None,
+            "Plugin notification dispatched",
+        ),
+        Err(error) => {
+            if error.contains("was not found")
+                || error.contains("Scheduled task")
+                || error.contains("must be at most")
+                || error.contains("cannot both be empty")
+                || error.contains("must be a JSON object")
+            {
+                magpie_notify_error_response(400, "invalid_payload", &error)
+            } else if error.contains("does not declare")
+                || error.contains("is disabled")
+                || error.contains("is not installed")
+            {
+                magpie_notify_error_response(403, "forbidden", &error)
+            } else {
+                magpie_notify_error_response(500, "notify_failed", &error)
+            }
+        }
+    }
+}
+
 /// Split a Magpie `<provider>/<model>` composite model string.
 ///
 /// The first `/` separates the provider; the model id keeps any further `/`.
@@ -3976,6 +4195,9 @@ async fn route_magpie_compat_request(
         }
         MagpieCompatRouteKind::Quotas => route_magpie_quotas_request(request, context, options),
         MagpieCompatRouteKind::Route => route_magpie_session_request(request, context, options),
+        MagpieCompatRouteKind::Notify => {
+            route_magpie_notify_request(request, context, options).await
+        }
         MagpieCompatRouteKind::Inference {
             source_protocol,
             cli_key,
@@ -42366,6 +42588,208 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
             .await;
             assert_eq!(keyed.status_code, 200, "{path}");
         }
+    }
+
+    fn insert_gateway_notify_plugin(
+        db: &SqliteDbState,
+        id: &str,
+        permissions: Vec<String>,
+        enabled: bool,
+    ) {
+        crate::plugins::store::upsert_installed_plugin(
+            db,
+            &crate::plugins::types::InstalledPluginRecord {
+                id: id.to_string(),
+                spec: id.to_string(),
+                package_name: id.to_string(),
+                display_name: "Notify Demo".to_string(),
+                enabled,
+                permissions,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn magpie_notify_route_requires_loopback_host_token_and_plugin_permission() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let manager = magpie_test_manager(&db, &root);
+        let context = GatewayRuntimeContext::new(gateway_test_settings(), Some(db.clone()), None)
+            .with_plugin_manager(manager.clone());
+        let route = match_magpie_compat_route("/v1/magpie/notify").expect("notify route");
+
+        let notify_request = |method: &str, body: &str, headers: Vec<(String, String)>| {
+            DebugHttpRequest {
+                id: 1,
+                method: method.to_string(),
+                path: "/v1/magpie/notify".to_string(),
+                headers,
+                body: body.as_bytes().to_vec(),
+            }
+        };
+        let valid_body = r#"{"pluginSpec":"notify-demo","title":"Hello","body":"World"}"#;
+
+        // Method and loopback/host-token gates come before any plugin lookup.
+        let get = route_magpie_compat_request(
+            &notify_request("GET", "", vec![magpie_host_token_header()]),
+            &context,
+            &route,
+            &GatewayRequestOptions::default(),
+        )
+        .await;
+        assert_eq!(get.status_code, 405);
+        assert_eq!(get.error_category.as_deref(), Some("method_not_allowed"));
+
+        for headers in [Vec::new(), vec![("x-ai-toolbox-host-token".to_string(), "wrong".to_string())]]
+        {
+            let forbidden = route_magpie_compat_request(
+                &notify_request("POST", valid_body, headers),
+                &context,
+                &route,
+                &GatewayRequestOptions::default(),
+            )
+            .await;
+            assert_eq!(forbidden.status_code, 403);
+            let value: Value = serde_json::from_slice(&forbidden.body).unwrap();
+            assert_eq!(value["error"]["code"], "forbidden");
+            assert_eq!(
+                value["error"]["message"],
+                "Internal plugin host token required on loopback"
+            );
+        }
+
+        let remote = route_magpie_compat_request(
+            &notify_request("POST", valid_body, vec![magpie_host_token_header()]),
+            &context,
+            &route,
+            &GatewayRequestOptions {
+                is_loopback_peer: false,
+                peer_ip: Some("203.0.113.9".parse().unwrap()),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(remote.status_code, 403);
+
+        // Request shape validation.
+        for body in [
+            "not-json",
+            "[]",
+            r#"{"pluginSpec":"notify-demo","title":"Hi","extra":1}"#,
+            r#"{"pluginSpec":"  ","title":"Hi"}"#,
+            r#"{"pluginSpec":123,"title":"Hi"}"#,
+            r#"{"pluginSpec":"notify-demo","title":5}"#,
+            r#"{"pluginSpec":"notify-demo","body":[]}"#,
+            r#"{"pluginSpec":"notify-demo","taskId":7}"#,
+            r#"{"pluginSpec":"notify-demo","title":"Hi","data":[]}"#,
+            r#"{"pluginSpec":"notify-demo","title":"   ","body":"  "}"#,
+        ] {
+            let response = route_magpie_compat_request(
+                &notify_request("POST", body, vec![magpie_host_token_header()]),
+                &context,
+                &route,
+                &GatewayRequestOptions::default(),
+            )
+            .await;
+            assert_eq!(response.status_code, 400, "{body}");
+        }
+
+        // Plugin lookup and permission gates.
+        let missing = route_magpie_compat_request(
+            &notify_request("POST", valid_body, vec![magpie_host_token_header()]),
+            &context,
+            &route,
+            &GatewayRequestOptions::default(),
+        )
+        .await;
+        assert_eq!(missing.status_code, 403);
+
+        insert_gateway_notify_plugin(&db, "notify-demo", Vec::new(), true);
+        let no_permission = route_magpie_compat_request(
+            &notify_request("POST", valid_body, vec![magpie_host_token_header()]),
+            &context,
+            &route,
+            &GatewayRequestOptions::default(),
+        )
+        .await;
+        assert_eq!(no_permission.status_code, 403);
+        assert_eq!(no_permission.error_category.as_deref(), Some("forbidden"));
+
+        insert_gateway_notify_plugin(&db, "notify-demo", vec!["tasks:notify".to_string()], false);
+        let disabled = route_magpie_compat_request(
+            &notify_request("POST", valid_body, vec![magpie_host_token_header()]),
+            &context,
+            &route,
+            &GatewayRequestOptions::default(),
+        )
+        .await;
+        assert_eq!(disabled.status_code, 403);
+
+        insert_gateway_notify_plugin(&db, "notify-demo", vec!["tasks:notify".to_string()], true);
+        let sent = route_magpie_compat_request(
+            &notify_request("POST", valid_body, vec![magpie_host_token_header()]),
+            &context,
+            &route,
+            &GatewayRequestOptions::default(),
+        )
+        .await;
+        assert_eq!(
+            sent.status_code,
+            200,
+            "{}",
+            String::from_utf8_lossy(&sent.body)
+        );
+        let value: Value = serde_json::from_slice(&sent.body).unwrap();
+        assert_eq!(value["sent"], true);
+        assert_eq!(value["channels"], json!(["desktop"]));
+        assert_eq!(value["errors"], json!([]));
+
+        // Task ownership and per-task user opt-out.
+        let saved = crate::plugins::tasks::store::save_task(
+            manager.db(),
+            manager.paths(),
+            crate::plugins::tasks::types::ScheduledTaskUpsertInput {
+                source: crate::plugins::tasks::types::TaskSource::Dynamic,
+                runner: crate::plugins::tasks::types::TaskRunner::Event,
+                plugin_id: Some("notify-demo".to_string()),
+                plugin_task_id: Some("daily".to_string()),
+                name: "Daily".to_string(),
+                notify_allowed: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let opted_out_body = format!(
+            r#"{{"pluginSpec":"notify-demo","taskId":"{}","title":"Hello"}}"#,
+            saved.id
+        );
+        let opted_out = route_magpie_compat_request(
+            &notify_request("POST", &opted_out_body, vec![magpie_host_token_header()]),
+            &context,
+            &route,
+            &GatewayRequestOptions::default(),
+        )
+        .await;
+        assert_eq!(opted_out.status_code, 200);
+        let value: Value = serde_json::from_slice(&opted_out.body).unwrap();
+        assert_eq!(value["sent"], false);
+        assert_eq!(value["reason"], "disabled_by_user");
+
+        let foreign_task = route_magpie_compat_request(
+            &notify_request(
+                "POST",
+                r#"{"pluginSpec":"notify-demo","taskId":"missing-task","title":"Hello"}"#,
+                vec![magpie_host_token_header()],
+            ),
+            &context,
+            &route,
+            &GatewayRequestOptions::default(),
+        )
+        .await;
+        assert_eq!(foreign_task.status_code, 400);
+        assert_eq!(foreign_task.error_category.as_deref(), Some("invalid_payload"));
     }
 
     #[tokio::test]

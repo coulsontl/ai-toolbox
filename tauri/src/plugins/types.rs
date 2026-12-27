@@ -776,6 +776,229 @@ pub struct PluginPageSession {
     pub permissions: Vec<String>,
     #[serde(default)]
     pub keep_alive: bool,
+    /// Whether the page frame may carry `allow-same-origin` for this session.
+    #[serde(default)]
+    pub allow_same_origin: bool,
+    /// Whether the page is served from an origin isolated from the host panel.
+    #[serde(default)]
+    pub isolated_origin: bool,
+}
+
+/// External sources a plugin package asks its page CSP to allow.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PluginPageCspManifest {
+    #[serde(default)]
+    pub script_src: Vec<String>,
+    #[serde(default)]
+    pub connect_src: Vec<String>,
+    #[serde(default)]
+    pub img_src: Vec<String>,
+    #[serde(default)]
+    pub frame_src: Vec<String>,
+}
+
+/// Maximum number of external sources accepted per CSP directive.
+pub const MAX_PAGE_CSP_SOURCES_PER_DIRECTIVE: usize = 32;
+
+impl PluginPageCspManifest {
+    pub fn is_empty(&self) -> bool {
+        self.script_src.is_empty()
+            && self.connect_src.is_empty()
+            && self.img_src.is_empty()
+            && self.frame_src.is_empty()
+    }
+
+    /// Whether `new` declares any source that `old` did not approve.
+    pub fn has_unapproved_additions(old: &Self, new: &Self) -> bool {
+        fn adds(old_sources: &[String], new_sources: &[String]) -> bool {
+            new_sources
+                .iter()
+                .any(|source| !old_sources.iter().any(|existing| existing == source))
+        }
+        adds(&old.script_src, &new.script_src)
+            || adds(&old.connect_src, &new.connect_src)
+            || adds(&old.img_src, &new.img_src)
+            || adds(&old.frame_src, &new.frame_src)
+    }
+}
+
+/// User-approved page policy flags persisted per plugin.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PluginPagePolicy {
+    pub allow_external_csp: bool,
+    pub allow_same_origin: bool,
+}
+
+/// Partial update for [`PluginPagePolicy`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PluginPagePolicyPatch {
+    #[serde(default)]
+    pub allow_external_csp: Option<bool>,
+    #[serde(default)]
+    pub allow_same_origin: Option<bool>,
+}
+
+/// Public view of one plugin's page policy and environment capabilities.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginPagePolicyView {
+    pub plugin_id: String,
+    pub page_csp: PluginPageCspManifest,
+    pub has_declared_page_csp: bool,
+    pub allow_external_csp: bool,
+    pub allow_same_origin: bool,
+    pub effective_allow_same_origin: bool,
+    pub isolated_origin: bool,
+    pub isolated_origin_reason: Option<String>,
+}
+
+fn is_valid_origin_hostname(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && label
+                .chars()
+                .all(|character| character.is_ascii_alphanumeric() || character == '-')
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+    })
+}
+
+fn normalize_origin_with_options(
+    raw: &str,
+    allow_root_slash: bool,
+    allow_wildcard: bool,
+) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control())
+        || trimmed
+            .chars()
+            .any(|character| matches!(character, ';' | ',' | '\'' | '"' | '`' | '\\' | '@' | '?' | '#'))
+    {
+        return None;
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    let (scheme, rest) = if let Some(rest) = lowered.strip_prefix("https://") {
+        ("https", rest)
+    } else if let Some(rest) = lowered.strip_prefix("http://") {
+        ("http", rest)
+    } else {
+        return None;
+    };
+    let rest = if allow_root_slash {
+        rest.strip_suffix('/').unwrap_or(rest)
+    } else {
+        rest
+    };
+    if rest.is_empty() || rest.contains('/') {
+        return None;
+    }
+    let (host, port_raw) = if let Some(after_bracket) = rest.strip_prefix('[') {
+        let end = after_bracket.find(']')?;
+        let inside = &after_bracket[..end];
+        let ip: std::net::Ipv6Addr = inside.parse().ok()?;
+        let tail = &after_bracket[end + 1..];
+        let port = if tail.is_empty() {
+            None
+        } else {
+            Some(tail.strip_prefix(':')?)
+        };
+        (format!("[{}]", ip), port)
+    } else {
+        let mut parts = rest.splitn(2, ':');
+        let raw_host = parts.next()?;
+        let port = parts.next();
+        if raw_host.is_empty() {
+            return None;
+        }
+        let host = if let Some(domain) = raw_host.strip_prefix("*.") {
+            if !allow_wildcard || scheme != "https" || !is_valid_origin_hostname(domain) {
+                return None;
+            }
+            format!("*.{domain}")
+        } else if raw_host.contains('*') {
+            return None;
+        } else if let Ok(ip) = raw_host.parse::<std::net::Ipv4Addr>() {
+            ip.to_string()
+        } else if is_valid_origin_hostname(raw_host) {
+            raw_host.to_string()
+        } else {
+            return None;
+        };
+        (host, port)
+    };
+    let port = match port_raw {
+        None => None,
+        Some(raw_port) => {
+            if raw_port.is_empty() || !raw_port.chars().all(|character| character.is_ascii_digit()) {
+                return None;
+            }
+            let port: u16 = raw_port.parse().ok()?;
+            if port == 0 {
+                return None;
+            }
+            if (scheme == "http" && port == 80) || (scheme == "https" && port == 443) {
+                None
+            } else {
+                Some(port)
+            }
+        }
+    };
+    Some(match port {
+        Some(port) => format!("{scheme}://{host}:{port}"),
+        None => format!("{scheme}://{host}"),
+    })
+}
+
+/// Normalize one CSP source declared by a plugin page.
+///
+/// Only `http(s)` origins are accepted (with an optional trailing root `/`),
+/// plus `https://*.example.com` wildcards. `data:`, `javascript:`, `blob:`,
+/// bare `*`, paths, queries, fragments and credentials are rejected.
+pub fn normalize_page_csp_source(raw: &str) -> Option<String> {
+    normalize_origin_with_options(raw, true, true)
+}
+
+/// Normalize a strict `http(s)` Origin (no path, query, fragment, credentials
+/// or wildcard).
+pub fn normalize_http_origin(raw: &str) -> Option<String> {
+    normalize_origin_with_options(raw, false, false)
+}
+
+/// Extract the normalized origin from a full `http(s)` URL.
+pub fn origin_from_url(raw: &str) -> Option<String> {
+    let parsed = url::Url::parse(raw.trim()).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    let host = match parsed.host()? {
+        url::Host::Ipv6(ip) => format!("[{}]", ip),
+        url::Host::Ipv4(ip) => ip.to_string(),
+        url::Host::Domain(domain) => {
+            let domain = domain.to_ascii_lowercase();
+            if !is_valid_origin_hostname(&domain) {
+                return None;
+            }
+            domain
+        }
+    };
+    let mut origin = format!("{}://{}", parsed.scheme(), host);
+    if let Some(port) = parsed.port() {
+        origin.push_str(&format!(":{port}"));
+    }
+    Some(origin)
 }
 
 /// Launcher declared by `magpie.privacyModels` for a plugin-local detector.
@@ -997,6 +1220,12 @@ pub struct InstalledPluginRecord {
     /// merged with `aiToolbox.permissions`).
     #[serde(default)]
     pub permissions: Vec<String>,
+    /// External CSP sources declared by `aiToolbox.pageCsp`.
+    #[serde(default)]
+    pub page_csp: PluginPageCspManifest,
+    /// User-approved page policy flags.
+    #[serde(default)]
+    pub page_policy: PluginPagePolicy,
     /// Capability matrix resolved from the package manifest.
     #[serde(default)]
     pub contributions: PluginContributions,
@@ -2051,6 +2280,8 @@ mod tests {
             fs_roots: Vec::new(),
             net_allow_hosts: Vec::new(),
             permissions: Vec::new(),
+            page_csp: Default::default(),
+            page_policy: Default::default(),
             contributions: PluginContributions::default(),
             privacy_rules: None,
             gateway_widgets: Vec::new(),

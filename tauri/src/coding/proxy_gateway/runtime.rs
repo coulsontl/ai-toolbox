@@ -1821,7 +1821,8 @@ fn begin_live_request(
             match magpie_route.kind {
                 MagpieCompatRouteKind::Models
                 | MagpieCompatRouteKind::Quotas
-                | MagpieCompatRouteKind::Route => return None,
+                | MagpieCompatRouteKind::Route
+                | MagpieCompatRouteKind::Notify => return None,
                 MagpieCompatRouteKind::Inference { .. } | MagpieCompatRouteKind::NonChat { .. } => {
                     let app_type = self::observability::app_type_for_request(
                         request,

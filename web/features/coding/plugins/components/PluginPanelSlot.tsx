@@ -23,6 +23,8 @@ import {
 } from '../utils/pluginBridge';
 import { handleExtensionChannelsBridgeRequest } from '../utils/extensionChannelsBridge';
 import { handleExtensionGatewayBridgeRequest } from '../utils/extensionGatewayBridge';
+import { handleExtensionNotifyBridgeRequest } from '../utils/extensionNotifyBridge';
+import { resolvePluginPageFrameOriginPolicy } from '../utils/pluginPageBridgeGuard';
 import { formatPluginError, getPluginPageTitle } from '../utils/pluginFormatters';
 import type { PluginBridgeTheme } from '../utils/pluginPageTheme';
 import styles from './PluginPanelSlot.module.less';
@@ -149,6 +151,18 @@ const PluginPanelFrame: React.FC<PluginPanelFrameProps> = ({
 
   const sessionUrl = session?.url ?? null;
 
+  // Static panels may opt into an isolated `allow-same-origin` origin. The
+  // guard also rejects same-origin `session.url`, so the frame never gains
+  // panel-origin access.
+  const frameOriginPolicy = React.useMemo(
+    () => resolvePluginPageFrameOriginPolicy({
+      sessionUrl,
+      allowSameOrigin: session?.allowSameOrigin,
+      hostOrigin: window.location.origin,
+    }),
+    [session?.allowSameOrigin, sessionUrl],
+  );
+
   const bridgeNonce = React.useMemo(() => {
     if (!sessionUrl) {
       return '';
@@ -220,9 +234,9 @@ const PluginPanelFrame: React.FC<PluginPanelFrameProps> = ({
     }
     iframeRef.current?.contentWindow?.postMessage(
       { magpie: 1, event: 'theme', data: theme },
-      '*',
+      frameOriginPolicy.targetOrigin,
     );
-  }, [handshakeDone, session, theme]);
+  }, [frameOriginPolicy, handshakeDone, session, theme]);
 
   React.useEffect(() => {
     if (!session || !handshakeDone) {
@@ -230,9 +244,9 @@ const PluginPanelFrame: React.FC<PluginPanelFrameProps> = ({
     }
     iframeRef.current?.contentWindow?.postMessage(
       { magpie: 1, event: 'visibility', data: { visible: active } },
-      '*',
+      frameOriginPolicy.targetOrigin,
     );
-  }, [active, handshakeDone, session]);
+  }, [active, frameOriginPolicy, handshakeDone, session]);
 
   React.useLayoutEffect(() => {
     if (!session) {
@@ -253,6 +267,9 @@ const PluginPanelFrame: React.FC<PluginPanelFrameProps> = ({
         error?: string;
       } | null;
       if (!message || message.magpie !== 1) {
+        return;
+      }
+      if (frameOriginPolicy.allowSameOrigin && event.origin !== frameOriginPolicy.eventOrigin) {
         return;
       }
 
@@ -292,7 +309,7 @@ const PluginPanelFrame: React.FC<PluginPanelFrameProps> = ({
       const respond = (payload: PluginBridgeResponse) => {
         iframe.contentWindow?.postMessage(
           { magpie: 1, id: requestId, ...payload },
-          '*',
+          frameOriginPolicy.targetOrigin,
         );
       };
 
@@ -551,6 +568,14 @@ const PluginPanelFrame: React.FC<PluginPanelFrameProps> = ({
             if (gatewayResponse) {
               return gatewayResponse;
             }
+            const notifyResponse = await handleExtensionNotifyBridgeRequest(
+              panel.pluginId,
+              message.method ?? '',
+              params,
+            );
+            if (notifyResponse) {
+              return notifyResponse;
+            }
             return { ok: false, error: `unknown bridge method: ${message.method}` };
           }
         }
@@ -563,7 +588,7 @@ const PluginPanelFrame: React.FC<PluginPanelFrameProps> = ({
 
     window.addEventListener('message', handleMessage);
     return () => window.removeEventListener('message', handleMessage);
-  }, [bridgeNonce, contextExtra, panel.panelId, panel.pluginId, panel.slot, session, t]);
+  }, [bridgeNonce, contextExtra, frameOriginPolicy, panel.panelId, panel.pluginId, panel.slot, session, t]);
 
   const panelTitle = getPluginPageTitle(
     { title: panel.title || pluginName, titles: panel.titles ?? {} },
@@ -607,7 +632,9 @@ const PluginPanelFrame: React.FC<PluginPanelFrameProps> = ({
             className={styles.iframe}
             src={frameSrc}
             title={panelTitle}
-            sandbox="allow-scripts"
+            sandbox={frameOriginPolicy.allowSameOrigin
+              ? 'allow-scripts allow-same-origin'
+              : 'allow-scripts'}
             referrerPolicy="no-referrer"
             onLoad={handleFrameLoad}
           />

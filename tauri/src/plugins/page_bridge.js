@@ -67,6 +67,9 @@
 //                                            (needs gateway:stats:read)
 //   aiToolbox.gateway.onFilterChange(fn)      fn(filter) on the host's filter changes
 //   aiToolbox.gateway.resize(height)          asks the host widget frame to resize
+//   aiToolbox.notify.send(title, body, data)  sends a notification through the
+//                                            user's configured channels
+//                                            (needs tasks:notify)
 //
 // A page may never reach the network or the host's API itself: the page
 // server's policy allows only the page's own files, and everything that needs
@@ -823,6 +826,23 @@
           );
         }
       },
+    },
+    // Host extension: deliver a notification through the user's configured
+    // channels. Re-authorized in Rust against the tasks:notify permission.
+    notify: {
+      send: (title, body, data) =>
+        call(
+          "extension.notify.send",
+          {
+            title: title == null ? "" : String(title),
+            body: body == null ? "" : String(body),
+            data:
+              data && typeof data === "object" && !Array.isArray(data)
+                ? data
+                : undefined,
+          },
+          20000
+        ),
     },
     error: (error) => report(error),
   };

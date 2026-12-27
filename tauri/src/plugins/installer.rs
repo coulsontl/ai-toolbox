@@ -28,12 +28,13 @@ use super::tasks::types::{
     MAX_FIELDS as MAX_TASK_FIELDS, MAX_SCRIPT_BYTES, MAX_STATUS_FIELDS as MAX_TASK_STATUS_FIELDS,
 };
 use super::types::{
-    empty_json_object, InstalledPluginRecord, PluginActionManifest, PluginContributions,
-    PluginDeclaredFsRoot, PluginGatewayWidgetManifest, PluginKind, PluginLocalizedText,
-    PluginPageManifest, PluginPanelManifest, PluginPrivacyModelsLauncher,
-    PluginPrivacyRuleCategory, PluginPrivacyRulesManifest, PluginReaderManifest,
-    PluginReaderSupport, PluginTabManifest, PluginTaskManifest, PluginTrayManifest,
-    PluginTrayMenuItem, DEFAULT_GATEWAY_WIDGET_HEIGHT, DEFAULT_GATEWAY_WIDGET_SPAN,
+    empty_json_object, normalize_page_csp_source, InstalledPluginRecord, PluginActionManifest,
+    PluginContributions, PluginDeclaredFsRoot, PluginGatewayWidgetManifest, PluginKind,
+    PluginLocalizedText, PluginPageCspManifest, PluginPageManifest, PluginPanelManifest,
+    PluginPrivacyModelsLauncher, PluginPrivacyRuleCategory, PluginPrivacyRulesManifest,
+    PluginReaderManifest, PluginReaderSupport, PluginTabManifest, PluginTaskManifest,
+    PluginTrayManifest, PluginTrayMenuItem, DEFAULT_GATEWAY_WIDGET_HEIGHT,
+    DEFAULT_GATEWAY_WIDGET_SPAN, MAX_PAGE_CSP_SOURCES_PER_DIRECTIVE,
 };
 use super::version::is_newer_version;
 
@@ -864,6 +865,7 @@ pub struct PackageInspection {
     pub fs_roots: Vec<PluginDeclaredFsRoot>,
     pub net_allow_hosts: Vec<String>,
     pub permissions: Vec<String>,
+    pub page_csp: PluginPageCspManifest,
     pub contributions: PluginContributions,
     pub privacy_rules: Option<PluginPrivacyRulesManifest>,
     pub options: Value,
@@ -1033,6 +1035,7 @@ pub fn inspect_installed_package(path: &Path) -> Result<PackageInspection, Strin
         );
     }
     let net_allow_hosts = parse_net_allow_hosts(package.ai_toolbox.as_ref());
+    let page_csp = parse_page_csp(package.ai_toolbox.as_ref());
     // Both permission namespaces grant the same host capabilities; Magpie's
     // spelling stays first so its declaration order is preserved.
     let mut permissions = magpie_string_array(&magpie, "permissions");
@@ -1188,6 +1191,7 @@ pub fn inspect_installed_package(path: &Path) -> Result<PackageInspection, Strin
         fs_roots,
         net_allow_hosts,
         permissions,
+        page_csp,
         contributions,
         privacy_rules,
         options: magpie
@@ -2765,6 +2769,62 @@ fn parse_net_allow_hosts(ai_toolbox: Option<&Value>) -> Vec<String> {
     hosts
 }
 
+/// External page CSP sources declared by `aiToolbox.pageCsp`.
+fn parse_page_csp(ai_toolbox: Option<&Value>) -> PluginPageCspManifest {
+    let Some(page_csp) = ai_toolbox.and_then(|value| value.get("pageCsp")) else {
+        return PluginPageCspManifest::default();
+    };
+    let Some(object) = page_csp.as_object() else {
+        log::warn!("Skipping aiToolbox.pageCsp: not a JSON object");
+        return PluginPageCspManifest::default();
+    };
+    for key in object.keys() {
+        if !matches!(
+            key.as_str(),
+            "scriptSrc" | "connectSrc" | "imgSrc" | "frameSrc"
+        ) {
+            log::warn!("Skipping unknown aiToolbox.pageCsp field '{key}'");
+        }
+    }
+    let parse_directive = |field: &str| -> Vec<String> {
+        let Some(value) = object.get(field) else {
+            return Vec::new();
+        };
+        let Some(entries) = value.as_array() else {
+            log::warn!("Skipping aiToolbox.pageCsp.{field}: not an array");
+            return Vec::new();
+        };
+        let mut sources = Vec::new();
+        for (index, entry) in entries
+            .iter()
+            .take(MAX_PAGE_CSP_SOURCES_PER_DIRECTIVE)
+            .enumerate()
+        {
+            let Some(raw) = entry.as_str() else {
+                log::warn!("Skipping aiToolbox.pageCsp.{field}[{index}]: not a string");
+                continue;
+            };
+            match normalize_page_csp_source(raw) {
+                Some(source) => {
+                    if !sources.contains(&source) {
+                        sources.push(source);
+                    }
+                }
+                None => log::warn!(
+                    "Skipping aiToolbox.pageCsp.{field}[{index}]: invalid source '{raw}'"
+                ),
+            }
+        }
+        sources
+    };
+    PluginPageCspManifest {
+        script_src: parse_directive("scriptSrc"),
+        connect_src: parse_directive("connectSrc"),
+        img_src: parse_directive("imgSrc"),
+        frame_src: parse_directive("frameSrc"),
+    }
+}
+
 /// Normalize one allow-list entry: lower-case, trimmed, a bare hostname, a
 /// `*.domain` wildcard, or an IP literal. Empty strings, bare `*`, scheme
 /// prefixes and paths are refused.
@@ -3795,6 +3855,7 @@ fn record_from_inspection(
         fs_roots: inspection.fs_roots,
         net_allow_hosts: inspection.net_allow_hosts,
         permissions: inspection.permissions,
+        page_csp: inspection.page_csp,
         contributions: inspection.contributions,
         privacy_rules: inspection.privacy_rules,
         options: inspection.options,
@@ -4461,6 +4522,10 @@ fn finalize_installed_plugin(
             record.options = existing.options.clone();
         }
         record.installed_at = existing.installed_at.clone();
+        record.page_policy = existing.page_policy.clone();
+        if PluginPageCspManifest::has_unapproved_additions(&existing.page_csp, &record.page_csp) {
+            record.page_policy.allow_external_csp = false;
+        }
     }
     let market_index = if missing_market_metadata(&record) {
         market::local_market_metadata(paths)
@@ -4575,6 +4640,14 @@ pub fn refresh_installed_plugins(
                     last_error: None,
                     ..record.clone()
                 };
+                updated.page_csp = inspection.page_csp;
+                updated.page_policy = record.page_policy.clone();
+                if PluginPageCspManifest::has_unapproved_additions(
+                    &record.page_csp,
+                    &updated.page_csp,
+                ) {
+                    updated.page_policy.allow_external_csp = false;
+                }
                 let market_key = updated.package_name.clone();
                 fill_missing_metadata(&mut updated, Some(&record), market_index.get(&market_key));
                 updated
@@ -4859,6 +4932,7 @@ async fn cleanup_uninstalled_plugin_package(
 mod tests {
     use super::*;
     use crate::plugins::git_plugin::test_support::GitRepoFixture;
+    use crate::plugins::types::PluginPagePolicy;
 
     fn write_package(dir: &Path, package_json: &str) {
         fs::create_dir_all(dir).unwrap();
@@ -8326,5 +8400,195 @@ mod tests {
         assert!(store::get_installed_plugin(&db, "builtin:search-x")
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn page_csp_manifest_sources_are_normalized_and_bounded() {
+        let root = tempfile::tempdir().unwrap();
+        let plugin = root.path().join("csp-demo");
+        let many_frames: Vec<String> = (0..40)
+            .map(|index| format!("\"https://frame{index}.example.com\""))
+            .collect();
+        write_package(
+            &plugin,
+            &format!(
+                r#"{{
+                    "name":"csp-demo",
+                    "magpie":{{"page":{{"file":"index.html"}}}},
+                    "aiToolbox":{{
+                        "pageCsp":{{
+                            "scriptSrc":[
+                                " HTTPS://CDN.Example.COM/ ",
+                                "https://cdn.example.com",
+                                "https://*.assets.example.com:443",
+                                "https://[::1]:8443/",
+                                "http://127.0.0.1:8080/path",
+                                "javascript:alert(1)",
+                                "*",
+                                "https://*",
+                                "data:",
+                                "blob:",
+                                "https://user@example.com",
+                                "https://a.example.com;b",
+                                123,
+                                "http://localhost:8080"
+                            ],
+                            "connectSrc":"https://not-an-array.example.com",
+                            "imgSrc":["https://img.example.com"],
+                            "frameSrc":[{}],
+                            "unknown":"ignored"
+                        }}
+                    }}
+                }}"#,
+                many_frames.join(",")
+            ),
+        );
+        write_page(&plugin, "index.html", "<html></html>");
+        let inspection = inspect_installed_package(&plugin).unwrap();
+        let csp = inspection.page_csp;
+        assert_eq!(
+            csp.script_src,
+            vec![
+                "https://cdn.example.com",
+                "https://*.assets.example.com",
+                "https://[::1]:8443",
+                "http://localhost:8080",
+            ]
+        );
+        assert!(csp.connect_src.is_empty());
+        assert_eq!(csp.img_src, vec!["https://img.example.com"]);
+        assert_eq!(csp.frame_src.len(), MAX_PAGE_CSP_SOURCES_PER_DIRECTIVE);
+
+        // Non-object pageCsp declarations are ignored rather than failing the install.
+        let plugin = root.path().join("csp-not-object");
+        write_package(
+            &plugin,
+            r#"{"name":"csp-not-object","magpie":{"page":{"file":"index.html"}},"aiToolbox":{"pageCsp":["https://cdn.example.com"]}}"#,
+        );
+        write_page(&plugin, "index.html", "<html></html>");
+        let inspection = inspect_installed_package(&plugin).unwrap();
+        assert!(inspection.page_csp.is_empty());
+    }
+
+    #[test]
+    fn reinstalling_keeps_page_policy_but_resets_approval_on_new_csp_sources() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(root.path());
+        let plugin = paths.root().join("csp-reinstall");
+        let package = |script_src: &str| {
+            format!(
+                r#"{{"name":"csp-reinstall","magpie":{{"page":{{"file":"index.html"}}}},"aiToolbox":{{"pageCsp":{{"scriptSrc":[{script_src}]}}}}}}"#
+            )
+        };
+        write_package(&plugin, &package("\"https://cdn.example.com\""));
+        write_page(&plugin, "index.html", "<html></html>");
+
+        let existing = InstalledPluginRecord {
+            id: "csp-reinstall".to_string(),
+            spec: plugin.to_string_lossy().to_string(),
+            package_name: "csp-reinstall".to_string(),
+            source_type: "local".to_string(),
+            local_path: plugin.to_string_lossy().to_string(),
+            enabled: true,
+            page_csp: PluginPageCspManifest {
+                script_src: vec!["https://cdn.example.com".to_string()],
+                ..PluginPageCspManifest::default()
+            },
+            page_policy: PluginPagePolicy {
+                allow_external_csp: true,
+                allow_same_origin: true,
+            },
+            ..InstalledPluginRecord::default()
+        };
+        store::upsert_installed_plugin(&db, &existing).unwrap();
+
+        let inspection = inspect_installed_package(&plugin).unwrap();
+        let record = finalize_installed_plugin(
+            &db,
+            &paths,
+            "csp-reinstall".to_string(),
+            plugin.to_string_lossy().to_string(),
+            "local",
+            None,
+            plugin.to_string_lossy().to_string(),
+            inspection,
+        )
+        .unwrap();
+        assert!(record.page_policy.allow_external_csp);
+        assert!(record.page_policy.allow_same_origin);
+
+        // A reinstall that adds a source withdraws external CSP approval while
+        // keeping the same-origin preference.
+        write_package(
+            &plugin,
+            &package("\"https://cdn.example.com\",\"https://new.example.com\""),
+        );
+        let inspection = inspect_installed_package(&plugin).unwrap();
+        let record = finalize_installed_plugin(
+            &db,
+            &paths,
+            "csp-reinstall".to_string(),
+            plugin.to_string_lossy().to_string(),
+            "local",
+            None,
+            plugin.to_string_lossy().to_string(),
+            inspection,
+        )
+        .unwrap();
+        assert!(!record.page_policy.allow_external_csp);
+        assert!(record.page_policy.allow_same_origin);
+        assert_eq!(
+            record.page_csp.script_src,
+            vec!["https://cdn.example.com", "https://new.example.com"]
+        );
+
+        // Refresh follows the same rule.
+        store::upsert_installed_plugin(
+            &db,
+            &InstalledPluginRecord {
+                page_policy: PluginPagePolicy {
+                    allow_external_csp: true,
+                    allow_same_origin: true,
+                },
+                ..record.clone()
+            },
+        )
+        .unwrap();
+        write_package(
+            &plugin,
+            &package(
+                "\"https://cdn.example.com\",\"https://new.example.com\",\"https://third.example.com\"",
+            ),
+        );
+        let refreshed = refresh_installed_plugins(&db, &paths).unwrap();
+        let refreshed = refreshed
+            .iter()
+            .find(|candidate| candidate.id == "csp-reinstall")
+            .unwrap();
+        assert!(!refreshed.page_policy.allow_external_csp);
+        assert!(refreshed.page_policy.allow_same_origin);
+
+        store::upsert_installed_plugin(
+            &db,
+            &InstalledPluginRecord {
+                page_policy: PluginPagePolicy {
+                    allow_external_csp: true,
+                    allow_same_origin: true,
+                },
+                ..refreshed.clone()
+            },
+        )
+        .unwrap();
+        let refreshed = refresh_installed_plugins(&db, &paths).unwrap();
+        let refreshed = refreshed
+            .iter()
+            .find(|candidate| candidate.id == "csp-reinstall")
+            .unwrap();
+        assert!(
+            refreshed.page_policy.allow_external_csp,
+            "refresh without new sources keeps approval"
+        );
+        assert!(refreshed.page_policy.allow_same_origin);
     }
 }

@@ -70,6 +70,35 @@ docker compose logs -f ai-toolbox
 - 请求 `GET /health`，要求 HTTP 200 且 JSON 中 `gatewayRunning != false`，单次超时 5 秒。
 - 分端口模式下检查的是网关端口的 `/health`；即使面板正常，网关未运行（`gatewayRunning=false`）仍会 unhealthy。
 
+### 2.4 插件页面独立入口（可选，用于逐插件 `allow-same-origin`）
+
+默认单端口 / 分端口部署中，插件页面 `/_plugin/*` 与主管理面板同源（相对路径），无头模式下逐插件页面策略的 `allow-same-origin` 会被**前后端双重硬拒绝**（服务端 `PUT /v1/plugins/:id/page-policy` 开启 `allowSameOrigin: true` 返回 400，页面打开时 `effectiveAllowSameOrigin` 强制为 `false`），以防止插件页面携带面板 Cookie 或访问同源 `/_rpc`。要让无头部署中的插件页面与主面板异源、从而安全启用逐插件 `allow-same-origin`，需配置以下两个变量之一（或同时配置）：
+
+- **`AI_TOOLBOX_PLUGIN_PORT`**：为 `/_plugin/*` 启动独立监听端口。该端口只挂载 `/_plugin/*`（页面文件、页面服务代理与桥接），其它路径一律返回 404；不暴露 `/_rpc`、`/api/panel`、静态面板或网关路由。设置后，主面板/网关端口不再提供 `/_plugin/*`。必须与 `AI_TOOLBOX_GATEWAY_PORT` 和 `AI_TOOLBOX_PANEL_PORT` 不同，否则启动失败。仅配置端口时，插件页面 URL 按请求 `Host` + 端口自动生成（例如请求 `Host: toolbox.example.com` 时得到 `http://toolbox.example.com:<PLUGIN_PORT>/_plugin/...`；经 TLS 反代时按 `X-Forwarded-Proto` 推导 `https`），因此反向代理必须正确传递 `Host` 与 `X-Forwarded-Proto`（并配置 `AI_TOOLBOX_TRUSTED_PROXIES`）。
+- **`AI_TOOLBOX_PLUGIN_ORIGIN`**：声明浏览器可见的插件页面外部 origin（例如 `https://plugins.example.com`）。必须是严格的 `http(s)` origin（无路径、查询、片段、凭据，可带尾部 `/`），非法值导致启动失败；若同时设置 `AI_TOOLBOX_PUBLIC_URL`，其 origin 必须与 `AI_TOOLBOX_PLUGIN_ORIGIN` 不同，否则启动失败。配置后插件页面 URL 直接使用该 origin；`isolatedOrigin` 以它与面板 origin（`AI_TOOLBOX_PUBLIC_URL` 的 origin 或当前请求 origin）是否不同判定。
+
+两者都不配置（单端口同源）时，`plugin page-policy get <id>` 的 `isolatedOrigin=false`、`isolatedOriginReason` 会提示需要配置 `AI_TOOLBOX_PLUGIN_PORT` 或异源 `AI_TOOLBOX_PLUGIN_ORIGIN`。逐插件 `allow-same-origin` 仍需用户通过 `aitoolbox plugin page-policy set <pluginId> --allow-same-origin true`（或桌面插件详情）显式批准，默认 `false`；`allowExternalCsp` 同样默认 `false`，见 `references/plugins.md` §5.5.1。
+
+Docker Compose 配置片段示例（独立插件端口 + 反代外部 origin 二选一）：
+
+```yaml
+services:
+  ai-toolbox:
+    ports:
+      - "${AI_TOOLBOX_GATEWAY_PORT:-37123}:${AI_TOOLBOX_GATEWAY_PORT:-37123}"
+      # 独立插件页面端口（可选）：与网关/面板端口不同，需在防火墙/反代放行
+      - "${AI_TOOLBOX_PLUGIN_PORT:-37125}:${AI_TOOLBOX_PLUGIN_PORT:-37125}"
+    environment:
+      # 方案 A：仅用独立端口；反代需正确传递 Host 与 X-Forwarded-Proto
+      AI_TOOLBOX_PLUGIN_PORT: ${AI_TOOLBOX_PLUGIN_PORT:-37125}
+      # 方案 B：使用与 AI_TOOLBOX_PUBLIC_URL 异源的外部插件域名（配置后优先于端口推导 URL）
+      # AI_TOOLBOX_PLUGIN_ORIGIN: https://plugins.example.com
+      # 若经反向代理终止 TLS，把反代对端 IP/CIDR 加入可信代理白名单
+      AI_TOOLBOX_TRUSTED_PROXIES: ${AI_TOOLBOX_TRUSTED_PROXIES:-}
+```
+
+> 独立监听器绑定 `AI_TOOLBOX_HOST`（默认 `0.0.0.0`），容器内无需额外用户或目录；它只负责 `/_plugin/*`，`/_rpc`、`/api/panel`、面板静态资源与网关路由仍只在主端口提供。使用 `AI_TOOLBOX_PLUGIN_ORIGIN` 时，外部域名需反向代理到插件监听端口（若同时配置 `AI_TOOLBOX_PLUGIN_PORT`）或面板端口（未配置独立端口时，主端口仍承载 `/_plugin/*`）。
+
 ## 3. 环境变量完整对照表
 
 `docker-compose.yml` 会透传下表变量，`.env.example` 提供可直接复制的模板。`config.rs` 是服务端运行时变量名、解析规则与默认值的唯一事实源；`AI_TOOLBOX_MASTER_KEY` 由 `host/file_credentials.rs` 读取；`TZ` 由镜像 `ENV` / compose 提供并被 tzdata/chrono 读取。
@@ -80,6 +109,8 @@ docker compose logs -f ai-toolbox
 | `AI_TOOLBOX_HOST` | `0.0.0.0`（镜像 `ENV` 默认） | 容器内监听地址（IP，或 `localhost`）；保持 `0.0.0.0`，否则宿主端口映射无法访问。 |
 | `AI_TOOLBOX_GATEWAY_PORT` | `37123`（镜像 `ENV` 默认） | 网关端口；单端口模式下同时承载管理面板。必须是 1–65535 的端口号。 |
 | `AI_TOOLBOX_PANEL_PORT` | 空 | 留空为单端口模式；设置后启用分端口，值必须与 `AI_TOOLBOX_GATEWAY_PORT` 不同。 |
+| `AI_TOOLBOX_PLUGIN_PORT` | 空 | 可选的独立插件页面监听端口，必须与 `AI_TOOLBOX_GATEWAY_PORT` 和 `AI_TOOLBOX_PANEL_PORT` 不同（否则启动失败）。设置后独立监听器只提供 `/_plugin/*`（不暴露 `/_rpc`、`/api/panel`、静态面板或网关路由），主面板/网关端口不再提供 `/_plugin/*`；仅配置端口时插件页面 URL 按请求 `Host` + 端口生成。无头模式下该独立端口与主面板异源，可用于逐插件 `allow-same-origin`。 |
+| `AI_TOOLBOX_PLUGIN_ORIGIN` | 空 | 可选的外部插件页面 origin（如 `https://plugins.example.com`）。必须是严格 `http(s)` origin（无路径、查询、凭据，可带尾部 `/`），非法值导致启动失败；若同时设置 `AI_TOOLBOX_PUBLIC_URL`，两者 origin 必须不同，否则启动失败。配置后插件页面 URL 使用该 origin，并视为与主面板异源。 |
 | `AI_TOOLBOX_UI_DIR` | `/app/ui`（镜像 `ENV` 默认） | 面板静态资源目录（镜像构建产物）；未设置时回落到可执行文件同级的 `ui` 目录。 |
 | `AI_TOOLBOX_PUBLIC_URL` | 空 | 对外访问地址（含协议，可带子路径，例如 `https://toolbox.example.com`），用于面板展示外部网关/MCP/插件端点与插件页面 CSP 外部 origin。 |
 | `AI_TOOLBOX_IS_DOCKER` | `1`（镜像 `ENV`；未设置时检测 `/.dockerenv`） | 标记 Docker 运行形态，前端据此显示 Docker 升级提示；布尔值非法时回落到 `/.dockerenv` 检测。 |
@@ -137,6 +168,15 @@ docker compose logs -f ai-toolbox
 - **MCP 渠道作用域**：`/mcp/plugins`（兼容别名 `/mcp/magpie/tools`）会暴露所有渠道的插件工具。当 Fail-Closed 或 API Key 认证开启时，仅允许不限制渠道的全局 Key（`allowed_channel_ids` 为空）访问；携带渠道受限 Key 的请求返回 403 `api_key_channel_forbidden`。
 - 客户端访问网关时使用 `Authorization: Bearer <API Key>` 或对应 provider 的认证头；不同协议入口（`/v1`、`/anthropic`、`/plugin/<id>/...`）共用同一套 Key 体系。
 - 只有确实不需要网关鉴权的纯内网环境才考虑设置 `AI_TOOLBOX_ALLOW_NO_KEY=1`。
+
+### 4.5 插件页面隔离与页面策略
+
+- 无头单端口/分端口默认拓扑下，插件页面 `/_plugin/*` 与主管理面板同源：iframe 固定使用 `sandbox allow-scripts`（opaque origin），`connect-src` 只放行页面自身与 token 作用域服务代理，页面无法读取面板 Cookie 或调用同源 `/_rpc`。逐插件的 `allow-same-origin` 在此形态下被前后端双重硬拒绝（服务端 `PUT page-policy` 返回 400；页面打开时 `effectiveAllowSameOrigin` 强制为 `false`），不要尝试绕过。
+- 配置 `AI_TOOLBOX_PLUGIN_PORT` 或与 `AI_TOOLBOX_PUBLIC_URL` 异源的 `AI_TOOLBOX_PLUGIN_ORIGIN` 后，插件页面由独立端口/域名提供，与主面板异源；此时用户可通过 `aitoolbox plugin page-policy set <pluginId> --allow-same-origin true`（或桌面插件详情）逐插件开启 `allow-same-origin`。开启后页面服务代理仍只接受 `Origin` 为空、`null` 或与插件页面 origin 完全一致的请求，其它来源 403；iframe 的 `frame-ancestors` 仅允许 `'self'` 与主面板 origin。
+- 页面外链源（`aiToolbox.pageCsp` 的 `scriptSrc` / `connectSrc` / `imgSrc` / `frameSrc`）默认不进入 CSP，需用户通过 `--allow-external-csp true` 显式批准；升级或重装新增了未批准源时 `allowExternalCsp` 自动重置为 `false` 需重新审阅。
+- 任何页面策略变更（`plugin page-policy set`）都会立即吊销该插件全部旧页面 token，下次打开页面按新 CSP / sandbox 重签；插件启停、重载或入口/服务端口/CSP/策略变化同样会撤销旧 token。
+- 独立插件监听端口只挂载 `/_plugin/*`，不暴露 `/_rpc`、`/api/panel`、静态面板或网关路由；它仍使用同一套页面 token 校验（128 位 HMAC），不要把面板端口直接当作插件端口使用。
+- 统一通知的内部通道 `POST /v1/magpie/notify` 只在网关主端口提供，且仅限本机回环 + `X-AI-Toolbox-Host-Token`（Bun 宿主注入），普通 API Key、远程连接与反代外部请求不可用，也不写请求日志/统计。
 
 ## 5. 容器内操作 `aitoolbox`
 
@@ -204,3 +244,5 @@ docker exec ai-toolbox aitoolbox --help
 - **备份恢复后凭据不可用**：检查 `AI_TOOLBOX_MASTER_KEY` 是否与备份时一致，或 `/data/plugins/keys/master.key` 是否随备份一起恢复；主密钥缺失/不匹配时凭据读取 fail-closed，不会自动覆盖生成新密钥导致旧数据丢失。
 - **Docker 构建失败**：网络受限时传 `--build-arg HTTP_PROXY=... --build-arg HTTPS_PROXY=...`；Bun 下载慢或 GitHub 不可达时用 `BUN_DOWNLOAD_BASE` 指向可信镜像源（校验和仍必须匹配固定值）；`rust-builder` 仅支持 `amd64 → amd64`、`amd64 → arm64`、`arm64 → arm64`；修改 Cargo 版本但未同步锁文件时运行 `node scripts/sync-tauri-version.mjs`，否则 `cargo build --locked` 会失败。
 - **数据卷与备份**：全部跨重启状态在 `/data`（`ai-toolbox.db`、`logs/`、`tmp/`、`plugins/`、`proxy-gateway/`、`skills/`、`image-studio/`、`cache/`、`home/`、`config/`、`xdg-data/`、`state/` 等）。整卷冷备份前先 `docker compose stop`，用 `tar` 打包 `data` 后 `docker compose start`；不要在容器运行时直接只复制 `ai-toolbox.db`（可能含未 checkpoint 的 WAL），热备至少同时复制 `.db` / `.db-wal` / `.db-shm` 或使用面板的应用内备份。`/data` 含管理员密码哈希、API Key、插件/官方账号凭据、SSH 私钥与加密主密钥，请限制宿主机 `./data` 目录权限，备份文件按敏感数据保管。
+- **插件页面 `allow-same-origin` 被拒或 `plugin page-policy set` 返回 400**：无头单端口或 `AI_TOOLBOX_PLUGIN_ORIGIN` 与 `AI_TOOLBOX_PUBLIC_URL` 同源时 `isolatedOrigin=false`，服务端会拒绝开启 `allowSameOrigin`；先用 `docker exec ai-toolbox aitoolbox plugin page-policy get <id> --json` 查看 `isolatedOrigin` / `isolatedOriginReason`，再按 §2.4 配置 `AI_TOOLBOX_PLUGIN_PORT`（并映射该端口）或异源 `AI_TOOLBOX_PLUGIN_ORIGIN` 后重启容器。若配置了 `AI_TOOLBOX_PLUGIN_PORT` 但页面打不开或 URL 端口错误，检查反向代理是否保留 `Host`、传递 `X-Forwarded-Proto` 且把 `AI_TOOLBOX_TRUSTED_PROXIES` 配成反代对端地址；出现 `Failed to bind plugin page listener` 说明端口被占用或与网关/面板端口冲突。
+- **`/v1/magpie/notify` 返回 403/401**：该内部通知通道只接受本机回环连接 + Bun 宿主注入的 `X-AI-Toolbox-Host-Token`，普通用户 API Key、远程连接或经反代从外部访问都不可用（403 `forbidden`；服务端 Fail-Closed 下非回环且无有效 Key 的请求会先在鉴权层返回 401）。插件通知失败时检查插件是否启用并声明 `tasks:notify`、任务实例是否打开「允许通知」，以及 `aitoolbox plugin host-status`。

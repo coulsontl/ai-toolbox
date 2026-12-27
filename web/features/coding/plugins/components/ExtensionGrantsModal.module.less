@@ -205,6 +205,98 @@
   padding-top: 1px;
 }
 
+.policyBlock {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--pl-divider);
+}
+
+.policyBlockTitle {
+  color: var(--pl-text-secondary);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.cspList {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.cspRow {
+  display: flex;
+  min-width: 0;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.cspDirective {
+  flex: 0 0 auto;
+  min-width: 112px;
+  color: var(--pl-text-secondary);
+  font-size: 11px;
+  font-weight: 560;
+  line-height: 20px;
+}
+
+.cspSources {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.cspSource {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: var(--pl-radius-tag);
+  background: var(--pl-surface-raised);
+  color: var(--pl-text-secondary);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  line-height: 18px;
+  overflow-wrap: anywhere;
+}
+
+.policyRow {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--pl-divider);
+}
+
+.policyRowMain {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.policyRowTitle {
+  color: var(--pl-text-primary);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.policyRowHint {
+  color: var(--pl-text-muted);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.policyRowControl {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+}
+
 .actionButton {
   display: inline-flex;
   min-height: 30px;

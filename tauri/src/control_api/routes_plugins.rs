@@ -20,9 +20,9 @@ use crate::plugins::store;
 use crate::settings::proxy_pool::{normalize_proxy_selection, ProxySelection};
 use crate::plugins::test_runs::{self, ListTestRunsFilter};
 use crate::plugins::types::{
-    PluginSettings, READER_IDLE_TIMEOUT_SECS_MAX, READER_IDLE_TIMEOUT_SECS_MIN,
-    READER_JOB_TIMEOUT_SECS_MAX, READER_JOB_TIMEOUT_SECS_MIN, READER_MAX_FILE_SIZE_MB_MAX,
-    READER_MAX_FILE_SIZE_MB_MIN,
+    PluginPagePolicyPatch, PluginSettings, READER_IDLE_TIMEOUT_SECS_MAX,
+    READER_IDLE_TIMEOUT_SECS_MIN, READER_JOB_TIMEOUT_SECS_MAX, READER_JOB_TIMEOUT_SECS_MIN,
+    READER_MAX_FILE_SIZE_MB_MAX, READER_MAX_FILE_SIZE_MB_MIN,
 };
 use crate::plugins::{commands as plugin_commands, PluginManagerState};
 
@@ -600,6 +600,11 @@ async fn dispatch_nested(
             .map_err(ApiError::from)?;
             Ok(redacted(serde_json::to_value(record)?))
         }
+        (&Method::GET, id, "page-policy", "") => get_page_policy(context, id),
+        (&Method::PUT, id, "page-policy", "") => save_page_policy(context, id, &body).await,
+        (_, _id, "page-policy", "") if is_page_policy_path(segments) => {
+            Err(page_policy_method_error(method, segments))
+        }
         // /plugins/:id
         (&Method::GET, id, "", "") => {
             let manager = manager_state(context);
@@ -634,6 +639,99 @@ async fn dispatch_nested(
             segments.join("/")
         ))),
     }
+}
+
+/// Read one plugin's page CSP / sandbox policy view.
+fn get_page_policy(context: &ServerContext, id: &str) -> ApiResult<Value> {
+    let manager = manager_state(context);
+    store::get_installed_plugin(manager.db(), id)
+        .map_err(ApiError::from)?
+        .ok_or_else(|| ApiError::not_found(format!("Plugin '{id}' is not installed")))?;
+    let view = plugin_commands::plugins_get_page_policy(manager, id.to_string())
+        .map_err(ApiError::from)?;
+    Ok(redacted(serde_json::to_value(view)?))
+}
+
+fn is_page_policy_path(segments: &[String]) -> bool {
+    segments.len() == 3 && segments.get(2).map(String::as_str) == Some("page-policy")
+}
+
+fn page_policy_method_error(method: &Method, segments: &[String]) -> ApiError {
+    ApiError::new(
+        405,
+        "method_not_allowed",
+        format!(
+            "Method {method} is not allowed on '/{}'",
+            segments.join("/")
+        ),
+    )
+}
+
+fn parse_page_policy_patch(body: &Value) -> ApiResult<PluginPagePolicyPatch> {
+    let object = require_object(body)?;
+    reject_unknown_fields(
+        object,
+        &["allowExternalCsp", "allowSameOrigin"],
+        "plugin page policy",
+    )?;
+    let allow_external_csp = match object.get("allowExternalCsp") {
+        None => None,
+        Some(value) => Some(
+            value
+                .as_bool()
+                .ok_or_else(|| ApiError::bad_request("'allowExternalCsp' must be a boolean"))?,
+        ),
+    };
+    let allow_same_origin = match object.get("allowSameOrigin") {
+        None => None,
+        Some(value) => Some(
+            value
+                .as_bool()
+                .ok_or_else(|| ApiError::bad_request("'allowSameOrigin' must be a boolean"))?,
+        ),
+    };
+    if allow_external_csp.is_none() && allow_same_origin.is_none() {
+        return Err(ApiError::bad_request(
+            "Provide at least one of 'allowExternalCsp' or 'allowSameOrigin'",
+        ));
+    }
+    Ok(PluginPagePolicyPatch {
+        allow_external_csp,
+        allow_same_origin,
+    })
+}
+
+async fn save_page_policy(context: &ServerContext, id: &str, body: &Value) -> ApiResult<Value> {
+    let patch = parse_page_policy_patch(body)?;
+    let manager = manager_state(context);
+    store::get_installed_plugin(manager.db(), id)
+        .map_err(ApiError::from)?
+        .ok_or_else(|| ApiError::not_found(format!("Plugin '{id}' is not installed")))?;
+    let (isolated_origin, isolated_origin_reason) = manager.page_server().is_isolated_origin();
+    if patch.allow_same_origin == Some(true) && !isolated_origin {
+        return Err(ApiError::bad_request(
+            isolated_origin_reason.unwrap_or_else(|| {
+                "Same-origin plugin pages require an isolated plugin origin".to_string()
+            }),
+        ));
+    }
+    approve_write(
+        context,
+        RiskLevel::L1,
+        "plugin.page_policy.save",
+        format!("Update page policy for plugin '{id}'"),
+        Some(id.to_string()),
+        false,
+    )
+    .await?;
+    let view = plugin_commands::plugins_save_page_policy(
+        context.app.clone(),
+        manager_state(context),
+        id.to_string(),
+        patch,
+    )
+    .map_err(ApiError::from)?;
+    Ok(redacted(serde_json::to_value(view)?))
 }
 
 /// Partial update: read the stored settings first so a form that only knows
@@ -1925,6 +2023,59 @@ mod tests {
 
     fn segments(parts: &[&str]) -> Vec<String> {
         parts.iter().map(|part| part.to_string()).collect()
+    }
+
+    #[test]
+    fn page_policy_patch_is_strict_and_requires_at_least_one_flag() {
+        let patch = parse_page_policy_patch(&json!({
+            "allowExternalCsp": true,
+            "allowSameOrigin": false,
+        }))
+        .unwrap();
+        assert_eq!(patch.allow_external_csp, Some(true));
+        assert_eq!(patch.allow_same_origin, Some(false));
+
+        let only_external =
+            parse_page_policy_patch(&json!({ "allowExternalCsp": false })).unwrap();
+        assert_eq!(only_external.allow_external_csp, Some(false));
+        assert_eq!(only_external.allow_same_origin, None);
+
+        let only_same = parse_page_policy_patch(&json!({ "allowSameOrigin": true })).unwrap();
+        assert_eq!(only_same.allow_external_csp, None);
+        assert_eq!(only_same.allow_same_origin, Some(true));
+
+        for body in [
+            json!([]),
+            json!({}),
+            json!({ "extra": true }),
+            json!({ "allowExternalCsp": "yes" }),
+            json!({ "allowSameOrigin": 1 }),
+            json!({ "allowExternalCsp": null }),
+            json!({ "allowExternalCsp": true, "extra": true }),
+        ] {
+            let error = parse_page_policy_patch(&body).unwrap_err();
+            assert_eq!(error.status, 400, "{body}");
+        }
+    }
+
+    #[test]
+    fn page_policy_route_is_exact_and_rejects_other_methods_with_405() {
+        let path = segments(&["plugins", "demo", "page-policy"]);
+        assert!(is_page_policy_path(&path));
+        for method in [Method::POST, Method::PATCH, Method::DELETE] {
+            let error = page_policy_method_error(&method, &path);
+            assert_eq!(error.status, 405);
+            assert_eq!(error.code, "method_not_allowed");
+        }
+
+        // Extra segments and shallower paths are not the page-policy route.
+        for parts in [
+            vec!["plugins", "demo", "page-policy", "extra"],
+            vec!["plugins", "page-policy"],
+            vec!["plugins", "demo"],
+        ] {
+            assert!(!is_page_policy_path(&segments(&parts)), "{parts:?}");
+        }
     }
 
     #[test]

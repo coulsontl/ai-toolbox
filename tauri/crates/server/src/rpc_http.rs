@@ -5,16 +5,16 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::extract::{Multipart, Path as AxumPath, Query, State};
+use axum::extract::{Extension, Multipart, Path as AxumPath, Query, State};
 use axum::response::Response;
 use bytes::Bytes;
 use http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE};
-use http::StatusCode;
+use http::{HeaderMap, StatusCode};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::http::{json_error, json_response};
-use crate::state::AppState;
+use crate::http::{json_error, json_response, request_host_origin};
+use crate::state::{AppState, ClientRequestContext};
 
 pub const MAX_UPLOAD_BYTES: usize = 100 * 1024 * 1024;
 pub const MAX_UPLOAD_BODY_BYTES: usize = MAX_UPLOAD_BYTES + 1024 * 1024;
@@ -24,6 +24,8 @@ const FILE_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 pub async fn invoke_command(
     State(state): State<AppState>,
     AxumPath(command): AxumPath<String>,
+    Extension(request_context): Extension<ClientRequestContext>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     let args = if body.is_empty() {
@@ -40,7 +42,13 @@ pub async fn invoke_command(
             }
         }
     };
-    match ai_toolbox_lib::rpc::dispatch(&state.app, &command, args).await {
+    let request_origin = request_host_origin(&headers, Some(&request_context));
+    let result = ai_toolbox_lib::plugins::page_server::with_request_origin(
+        request_origin,
+        ai_toolbox_lib::rpc::dispatch(&state.app, &command, args),
+    )
+    .await;
+    match result {
         Ok(data) => json_response(StatusCode::OK, json!({ "ok": true, "data": data })),
         Err(error) => json_response(
             StatusCode::OK,

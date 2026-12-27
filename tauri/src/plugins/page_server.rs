@@ -25,6 +25,36 @@ use tokio::net::{TcpListener, TcpStream};
 use crate::db::SqliteDbState;
 
 use super::store;
+use super::types::{
+    normalize_http_origin, normalize_page_csp_source, PluginPageCspManifest,
+    MAX_PAGE_CSP_SOURCES_PER_DIRECTIVE,
+};
+
+const HEADLESS_ISOLATION_REASON: &str =
+    "Configure AI_TOOLBOX_PLUGIN_PORT or an isolated AI_TOOLBOX_PLUGIN_ORIGIN to enable allow-same-origin in headless mode";
+
+tokio::task_local! {
+    static REQUEST_ORIGIN: Option<String>;
+}
+
+/// Run one async operation with the browser-visible origin of the incoming
+/// request available to page-session builders.
+pub async fn with_request_origin<F>(origin: Option<String>, future: F) -> F::Output
+where
+    F: std::future::Future,
+{
+    REQUEST_ORIGIN.scope(origin, future).await
+}
+
+/// The origin of the request currently executing, when available.
+pub fn current_request_origin() -> Option<String> {
+    REQUEST_ORIGIN
+        .try_with(|origin| origin.clone())
+        .ok()
+        .flatten()
+        .map(|origin| origin.trim().trim_end_matches('/').to_string())
+        .filter(|origin| !origin.is_empty())
+}
 
 /// Where a page loads the bridge from, relative to its own address.
 pub const PAGE_BRIDGE_PATH: &str = "_magpie/bridge.js";
@@ -52,6 +82,27 @@ struct PageRoute {
     /// Entry file name relative to `root`.
     entry_file: String,
     service_port: Option<u16>,
+    external_csp: Option<PluginPageCspManifest>,
+    allow_same_origin: bool,
+    panel_frame_ancestor: Option<String>,
+}
+
+/// Runtime origin configuration for headless builds. Desktop builds keep the
+/// default (`headless: false`) and always serve isolated loopback pages.
+#[derive(Clone, Debug, Default)]
+pub struct PluginOriginConfig {
+    pub headless: bool,
+    pub plugin_origin: Option<String>,
+    pub plugin_port: Option<u16>,
+    pub panel_origin: Option<String>,
+}
+
+/// Policy fields the headless service proxy needs for one live page token.
+#[derive(Clone, Debug)]
+pub struct PageRouteAccess {
+    pub service_port: Option<u16>,
+    pub allow_same_origin: bool,
+    pub panel_frame_ancestor: Option<String>,
 }
 
 #[derive(Default)]
@@ -63,6 +114,7 @@ struct PageServerState {
 /// One process-wide page server shared by every plugin.
 pub struct PluginPageServer {
     state: Mutex<PageServerState>,
+    origin_config: Mutex<PluginOriginConfig>,
     secret: [u8; 32],
     random: SystemRandom,
 }
@@ -82,9 +134,140 @@ impl PluginPageServer {
             .expect("the system random source must provide the page server secret");
         Self {
             state: Mutex::new(PageServerState::default()),
+            origin_config: Mutex::new(PluginOriginConfig::default()),
             secret,
             random,
         }
+    }
+
+    /// Replace the runtime origin configuration (used by the headless server).
+    pub fn set_origin_config(&self, config: PluginOriginConfig) {
+        *self.origin_config.lock().unwrap() = config;
+    }
+
+    /// Configure the headless origin settings.
+    pub fn set_headless_origin_config(
+        &self,
+        plugin_port: Option<u16>,
+        plugin_origin: Option<String>,
+        panel_origin: Option<String>,
+    ) {
+        self.set_origin_config(PluginOriginConfig {
+            headless: true,
+            plugin_port,
+            plugin_origin: plugin_origin
+                .map(|origin| origin.trim().trim_end_matches('/').to_string())
+                .filter(|origin| !origin.is_empty()),
+            panel_origin: panel_origin
+                .map(|origin| origin.trim().trim_end_matches('/').to_string())
+                .filter(|origin| !origin.is_empty()),
+        });
+    }
+
+    pub fn origin_config(&self) -> PluginOriginConfig {
+        self.origin_config.lock().unwrap().clone()
+    }
+
+    /// Whether this server has been configured for headless operation.
+    pub fn is_headless_configured(&self) -> bool {
+        self.origin_config.lock().unwrap().headless
+    }
+
+    /// Whether plugin pages are served from an origin isolated from the host
+    /// panel, plus the reason when they are not.
+    pub fn is_isolated_origin(&self) -> (bool, Option<String>) {
+        let config = self.origin_config();
+        if !config.headless {
+            return (true, None);
+        }
+        if config.plugin_port.is_some() {
+            return (true, None);
+        }
+        let plugin_origin = config
+            .plugin_origin
+            .as_deref()
+            .map(str::trim)
+            .filter(|origin| !origin.is_empty())
+            .map(|origin| {
+                normalize_http_origin(origin)
+                    .unwrap_or_else(|| origin.trim_end_matches('/').to_string())
+            });
+        if let Some(plugin_origin) = plugin_origin {
+            let panel_origin = config
+                .panel_origin
+                .clone()
+                .or_else(current_request_origin)
+                .map(|origin| {
+                    normalize_http_origin(&origin)
+                        .unwrap_or_else(|| origin.trim_end_matches('/').to_string())
+                });
+            let same_as_panel = panel_origin
+                .as_deref()
+                .is_some_and(|panel| panel.eq_ignore_ascii_case(&plugin_origin));
+            if !same_as_panel {
+                return (true, None);
+            }
+        }
+        (false, Some(HEADLESS_ISOLATION_REASON.to_string()))
+    }
+
+    /// Resolve the browser-visible origin plugin pages are served from.
+    ///
+    /// In headless mode an explicit `plugin_origin` wins; otherwise a
+    /// configured `plugin_port` is combined with the request/panel host.
+    pub fn resolve_plugin_origin(&self, request_origin: Option<&str>) -> Option<String> {
+        let config = self.origin_config();
+        if !config.headless {
+            return None;
+        }
+        if let Some(origin) = config
+            .plugin_origin
+            .as_deref()
+            .map(str::trim)
+            .filter(|origin| !origin.is_empty())
+        {
+            return Some(
+                normalize_http_origin(origin)
+                    .unwrap_or_else(|| origin.trim_end_matches('/').to_string()),
+            );
+        }
+        let port = config.plugin_port?;
+        let base = request_origin
+            .map(str::trim)
+            .filter(|origin| !origin.is_empty())
+            .map(str::to_string)
+            .or(config.panel_origin)?;
+        let parsed = url::Url::parse(&base).ok()?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return None;
+        }
+        let host = match parsed.host()? {
+            url::Host::Ipv6(ip) => format!("[{}]", ip),
+            url::Host::Ipv4(ip) => ip.to_string(),
+            url::Host::Domain(domain) => domain.to_ascii_lowercase(),
+        };
+        let default_port = if parsed.scheme() == "http" { 80 } else { 443 };
+        if port == default_port {
+            Some(format!("{}://{}", parsed.scheme(), host))
+        } else {
+            Some(format!("{}://{}:{}", parsed.scheme(), host, port))
+        }
+    }
+
+    /// Resolve the host panel origin that may frame a headless plugin page.
+    pub fn resolve_panel_origin(&self, request_origin: Option<&str>) -> Option<String> {
+        let config = self.origin_config();
+        let candidate = config
+            .panel_origin
+            .or_else(|| request_origin.map(str::to_string))?;
+        let candidate = candidate.trim();
+        if candidate.is_empty() {
+            return None;
+        }
+        Some(
+            normalize_http_origin(candidate)
+                .unwrap_or_else(|| candidate.trim_end_matches('/').to_string()),
+        )
     }
 
     /// Bind the loopback listener on first use and start the accept loop.
@@ -138,6 +321,20 @@ impl PluginPageServer {
         entry_file: &Path,
         service_port: Option<u16>,
     ) -> Result<String, String> {
+        self.register_page_with_policy(plugin_id, page_id, entry_file, service_port, None, false, None)
+    }
+
+    /// Mint a token for one page with its effective CSP and sandbox policy.
+    pub fn register_page_with_policy(
+        &self,
+        plugin_id: &str,
+        page_id: &str,
+        entry_file: &Path,
+        service_port: Option<u16>,
+        external_csp: Option<PluginPageCspManifest>,
+        allow_same_origin: bool,
+        panel_frame_ancestor: Option<String>,
+    ) -> Result<String, String> {
         let entry = std::fs::canonicalize(entry_file).map_err(|error| {
             format!(
                 "Failed to resolve plugin page '{}': {error}",
@@ -172,6 +369,11 @@ impl PluginPageServer {
             root,
             entry_file,
             service_port,
+            external_csp: external_csp.filter(|csp| !csp.is_empty()),
+            allow_same_origin,
+            panel_frame_ancestor: panel_frame_ancestor
+                .map(|origin| origin.trim().to_string())
+                .filter(|origin| !origin.is_empty()),
         });
         {
             let mut state = self.state.lock().unwrap();
@@ -213,11 +415,28 @@ impl PluginPageServer {
     /// must not keep serving the old root/CSP: the token is revoked and the
     /// next `open_page` mints a fresh one.
     pub fn sync_enabled_plugins(&self, db: &SqliteDbState) -> Result<(), String> {
-        let mut expected: HashMap<(String, String), (String, Option<u16>)> = HashMap::new();
+        let mut expected: HashMap<
+            (String, String),
+            (
+                String,
+                Option<u16>,
+                Option<PluginPageCspManifest>,
+                bool,
+            ),
+        > = HashMap::new();
+        let (isolated_origin, _) = self.is_isolated_origin();
         for record in store::list_installed_plugins(db)? {
             if !record.enabled {
                 continue;
             }
+            let effective_external_csp =
+                if record.page_policy.allow_external_csp && !record.page_csp.is_empty() {
+                    Some(record.page_csp.clone())
+                } else {
+                    None
+                };
+            let effective_allow_same_origin =
+                record.page_policy.allow_same_origin && isolated_origin;
             for page in &record.pages {
                 let entry_file = std::path::Path::new(&page.entry_file)
                     .file_name()
@@ -230,7 +449,12 @@ impl PluginPageServer {
                 };
                 expected.insert(
                     (record.id.clone(), page.id.clone()),
-                    (entry_file, service_port),
+                    (
+                        entry_file,
+                        service_port,
+                        effective_external_csp.clone(),
+                        effective_allow_same_origin,
+                    ),
                 );
             }
             // Panels share the plugin's token table under a `panel:` scope.
@@ -242,7 +466,12 @@ impl PluginPageServer {
                     .unwrap_or_else(|| panel.entry_file.clone());
                 expected.insert(
                     (record.id.clone(), format!("panel:{}", panel.id)),
-                    (entry_file, None),
+                    (
+                        entry_file,
+                        None,
+                        effective_external_csp.clone(),
+                        effective_allow_same_origin,
+                    ),
                 );
             }
             // Custom tabs share the same token table under a `tab:` scope.
@@ -254,7 +483,12 @@ impl PluginPageServer {
                     .unwrap_or_else(|| tab.entry_file.clone());
                 expected.insert(
                     (record.id.clone(), format!("tab:{}", tab.id)),
-                    (entry_file, None),
+                    (
+                        entry_file,
+                        None,
+                        effective_external_csp.clone(),
+                        effective_allow_same_origin,
+                    ),
                 );
             }
             // Gateway dashboard widgets use the shared token table too, under a
@@ -266,15 +500,23 @@ impl PluginPageServer {
                     .unwrap_or_else(|| widget.entry_file.clone());
                 expected.insert(
                     (record.id.clone(), format!("gateway-widget:{}", widget.id)),
-                    (entry_file, None),
+                    (
+                        entry_file,
+                        None,
+                        effective_external_csp.clone(),
+                        effective_allow_same_origin,
+                    ),
                 );
             }
         }
         let mut state = self.state.lock().unwrap();
         state.routes.retain(|_, route| {
             match expected.get(&(route.plugin_id.clone(), route.page_id.clone())) {
-                Some((entry_file, service_port)) => {
-                    route.entry_file == *entry_file && route.service_port == *service_port
+                Some((entry_file, service_port, external_csp, allow_same_origin)) => {
+                    route.entry_file == *entry_file
+                        && route.service_port == *service_port
+                        && route.external_csp == *external_csp
+                        && route.allow_same_origin == *allow_same_origin
                 }
                 None => false,
             }
@@ -307,10 +549,20 @@ impl PluginPageServer {
     /// uses this to reach the loopback service a page's `magpie.service`
     /// points at; unknown or revoked tokens have no port.
     pub fn resolve_service_port(&self, token: &str) -> Option<u16> {
+        self.resolve_route_access(token)
+            .and_then(|access| access.service_port)
+    }
+
+    /// Resolve the effective policy of a live page token for the service proxy.
+    pub fn resolve_route_access(&self, token: &str) -> Option<PageRouteAccess> {
         if token.len() != TOKEN_LENGTH || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return None;
         }
-        self.route(token).and_then(|route| route.service_port)
+        self.route(token).map(|route| PageRouteAccess {
+            service_port: route.service_port,
+            allow_same_origin: route.allow_same_origin,
+            panel_frame_ancestor: route.panel_frame_ancestor.clone(),
+        })
     }
 
     /// The exact origin a page is served from. WKWebView treats a sandboxed
@@ -445,10 +697,13 @@ impl PluginPageServer {
                 .map(|value| format!("{}/_plugin/{token}/", value.trim_end_matches('/')))
                 .or_else(|| self.origin_prefix(token))
                 .unwrap_or_default();
-            Some(html_csp(
+            Some(html_csp_with_policy(
                 route.service_port,
                 &origin,
                 external_origin.is_some(),
+                route.allow_same_origin,
+                route.external_csp.as_ref(),
+                route.panel_frame_ancestor.as_deref(),
             ))
         } else if is_svg(&canonical) {
             Some(SVG_CSP.to_string())
@@ -646,9 +901,36 @@ fn html_csp_frame_ancestors(origin: &str) -> String {
 /// not the server, so the page reaches its service through this server's own
 /// token-scoped reverse proxy (`{origin}_magpie/service/`), with the matching
 /// `ws://` / `wss://` source for WebSocket fetches.
+#[cfg(test)]
 fn html_csp(service_port: Option<u16>, origin: &str, external: bool) -> String {
+    html_csp_with_policy(service_port, origin, external, false, None, None)
+}
+
+fn sanitize_csp_sources(sources: &[String]) -> Vec<String> {
+    let mut normalized = Vec::new();
+    for raw in sources {
+        if normalized.len() >= MAX_PAGE_CSP_SOURCES_PER_DIRECTIVE {
+            break;
+        }
+        if let Some(source) = normalize_page_csp_source(raw) {
+            if !normalized.contains(&source) {
+                normalized.push(source);
+            }
+        }
+    }
+    normalized
+}
+
+fn html_csp_with_policy(
+    service_port: Option<u16>,
+    origin: &str,
+    external: bool,
+    allow_same_origin: bool,
+    external_csp: Option<&PluginPageCspManifest>,
+    panel_frame_ancestor: Option<&str>,
+) -> String {
     let trimmed_origin = origin.trim();
-    let connect_src = match service_port {
+    let connect_base = match service_port {
         Some(port) if !external => {
             format!("connect-src http://127.0.0.1:{port} ws://127.0.0.1:{port}")
         }
@@ -664,14 +946,69 @@ fn html_csp(service_port: Option<u16>, origin: &str, external: bool) -> String {
         }
         None => "connect-src 'none'".to_string(),
     };
-    let frame_ancestors = html_csp_frame_ancestors(origin);
+    let script_extra = external_csp
+        .map(|csp| sanitize_csp_sources(&csp.script_src))
+        .unwrap_or_default();
+    let connect_extra = external_csp
+        .map(|csp| sanitize_csp_sources(&csp.connect_src))
+        .unwrap_or_default();
+    let img_extra = external_csp
+        .map(|csp| sanitize_csp_sources(&csp.img_src))
+        .unwrap_or_default();
+    let frame_extra = external_csp
+        .map(|csp| sanitize_csp_sources(&csp.frame_src))
+        .unwrap_or_default();
+    let frame_ancestors = match panel_frame_ancestor
+        .map(str::trim)
+        .filter(|ancestor| !ancestor.is_empty())
+    {
+        Some(ancestor) => {
+            let ancestor = normalize_http_origin(ancestor)
+                .unwrap_or_else(|| ancestor.trim_end_matches('/').to_string());
+            format!("'self' {ancestor}")
+        }
+        None => html_csp_frame_ancestors(origin),
+    };
     let origin = if trimmed_origin.is_empty() {
         String::new()
     } else {
         format!(" {trimmed_origin}")
     };
+    let sandbox = if allow_same_origin {
+        "sandbox allow-scripts allow-same-origin"
+    } else {
+        "sandbox allow-scripts"
+    };
+    let script_src = if script_extra.is_empty() {
+        format!("script-src 'self' 'unsafe-inline'{origin}")
+    } else {
+        format!(
+            "script-src 'self' 'unsafe-inline'{origin} {}",
+            script_extra.join(" ")
+        )
+    };
+    let img_src = if img_extra.is_empty() {
+        format!("img-src 'self' data: blob:{origin}")
+    } else {
+        format!(
+            "img-src 'self' data: blob:{origin} {}",
+            img_extra.join(" ")
+        )
+    };
+    let connect_src = if connect_extra.is_empty() {
+        connect_base
+    } else if connect_base == "connect-src 'none'" {
+        format!("connect-src {}", connect_extra.join(" "))
+    } else {
+        format!("{connect_base} {}", connect_extra.join(" "))
+    };
+    let frame_src = if frame_extra.is_empty() {
+        "frame-src 'none'".to_string()
+    } else {
+        format!("frame-src {}", frame_extra.join(" "))
+    };
     format!(
-        "sandbox allow-scripts; default-src 'self'{origin}; script-src 'self' 'unsafe-inline'{origin}; style-src 'self' 'unsafe-inline'{origin}; img-src 'self' data: blob:{origin}; font-src 'self' data:{origin}; media-src 'self'{origin}; {connect_src}; frame-src 'none'; worker-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors {frame_ancestors}"
+        "{sandbox}; default-src 'self'{origin}; {script_src}; style-src 'self' 'unsafe-inline'{origin}; {img_src}; font-src 'self' data:{origin}; media-src 'self'{origin}; {connect_src}; {frame_src}; worker-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors {frame_ancestors}"
     )
 }
 
@@ -1490,5 +1827,229 @@ mod tests {
         ] {
             assert_eq!(content_type_for(Path::new(name)), expected, "{name}");
         }
+    }
+
+    #[test]
+    fn html_csp_applies_external_sources_and_same_origin_policy() {
+        let origin = "https://plugins.example.com/_plugin/tok/";
+        let csp = PluginPageCspManifest {
+            script_src: vec![
+                "https://cdn.example.com".to_string(),
+                "javascript:alert(1)".to_string(),
+            ],
+            connect_src: vec!["https://api.example.com".to_string()],
+            img_src: vec!["https://img.example.com".to_string()],
+            frame_src: vec!["https://frame.example.com".to_string()],
+        };
+        let policy = html_csp_with_policy(
+            None,
+            origin,
+            true,
+            true,
+            Some(&csp),
+            Some("https://panel.example.com"),
+        );
+        assert!(
+            policy.starts_with("sandbox allow-scripts allow-same-origin;"),
+            "{policy}"
+        );
+        assert!(
+            policy.contains(&format!(
+                "script-src 'self' 'unsafe-inline' {origin} https://cdn.example.com"
+            )),
+            "{policy}"
+        );
+        assert!(!policy.contains("javascript:"), "{policy}");
+        assert!(policy.contains("connect-src https://api.example.com"), "{policy}");
+        assert!(
+            policy.contains(&format!(
+                "img-src 'self' data: blob: {origin} https://img.example.com"
+            )),
+            "{policy}"
+        );
+        assert!(
+            policy.contains("frame-src https://frame.example.com"),
+            "{policy}"
+        );
+        assert!(
+            policy.contains("frame-ancestors 'self' https://panel.example.com"),
+            "{policy}"
+        );
+        assert!(!policy.contains("tauri.localhost"), "{policy}");
+
+        // Without external sources the locked-down defaults stay in place.
+        let plain = html_csp_with_policy(
+            Some(3477),
+            origin,
+            true,
+            false,
+            Some(&PluginPageCspManifest::default()),
+            None,
+        );
+        assert!(plain.starts_with("sandbox allow-scripts;"), "{plain}");
+        assert!(
+            plain.contains(
+                "connect-src https://plugins.example.com/_plugin/tok/_magpie/service/ wss://plugins.example.com/_plugin/tok/_magpie/service/; frame-src 'none'"
+            ),
+            "{plain}"
+        );
+    }
+
+    #[test]
+    fn origin_config_resolves_headless_isolation_and_plugin_origins() {
+        let server = PluginPageServer::new();
+        assert_eq!(server.is_isolated_origin(), (true, None));
+
+        server.set_headless_origin_config(
+            None,
+            None,
+            Some("https://panel.example.com".to_string()),
+        );
+        let (isolated, reason) = server.is_isolated_origin();
+        assert!(!isolated);
+        assert_eq!(
+            reason.as_deref(),
+            Some(
+                "Configure AI_TOOLBOX_PLUGIN_PORT or an isolated AI_TOOLBOX_PLUGIN_ORIGIN to enable allow-same-origin in headless mode"
+            )
+        );
+        assert_eq!(server.resolve_plugin_origin(None), None);
+
+        server.set_headless_origin_config(
+            None,
+            Some("https://panel.example.com".to_string()),
+            Some("https://panel.example.com".to_string()),
+        );
+        assert!(!server.is_isolated_origin().0);
+        assert_eq!(
+            server.resolve_plugin_origin(None).as_deref(),
+            Some("https://panel.example.com")
+        );
+
+        server.set_headless_origin_config(
+            None,
+            Some("https://plugins.example.com".to_string()),
+            Some("https://panel.example.com".to_string()),
+        );
+        assert!(server.is_isolated_origin().0);
+        assert_eq!(
+            server.resolve_plugin_origin(None).as_deref(),
+            Some("https://plugins.example.com")
+        );
+
+        server.set_headless_origin_config(
+            Some(4100),
+            None,
+            Some("http://panel.local:8080".to_string()),
+        );
+        assert!(server.is_isolated_origin().0);
+        assert_eq!(
+            server.resolve_plugin_origin(None).as_deref(),
+            Some("http://panel.local:4100")
+        );
+        assert_eq!(
+            server
+                .resolve_plugin_origin(Some("https://panel.example.com:8443"))
+                .as_deref(),
+            Some("https://panel.example.com:4100")
+        );
+    }
+
+    #[tokio::test]
+    async fn registered_page_policy_drives_the_served_html_csp() {
+        let (_root, entry) = page_fixture();
+        let server = Arc::new(PluginPageServer::new());
+        let csp = PluginPageCspManifest {
+            script_src: vec!["https://cdn.example.com".to_string()],
+            connect_src: vec!["https://api.example.com".to_string()],
+            img_src: Vec::new(),
+            frame_src: vec!["https://frame.example.com".to_string()],
+        };
+        let token = server
+            .register_page_with_policy(
+                "plugin-a",
+                "default",
+                &entry,
+                None,
+                Some(csp),
+                true,
+                Some("https://panel.example.com".to_string()),
+            )
+            .unwrap();
+        let response = server
+            .handle_http_request(
+                "GET",
+                &format!("/_plugin/{token}/index.html"),
+                Some("https://plugins.example.com"),
+            )
+            .await;
+        assert_eq!(response.status, 200);
+        let policy = response.csp.expect("HTML page CSP");
+        assert!(
+            policy.starts_with("sandbox allow-scripts allow-same-origin;"),
+            "{policy}"
+        );
+        assert!(policy.contains("https://cdn.example.com"), "{policy}");
+        assert!(policy.contains("connect-src https://api.example.com"), "{policy}");
+        assert!(policy.contains("frame-src https://frame.example.com"), "{policy}");
+        assert!(
+            policy.contains("frame-ancestors 'self' https://panel.example.com"),
+            "{policy}"
+        );
+
+        let access = server.resolve_route_access(&token).expect("route access");
+        assert!(access.allow_same_origin);
+        assert_eq!(
+            access.panel_frame_ancestor.as_deref(),
+            Some("https://panel.example.com")
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_revokes_a_page_when_its_policy_or_external_csp_changes() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let (_root, entry) = page_fixture();
+        let server = Arc::new(PluginPageServer::new());
+        let mut record = InstalledPluginRecord {
+            id: "plugin-a".to_string(),
+            package_name: "plugin-a".to_string(),
+            enabled: true,
+            pages: vec![PluginPageManifest {
+                id: "default".to_string(),
+                entry_file: "index.html".to_string(),
+                ..PluginPageManifest::default()
+            }],
+            page_csp: PluginPageCspManifest {
+                script_src: vec!["https://cdn.example.com".to_string()],
+                ..PluginPageCspManifest::default()
+            },
+            page_policy: crate::plugins::types::PluginPagePolicy {
+                allow_external_csp: true,
+                ..Default::default()
+            },
+            ..InstalledPluginRecord::default()
+        };
+        store::upsert_installed_plugin(&db, &record).unwrap();
+        let token = server
+            .register_page_with_policy(
+                "plugin-a",
+                "default",
+                &entry,
+                None,
+                Some(record.page_csp.clone()),
+                false,
+                None,
+            )
+            .unwrap();
+        server.sync_enabled_plugins(&db).unwrap();
+        assert!(server.resolve_route_access(&token).is_some());
+
+        record.page_policy.allow_external_csp = false;
+        store::upsert_installed_plugin(&db, &record).unwrap();
+        server.sync_enabled_plugins(&db).unwrap();
+        assert!(
+            server.resolve_route_access(&token).is_none(),
+            "policy change must revoke the old token"
+        );
     }
 }

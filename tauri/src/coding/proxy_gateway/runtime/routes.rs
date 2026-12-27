@@ -601,6 +601,9 @@ pub(super) enum MagpieCompatRouteKind {
     Quotas,
     /// `GET`/`HEAD /v1/magpie/route?session=...`: the route one session took.
     Route,
+    /// `POST /v1/magpie/notify`: loopback-only notification dispatch for the
+    /// Bun host, authenticated by the process-local host token.
+    Notify,
     Inference {
         source_protocol: AiProtocol,
         cli_key: GatewayCliKey,
@@ -635,6 +638,7 @@ pub(super) fn match_magpie_compat_route(request_target: &str) -> Option<MagpieCo
         },
         "/v1/magpie/quotas" => MagpieCompatRouteKind::Quotas,
         "/v1/magpie/route" => MagpieCompatRouteKind::Route,
+        "/v1/magpie/notify" => MagpieCompatRouteKind::Notify,
         other if other.starts_with("/v1/videos/") => {
             let (request_type, inbound_format, task_id) = match_video_task_item_path(other)?;
             video_task_id = Some(task_id);
@@ -800,6 +804,12 @@ mod tests {
                 .query
                 .as_deref(),
             Some("session=fp-1")
+        );
+        assert_eq!(
+            match_magpie_compat_route("/v1/magpie/notify")
+                .expect("notify")
+                .kind,
+            MagpieCompatRouteKind::Notify
         );
 
         assert!(match_magpie_compat_route("/v1/responses/compact").is_none());

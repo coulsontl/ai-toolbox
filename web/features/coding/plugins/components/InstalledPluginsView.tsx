@@ -21,6 +21,7 @@ import {
   RefreshCw,
   Search,
   Settings2,
+  ShieldCheck,
   SquareArrowOutUpRight,
   Store,
   Trash2,
@@ -64,6 +65,8 @@ import {
   getPluginSummary,
   getPluginTabTitle,
   hasExtensionCapabilities,
+  hasPluginFsAccess,
+  hasPluginPagePolicy,
   isAgentPluginKind,
   isExtensionPluginKind,
   isMiddlewarePluginKind,
@@ -981,12 +984,9 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
             const declaredTabs = plugin.tabs ?? [];
             const openableTabs = plugin.enabled ? declaredTabs : [];
             const extensionCapable = hasExtensionCapabilities(plugin);
-            const hasFsAccess = (plugin.fsRoots?.length ?? 0) > 0
-              || (plugin.permissions ?? []).some((permission) => (
-                permission === 'fs:read'
-                || permission === 'fs:write'
-                || permission === 'sqlite:read'
-              ));
+            const hasFsAccess = hasPluginFsAccess(plugin);
+            const hasPagePolicy = hasPluginPagePolicy(plugin);
+            const hasPermissionEntry = hasFsAccess || hasPagePolicy;
             const providerStatuses = plugin.providers.map((provider) => ({
               provider,
               signedIn: accounts.some((account) => account.provider === provider),
@@ -1211,14 +1211,22 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
                           </button>
                         </Dropdown>
                       ) : null}
-                      {hasFsAccess ? (
+                      {hasPermissionEntry ? (
                         <button
                           type="button"
                           className={styles.textButton}
                           onClick={() => setGrantsTarget(plugin)}
                         >
-                          <FolderLock size={14} aria-hidden="true" />
-                          <span>{t('plugins.installed.actions.grants')}</span>
+                          {hasPagePolicy ? (
+                            <ShieldCheck size={14} aria-hidden="true" />
+                          ) : (
+                            <FolderLock size={14} aria-hidden="true" />
+                          )}
+                          <span>
+                            {hasPagePolicy
+                              ? t('plugins.installed.actions.permissions')
+                              : t('plugins.installed.actions.grants')}
+                          </span>
                         </button>
                       ) : null}
                       {isBuiltinAgent ? null : (

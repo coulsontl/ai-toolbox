@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout};
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::{mpsc, oneshot, Mutex, Notify};
 
 use crate::coding::cli_resolver::apply_create_no_window_tokio;
 use crate::db::SqliteDbState;
@@ -1532,9 +1532,12 @@ impl BunHost {
         ctx: Value,
         proxy: &str,
         timeout_ms: u64,
+        abort: Arc<AtomicBool>,
+        abort_notify: Arc<Notify>,
     ) -> Result<Value, String> {
+        self.ensure_running().await?;
         let rpc_timeout = Duration::from_millis(timeout_ms.saturating_add(5_000));
-        self.call_with_timeout(
+        self.send_call_inner(
             "runTask",
             json!({
                 "spec": spec,
@@ -1544,6 +1547,7 @@ impl BunHost {
                 "ms": timeout_ms,
             }),
             rpc_timeout,
+            Some((abort, abort_notify)),
         )
         .await
     }
@@ -1554,6 +1558,22 @@ impl BunHost {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, String> {
+        self.send_call_inner(method, params, timeout, None).await
+    }
+
+    async fn send_call_inner(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        abort: Option<(Arc<AtomicBool>, Arc<Notify>)>,
+    ) -> Result<Value, String> {
+        if abort
+            .as_ref()
+            .is_some_and(|(flag, _)| flag.load(Ordering::SeqCst))
+        {
+            return Err("The task was stopped".to_string());
+        }
         let (id, receiver, stdin_tx) = {
             let mut inner = self.inner.lock().await;
             let stdin_tx = inner.stdin_sender()?;
@@ -1574,16 +1594,40 @@ impl BunHost {
             return Err("The plugin host stopped before the request was sent".to_string());
         }
 
-        match tokio::time::timeout(timeout, receiver).await {
-            Ok(Ok(result)) => result,
+        let wait = tokio::time::timeout(timeout, receiver);
+        tokio::pin!(wait);
+        let result = match abort.as_ref() {
+            None => wait.await,
+            Some((flag, notify)) => loop {
+                if flag.load(Ordering::SeqCst) {
+                    self.inner.lock().await.pending.remove(&id);
+                    let _ = stdin_tx.send(encode_abort(id));
+                    return Err("The task was stopped".to_string());
+                }
+                tokio::select! {
+                    result = &mut wait => break result,
+                    _ = notify.notified() => {}
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                }
+            },
+        };
+        match result {
+            Ok(Ok(value)) => value,
             Ok(Err(_)) => Err(format!("The plugin host dropped the '{method}' request")),
             Err(_) => {
                 self.inner.lock().await.pending.remove(&id);
                 let _ = stdin_tx.send(encode_abort(id));
-                Err(format!(
-                    "The plugin host did not answer '{method}' within {} seconds",
-                    timeout.as_secs()
-                ))
+                if abort
+                    .as_ref()
+                    .is_some_and(|(flag, _)| flag.load(Ordering::SeqCst))
+                {
+                    Err("The task was stopped".to_string())
+                } else {
+                    Err(format!(
+                        "The plugin host did not answer '{method}' within {} seconds",
+                        timeout.as_secs()
+                    ))
+                }
             }
         }
     }
@@ -3792,6 +3836,12 @@ mod tests {
             "function reportUnhandled",
             "function withFiles",
             "wireLineMax",
+            "function sendHostNotification",
+            "/v1/magpie/notify",
+            "x-ai-toolbox-host-token",
+            "notify: (title, body, data) => sendHostNotification(p.spec, title, body, data)",
+            "notify: {\n      send: (title, body, data) => sendHostNotification(spec, title, body, data, baseCtx?.task?.id)",
+            "const abort = signal ? AbortSignal.any([timeout, signal]) : timeout",
         ] {
             assert!(host_js.contains(marker), "host.js missing {marker}");
         }

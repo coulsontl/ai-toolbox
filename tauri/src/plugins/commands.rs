@@ -41,7 +41,8 @@ use super::types::{
     BulkManageChannelTagsInput, BulkManageChannelTagsResult, DeclaredFsRootStatus,
     ExtensionFsGrant, ExtensionProcessGrant, ExtensionTrayItemsSnapshot, GatewayHookStateDto,
     InstalledPluginRecord, MarketPluginListing, MarketSourceRecord, PluginAccountMetaRecord,
-    PluginKind, PluginListSortState, PluginPageSession, PluginProviderOptionValue, PluginSettings,
+    PluginKind, PluginListSortState, PluginPagePolicyPatch, PluginPagePolicyView,
+    PluginPageSession, PluginProviderOptionValue, PluginSettings,
     PluginToolDto,
     PluginToolsSummaryDto, PluginTrayMenuItem, ReaderProbeInput, ReaderProbeResult,
     ReaderRuntimePathProbe, RegisteredPluginAction, RegisteredPluginGatewayWidget,
@@ -1440,21 +1441,23 @@ async fn open_panel_session(
     let target = installer::plugin_target_path(manager.paths(), &record);
     let entry = installer::resolve_page_entry(&target, &panel.entry_file)?;
     let route_id = format!("panel:{panel_id}");
+    let policy = page_bridge::effective_page_policy(manager.page_server(), &record);
     let token = manager
         .page_server()
-        .register_page(&record.id, &route_id, &entry, None)?;
+        .register_page_with_policy(
+            &record.id,
+            &route_id,
+            &entry,
+            None,
+            policy.external_csp,
+            policy.allow_same_origin,
+            policy.panel_frame_ancestor,
+        )?;
     let entry_name = entry
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| format!("'{}' has no usable file name", entry.display()))?;
-    let encoded_entry = page_bridge::encode_path_segment(entry_name);
-    #[cfg(feature = "desktop")]
-    let url = {
-        let address = manager.page_server().ensure_started().await?;
-        format!("http://{address}/_plugin/{token}/{encoded_entry}")
-    };
-    #[cfg(not(feature = "desktop"))]
-    let url = format!("/_plugin/{token}/{encoded_entry}");
+    let url = page_bridge::page_session_url(manager.page_server(), &token, entry_name).await?;
     Ok(PluginPageSession {
         plugin_id: record.id,
         page_id: panel.id.clone(),
@@ -1463,6 +1466,8 @@ async fn open_panel_session(
         options: record.options,
         permissions: record.permissions,
         keep_alive: false,
+        allow_same_origin: policy.allow_same_origin,
+        isolated_origin: policy.isolated_origin,
     })
 }
 
@@ -1480,6 +1485,24 @@ pub async fn plugins_open_panel(
 ) -> Result<PluginPageSession, String> {
     let manager = manager.inner().clone();
     open_panel_session(&manager, &plugin_id, &panel_id).await
+}
+
+#[ai_toolbox_rpc_macros::command]
+pub fn plugins_get_page_policy(
+    manager: State<'_, PluginManagerState>,
+    plugin_id: String,
+) -> Result<PluginPagePolicyView, String> {
+    page_bridge::get_page_policy(manager.inner(), &plugin_id)
+}
+
+#[ai_toolbox_rpc_macros::command]
+pub fn plugins_save_page_policy<R: crate::host::Runtime>(
+    app: AppHandle<R>,
+    manager: State<'_, PluginManagerState>,
+    plugin_id: String,
+    patch: PluginPagePolicyPatch,
+) -> Result<PluginPagePolicyView, String> {
+    page_bridge::save_page_policy(&app, manager.inner(), &plugin_id, patch)
 }
 
 #[ai_toolbox_rpc_macros::command]

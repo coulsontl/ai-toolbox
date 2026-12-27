@@ -50,6 +50,22 @@ delete process.env.AI_TOOLBOX_GATEWAY_HOST_TOKEN
 delete process.env.MAGPIE_LOCAL_KEY
 delete process.env.MAGPIE_KEY
 
+// MAGPIE_ADDR is captured once too: notifications and local gateway checks
+// must keep targeting the gateway this host was started beside even if a
+// plugin later mutates process.env.
+const magpieAddr = String(process.env.MAGPIE_ADDR ?? "").trim()
+const gatewayBaseUrl = (() => {
+  if (!magpieAddr) return ""
+  try {
+    const u = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(magpieAddr) ? magpieAddr : `http://${magpieAddr}`)
+    const host = u.hostname.replace(/^\[|\]$/g, "")
+    if (host !== "127.0.0.1" && host !== "localhost") return ""
+    return u.origin
+  } catch {
+    return ""
+  }
+})()
+
 // Windows has no process.getuid()/geteuid(); POSIX-style ownership checks in
 // plugins compare statSync().uid (always 0 on Windows) against them.
 if (process.platform === "win32") {
@@ -828,10 +844,9 @@ function offersUserAuth(headers) {
 // headers it needs (the session and pinned account); it is not a claim about
 // the agent's vendor and must not be stripped like an external fetch.
 const gatewayPort = (() => {
-  const raw = String(process.env.MAGPIE_ADDR ?? "").trim()
-  if (!raw) return ""
+  if (!magpieAddr) return ""
   try {
-    const u = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(raw) ? raw : `http://${raw}`)
+    const u = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(magpieAddr) ? magpieAddr : `http://${magpieAddr}`)
     const host = u.hostname.replace(/^\[|\]$/g, "")
     if (host !== "127.0.0.1" && host !== "localhost") return ""
     return u.port || (u.protocol === "https:" ? "443" : "80")
@@ -893,6 +908,45 @@ function unsaid(input, init) {
     }
   }
   return [input, init]
+}
+
+// sendHostNotification asks the local gateway to deliver one notification for
+// a plugin through the user's configured channels. It goes directly to the
+// loopback gateway with the process-local host token, bypassing plugin
+// proxies and the public fetch wrapper.
+async function sendHostNotification(spec, title, body, data, taskId) {
+  if (!gatewayBaseUrl || !gatewayHostToken) {
+    throw new Error("Notification delivery is not available in this host")
+  }
+  const payload = {
+    pluginSpec: String(spec ?? ""),
+    title: title == null ? "" : String(title),
+    body: body == null ? "" : String(body),
+  }
+  if (taskId != null && String(taskId).trim()) payload.taskId = String(taskId)
+  if (data && typeof data === "object" && !Array.isArray(data)) payload.data = data
+  return await via.run("", async () => {
+    const response = await bunFetch(`${gatewayBaseUrl}/v1/magpie/notify`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-ai-toolbox-host-token": gatewayHostToken,
+      },
+      body: JSON.stringify(payload),
+    })
+    const text = await response.text()
+    let parsed = null
+    try {
+      parsed = text ? JSON.parse(text) : null
+    } catch {
+      parsed = null
+    }
+    if (!response.ok) {
+      const detail = parsed?.error?.message ?? parsed?.message ?? (typeof parsed?.error === "string" ? parsed.error : "")
+      throw new Error(detail ? String(detail) : `Notification request failed with HTTP ${response.status}`)
+    }
+    return parsed ?? {}
+  })
 }
 
 // signInSignal is the signal of the sign-in a plugin's step runs for: a
@@ -1776,7 +1830,14 @@ async function loadPlugins(list) {
     }
     if (fns.length === 0 && !gateway && !hasTasks) throw new Error("exports no OpenCode plugin function")
     const got = []
-    for (const fn of fns) got.push({ spec: p.spec, target: p.target, hooks: (await fn(input, p.options)) ?? {} })
+    const pluginInput = {
+      ...input,
+      magpie: {
+        ...input.magpie,
+        notify: (title, body, data) => sendHostNotification(p.spec, title, body, data),
+      },
+    }
+    for (const fn of fns) got.push({ spec: p.spec, target: p.target, hooks: (await fn(pluginInput, p.options)) ?? {} })
     return { got, gateway }
   }
   const results = await Promise.all(list.map((p) => {
@@ -2410,16 +2471,28 @@ function taskResult(out) {
 
 // runTask runs the plugin spec's scheduled task within ms. A task that never
 // answers is given up on alone; the host stays up for the other plugins.
-async function runTask({ spec, taskId, ctx, proxy, ms }) {
+async function runTask({ spec, taskId, ctx, proxy, ms }, signal) {
   const def = pluginTasksOf(spec).get(taskId)
   if (!def) throw new Error(`${spec} has no task ${taskId}`)
   const limit = Number.isFinite(ms) && ms > 0 ? ms : 60_000
-  const abort = AbortSignal.timeout(limit)
-  const late = new Promise((_, reject) => abort.addEventListener("abort", () => reject(new Error(`${taskId} took longer than ${took(limit)}`)), { once: true }))
+  const timeout = AbortSignal.timeout(limit)
+  const abort = signal ? AbortSignal.any([timeout, signal]) : timeout
+  const late = new Promise((_, reject) => {
+    const fail = () => reject(new Error(signal?.aborted ? "The task was stopped" : `${taskId} took longer than ${took(limit)}`))
+    if (abort.aborted) fail()
+    else abort.addEventListener("abort", fail, { once: true })
+  })
   late.catch(() => {})
   const runtime = { abort, signal: abort, directory, worktree: directory }
+  const baseCtx = ctx && typeof ctx === "object" && !Array.isArray(ctx) ? ctx : {}
+  const taskCtx = {
+    ...baseCtx,
+    notify: {
+      send: (title, body, data) => sendHostNotification(spec, title, body, data, baseCtx?.task?.id),
+    },
+  }
   const out = await via.run(proxy ?? "", () =>
-    Promise.race([Promise.resolve().then(() => def(ctx ?? {}, runtime)), late]),
+    Promise.race([Promise.resolve().then(() => def(taskCtx, runtime)), late]),
   )
   return taskResult(out)
 }

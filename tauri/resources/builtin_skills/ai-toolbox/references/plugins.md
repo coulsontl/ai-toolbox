@@ -355,6 +355,7 @@ Bun 宿主传给插件的 `input.magpie` 除了 `option(provider, key)` / `optio
 | `magpie.load(provider, loads)` | 上报各模型当前忙闲度：`loads` 是 `{ [modelId]: number \| null }`，`0` 起、可超过 100 表示排队（上限 10000），`null` 表示未知/清除；最多 1000 个模型/次，返回计入数。宿主校验并发出 `load` 事件；当前 AI Toolbox 仅记录事件日志，尚未把负载值用于列表徽标或自动选路。 |
 | `magpie.usage(provider, call)` | 上报插件自行发出的供应商请求（例如缓存保活）：`call = { kind, model, input?, output?, cacheRead?, cacheWrite?, status?, ms?, error?, account? }`；`kind` 匹配 `^[a-z0-9_-]{1,40}$`，`model` 为 Magpie 传给插件的模型 id（≤200）；token 为非负数（上限 1e12，取整），`status` 取整上限 999，`error` 摘要 ≤500；`account` 须是该 provider 的账号 key，缺省用 `magpie.account(provider)` 或当前请求账号/首个账号。返回 `true`。宿主校验并发出 `usage` 事件；当前 AI Toolbox 仅记录事件日志，尚未写入用量账本。 |
 | `magpie.account(provider)` | 在插件函数执行作用域内返回当前正在服务的该渠道账号 key（作用域外或 provider 不匹配时原样返回传入的 id），用于把 `magpie.usage` 关联到对应账号。 |
+| `magpie.notify(title, body, data?)` | 通过用户配置的桌面通知与启用渠道发送一条通知。需要插件在 `aiToolbox.permissions`（或 `magpie.permissions`）声明 `tasks:notify`，且插件已安装并启用（未声明权限、停用或未安装返回 403 `forbidden`）。Bun 宿主经本机回环内部通道 `POST /v1/magpie/notify`（携带进程内 `X-AI-Toolbox-Host-Token`，请求体 `{ pluginSpec, title, body, data? }`）调用，不经过插件代理与对外 fetch；`title` ≤120 字符、`body` ≤2000 字符、二者不能同时为空、`data` 必须是 JSON 对象且序列化 ≤32 KiB。返回 `{ sent, channels, errors }`（`sent` 表示至少一个渠道成功；`channels` 为成功渠道名；`errors` 为 `channel: error` 列表）；校验失败或宿主不可用时 Promise reject。该路由仅限本机回环，不写请求日志/统计。 |
 | 能力位 | 宿主声明支持 Magpie 扩展能力的布尔值，恒为 `true`：`cardActions`（`auth.action` 卡片动作）、`askedOnlySearches` / `chatSearches` / `searchCards`（搜索相关能力）、`checkinActionRequired`（签到 `action_required` 结果）。插件可据此启用对应逻辑，兼容只实现旧版宿主接口的插件。 |
 
 Provider 列表还会透传 `deferredTools`、`passthrough`、`usageCmdOnly`（`auth.usageCmdOnly`）等能力声明；`models[].tag`、`maxContext`、`former`、`searchTool` 与账号 `plan` 由宿主解析到渠道行/账号 DTO。
@@ -755,6 +756,7 @@ export const strategies = {
 | `magpie.files.readText/writeText/readBytes/writeBytes/list/stat/delete` | 插件私有文件树，需要 `storage:files` |
 | `magpie.openPlugin(packageName)` | 打开安装弹窗并预填包名，仍需用户确认 |
 | `magpie.onAction(fn)` | 接收 `magpie.actions` 菜单动作：`{ id, provider }` 或 `{ id, agent: { id, name } }`；页面握手完成后才派发 |
+| `magpie.notify.send(title, body, data?)` | 通过用户配置的桌面通知与启用渠道发送通知，需要声明 `tasks:notify`；`window.magpie` 与 `window.aiToolbox` 指向同一对象，详见 §8.4.8 |
 | `magpie.error(err)` | 上报致命错误，触发错误边界与「重试」 |
 
 ### 5.4 只读权限
@@ -774,6 +776,30 @@ export const strategies = {
 - 路径逐段拒绝绝对路径、`..`、反斜杠、NUL、空段、盘符、Windows 保留名、超过 16 层深度和 symlink 组件。
 - 页面运行在 `sandbox="allow-scripts"` iframe 中，默认 `connect-src 'none'`，不能访问 `__TAURI__`、文件系统或外网。
 - 页面 HTML 的 CSP 除 `default/script/style/img/font` 外还包括：`media-src 'self' <origin>`、`frame-src 'none'`、`worker-src 'none'`、`object-src 'none'`、`form-action 'none'`、`base-uri 'none'`；`frame-ancestors` 只允许 `'self'`、Tauri 桌面窗口来源（`http://tauri.localhost` / `https://tauri.localhost` / `tauri://localhost`），当页面本身由回环地址提供时还允许 Vite 开发服务器 `http://127.0.0.1:5173` 与 `http://localhost:5173`。headless 外部部署只列 `'self'`。
+
+#### 5.5.1 页面外链 CSP 与逐插件页面策略（`aiToolbox.pageCsp` / `pagePolicy`）
+
+默认情况下插件页面只能加载自身文件、`connect-src` 仅限页面服务（无服务时为 `'none'`）、`frame-src 'none'`，iframe 为 `sandbox allow-scripts`（opaque origin）。需要加载外部 CDN 脚本、请求外部 API、加载外部图片或嵌入外部 iframe 时，插件可在 `package.json` 的 `aiToolbox.pageCsp` 声明外链源白名单，**但必须由用户显式批准后才生效**：
+
+```json
+{
+  "aiToolbox": {
+    "pageCsp": {
+      "scriptSrc": ["https://cdn.example.com"],
+      "connectSrc": ["https://api.example.com"],
+      "imgSrc": ["https://img.example.com"],
+      "frameSrc": ["https://*.example.com"]
+    }
+  }
+}
+```
+
+- 逐插件策略 `pagePolicy` 有两个开关，默认都为 `false`：`allowExternalCsp`（把声明的 `pageCsp` 外链源合并进页面 CSP）与 `allowSameOrigin`（iframe 使用 `sandbox allow-scripts allow-same-origin`，让页面保留自身 origin）。策略存于已安装插件记录，用 `aitoolbox plugin page-policy get <pluginId>` 查看、`aitoolbox plugin page-policy set <pluginId> [--allow-external-csp true|false] [--allow-same-origin true|false]`（L1）或桌面插件详情修改；`GET/PUT /v1/plugins/:id/page-policy` 是同一控制面入口（`PUT` 的 action 为 `plugin.page_policy.save`）。
+- `allowExternalCsp` 仅在插件声明了非空 `pageCsp` 时生效：开启后，`scriptSrc` 追加到 `script-src`（基础为 `'self' 'unsafe-inline' <origin>`），`connectSrc` 追加到 `connect-src`，`imgSrc` 追加到 `img-src`（基础为 `'self' data: blob: <origin>`），`frameSrc` 替换 `frame-src 'none'` 为 `frame-src <sources>`；未开启时保持锁定默认值。`pageCsp` 的字段约束与校验见 §8.1。
+- 升级或重装插件时保留 `pagePolicy`，但若新清单新增了旧清单没有批准过的外链源（任一指令出现新增条目），宿主会自动把 `allowExternalCsp` 重置为 `false`，需要用户重新审阅并开启；`allowSameOrigin` 保留。
+- 变更页面策略（`PUT /v1/plugins/:id/page-policy`）会立即吊销该插件全部已签发的页面 token（页面、面板、Tab、网关组件），下次打开页面按新 CSP / sandbox 重签；插件启停、重载或清单变化使入口文件、`service` 端口、外链 CSP 或 `allowSameOrigin` 变化时也会撤销旧 token。
+- **桌面端 vs 无头模式的异源条件**：桌面端插件页面由独立的回环监听器提供（`http://127.0.0.1:<随机端口>`），与 Tauri 面板天然异源，因此只要用户批准 `allowSameOrigin` 就生效。无头 / Docker 单端口模式下插件页面与主面板同源（相对路径 `/_plugin/...`，页面可能携带面板 Cookie 并访问同源 `/_rpc`），此时 `allowSameOrigin` 不可用：服务端 `PUT page-policy` 尝试开启 `allowSameOrigin: true` 直接返回 400，页面打开时也会把 `effectiveAllowSameOrigin` 强制为 `false`（前后端双重硬拒绝，防止 Cookie / `/_rpc` 逃逸）。要在无头模式启用 `allow-same-origin`，必须配置 `AI_TOOLBOX_PLUGIN_PORT`（独立插件端口，与主面板异源）或与 `AI_TOOLBOX_PUBLIC_URL` 异源的 `AI_TOOLBOX_PLUGIN_ORIGIN`，详见 `references/docker.md` §2.4 / §4.5。`PluginPagePolicyView` 的 `isolatedOrigin` / `isolatedOriginReason` / `effectiveAllowSameOrigin` 会如实反映当前环境。
+- 即使开启 `allowSameOrigin`，页面服务的反向代理仍只接受 `Origin` 为空、`null` 或与插件页面 origin 完全一致的请求；其它来源一律 403。
 
 ### 5.6 主题变量
 
@@ -887,6 +913,7 @@ Magpie 兼容根路由只服务**插件渠道与自定义渠道**，6 个原生 
 | `POST /v1/messages` | Anthropic Messages 推理；模型格式同上。 |
 | `GET/HEAD /v1/magpie/quotas` | 本地启用账号列表，条目 `{ provider, user, alias, kind: "subscription" }`；只读 `plugin-auth.json` + 账号元数据，不刷新上游、不启动 Bun。 |
 | `GET/HEAD /v1/magpie/route?session=<id>` | 查询最近一次带 `X-Magpie-Session` 的推理走了哪个 `provider` / `model` / `account`；进程内最多 256 条，不持久化。缺失 `session` 返回 400 `invalid_session`，未命中返回 404 `route_not_found`。 |
+| `POST /v1/magpie/notify` | **内部通知通道**（仅 Bun 宿主调用）：只接受 `POST`（其它方法 405 `method_not_allowed`），仅限本机回环连接且必须携带进程内令牌 `X-AI-Toolbox-Host-Token`（缺失、错误令牌、非回环连接，或仅携带普通用户 API Key，一律 403 `forbidden`；不写请求日志/统计）。请求体只接受 `pluginSpec`（必填非空，匹配已安装插件的 spec 或 id）、可选 `taskId`、`title`、`body`、`data`（JSON 对象）；未知字段、类型错误或载荷非法（`title` ≤120、`body` ≤2000、不能同空、`data` ≤32 KiB）返回 400 `invalid_payload`；插件未安装/停用/未声明 `tasks:notify` 返回 403；`taskId` 必须属于该插件且任务 `notifyAllowed` 为真（用户关闭时返回 200 `{ sent: false, channels: [], errors: [], reason: "disabled_by_user" }`，不发送）；成功返回 200 `{ sent, channels, errors }`。 |
 
 根面还接受与 `/plugin/<provider>/` 共享的非对话端点（`POST /v1/embeddings`、`/v1/rerank`、`/v1/systemone`、`/v1/decisions`、`/v1/images/generations`、`/v1/images/edits`、`/v1/audio/speech`、`/v1/audio/transcriptions`、`/v1/audio/translations`、`/v1/videos`）：JSON body 或 multipart 的 `model` 必须写成 `<provider>/<model>`，只接受 `POST`（非 POST 返回 405）。它同样服务插件渠道与自定义渠道：`<provider>/<model>` 命中插件渠道时走插件能力判定（`outputs` / `decides` + provider `decide`，不可用返回 501 `unsupported_endpoint` 或 400 `invalid_request`）、插件宿主发送与账号策略，Decisions/System One 可跨协议桥接，`@ai-sdk/google` 绘图走 Gemini `generateContent`；响应同样回显 `X-Magpie-Provider` / `X-Magpie-Model`。视频任务单条路径 `/v1/videos/{id}` 也支持根面 `GET`/`DELETE`：按创建任务的 API Key 归属与 `allowed_channel_ids` 校验，并按任务记录里的渠道转发与转换响应（插件渠道按 `account_key` 固定创建账号，不轮换）；非 `GET`/`DELETE` 返回 405，跨 API Key 返回 404 `video_task_not_found`，密钥失去所属渠道权限返回 403 `api_key_channel_forbidden`。
 
@@ -896,7 +923,7 @@ Magpie 兼容根路由只服务**插件渠道与自定义渠道**，6 个原生 
 - `X-Magpie-Account` 指定该 provider 的启用账号：依次按账号 key、`user`、`email`、`display_name` 精确匹配，再做一次大小写不敏感匹配。provider 有账号列表但未命中时返回 404 `account_not_found`，**绝不静默换到其他账号**；provider 没有本地账号（无密钥渠道、自定义渠道、插件运行时缺失）时该头被忽略，禁用账号不参与匹配。
 - 响应回显 `X-Magpie-Provider` 与 `X-Magpie-Model: <provider>/<model>`；后者必须是请求的复合模型，而不是供应商映射后的 `upstream_model_id`。页面插件会用它和 `/v1/magpie/route` 校验路由一致性。
 - 请求体改写为供应商模型 id 后复用 `/plugin/<provider>` 的完整链路：API 密钥、渠道白名单、协议转换、账号策略（钉选账号固定 `Single`，不轮换）、请求日志与用量统计。`x-magpie-account` / `x-magpie-session` / `x-ai-toolbox-host-token` 均不会转发给外部上游；其中 `x-magpie-account` 与 `x-ai-toolbox-host-token` 也不会进入插件宿主看到的请求头（`x-magpie-session` 仍留给插件宿主提取 session，绝不外泄给供应商）。
-- 鉴权与远端规则同 `/plugin/*`：开启插件 API 密钥验证后，**所有**调用（含回环与远端）都必须带有效密钥；非本机来源还必须通过全局 / 单密钥 IP 白名单，否则返回 403（`remote_auth_required` / `api_key_ip_forbidden`）或 401 `invalid_api_key`。唯一例外是 Bun 宿主托管的 `page.service`：仅在本机回环、未携带显式用户密钥、且 `X-AI-Toolbox-Host-Token` 与进程内令牌匹配时免配置放行。显式用户密钥仍按正常密钥校验并受 `allowed_channel_ids` 约束；非本机连接即使带内部令牌也不放行。读取路由只接受 GET/HEAD，推理与非对话创建只接受 POST，视频任务单条路径 `/v1/videos/{id}` 只接受 GET/DELETE，其它方法 405。
+- 鉴权与远端规则同 `/plugin/*`：开启插件 API 密钥验证后，**所有**调用（含回环与远端）都必须带有效密钥；非本机来源还必须通过全局 / 单密钥 IP 白名单，否则返回 403（`remote_auth_required` / `api_key_ip_forbidden`）或 401 `invalid_api_key`。唯一例外是 Bun 宿主托管的 `page.service`：仅在本机回环、未携带显式用户密钥、且 `X-AI-Toolbox-Host-Token` 与进程内令牌匹配时免配置放行。显式用户密钥仍按正常密钥校验并受 `allowed_channel_ids` 约束；非本机连接即使带内部令牌也不放行。`POST /v1/magpie/notify` 是更严格的内部通知通道：不适用普通 API Key，必须同时满足本机回环与 `X-AI-Toolbox-Host-Token`，否则 403 `forbidden`（服务端 Fail-Closed 下非回环且无有效 Key 的请求仍可能在更早的鉴权层返回 401），且不写入请求日志/统计。读取路由只接受 GET/HEAD，推理与非对话创建只接受 POST，视频任务单条路径 `/v1/videos/{id}` 只接受 GET/DELETE，其它方法 405。
 - 读取路由（目录、配额、会话路由）不写请求日志 / 统计；根推理按正常请求记录，响应 `route_name` 统一为 `"magpie"`，`app_type` 为对应 CLI key。
 
 ## 6. 插件工具与 MCP
@@ -1756,6 +1783,17 @@ export function collectSessionUsage({ cursor, pageSize, sinceMs }) {
 | 通配 | `*.example.com` 匹配 `a.example.com` 与更深层子域，**不匹配**裸 `example.com` |
 | 拒绝 | `*`、空串、带 `://` / `/` / `?` / `#` / `@` 的值，以及非法主机名 |
 
+`aiToolbox.pageCsp`（扩展页面与 `magpie.page(s)` 页面共用，可选对象）：
+
+| 字段 | 约束 |
+| --- | --- |
+| `scriptSrc` / `connectSrc` / `imgSrc` / `frameSrc` | 可选字符串数组；分别对应 `script-src` / `connect-src` / `img-src` / `frame-src` 的外部源白名单 |
+
+- 每项只接受 `http://` 或 `https://` origin（可带尾部 `/`，会被规范化去掉并转小写）；支持 `https://*.example.com` 子域通配（仅 https）；`http` / `https` 的默认端口 80 / 443 会被省略（如 `https://cdn.example.com:443` 归一为 `https://cdn.example.com`），其它端口保留；允许 IPv4 与 `[IPv6]` 字面量。
+- 拒绝 `*`、`data:`、`javascript:`、`blob:`、带路径（尾部 `/` 除外）、查询、片段、userinfo（凭据）、空白/控制字符、`;`、`,`、单双引号、反引号、`\`、`@`、`?`、`#` 以及非法主机名；`https://*` 或不带子域的 `*.` 通配同样拒绝。
+- 单条指令最多 32 条（超出部分截断），去重保序；非数组、非字符串、非法条目逐条跳过并写 warning，不会使安装失败；`pageCsp` 非对象时整段忽略；未知字段忽略并写 warning。
+- 声明本身不生效：需用户通过 `plugin page-policy set <id> --allow-external-csp true` 批准后才进入页面 CSP；升级或重装新增了未批准的外链源时 `allowExternalCsp` 自动重置为 `false` 需重新审阅（详见 §5.5.1）。
+
 `aiToolbox.permissions` 会与 `magpie.permissions` 合并去重；推荐把扩展专用权限写在 `aiToolbox.permissions`。
 
 ### 8.2 权限说明
@@ -1774,7 +1812,7 @@ export function collectSessionUsage({ cursor, pageSize, sinceMs }) {
 | `usage:summary` | `magpie.read('usage:summary')` 用量汇总 | 只读；字段见 §5.4 |
 | `usage:day` | `magpie.read('usage:day')` 按日用量 | 只读；字段见 §5.4 |
 | `providers:list` | `magpie.read('providers:list')` 供应商 id / 名称 / 启用状态 | 不返回 Key、token、header 或账号凭据 |
-| `tasks:notify` | 沙箱任务通过 `ctx.notify.send` 发送系统通知 | 通知渠道与模板由用户在任务设置中启用；预览运行只写日志、不真正发送 |
+| `tasks:notify` | 沙箱任务 `ctx.notify.send`、`host` 任务 `ctx.notify.send`、Provider 插件 `input.magpie.notify` 与页面 `window.aiToolbox.notify.send`（含 `page.service` / Bun 插件经内部通道 `/v1/magpie/notify` 发起的通知）发送通知 | 需插件已启用；通知渠道与模板由用户在任务设置中启用；`host` 任务还遵守任务实例 `notifyAllowed` 开关；沙箱任务预览只写日志、不真正发送；载荷 `title` ≤120、`body` ≤2000、不能同空、`data` ≤32 KiB |
 | `tasks:read` | `window.aiToolbox.tasks` 的 `list` / `get` / `getRuns` | 只返回本插件自己的任务；全部只读 |
 | `tasks:manage` | `register` / `update` / `unregister` / `runNow` / `stop`（并蕴含 `tasks:read`） | 写操作；单插件动态任务上限 32 条；`unregister` 只允许删除动态任务 |
 | `channels:quota:read` | `window.aiToolbox.channels.listQuotas()` 读取已登录插件账号与自定义渠道的额度快照 | 只读；插件必须已启用；只返回脱敏快照，不含插件账号凭据或自定义渠道 Key |
@@ -1830,7 +1868,7 @@ Tab 页面先加载宿主注入的 Bridge，再等待握手完成：
 <script>
   (async () => {
     await aiToolbox.ready; // 同 window.magpie.ready
-    // 现在可以调用 aiToolbox.fs / sqlite / net / webview / tray / tasks / channels / gateway / process
+    // 现在可以调用 aiToolbox.fs / sqlite / net / webview / tray / tasks / channels / gateway / process / notify
   })();
 </script>
 ```
@@ -2114,6 +2152,19 @@ aiToolbox.gateway.resize(280);
 - 这些方法与宿主命令 `plugins_page_bridge_gateway_stats` 对应（`action` 分别为 `summary` / `trends` / `providerStats` / `modelStats` / `projectStats` / `summaryByCli` / `tools`）；组件列表与会话由 `plugins_list_gateway_widgets` / `plugins_open_gateway_widget` / `plugins_close_gateway_widget` 提供。
 - 插件组件页面不直接访问 SQLite 或网络，同样只能通过 `window.aiToolbox` 调用宿主能力；`gateway:stats:read` 只读，不返回请求正文、凭据或渠道密钥。
 
+#### 8.4.8 通知 API（`aiToolbox.notify`）
+
+插件页面（普通 `magpie.page(s)` 页面、扩展 Tab、内嵌面板与网关首页组件）可以通过 `window.aiToolbox.notify.send(title, body, data?)` 经用户配置的桌面通知与启用渠道发送一条通知。`window.aiToolbox`、`window.aiToolboxPlugin` 与 `window.magpie` 指向同一对象，因此 `magpie.notify.send(...)` 等价。每次调用都会由 Rust 重新读取插件记录，校验插件已安装、已启用并声明 `tasks:notify`；未声明权限、插件停用或载荷非法时 Promise 以 `Error` reject。
+
+| 方法 | 权限 | 参数与返回 |
+| --- | --- | --- |
+| `send(title, body, data?)` | `tasks:notify` | `title` / `body` 为字符串（`null`/`undefined` 归一为空串）；`data` 可选，必须是普通 JSON 对象（数组/非对象会被忽略）；返回 `{ sent: boolean, channels: string[], errors: string[] }`，与 `host` 任务及 `plugin tasks notify send` 同一返回结构 |
+
+- 载荷校验与其它通知入口一致：`title` trim 后 ≤120 字符、`body` trim 后 ≤2000 字符、二者不能同时为空、`data` 序列化 ≤32 KiB；违反时由后端拒绝。
+- 调用路径：Bridge 发送 `extension.notify.send`，前端宿主转发给 Rust 命令 `plugins_page_bridge_notify_send`，再调用 `tasks::notify::send_plugin_notification`（`event_name = "plugin"`）——与 Provider 插件的 `input.magpie.notify` 共用同一后端函数与用户通知设置，但不带 `taskId`，因此不读取任何任务实例的 `notifyAllowed` 开关。
+- 通知渠道在「插件中心 → 定时任务 → 通知渠道」或 CLI `aitoolbox plugin tasks notify get|set|test` 配置；没有启用的渠道且桌面通知关闭时返回 `sent: false`，不算错误。
+- 页面运行在沙箱 iframe 中，发送通知不会暴露任何渠道凭据或 URL；返回的 `channels` 只是渠道名称（如 `desktop` / `wecom`）。
+
 ### 8.5 系统托盘快捷菜单（`aiToolbox.tray` 与 `window.aiToolbox.tray`）
 
 扩展插件可以在系统托盘挂一个自己的子菜单，让用户不打开主窗口就能触发插件动作。菜单有两种来源：
@@ -2305,6 +2356,9 @@ console.log(await aiToolbox.tray.getItems());
 - 网络只访问声明过的 host；重定向逐跳重新校验，禁止绕过白名单。
 - 原生 Webview 使用独立 profile、无宿主 Tauri 命令权限、每插件最多 64 个；禁用/卸载/重载时随插件销毁。
 - 托盘菜单只渲染已启用插件的有效菜单；菜单项 id 不透明（`ext_tray_<sha8>::<seq>`），点击只能命中宿主当前登记的动作，`openWindow` 仍走 `webview:embed` 与 URL 校验。
+- 页面外链与同源策略默认全部关闭：`aiToolbox.pageCsp` 只是申请，`allowExternalCsp` / `allowSameOrigin` 默认 `false`，必须由用户显式批准（`plugin page-policy set` 或桌面插件详情）；升级或重装新增未批准外链源时 `allowExternalCsp` 自动重置为 `false` 需重新审阅；变更策略立即吊销该插件全部旧页面 token。
+- 无头单端口下插件页面与主面板同源，服务端保存 `allowSameOrigin: true` 直接返回 400，页面打开时 `effectiveAllowSameOrigin` 强制为 `false`（前后端双重硬拒绝，防 Cookie / `/_rpc` 逃逸）；只有桌面端独立回环端口，或无头模式配置 `AI_TOOLBOX_PLUGIN_PORT` / 与 `AI_TOOLBOX_PUBLIC_URL` 异源的 `AI_TOOLBOX_PLUGIN_ORIGIN` 时才允许开启。
+- 通知通道需要 `tasks:notify` 且只发往用户配置的桌面通知与启用渠道：页面 `window.aiToolbox.notify.send`、`host` 任务 `ctx.notify.send`、Provider 插件 `input.magpie.notify` 共用同一后端与载荷上限；内部 `/v1/magpie/notify` 仅本机回环且强制 `X-AI-Toolbox-Host-Token`，普通 API Key 或远程连接不可用，不记请求日志。
 - 验收顺序：
   1. `aitoolbox plugin install <本地目录> --json` → `aitoolbox plugin reload <id> --json`，确认 `plugin list --json` 中 `kind` 为 `extension`，`contributions.hasTabs` / `hasReaders` 符合预期。
   2. 主顶栏出现 Tab，打开后 `await aiToolbox.ready` 成功，页面无 CSP / 404 错误。
@@ -2314,6 +2368,7 @@ console.log(await aiToolbox.tray.getItems());
   6. 嵌入 Webview 能跟随元素缩放；切换 Tab 或打开弹窗时原生 Webview 自动隐藏、不留悬浮遮挡，离开 Tab 时页面调用 `unmount`。
   7. 托盘出现插件子菜单；点击 `openTab` 项能打开工作台并触发 `onClick`，点击 `check` 项勾选态立即翻转，`setItems([])` 后子菜单消失，`clear()` 后恢复静态清单。
   8. 禁用插件：Tab 消失、Webview 被销毁、托盘菜单立即消失，所有 `fs.*` / `sqlite.*` / `net.fetch` 调用被拒绝；重新启用并重新授权后恢复。
+  9. 页面策略：声明 `aiToolbox.pageCsp` 后 `aitoolbox plugin page-policy get <id>` 能看到 `pageCsp` 且 `allowExternalCsp=false`；`plugin page-policy set <id> --allow-external-csp true` 后重新打开页面，响应 CSP 包含声明源；无头单端口模式执行 `--allow-same-origin true` 应返回 400，桌面端或配置独立插件入口后生效并吊销旧页面 token。
 
 ### 8.8 插件定时任务（`aiToolbox.tasks`）
 
@@ -2448,7 +2503,8 @@ console.log(await aiToolbox.tray.getItems());
   - `export const tasks = { <id>: async (ctx, runtime) => ... }`
   - `export const tasks = { <id>: { run: async (ctx, runtime) => ... } }`
 - `id` 必须匹配 `^[a-z0-9][a-z0-9_-]{0,39}$`；不合法或不含 `run` 的条目会被忽略。
-- 入参：`ctx = { form, task }`，`task = { id, name, pluginId, trigger, triggerTime }`；`runtime = { abort, signal, directory, worktree }`。`signal` 是 `AbortSignal`，超时或用户停止时触发。
+- 入参：`ctx = { form, task, notify }`，`task = { id, name, pluginId, trigger, triggerTime }`；`runtime = { abort, signal, directory, worktree }`。`runtime.abort` 与 `runtime.signal` 是同一个合并后的 `AbortSignal`（`AbortSignal.any([timeout, signal])`）：超时或用户停止（`plugin tasks stop <id>` / 页面 `window.aiToolbox.tasks.stop`）任一触发都会中止；被用户停止时宿主终止在途调用，调度器把本次运行记为 `cancelled`（`status: "cancelled"`、`success: false`、`error: "The task was stopped"`），不参与失败重试与失败告警；超时仍按超时错误记 `failed`。
+- `ctx.notify.send(title, body, data?)`：与 `sandbox` 的 `ctx.notify.send` 签名一致，`async` 返回 `{ sent, channels, errors }`（任务实例被用户关闭通知时返回 `{ sent: false, channels: [], errors: [], reason: "disabled_by_user" }`，不发送）。需要插件声明 `tasks:notify`；每次调用经本机回环内部通道 `POST /v1/magpie/notify`（携带进程内 `X-AI-Toolbox-Host-Token`，并自动附带当前任务 `taskId`）发送到用户配置的桌面通知与启用渠道，遵守任务实例 `notifyAllowed` 开关；载荷校验 `title` ≤120 字符、`body` ≤2000 字符、二者不能同时为空、`data` 为对象且 ≤32 KiB，未声明权限、插件停用、载荷非法或宿主不可用时 Promise reject。
 - 返回值可以是字符串（作为 `message`），或对象 `{ message?, level?, output?, status? }`；`status` 是字符串到字符串的摘要 map。
 - 纯任务包可以只导出 `tasks`；但 Bridge 动态注册 `runner: "host"` 仍要求插件有 provider 或 `magpie.hooks` 入口。清单任务没有这个注册期检查，运行期若插件无法被 Bun 加载则记 `failed`。
 
@@ -2528,9 +2584,10 @@ console.log(await aiToolbox.tray.getItems());
 通知：
 
 - 需要在 `aiToolbox.permissions`（或 `magpie.permissions`）声明 `tasks:notify`，并在任务设置里打开「允许通知」（`notifyAllowed`）。`script` 任务还要求脚本头部 `permissions.notify = true`。
-- 没有权限时 `ctx.notify.send` 抛错；用户关闭通知时返回 `{ sent: false, reason: "disabled_by_user" }` 并在输出里记一行 warn。
-- 预览/试跑时 `ctx.notify.send` 只写一行 `Preview notification: [title] body` 到运行输出，返回 `{ sent: true, preview: true }`，**不请求任何外部通知渠道**；但脚本里的 `ctx.http` 仍会真实发请求（见 §8.8.5）。
-- 真正发送时返回 `{ sent: boolean, channels: string[], errors: string[] }`；`title` 最多 120 字符，`body` 最多 2000 字符，二者不能同时为空。通知渠道在「插件中心 → 定时任务 → 通知渠道」或 CLI `aitoolbox plugin tasks notify get|set|test` 配置：桌面系统通知、企业微信、钉钉（可选加签）、自定义 Webhook（自定义 Headers）、Telegram、Bark；密钥与请求头经 AES-256-GCM 加密存储。
+- 没有权限时 `ctx.notify.send` 抛错；用户关闭通知时 `sandbox` 返回 `{ sent: false, reason: "disabled_by_user" }` 并在输出里记一行 warn，`host` 任务返回 `{ sent: false, channels: [], errors: [], reason: "disabled_by_user" }`。
+- 预览/试跑时 `ctx.notify.send` 只写一行 `Preview notification: [title] body` 到运行输出，返回 `{ sent: true, preview: true }`，**不请求任何外部通知渠道**；但脚本里的 `ctx.http` 仍会真实发请求（见 §8.8.5）。`host` 任务没有预览模式。
+- 真正发送时返回 `{ sent: boolean, channels: string[], errors: string[] }`；`title` 最多 120 字符，`body` 最多 2000 字符，二者不能同时为空，`data` 为 JSON 对象且 ≤32 KiB。通知渠道在「插件中心 → 定时任务 → 通知渠道」或 CLI `aitoolbox plugin tasks notify get|set|test` 配置：桌面系统通知、企业微信、钉钉（可选加签）、自定义 Webhook（自定义 Headers）、Telegram、Bark；密钥与请求头经 AES-256-GCM 加密存储。
+- 统一通知通道：除沙箱任务外，`host` 任务的 `ctx.notify.send`、Provider 插件的 `input.magpie.notify(title, body, data?)`（§3.6）与页面 `window.aiToolbox.notify.send(title, body, data?)`（§8.4.8）都复用 `tasks:notify` 权限与同一套用户通知设置，并共享相同的载荷校验与 `{ sent, channels, errors }` 返回结构；`host` 任务遵守任务实例 `notifyAllowed`，页面与 Provider 通道不读取任务实例开关。CLI 可用 `aitoolbox plugin tasks notify send --title <text> [--body <text>] [--body-stdin] [--json-body <path|->]`（L1 `plugin.task_notify.send`，`POST /v1/plugins/tasks/notify/send`）直接发送一条自定义通知。
 - 企业微信与钉钉渠道支持单渠道 `messageFormat`：`markdown`（默认，发送 `{"msgtype":"markdown",...}`，内容为 `### <title>\n<body>`）或 `text`（发送 `{"msgtype":"text","text":{"content":"<title>\n<body>"}}`）。`stripMarkdown`（默认 `true`）只在 `text` 格式生效：开启时自动清理 Markdown 块标记（代码围栏、分隔线、引用、标题、列表转 `•`）、`<font>` 标签、链接/图片、强调/反引号并折叠空行；关闭时原样发送文本。其它渠道使用各自固定格式（Webhook JSON 的 `title` / `body` / `event` / `timestamp` / `source` / `data`，Telegram 的 `【title】\nbody`，Bark 的 `title` / `body` / `group` / `sound`）。
 
 失败重试与宿主级失败告警：
@@ -3057,3 +3114,5 @@ aitoolbox provider test --cli codex --id <providerId> --json
 - `aiToolbox.net.fetch` 只访问 `aiToolbox.net.allowHosts` 中的 host；不要试图用重定向、URL userinfo 或伪造请求头绕过白名单。
 - 原生 Webview 是独立 profile 的普通浏览器上下文，不继承宿主 Tauri 权限；它仍会加载远程页面资源，页面内容需自行按不可信输入处理。
 - 插件卸载默认保留私有数据与目录 grant；只有显式选择清除数据才会删除 `plugins/data/<plugin>` 与 `extension-grants.json` 中该插件的记录。
+- 页面外链 CSP（`aiToolbox.pageCsp`）与 `allow-same-origin` 都默认关闭，必须由用户显式批准；变更策略立即吊销旧页面 token。无头单端口同源模式下服务端与页面打开逻辑都会强制拒绝 `allow-same-origin`，不要试图通过直接改数据库或绕过 `plugin page-policy set` 来启用。
+- `input.magpie.notify`、`ctx.notify.send`、`window.aiToolbox.notify.send` 只发送到用户配置的通知渠道，不返回渠道凭据；内部 `/v1/magpie/notify` 只接受本机回环 + `X-AI-Toolbox-Host-Token`，不要把该令牌转发到外部或写入日志。

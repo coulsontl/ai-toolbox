@@ -715,8 +715,13 @@ async fn run_host_task(
     trigger: &str,
     secrets: &BTreeMap<String, String>,
     draft_values: Option<&BTreeMap<String, Value>>,
+    abort: Arc<AtomicBool>,
+    abort_notify: Arc<Notify>,
     started: Instant,
 ) -> TaskExecutionOutcome {
+    if abort.load(Ordering::SeqCst) {
+        return cancelled_outcome(started);
+    }
     let plugin = match task_plugin(manager, record) {
         Ok(plugin) => plugin,
         Err(error) => return failed_outcome(started, error),
@@ -748,7 +753,15 @@ async fn run_host_task(
     let timeout_ms = u64::from(record.timeout_secs.clamp(1, 300)) * 1000;
     match manager
         .host()
-        .run_task(&plugin.spec, plugin_task_id, ctx, &proxy_url, timeout_ms)
+        .run_task(
+            &plugin.spec,
+            plugin_task_id,
+            ctx,
+            &proxy_url,
+            timeout_ms,
+            abort.clone(),
+            abort_notify,
+        )
         .await
     {
         Ok(value) => {
@@ -761,7 +774,25 @@ async fn run_host_task(
             apply_host_result(&mut outcome, value);
             outcome
         }
-        Err(error) => failed_outcome(started, error),
+        Err(error) => {
+            if abort.load(Ordering::SeqCst) {
+                cancelled_outcome(started)
+            } else {
+                failed_outcome(started, error)
+            }
+        }
+    }
+}
+
+fn cancelled_outcome(started: Instant) -> TaskExecutionOutcome {
+    TaskExecutionOutcome {
+        success: false,
+        status: "cancelled".to_string(),
+        duration_ms: started.elapsed().as_millis() as i64,
+        error: Some("The task was stopped".to_string()),
+        message: Some("The task was stopped".to_string()),
+        level: Some("warning".to_string()),
+        ..TaskExecutionOutcome::default()
     }
 }
 
@@ -835,7 +866,17 @@ async fn dispatch_runner(
             .await
         }
         TaskRunner::Host => {
-            run_host_task(manager, record, trigger, secrets, draft_values, started).await
+            run_host_task(
+                manager,
+                record,
+                trigger,
+                secrets,
+                draft_values,
+                abort,
+                notify,
+                started,
+            )
+            .await
         }
     }
 }

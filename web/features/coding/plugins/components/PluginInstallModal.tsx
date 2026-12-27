@@ -98,6 +98,10 @@ const PluginInstallModal: React.FC<PluginInstallModalProps> = ({
       confirmLoading={busy}
       okButtonProps={{ disabled: busy }}
       mask={{ closable: !busy }}
+      // Can be opened from a plugin panel embedded in
+      // PluginProviderDetailDrawer; this modal is rendered at page level, so
+      // it needs an explicit z-index above the drawer's default (1000).
+      zIndex={1100}
       onOk={() => void handleSubmit()}
       onCancel={onClose}
     >

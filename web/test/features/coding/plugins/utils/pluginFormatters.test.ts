@@ -9,6 +9,10 @@ import {
   getPluginPageTitle,
   getPluginTabTitle,
   hasExtensionCapabilities,
+  hasPluginFsAccess,
+  hasPluginPageCspDeclaration,
+  hasPluginPagePolicy,
+  hasPluginPageSurfaces,
   isAgentPluginKind,
   isChinaMirrorRegistry,
   isExtensionPluginKind,
@@ -31,6 +35,71 @@ test('isChinaMirrorRegistry matches npmmirror and ignores trailing slashes', () 
   assert.equal(isChinaMirrorRegistry('https://npm.company.internal'), false);
   assert.equal(isChinaMirrorRegistry(''), false);
   assert.equal(isChinaMirrorRegistry(null), false);
+});
+
+test('hasPluginFsAccess detects declared roots and fs/sqlite permissions', () => {
+  assert.equal(hasPluginFsAccess({}), false);
+  assert.equal(hasPluginFsAccess({ permissions: ['net:fetch'] }), false);
+  assert.equal(hasPluginFsAccess({ permissions: ['fs:read'] }), true);
+  assert.equal(hasPluginFsAccess({ permissions: ['fs:write'] }), true);
+  assert.equal(hasPluginFsAccess({ permissions: ['sqlite:read'] }), true);
+  assert.equal(
+    hasPluginFsAccess({
+      fsRoots: [{ id: 'root', path: '/tmp', kind: 'dir', mode: 'read', label: 'Tmp', reason: 'test' }],
+    }),
+    true,
+  );
+});
+
+test('hasPluginPageSurfaces and hasPluginPagePolicy cover every embedded surface and csp declaration', () => {
+  assert.equal(hasPluginPageSurfaces({}), false);
+  assert.equal(
+    hasPluginPageSurfaces({
+      pages: [{ id: 'p', title: 'P', titles: {}, entryFile: 'index.html', keepAlive: true }],
+    }),
+    true,
+  );
+  assert.equal(
+    hasPluginPageSurfaces({
+      tabs: [{ id: 't', title: 'T', titles: {}, entryFile: 'index.html', keepAlive: true }],
+    }),
+    true,
+  );
+  assert.equal(
+    hasPluginPageSurfaces({
+      panels: [{ id: 'pn', slot: 'provider', title: 'PN', entryFile: 'panel.html' }],
+    }),
+    true,
+  );
+  assert.equal(
+    hasPluginPageSurfaces({
+      gatewayWidgets: [{
+        id: 'g',
+        title: 'G',
+        titles: {},
+        entryFile: 'widget.html',
+        replaces: [],
+        defaultSpan: 'full',
+        defaultHeight: 220,
+      }],
+    }),
+    true,
+  );
+
+  const emptyCsp = { scriptSrc: [], connectSrc: [], imgSrc: [], frameSrc: [] };
+  const declaredCsp = { ...emptyCsp, connectSrc: ['https://api.example.com'] };
+  assert.equal(hasPluginPageCspDeclaration(undefined), false);
+  assert.equal(hasPluginPageCspDeclaration(emptyCsp), false);
+  assert.equal(hasPluginPageCspDeclaration(declaredCsp), true);
+  assert.equal(hasPluginPagePolicy({}), false);
+  assert.equal(hasPluginPagePolicy({ pageCsp: emptyCsp }), false);
+  assert.equal(hasPluginPagePolicy({ pageCsp: declaredCsp }), true);
+  assert.equal(
+    hasPluginPagePolicy({
+      tabs: [{ id: 't', title: 'T', titles: {}, entryFile: 'index.html', keepAlive: true }],
+    }),
+    true,
+  );
 });
 
 test('redactPluginLog masks headers, assignments and known key shapes', () => {

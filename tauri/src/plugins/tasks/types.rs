@@ -1144,6 +1144,15 @@ impl Default for TaskNotifySettingsRecord {
     }
 }
 
+/// Result of one direct or plugin-initiated notification send.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskNotifySendResult {
+    pub sent: bool,
+    pub channels: Vec<String>,
+    pub errors: Vec<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskNotifyDesktopView {

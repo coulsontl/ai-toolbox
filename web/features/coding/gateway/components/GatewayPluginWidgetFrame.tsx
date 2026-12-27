@@ -23,6 +23,8 @@ import {
 } from '../../plugins/utils/pluginBridge';
 import { handleExtensionChannelsBridgeRequest } from '../../plugins/utils/extensionChannelsBridge';
 import { handleExtensionGatewayBridgeRequest } from '../../plugins/utils/extensionGatewayBridge';
+import { handleExtensionNotifyBridgeRequest } from '../../plugins/utils/extensionNotifyBridge';
+import { resolvePluginPageFrameOriginPolicy } from '../../plugins/utils/pluginPageBridgeGuard';
 import { formatPluginError } from '../../plugins/utils/pluginFormatters';
 import { usePluginBridgeTheme } from '../../plugins/utils/pluginPageTheme';
 import styles from './GatewayPluginWidgetFrame.module.less';
@@ -319,6 +321,18 @@ const GatewayPluginWidgetFrameInner: React.FC<GatewayPluginWidgetFrameProps> = (
 
   const sessionUrl = session?.url ?? null;
 
+  // Static widget pages may opt into an isolated `allow-same-origin` origin.
+  // The guard also rejects same-origin `session.url`, so the frame never gains
+  // panel-origin access.
+  const frameOriginPolicy = React.useMemo(
+    () => resolvePluginPageFrameOriginPolicy({
+      sessionUrl,
+      allowSameOrigin: session?.allowSameOrigin,
+      hostOrigin: window.location.origin,
+    }),
+    [session?.allowSameOrigin, sessionUrl],
+  );
+
   const bridgeNonce = React.useMemo(() => {
     if (!sessionUrl) {
       return '';
@@ -410,9 +424,9 @@ const GatewayPluginWidgetFrameInner: React.FC<GatewayPluginWidgetFrameProps> = (
     }
     iframeRef.current?.contentWindow?.postMessage(
       { magpie: 1, event: 'theme', data: theme },
-      '*',
+      frameOriginPolicy.targetOrigin,
     );
-  }, [handshakeDone, session, theme]);
+  }, [frameOriginPolicy, handshakeDone, session, theme]);
 
   React.useEffect(() => {
     if (!session || !handshakeDone) {
@@ -420,9 +434,9 @@ const GatewayPluginWidgetFrameInner: React.FC<GatewayPluginWidgetFrameProps> = (
     }
     iframeRef.current?.contentWindow?.postMessage(
       { magpie: 1, event: 'visibility', data: { visible: isActive } },
-      '*',
+      frameOriginPolicy.targetOrigin,
     );
-  }, [handshakeDone, isActive, session]);
+  }, [frameOriginPolicy, handshakeDone, isActive, session]);
 
   const gatewayFilterKey = React.useMemo(
     () => JSON.stringify(gatewayFilter),
@@ -446,9 +460,9 @@ const GatewayPluginWidgetFrameInner: React.FC<GatewayPluginWidgetFrameProps> = (
     lastFilterKeyRef.current = gatewayFilterKey;
     frameWindow.postMessage(
       { magpie: 1, event: 'gatewayFilter', data: gatewayFilter },
-      '*',
+      frameOriginPolicy.targetOrigin,
     );
-  }, [gatewayFilter, gatewayFilterKey, handshakeDone, session]);
+  }, [frameOriginPolicy, gatewayFilter, gatewayFilterKey, handshakeDone, session]);
 
   // Attach before the parent paints: an iframe served from the local page
   // server can start talking as soon as it is in the DOM.
@@ -464,6 +478,9 @@ const GatewayPluginWidgetFrameInner: React.FC<GatewayPluginWidgetFrameProps> = (
       }
       const message = event.data as WidgetBridgeMessage | null;
       if (!message || message.magpie !== 1) {
+        return;
+      }
+      if (frameOriginPolicy.allowSameOrigin && event.origin !== frameOriginPolicy.eventOrigin) {
         return;
       }
 
@@ -508,7 +525,7 @@ const GatewayPluginWidgetFrameInner: React.FC<GatewayPluginWidgetFrameProps> = (
       const respond = (payload: PluginBridgeResponse) => {
         iframe.contentWindow?.postMessage(
           { magpie: 1, id: requestId, ...payload },
-          '*',
+          frameOriginPolicy.targetOrigin,
         );
       };
 
@@ -776,6 +793,14 @@ const GatewayPluginWidgetFrameInner: React.FC<GatewayPluginWidgetFrameProps> = (
             if (gatewayResponse) {
               return gatewayResponse;
             }
+            const notifyResponse = await handleExtensionNotifyBridgeRequest(
+              pluginId,
+              message.method ?? '',
+              params,
+            );
+            if (notifyResponse) {
+              return notifyResponse;
+            }
             return { ok: false, error: `unknown bridge method: ${message.method}` };
           }
         }
@@ -788,7 +813,7 @@ const GatewayPluginWidgetFrameInner: React.FC<GatewayPluginWidgetFrameProps> = (
 
     window.addEventListener('message', handleMessage);
     return () => window.removeEventListener('message', handleMessage);
-  }, [bridgeNonce, closeOwnSession, kind, pluginId, session, t, widgetId]);
+  }, [bridgeNonce, closeOwnSession, frameOriginPolicy, kind, pluginId, session, t, widgetId]);
 
   const handleRetry = React.useCallback(() => {
     if (helloTimerRef.current !== null) {
@@ -836,7 +861,9 @@ const GatewayPluginWidgetFrameInner: React.FC<GatewayPluginWidgetFrameProps> = (
             className={styles.iframe}
             src={frameSrc}
             title={title}
-            sandbox="allow-scripts"
+            sandbox={frameOriginPolicy.allowSameOrigin
+              ? 'allow-scripts allow-same-origin'
+              : 'allow-scripts'}
             referrerPolicy="no-referrer"
             onLoad={handleFrameLoad}
           />

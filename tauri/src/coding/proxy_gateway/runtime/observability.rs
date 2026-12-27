@@ -843,6 +843,11 @@ pub(super) fn should_skip_observability(method: &str, request_path: &str) -> boo
     if method == "GET" && request_path == "/health" {
         return true;
     }
+    // The internal Bun host notification route is local plumbing, never model
+    // traffic, regardless of the method it was probed with.
+    if request_path == "/v1/magpie/notify" {
+        return true;
+    }
     // Magpie's read-only root surface (catalog, cached quota labels, one
     // session's route) is not model traffic and must not create request rows.
     if matches!(method, "GET" | "HEAD")
@@ -1963,6 +1968,12 @@ mod tests {
         assert!(!should_skip_observability("POST", "/v1/models"));
         assert!(!should_skip_observability("POST", "/v1/chat/completions"));
         assert!(!should_skip_observability("GET", "/v1/chat/completions"));
+        for method in ["POST", "GET", "HEAD"] {
+            assert!(
+                should_skip_observability(method, "/v1/magpie/notify"),
+                "{method} /v1/magpie/notify must not create a request row"
+            );
+        }
     }
 
     fn request_with_path(id: u64, path: &str) -> DebugHttpRequest {

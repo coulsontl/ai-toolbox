@@ -1366,6 +1366,9 @@ const CheckinOrchestrationModal: React.FC<CheckinOrchestrationModalProps> = ({
         width="min(1140px, 94vw)"
         footer={null}
         title={t('plugins.checkin.title')}
+        // Opened from the provider detail drawer (which closes in the same
+        // tick); stay above the drawer while it animates out.
+        zIndex={1100}
         rootClassName={`${styles.modalRoot} ${styles.workbenchModalRoot}`}
       >
         <div className={styles.content}>

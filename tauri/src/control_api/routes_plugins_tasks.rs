@@ -111,6 +111,7 @@ const NOTIFY_CHANNEL_PATCH_FIELDS: [&str; 20] = [
     "sound",
 ];
 const NOTIFY_TEST_FIELDS: [&str; 3] = ["channel", "channelId", "draftPatch"];
+const NOTIFY_SEND_FIELDS: [&str; 3] = ["title", "body", "data"];
 const NOTIFY_TEST_CHANNELS: [&str; 6] = [
     "desktop",
     "wecom",
@@ -192,6 +193,7 @@ async fn dispatch_notify(
         (&Method::GET, 3, _) => get_notify(context),
         (&Method::PUT, 3, _) => save_notify(context, body).await,
         (&Method::POST, 4, Some("test")) => test_notify(context, body).await,
+        (&Method::POST, 4, Some("send")) => send_notify(context, body).await,
         _ => Err(task_route_error(method, segments)),
     }
 }
@@ -685,6 +687,29 @@ async fn test_notify(context: &ServerContext, body: &Value) -> ApiResult<Value> 
     .await
     .map_err(ApiError::from)?;
     Ok(redacted(serde_json::to_value(result)?))
+}
+
+async fn send_notify(context: &ServerContext, body: &Value) -> ApiResult<Value> {
+    let request = parse_notify_send(body)?;
+    approve_write(
+        context,
+        RiskLevel::L1,
+        "plugin.task_notify.send",
+        request.summary,
+        None,
+        false,
+    )
+    .await?;
+    let result = task_commands::plugins_task_notify_send(
+        context.app.clone(),
+        manager_state(context),
+        request.title,
+        request.body,
+        request.data,
+    )
+    .await
+    .map_err(ApiError::from)?;
+    Ok(redacted(result))
 }
 
 // ---- Shared lookup helpers --------------------------------------------------
@@ -1304,6 +1329,56 @@ fn parse_notify_test(body: &Value) -> ApiResult<NotifyTestRequest> {
     })
 }
 
+#[derive(Debug)]
+struct NotifySendRequest {
+    title: Option<String>,
+    body: Option<String>,
+    data: Option<Value>,
+    summary: String,
+}
+
+fn parse_notify_send(body: &Value) -> ApiResult<NotifySendRequest> {
+    let object = require_object(body)?;
+    reject_unknown_fields(object, &NOTIFY_SEND_FIELDS, "task notification send")?;
+    let title = match object.get("title") {
+        None => None,
+        Some(Value::String(text)) => Some(text.clone()),
+        Some(_) => return Err(ApiError::bad_request("'title' must be a string")),
+    };
+    let body_text = match object.get("body") {
+        None => None,
+        Some(Value::String(text)) => Some(text.clone()),
+        Some(_) => return Err(ApiError::bad_request("'body' must be a string")),
+    };
+    let data = match object.get("data") {
+        None => None,
+        Some(value @ Value::Object(_)) => Some(value.clone()),
+        Some(_) => return Err(ApiError::bad_request("'data' must be a JSON object")),
+    };
+    let (title, body_text, data) = crate::plugins::tasks::notify::validate_notification_payload(
+        title.as_deref().unwrap_or(""),
+        body_text.as_deref().unwrap_or(""),
+        data.as_ref(),
+    )
+    .map_err(ApiError::bad_request)?;
+    let preview: String = title
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(60)
+        .collect();
+    let summary = if preview.trim().is_empty() {
+        "Send notification".to_string()
+    } else {
+        format!("Send notification: {}", preview.trim())
+    };
+    Ok(NotifySendRequest {
+        title: Some(title),
+        body: Some(body_text),
+        data: Some(data),
+        summary,
+    })
+}
+
 // ---- Field parsing helpers --------------------------------------------------
 
 fn parse_bool_value(value: &Value, key: &str) -> ApiResult<bool> {
@@ -1512,6 +1587,7 @@ fn is_known_task_path(segments: &[String]) -> bool {
             | ["plugins", "tasks", "scripts", _]
             | ["plugins", "tasks", "scripts", _, "export"]
             | ["plugins", "tasks", "notify", "test"]
+            | ["plugins", "tasks", "notify", "send"]
     )
 }
 
@@ -1560,6 +1636,49 @@ mod tests {
     }
 
     #[test]
+    fn notify_send_body_is_validated_and_summarized_without_body_or_data() {
+        let request = parse_notify_send(&json!({
+            "title": "  Hello\nWorld  ",
+            "body": "  Body text  ",
+            "data": { "secret": "do-not-log" },
+        }))
+        .unwrap();
+        assert_eq!(request.title.as_deref(), Some("Hello\nWorld"));
+        assert_eq!(request.body.as_deref(), Some("Body text"));
+        assert_eq!(request.data, Some(json!({ "secret": "do-not-log" })));
+        assert_eq!(request.summary, "Send notification: HelloWorld");
+        assert!(!request.summary.contains("Body text"));
+        assert!(!request.summary.contains("do-not-log"));
+
+        let body_only = parse_notify_send(&json!({ "body": "Only body" })).unwrap();
+        assert_eq!(body_only.summary, "Send notification");
+        assert_eq!(body_only.data, Some(json!({})));
+        assert_eq!(body_only.title.as_deref(), Some(""));
+
+        let long_title = parse_notify_send(&json!({ "title": "x".repeat(100) })).unwrap();
+        assert_eq!(
+            long_title.summary,
+            format!("Send notification: {}", "x".repeat(60))
+        );
+
+        for body in [
+            json!([]),
+            json!({}),
+            json!({ "title": "Hi", "extra": true }),
+            json!({ "title": 5 }),
+            json!({ "body": 5 }),
+            json!({ "title": "Hi", "data": ["x"] }),
+            json!({ "title": "Hi", "data": null }),
+            json!({ "title": "   ", "body": "   " }),
+            json!({ "title": "x".repeat(121) }),
+            json!({ "body": "x".repeat(2001) }),
+        ] {
+            let error = parse_notify_send(&body).unwrap_err();
+            assert_eq!(error.status, 400, "{body}");
+        }
+    }
+
+    #[test]
     fn the_tasks_namespace_is_reserved_before_plugin_ids() {
         for parts in [
             vec!["plugins", "tasks"],
@@ -1578,6 +1697,7 @@ mod tests {
             vec!["plugins", "tasks", "cron-preview"],
             vec!["plugins", "tasks", "notify"],
             vec!["plugins", "tasks", "notify", "test"],
+            vec!["plugins", "tasks", "notify", "send"],
         ] {
             assert!(is_task_route(&segments(&parts)), "{parts:?}");
         }
@@ -1603,6 +1723,7 @@ mod tests {
             vec!["plugins", "tasks", "cron-preview"],
             vec!["plugins", "tasks", "notify"],
             vec!["plugins", "tasks", "notify", "test"],
+            vec!["plugins", "tasks", "notify", "send"],
         ] {
             assert_eq!(
                 task_route_error(&method, &segments(&parts)).status,
@@ -1615,6 +1736,7 @@ mod tests {
             vec!["plugins", "tasks", "scripts", "abc", "extra"],
             vec!["plugins", "tasks", "scripts", "import", "extra"],
             vec!["plugins", "tasks", "notify", "test", "extra"],
+            vec!["plugins", "tasks", "notify", "send", "extra"],
             vec!["plugins", "tasks", "cron-preview", "extra"],
         ] {
             assert_eq!(

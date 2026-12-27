@@ -196,6 +196,10 @@ const PluginProviderTestModal: React.FC<PluginProviderTestModalProps> = ({
         : ''}
       width="min(920px, 92vw)"
       footer={null}
+      // Rendered as a sibling of PluginProviderDetailDrawer, so it does not
+      // inherit the drawer's elevated ZIndexContext; stay above the drawer's
+      // default z-index (1000) when opened from inside the drawer.
+      zIndex={1100}
       onCancel={onClose}
       rootClassName={styles.modalRoot}
     >

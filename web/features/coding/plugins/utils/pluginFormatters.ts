@@ -396,6 +396,44 @@ export const hasExtensionCapabilities = (
   || Boolean(plugin.contributions?.hasTray)
   || Boolean(plugin.tray?.items?.length);
 
+/** Whether the plugin declares filesystem / SQLite access that needs grants. */
+export const hasPluginFsAccess = (
+  plugin: Pick<InstalledPluginRecord, 'fsRoots' | 'permissions'>,
+): boolean =>
+  (plugin.fsRoots?.length ?? 0) > 0
+  || (plugin.permissions ?? []).some((permission) => (
+    permission === 'fs:read'
+    || permission === 'fs:write'
+    || permission === 'sqlite:read'
+  ));
+
+/** Whether the plugin declares any embedded page surface. */
+export const hasPluginPageSurfaces = (
+  plugin: Pick<InstalledPluginRecord, 'pages' | 'tabs' | 'panels' | 'gatewayWidgets'>,
+): boolean =>
+  (plugin.pages?.length ?? 0) > 0
+  || (plugin.tabs?.length ?? 0) > 0
+  || (plugin.panels?.length ?? 0) > 0
+  || (plugin.gatewayWidgets?.length ?? 0) > 0;
+
+/** Whether the plugin declares at least one external page resource source. */
+export const hasPluginPageCspDeclaration = (
+  pageCsp: InstalledPluginRecord['pageCsp'] | null | undefined,
+): boolean => Boolean(
+  pageCsp
+  && (
+    (pageCsp.scriptSrc?.length ?? 0) > 0
+    || (pageCsp.connectSrc?.length ?? 0) > 0
+    || (pageCsp.imgSrc?.length ?? 0) > 0
+    || (pageCsp.frameSrc?.length ?? 0) > 0
+  ),
+);
+
+/** Whether the plugin exposes a page surface or declares a page CSP allowlist. */
+export const hasPluginPagePolicy = (
+  plugin: Pick<InstalledPluginRecord, 'pages' | 'tabs' | 'panels' | 'gatewayWidgets' | 'pageCsp'>,
+): boolean => hasPluginPageSurfaces(plugin) || hasPluginPageCspDeclaration(plugin.pageCsp);
+
 /** Human-readable protocol name from an AI SDK package (`@ai-sdk/anthropic`). */
 export const getProtocolLabel = (npm: string): string => {
   const cleaned = npm

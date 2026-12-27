@@ -4,11 +4,14 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use ai_toolbox_lib::control_api::settings::ControlApiApprovalMode;
+use ai_toolbox_lib::plugins::types::{normalize_http_origin, origin_from_url};
 
 pub const ENV_DATA_DIR: &str = "AI_TOOLBOX_DATA_DIR";
 pub const ENV_HOST: &str = "AI_TOOLBOX_HOST";
 pub const ENV_GATEWAY_PORT: &str = "AI_TOOLBOX_GATEWAY_PORT";
 pub const ENV_PANEL_PORT: &str = "AI_TOOLBOX_PANEL_PORT";
+pub const ENV_PLUGIN_PORT: &str = "AI_TOOLBOX_PLUGIN_PORT";
+pub const ENV_PLUGIN_ORIGIN: &str = "AI_TOOLBOX_PLUGIN_ORIGIN";
 pub const ENV_UI_DIR: &str = "AI_TOOLBOX_UI_DIR";
 pub const ENV_PUBLIC_URL: &str = "AI_TOOLBOX_PUBLIC_URL";
 pub const ENV_IS_DOCKER: &str = "AI_TOOLBOX_IS_DOCKER";
@@ -74,6 +77,13 @@ pub struct ServerConfig {
     /// Optional split-port panel listener. `None` means single-port mode where
     /// the panel and reverse-proxied gateway share `gateway_port`.
     pub panel_port: Option<u16>,
+    /// Optional dedicated plugin-page listener port. When set, the panel
+    /// router no longer serves `/_plugin/*`; this listener serves only plugin
+    /// pages and their local services.
+    pub plugin_port: Option<u16>,
+    /// Optional externally visible origin for plugin pages (for example
+    /// behind a reverse proxy).
+    pub plugin_origin: Option<String>,
     pub ui_dir: PathBuf,
     pub public_url: Option<String>,
     pub is_docker: bool,
@@ -114,6 +124,28 @@ impl ServerConfig {
                 "{ENV_PANEL_PORT} ({gateway_port}) must differ from {ENV_GATEWAY_PORT}; omit it to use single-port mode"
             ));
         }
+        let plugin_port = parse_optional_port(
+            ENV_PLUGIN_PORT,
+            lookup(ENV_PLUGIN_PORT).as_deref(),
+        )?;
+        if let Some(plugin_port) = plugin_port {
+            if plugin_port == gateway_port || panel_port == Some(plugin_port) {
+                return Err(format!(
+                    "{ENV_PLUGIN_PORT} ({plugin_port}) must differ from {ENV_GATEWAY_PORT} and {ENV_PANEL_PORT}"
+                ));
+            }
+        }
+        let plugin_origin = match non_empty(lookup(ENV_PLUGIN_ORIGIN)) {
+            None => None,
+            Some(raw) => match normalize_http_origin(&raw) {
+                Some(origin) => Some(origin),
+                None => {
+                    return Err(format!(
+                        "Invalid {ENV_PLUGIN_ORIGIN} value '{raw}': expected an http(s) origin without path, query or credentials"
+                    ));
+                }
+            },
+        };
 
         let ui_dir = lookup(ENV_UI_DIR)
             .map(|value| value.trim().to_string())
@@ -124,6 +156,13 @@ impl ServerConfig {
         let public_url = lookup(ENV_PUBLIC_URL)
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty());
+        if let (Some(plugin_origin), Some(public_url)) = (plugin_origin.as_deref(), public_url.as_deref()) {
+            if origin_from_url(public_url).as_deref() == Some(plugin_origin) {
+                return Err(format!(
+                    "{ENV_PLUGIN_ORIGIN} must differ from the origin of {ENV_PUBLIC_URL}"
+                ));
+            }
+        }
 
         let is_docker = parse_bool_flag(lookup(ENV_IS_DOCKER).as_deref())
             .unwrap_or_else(|| Path::new("/.dockerenv").exists());
@@ -145,6 +184,8 @@ impl ServerConfig {
             host,
             gateway_port,
             panel_port,
+            plugin_port,
+            plugin_origin,
             ui_dir,
             public_url,
             is_docker,

@@ -26,11 +26,13 @@ import {
 import { handleExtensionTaskBridgeRequest } from '../utils/extensionTaskBridge';
 import { handleExtensionChannelsBridgeRequest } from '../utils/extensionChannelsBridge';
 import { handleExtensionGatewayBridgeRequest } from '../utils/extensionGatewayBridge';
+import { handleExtensionNotifyBridgeRequest } from '../utils/extensionNotifyBridge';
 import {
   describePluginPageBridgeError,
   isEarlyServiceHelloMessage,
   isPluginPageExtensionTaskBridgeAllowed,
   readPluginPageBusySignal,
+  resolvePluginPageFrameOriginPolicy,
   resolvePluginPageLoadDecision,
   resolvePluginPageServiceTarget,
   shouldAcceptPluginPageBridgeMessage,
@@ -198,9 +200,24 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
     [session?.serviceUrl],
   );
 
-  const getBridgeTargetOrigin = (): string => (
-    inServiceModeRef.current && serviceTarget ? serviceTarget.targetOrigin : '*'
+  // Static entry pages may opt into an isolated `allow-same-origin` origin.
+  // The guard also verifies `session.url` is not same-origin with the host
+  // window, so a misconfigured session can never grant panel-origin access.
+  const frameOriginPolicy = React.useMemo(
+    () => resolvePluginPageFrameOriginPolicy({
+      sessionUrl,
+      allowSameOrigin: session?.allowSameOrigin,
+      hostOrigin: window.location.origin,
+    }),
+    [session?.allowSameOrigin, sessionUrl],
   );
+
+  const getBridgeTargetOrigin = (): string => {
+    if (inServiceModeRef.current && serviceTarget) {
+      return serviceTarget.targetOrigin;
+    }
+    return frameOriginPolicy.targetOrigin;
+  };
 
   // Per-frame secret passed in the iframe URL fragment; an external page that
   // self-navigates into this sandboxed iframe does not receive the fragment and
@@ -336,7 +353,7 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
       { magpie: 1, event: 'theme', data: theme },
       getBridgeTargetOrigin(),
     );
-  }, [serviceTarget, handshakeDone, session, theme]);
+  }, [frameOriginPolicy, serviceTarget, handshakeDone, session, theme]);
 
   React.useEffect(() => {
     if (!session || !handshakeDone) {
@@ -346,7 +363,7 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
       { magpie: 1, event: 'visibility', data: { visible } },
       getBridgeTargetOrigin(),
     );
-  }, [serviceTarget, handshakeDone, session, visible]);
+  }, [frameOriginPolicy, serviceTarget, handshakeDone, session, visible]);
 
   // Hand one `magpie.actions` event to a page that has completed its
   // handshake. The bridge buffers it until the page registers `onAction`.
@@ -380,6 +397,7 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
     onActionDelivered?.(pendingAction.seq);
   }, [
     bridgeNonce,
+    frameOriginPolicy,
     serviceTarget,
     handshakeDone,
     onActionDelivered,
@@ -403,7 +421,7 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
         getBridgeTargetOrigin(),
       );
     });
-  }, [bridgeNonce, serviceTarget, handshakeDone, page.pageId, page.pluginId, session]);
+  }, [bridgeNonce, frameOriginPolicy, serviceTarget, handshakeDone, page.pageId, page.pluginId, session]);
 
   React.useEffect(() => {
     if (!session || !handshakeDone) {
@@ -415,7 +433,7 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
         getBridgeTargetOrigin(),
       );
     });
-  }, [bridgeNonce, serviceTarget, handshakeDone, page.pluginId, session]);
+  }, [bridgeNonce, frameOriginPolicy, serviceTarget, handshakeDone, page.pluginId, session]);
 
   // Attach before the parent paints: an iframe served from the local page
   // server can start talking as soon as it is in the DOM.
@@ -487,6 +505,9 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
         serviceUrl: session.serviceUrl ?? null,
         expectedServiceOrigin: serviceTarget?.eventOrigin ?? null,
         serviceMode: serviceTarget?.kind,
+        expectedEntryOrigin: frameOriginPolicy.allowSameOrigin
+          ? frameOriginPolicy.eventOrigin
+          : null,
         eventOrigin: event.origin,
         inServiceMode: inServiceModeRef.current,
         bridgeNonce,
@@ -825,6 +846,14 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
             if (gatewayResponse) {
               return gatewayResponse;
             }
+            const notifyResponse = await handleExtensionNotifyBridgeRequest(
+              page.pluginId,
+              message.method ?? '',
+              params,
+            );
+            if (notifyResponse) {
+              return notifyResponse;
+            }
             return { ok: false, error: `unknown bridge method: ${message.method}` };
           }
         }
@@ -840,6 +869,7 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
   }, [
     bridgeNonce,
     describeError,
+    frameOriginPolicy,
     serviceTarget,
     page.pageId,
     page.pluginId,
@@ -972,7 +1002,7 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
             className={styles.iframe}
             src={frameSrc}
             title={title}
-            sandbox={serviceTarget?.kind === 'loopback'
+            sandbox={serviceTarget?.kind === 'loopback' || frameOriginPolicy.allowSameOrigin
               ? 'allow-scripts allow-same-origin'
               : 'allow-scripts'}
             referrerPolicy="no-referrer"

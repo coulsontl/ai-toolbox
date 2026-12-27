@@ -496,6 +496,27 @@ pub async fn plugins_task_notify_test(
     }
 }
 
+#[ai_toolbox_rpc_macros::command]
+pub async fn plugins_task_notify_send(
+    app: AppHandle,
+    manager: State<'_, PluginManagerState>,
+    title: Option<String>,
+    body: Option<String>,
+    data: Option<Value>,
+) -> Result<Value, String> {
+    let manager = manager.inner().clone();
+    let (title, body, data) = notify::validate_notification_payload(
+        title.as_deref().unwrap_or(""),
+        body.as_deref().unwrap_or(""),
+        data.as_ref(),
+    )?;
+    let result =
+        notify::send_direct_notification(Some(&app), &manager, "task", &title, &body, &data)
+            .await?;
+    serde_json::to_value(result)
+        .map_err(|error| format!("Failed to serialize notification result: {error}"))
+}
+
 // ---- Bridge: plugin pages and extension tabs ---------------------------------
 
 #[ai_toolbox_rpc_macros::command]

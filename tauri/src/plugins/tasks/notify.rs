@@ -19,11 +19,162 @@ use crate::plugins::paths::PluginPaths;
 use super::store::{self, now_ms};
 use super::types::{
     TaskNotifyChannelKind, TaskNotifyChannelRecord, TaskNotifyMessageFormat,
-    TaskNotifySettingsPatch, TaskNotifySettingsRecord,
+    TaskNotifySendResult, TaskNotifySettingsPatch, TaskNotifySettingsRecord,
 };
 
 const NOTIFY_TIMEOUT: Duration = Duration::from_secs(10);
 const ERROR_SNIPPET_CHARS: usize = 160;
+const MAX_NOTIFY_TITLE_CHARS: usize = 120;
+const MAX_NOTIFY_BODY_CHARS: usize = 2000;
+const MAX_NOTIFY_DATA_BYTES: usize = 32 * 1024;
+
+/// Validate and normalize a notification payload shared by every entry point.
+///
+/// Returns the trimmed title and body plus the JSON object used as `data`
+/// (defaults to `{}` when omitted).
+pub fn validate_notification_payload(
+    title: &str,
+    body: &str,
+    data: Option<&Value>,
+) -> Result<(String, String, Value), String> {
+    let title = title.trim();
+    let body = body.trim();
+    if title.chars().count() > MAX_NOTIFY_TITLE_CHARS {
+        return Err(format!(
+            "Notification title must be at most {MAX_NOTIFY_TITLE_CHARS} characters"
+        ));
+    }
+    if body.chars().count() > MAX_NOTIFY_BODY_CHARS {
+        return Err(format!(
+            "Notification body must be at most {MAX_NOTIFY_BODY_CHARS} characters"
+        ));
+    }
+    if title.is_empty() && body.is_empty() {
+        return Err("Notification title and body cannot both be empty".to_string());
+    }
+    let data = match data {
+        None => json!({}),
+        Some(Value::Object(map)) => {
+            let value = Value::Object(map.clone());
+            let size = serde_json::to_vec(&value)
+                .map_err(|error| format!("Failed to serialize notification data: {error}"))?
+                .len();
+            if size > MAX_NOTIFY_DATA_BYTES {
+                return Err(format!(
+                    "Notification data must be at most {MAX_NOTIFY_DATA_BYTES} bytes"
+                ));
+            }
+            value
+        }
+        Some(_) => return Err("Notification data must be a JSON object".to_string()),
+    };
+    Ok((title.to_string(), body.to_string(), data))
+}
+
+/// Validate a payload and dispatch it through the user's notification settings.
+pub async fn send_direct_notification(
+    app: Option<&crate::host::AppHandle>,
+    manager: &crate::plugins::PluginManagerState,
+    event_name: &str,
+    title: &str,
+    body: &str,
+    data: &Value,
+) -> Result<TaskNotifySendResult, String> {
+    let settings = store::get_notify_settings_record(manager.db())?;
+    let client = manager.http_client().await?;
+    let results = dispatch_notification(
+        app,
+        &client,
+        manager.paths(),
+        &settings,
+        event_name,
+        title,
+        body,
+        data,
+    )
+    .await;
+    let mut channels = Vec::new();
+    let mut errors = Vec::new();
+    for (channel, result) in results {
+        match result {
+            Ok(()) => channels.push(channel),
+            Err(error) => errors.push(format!("{channel}: {error}")),
+        }
+    }
+    Ok(TaskNotifySendResult {
+        sent: !channels.is_empty(),
+        channels,
+        errors,
+    })
+}
+
+/// Send a notification on behalf of an installed plugin page or task.
+///
+/// Requires the plugin to be installed, enabled and to declare `tasks:notify`.
+/// When a task id is provided the task must belong to the plugin and must not
+/// have notifications disabled by the user.
+pub async fn send_plugin_notification(
+    app: Option<&crate::host::AppHandle>,
+    manager: &crate::plugins::PluginManagerState,
+    plugin_id: &str,
+    task_id_opt: Option<&str>,
+    event_name: &str,
+    title: &str,
+    body: &str,
+    data: Option<&Value>,
+) -> Result<Value, String> {
+    let (title, body, mut data) = validate_notification_payload(title, body, data)?;
+    let plugin = crate::plugins::store::get_installed_plugin(manager.db(), plugin_id)?
+        .ok_or_else(|| format!("Plugin '{plugin_id}' is not installed"))?;
+    if !plugin.enabled {
+        return Err(format!("Plugin '{plugin_id}' is disabled"));
+    }
+    if !plugin
+        .permissions
+        .iter()
+        .any(|permission| permission == "tasks:notify")
+    {
+        return Err(format!(
+            "Plugin '{}' does not declare the 'tasks:notify' permission",
+            plugin.display_name
+        ));
+    }
+    let task_id = task_id_opt.map(str::trim).filter(|id| !id.is_empty());
+    if let Some(task_id) = task_id {
+        let record = store::get_task_record(manager.db(), task_id)?
+            .ok_or_else(|| format!("Scheduled task '{task_id}' was not found"))?;
+        if record.plugin_id.as_deref() != Some(plugin_id) {
+            return Err(format!(
+                "Scheduled task '{task_id}' was not found for plugin '{plugin_id}'"
+            ));
+        }
+        if !record.notify_allowed {
+            return Ok(json!({
+                "sent": false,
+                "channels": [],
+                "errors": [],
+                "reason": "disabled_by_user",
+            }));
+        }
+    }
+    if let Value::Object(map) = &mut data {
+        map.insert("pluginId".to_string(), json!(plugin_id));
+        if let Some(task_id) = task_id {
+            map.insert("taskId".to_string(), json!(task_id));
+        }
+    }
+    let result = send_direct_notification(
+        app,
+        manager,
+        event_name,
+        &title,
+        &body,
+        &data,
+    )
+    .await?;
+    serde_json::to_value(result)
+        .map_err(|error| format!("Failed to serialize notification result: {error}"))
+}
 
 pub(crate) fn validate_http_url(raw: &str, label: &str) -> Result<String, String> {
     let trimmed = raw.trim();
@@ -1291,5 +1442,228 @@ mod tests {
         )
         .await
         .expect("webhook send");
+    }
+
+    #[test]
+    fn notification_payload_validation_trims_defaults_and_bounds_fields() {
+        let (title, body, data) =
+            validate_notification_payload("  Hello  ", "  Body  ", None).unwrap();
+        assert_eq!(title, "Hello");
+        assert_eq!(body, "Body");
+        assert_eq!(data, json!({}));
+
+        let (_, _, data) =
+            validate_notification_payload("t", "b", Some(&json!({ "k": 1 }))).unwrap();
+        assert_eq!(data, json!({ "k": 1 }));
+
+        assert!(validate_notification_payload("   ", "  ", None).is_err());
+        assert!(validate_notification_payload(&"t".repeat(121), "b", None).is_err());
+        assert!(validate_notification_payload("t", &"b".repeat(2001), None).is_err());
+        assert!(validate_notification_payload("t", "b", Some(&json!(null))).is_err());
+        assert!(validate_notification_payload("t", "b", Some(&json!(["x"]))).is_err());
+        let oversized = json!({ "pad": "x".repeat(32 * 1024) });
+        assert!(validate_notification_payload("t", "b", Some(&oversized)).is_err());
+        let exact_fit = json!({ "pad": "x".repeat(32 * 1024 - 10) });
+        assert!(validate_notification_payload("t", "b", Some(&exact_fit)).is_ok());
+    }
+
+    fn notify_test_manager() -> (crate::plugins::PluginManagerState, tempfile::TempDir) {
+        let root = tempfile::tempdir().unwrap();
+        let db = crate::db::SqliteDbState::in_memory_for_test().unwrap();
+        (
+            crate::plugins::PluginManager::new(db, root.path().to_path_buf()),
+            root,
+        )
+    }
+
+    fn insert_notify_plugin(
+        manager: &crate::plugins::PluginManager,
+        permissions: Vec<String>,
+        enabled: bool,
+    ) {
+        crate::plugins::store::upsert_installed_plugin(
+            manager.db(),
+            &crate::plugins::types::InstalledPluginRecord {
+                id: "notify-demo".to_string(),
+                spec: "notify-demo".to_string(),
+                package_name: "notify-demo".to_string(),
+                display_name: "Notify Demo".to_string(),
+                enabled,
+                permissions,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn plugin_notification_requires_permission_and_ownership() {
+        let (manager, _root) = notify_test_manager();
+        let data = json!({ "source": "test" });
+
+        insert_notify_plugin(&manager, Vec::new(), true);
+        let error = send_plugin_notification(
+            None,
+            &manager,
+            "notify-demo",
+            None,
+            "plugin",
+            "Title",
+            "Body",
+            Some(&data),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("tasks:notify"), "{error}");
+
+        insert_notify_plugin(&manager, vec!["tasks:notify".to_string()], false);
+        let error = send_plugin_notification(
+            None,
+            &manager,
+            "notify-demo",
+            None,
+            "plugin",
+            "Title",
+            "Body",
+            Some(&data),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("disabled"), "{error}");
+
+        insert_notify_plugin(&manager, vec!["tasks:notify".to_string()], true);
+        let error = send_plugin_notification(
+            None,
+            &manager,
+            "missing-plugin",
+            None,
+            "plugin",
+            "Title",
+            "Body",
+            Some(&data),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("not installed"), "{error}");
+
+        let result = send_plugin_notification(
+            None,
+            &manager,
+            "notify-demo",
+            None,
+            "plugin",
+            "Title",
+            "Body",
+            Some(&data),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["sent"], true);
+        assert_eq!(result["channels"], json!(["desktop"]));
+        assert_eq!(result["errors"], json!([]));
+
+        store::save_notify_settings(
+            manager.db(),
+            manager.paths(),
+            crate::plugins::tasks::types::TaskNotifySettingsPatch {
+                desktop: Some(crate::plugins::tasks::types::TaskNotifyDesktopPatch {
+                    enabled: Some(false),
+                }),
+                channels: None,
+            },
+        )
+        .unwrap();
+        let result = send_plugin_notification(
+            None,
+            &manager,
+            "notify-demo",
+            None,
+            "plugin",
+            "Title",
+            "Body",
+            Some(&data),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["sent"], false);
+        assert_eq!(result["channels"], json!([]));
+        assert_eq!(result["errors"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn plugin_notification_respects_task_ownership_and_user_opt_out() {
+        let (manager, _root) = notify_test_manager();
+        insert_notify_plugin(&manager, vec!["tasks:notify".to_string()], true);
+        let saved = store::save_task(
+            manager.db(),
+            manager.paths(),
+            crate::plugins::tasks::types::ScheduledTaskUpsertInput {
+                source: crate::plugins::tasks::types::TaskSource::Dynamic,
+                runner: crate::plugins::tasks::types::TaskRunner::Event,
+                plugin_id: Some("notify-demo".to_string()),
+                plugin_task_id: Some("daily".to_string()),
+                name: "Daily".to_string(),
+                notify_allowed: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let result = send_plugin_notification(
+            None,
+            &manager,
+            "notify-demo",
+            Some(&saved.id),
+            "plugin",
+            "Title",
+            "Body",
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["sent"], false);
+        assert_eq!(result["reason"], "disabled_by_user");
+        assert_eq!(result["channels"], json!([]));
+
+        let error = send_plugin_notification(
+            None,
+            &manager,
+            "notify-demo",
+            Some("missing-task"),
+            "plugin",
+            "Title",
+            "Body",
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("was not found"), "{error}");
+
+        let other = store::save_task(
+            manager.db(),
+            manager.paths(),
+            crate::plugins::tasks::types::ScheduledTaskUpsertInput {
+                source: crate::plugins::tasks::types::TaskSource::Dynamic,
+                runner: crate::plugins::tasks::types::TaskRunner::Event,
+                plugin_id: Some("other-plugin".to_string()),
+                plugin_task_id: Some("other".to_string()),
+                name: "Other".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let error = send_plugin_notification(
+            None,
+            &manager,
+            "notify-demo",
+            Some(&other.id),
+            "plugin",
+            "Title",
+            "Body",
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("was not found for plugin"), "{error}");
     }
 }

@@ -10,6 +10,7 @@ import {
   isProxiedPluginServiceUrl,
   MAX_PLUGIN_PAGE_COPY_BYTES,
   readPluginPageBusySignal,
+  resolvePluginPageFrameOriginPolicy,
   resolvePluginPageLoadDecision,
   resolvePluginPageServiceTarget,
   resolveTrustedServiceOrigin,
@@ -553,4 +554,140 @@ test('busy signals are read from event/data and method/params shapes', () => {
   );
   assert.equal(readPluginPageBusySignal({ event: 'theme', data: { wall: true } }), null);
   assert.equal(readPluginPageBusySignal({ method: 'hello', params: {} }), null);
+});
+
+const PANEL_ORIGIN = 'http://203.0.113.3:37123';
+const ISOLATED_ORIGIN = 'http://203.0.113.3:37124';
+const ISOLATED_PAGE_URL = `${ISOLATED_ORIGIN}/_plugin/0123456789abcdef0123456789abcdef/index.html`;
+const OPAQUE_FRAME_POLICY = {
+  allowSameOrigin: false,
+  eventOrigin: OPAQUE_ORIGIN,
+  targetOrigin: '*',
+};
+
+test('frame origin policy: isolated allow-same-origin pins event and target origin', () => {
+  assert.deepEqual(
+    resolvePluginPageFrameOriginPolicy({
+      sessionUrl: ISOLATED_PAGE_URL,
+      allowSameOrigin: true,
+      hostOrigin: PANEL_ORIGIN,
+    }),
+    {
+      allowSameOrigin: true,
+      eventOrigin: ISOLATED_ORIGIN,
+      targetOrigin: ISOLATED_ORIGIN,
+    },
+  );
+  // Desktop loopback page server on a distinct origin from the Tauri window.
+  assert.deepEqual(
+    resolvePluginPageFrameOriginPolicy({
+      sessionUrl: 'http://127.0.0.1:37124/_plugin/token/index.html',
+      allowSameOrigin: true,
+      hostOrigin: 'http://tauri.localhost',
+    }),
+    {
+      allowSameOrigin: true,
+      eventOrigin: 'http://127.0.0.1:37124',
+      targetOrigin: 'http://127.0.0.1:37124',
+    },
+  );
+  // A relative URL is resolved against the host origin, so an isolated origin
+  // host is never misread as same-origin and a same-origin host stays opaque.
+  assert.deepEqual(
+    resolvePluginPageFrameOriginPolicy({
+      sessionUrl: '/_plugin/token/index.html',
+      allowSameOrigin: true,
+      hostOrigin: PANEL_ORIGIN,
+    }),
+    OPAQUE_FRAME_POLICY,
+  );
+});
+
+test('frame origin policy: same-origin, relative and non-http urls never grant allow-same-origin', () => {
+  for (const sessionUrl of [
+    `${PANEL_ORIGIN}/_plugin/token/index.html`,
+    '/_plugin/token/index.html',
+    '../_plugin/token/index.html',
+    'file:///tmp/index.html',
+    'javascript:alert(1)',
+    'data:text/html,hi',
+    'tauri://localhost/_plugin/token/index.html',
+    '',
+    '   ',
+    null,
+    undefined,
+  ]) {
+    assert.deepEqual(
+      resolvePluginPageFrameOriginPolicy({
+        sessionUrl,
+        allowSameOrigin: true,
+        hostOrigin: PANEL_ORIGIN,
+      }),
+      OPAQUE_FRAME_POLICY,
+      `${String(sessionUrl)} must stay opaque`,
+    );
+  }
+  assert.deepEqual(
+    resolvePluginPageFrameOriginPolicy({
+      sessionUrl: '/_plugin/token/index.html',
+      allowSameOrigin: true,
+      hostOrigin: 'http://tauri.localhost',
+    }),
+    OPAQUE_FRAME_POLICY,
+  );
+});
+
+test('frame origin policy: the backend flag must be true to grant allow-same-origin', () => {
+  assert.deepEqual(
+    resolvePluginPageFrameOriginPolicy({
+      sessionUrl: ISOLATED_PAGE_URL,
+      hostOrigin: PANEL_ORIGIN,
+    }),
+    OPAQUE_FRAME_POLICY,
+  );
+  assert.deepEqual(
+    resolvePluginPageFrameOriginPolicy({
+      sessionUrl: ISOLATED_PAGE_URL,
+      allowSameOrigin: false,
+      hostOrigin: PANEL_ORIGIN,
+    }),
+    OPAQUE_FRAME_POLICY,
+  );
+});
+
+test('static page with isolated allow-same-origin must send the pinned event origin', () => {
+  const guard = (eventOrigin: string, messageNonce: unknown) =>
+    shouldAcceptPluginPageBridgeMessage({
+      serviceUrl: null,
+      expectedServiceOrigin: null,
+      expectedEntryOrigin: ISOLATED_ORIGIN,
+      eventOrigin,
+      inServiceMode: false,
+      bridgeNonce: BRIDGE_NONCE,
+      messageNonce,
+    });
+
+  assert.equal(guard(ISOLATED_ORIGIN, BRIDGE_NONCE), true);
+  assert.equal(guard(OPAQUE_ORIGIN, BRIDGE_NONCE), false);
+  assert.equal(guard('https://evil.example', BRIDGE_NONCE), false);
+  assert.equal(guard(PANEL_ORIGIN, BRIDGE_NONCE), false);
+  assert.equal(guard(ISOLATED_ORIGIN, 'forged-nonce'), false);
+  assert.equal(guard(ISOLATED_ORIGIN, undefined), false);
+});
+
+test('static page legacy opaque policy keeps nonce-only origin handling', () => {
+  const guard = (eventOrigin: string, messageNonce: unknown) =>
+    shouldAcceptPluginPageBridgeMessage({
+      serviceUrl: null,
+      expectedServiceOrigin: null,
+      expectedEntryOrigin: null,
+      eventOrigin,
+      inServiceMode: false,
+      bridgeNonce: BRIDGE_NONCE,
+      messageNonce,
+    });
+
+  assert.equal(guard(OPAQUE_ORIGIN, BRIDGE_NONCE), true);
+  assert.equal(guard(ISOLATED_ORIGIN, BRIDGE_NONCE), true);
+  assert.equal(guard(ISOLATED_ORIGIN, 'forged-nonce'), false);
 });

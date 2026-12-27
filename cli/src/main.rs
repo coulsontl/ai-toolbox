@@ -10,8 +10,9 @@ use args::{
     ModelCommand,
     PersonaAppendPosition, PersonaCommand, PersonaCreateFields, PersonaImportFields, PersonaMode,
     PersonaScopeMode, PersonaSettingsFields, PersonaTargetKind, PersonaUpdateFields,
-    PluginApiKeysCommand, PluginCheckinCommand, PluginCommand, PluginSearchCommand,
-    PluginSearchConfigFields, PluginSettingsFields, PluginTaskNotifyCommand,
+    PluginApiKeysCommand, PluginCheckinCommand, PluginCommand, PluginPagePolicyCommand,
+    PluginSearchCommand, PluginSearchConfigFields, PluginSettingsFields,
+    PluginTaskNotifyCommand,
     PluginTaskScriptsCommand, PluginTasksCommand, PricingCommand, PrivacyCommand, PromptCommand,
     ProviderCommand, ProviderFields, ReaderCommand, RouteCommand, RouteFields, SkillsCommand,
     TaskCreateFields, TaskUpdateFields, TakeoverMode,
@@ -306,6 +307,24 @@ fn validate_plugin_command(command: &PluginCommand) -> Result<(), Failure> {
                 require_non_empty(mode, "sort mode")?;
             }
         }
+        PluginCommand::PagePolicy { command } => match command {
+            PluginPagePolicyCommand::Get { plugin_id } => {
+                require_non_empty(plugin_id, "plugin id")?;
+            }
+            PluginPagePolicyCommand::Set {
+                plugin_id,
+                allow_external_csp,
+                allow_same_origin,
+            } => {
+                require_non_empty(plugin_id, "plugin id")?;
+                if allow_external_csp.is_none() && allow_same_origin.is_none() {
+                    return Err(Failure::Usage(
+                        "plugin page-policy set needs --allow-external-csp or --allow-same-origin"
+                            .to_string(),
+                    ));
+                }
+            }
+        },
         PluginCommand::ApiKeys { command } => match command {
             PluginApiKeysCommand::Create {
                 channels,
@@ -516,6 +535,27 @@ fn validate_plugin_tasks_command(command: &PluginTasksCommand) -> Result<(), Fai
                 require_non_empty(channel, "channel")?;
                 if let Some(channel_id) = channel_id {
                     require_non_empty(channel_id, "channel id")?;
+                }
+                if let Some(json_body) = json_body {
+                    require_non_empty(json_body, "--json-body")?;
+                }
+            }
+            PluginTaskNotifyCommand::Send {
+                title,
+                body,
+                body_stdin,
+                json_body,
+            } => {
+                if *body_stdin && json_body.as_deref() == Some("-") {
+                    return Err(Failure::Usage(
+                        "--body-stdin cannot be combined with --json-body - (both read stdin)"
+                            .to_string(),
+                    ));
+                }
+                if json_body.is_none() && title.is_none() && body.is_none() && !*body_stdin {
+                    return Err(Failure::Usage(
+                        "Provide --title, --body, --body-stdin or --json-body".to_string(),
+                    ));
                 }
                 if let Some(json_body) = json_body {
                     require_non_empty(json_body, "--json-body")?;
@@ -924,6 +964,29 @@ fn run_plugin(cli: &Cli, command: &PluginCommand) -> Result<Value, Failure> {
                 .request(Method::Put, "/v1/plugins/page-sort", Some(&body))?
                 .body)
         }
+        PluginCommand::PagePolicy { command } => match command {
+            PluginPagePolicyCommand::Get { plugin_id } => {
+                let plugin_id = require_non_empty(plugin_id, "plugin id")?;
+                Ok(client
+                    .request(Method::Get, &plugin_page_policy_path(plugin_id), None)?
+                    .body)
+            }
+            PluginPagePolicyCommand::Set {
+                plugin_id,
+                allow_external_csp,
+                allow_same_origin,
+            } => {
+                let plugin_id = require_non_empty(plugin_id, "plugin id")?;
+                let body = plugin_page_policy_body(*allow_external_csp, *allow_same_origin)?;
+                Ok(client
+                    .request(
+                        Method::Put,
+                        &plugin_page_policy_path(plugin_id),
+                        Some(&body),
+                    )?
+                    .body)
+            }
+        },
         PluginCommand::Search { command } => run_plugin_search(&client, command),
         PluginCommand::Settings { fields } => {
             let patch = settings_patch(fields)?;
@@ -1308,6 +1371,28 @@ fn build_task_notify_request(command: &PluginTaskNotifyCommand) -> Result<TaskRe
                 json_body.as_deref(),
             )?),
         },
+        PluginTaskNotifyCommand::Send {
+            title,
+            body,
+            body_stdin,
+            json_body,
+        } => {
+            let stdin_body = if *body_stdin {
+                Some(normalize_notify_stdin_body(&read_stdin()?))
+            } else {
+                None
+            };
+            TaskRequest {
+                method: Method::Post,
+                path: "/v1/plugins/tasks/notify/send".to_string(),
+                body: Some(task_notify_send_body(
+                    title.as_deref(),
+                    body.as_deref(),
+                    stdin_body.as_deref(),
+                    json_body.as_deref(),
+                )?),
+            }
+        }
     };
     Ok(request)
 }
@@ -1750,6 +1835,58 @@ fn task_notify_test_body(
     Ok(Value::Object(body))
 }
 
+/// Trims trailing CR/LF from a notification body read from stdin while
+/// keeping internal line breaks intact.
+fn normalize_notify_stdin_body(raw: &str) -> String {
+    raw.trim_end_matches(['\r', '\n']).to_string()
+}
+
+/// Builds the `plugin tasks notify send` body. `--json-body` is the base
+/// object and explicit flags override its `title` / `body` fields.
+fn task_notify_send_body(
+    title: Option<&str>,
+    body: Option<&str>,
+    body_stdin: Option<&str>,
+    json_body: Option<&str>,
+) -> Result<Value, Failure> {
+    if body.is_some() && body_stdin.is_some() {
+        return Err(Failure::Usage(
+            "--body and --body-stdin cannot be combined".to_string(),
+        ));
+    }
+    if body_stdin.is_some() && json_body == Some("-") {
+        return Err(Failure::Usage(
+            "--body-stdin cannot be combined with --json-body - (both read stdin)".to_string(),
+        ));
+    }
+    if json_body.is_none() && title.is_none() && body.is_none() && body_stdin.is_none() {
+        return Err(Failure::Usage(
+            "Provide --title, --body, --body-stdin or --json-body".to_string(),
+        ));
+    }
+    let mut payload = optional_json_object(json_body)?;
+    if let Some(title) = title {
+        payload["title"] = json!(title);
+    }
+    if let Some(body) = body.or(body_stdin) {
+        payload["body"] = json!(body);
+    }
+    let has_title = payload
+        .get("title")
+        .and_then(Value::as_str)
+        .is_some_and(|value| !value.trim().is_empty());
+    let has_body = payload
+        .get("body")
+        .and_then(Value::as_str)
+        .is_some_and(|value| !value.trim().is_empty());
+    if !has_title && !has_body {
+        return Err(Failure::Usage(
+            "Notification title and body cannot both be empty".to_string(),
+        ));
+    }
+    Ok(payload)
+}
+
 /// Builds `{ "mode": "...", "proxyId"?: "..." }` for the provider/account
 /// proxy routes. `proxyId` is only sent when the caller passed `--proxy-id`.
 fn plugin_proxy_body(mode: &str, proxy_id: Option<&str>) -> Result<Value, Failure> {
@@ -1806,6 +1943,31 @@ fn plugin_sort_body(
         return Err(Failure::Usage(format!(
             "plugin {command} needs --mode, --order or --clear-order"
         )));
+    }
+    Ok(Value::Object(body))
+}
+
+fn plugin_page_policy_path(plugin_id: &str) -> String {
+    format!("/v1/plugins/{}/page-policy", encode_segment(plugin_id))
+}
+
+/// Builds the partial update body for `plugin page-policy set`: only the
+/// switches explicitly passed on the command line are sent.
+fn plugin_page_policy_body(
+    allow_external_csp: Option<bool>,
+    allow_same_origin: Option<bool>,
+) -> Result<Value, Failure> {
+    let mut body = Map::new();
+    if let Some(allow) = allow_external_csp {
+        body.insert("allowExternalCsp".to_string(), json!(allow));
+    }
+    if let Some(allow) = allow_same_origin {
+        body.insert("allowSameOrigin".to_string(), json!(allow));
+    }
+    if body.is_empty() {
+        return Err(Failure::Usage(
+            "plugin page-policy set needs --allow-external-csp or --allow-same-origin".to_string(),
+        ));
     }
     Ok(Value::Object(body))
 }
@@ -5744,6 +5906,11 @@ fn format_plugin_ops_human(object: &Map<String, Value>) -> Option<Vec<String>> {
     if object.contains_key("sortMode") && object.get("order").is_some_and(Value::is_array) {
         return Some(format_plugin_sort_state(object));
     }
+    if object.get("pluginId").is_some_and(Value::is_string)
+        && object.get("pageCsp").is_some_and(Value::is_object)
+    {
+        return Some(format_plugin_page_policy(object));
+    }
     None
 }
 
@@ -6163,6 +6330,73 @@ fn format_plugin_sort_state(object: &Map<String, Value>) -> Vec<String> {
             }
         ),
     ]
+}
+
+/// Human output for `plugin page-policy get|set` (`PluginPagePolicyView`).
+fn format_plugin_page_policy(object: &Map<String, Value>) -> Vec<String> {
+    let line = |label: &str, value: String| format!("{label:<24}{value}");
+    let mut lines = vec![
+        line("plugin:", text(object.get("pluginId"))),
+        line(
+            "external csp:",
+            bool_text(object.get("allowExternalCsp")).to_string(),
+        ),
+        line(
+            "same origin:",
+            bool_text(object.get("allowSameOrigin")).to_string(),
+        ),
+        line(
+            "effective same origin:",
+            bool_text(object.get("effectiveAllowSameOrigin")).to_string(),
+        ),
+        line(
+            "isolated origin:",
+            bool_text(object.get("isolatedOrigin")).to_string(),
+        ),
+        line(
+            "isolated reason:",
+            non_blank_text(object.get("isolatedOriginReason")),
+        ),
+    ];
+    let page_csp = object.get("pageCsp").and_then(Value::as_object);
+    let directives = [
+        ("script-src", "scriptSrc"),
+        ("connect-src", "connectSrc"),
+        ("img-src", "imgSrc"),
+        ("frame-src", "frameSrc"),
+    ]
+    .into_iter()
+    .filter_map(|(directive, key)| {
+        let values = page_csp
+            .and_then(|csp| csp.get(key))
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|value| !value.trim().is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        if values.is_empty() {
+            None
+        } else {
+            Some((directive, values))
+        }
+    })
+    .collect::<Vec<_>>();
+    if directives.is_empty() {
+        lines.push(line("declared CSP:", "none".to_string()));
+    } else {
+        lines.push(line(
+            "declared CSP:",
+            bool_text(object.get("hasDeclaredPageCsp")).to_string(),
+        ));
+        for (directive, values) in directives {
+            lines.push(format!("  {directive}: {}", values.join(", ")));
+        }
+    }
+    lines
 }
 
 /// Human output for `plugin settings` (GET and PUT share the same shape).
@@ -7033,6 +7267,40 @@ fn format_task_notify_test(object: &Map<String, Value>) -> Vec<String> {
     ]
 }
 
+fn format_task_notify_send(object: &Map<String, Value>) -> Vec<String> {
+    let line = |label: &str, value: String| format!("{label:<16}{value}");
+    let sent = object.get("sent").and_then(Value::as_bool).unwrap_or(false);
+    let channels = string_list(object.get("channels"));
+    let errors = string_list(object.get("errors"));
+    let mut lines = vec![line("sent:", if sent { "yes" } else { "no" }.to_string())];
+    if sent {
+        lines.push(line(
+            "channels:",
+            if channels.is_empty() {
+                "(none)".to_string()
+            } else {
+                channels.join(", ")
+            },
+        ));
+    } else if !channels.is_empty() {
+        lines.push(line("channels:", channels.join(", ")));
+    }
+    if errors.is_empty() {
+        if !sent {
+            lines.push(line(
+                "note:",
+                "no notification channels are configured or enabled".to_string(),
+            ));
+        }
+    } else {
+        lines.push(line("errors:", errors.len().to_string()));
+        for error in errors {
+            lines.push(format!("  {error}"));
+        }
+    }
+    lines
+}
+
 /// The exported `.task.js` content when the response is `{ filename, content }`.
 fn task_export_content(object: &Map<String, Value>) -> Option<&str> {
     if object.get("filename").and_then(Value::as_str).is_some() {
@@ -7053,6 +7321,11 @@ fn format_plugin_tasks_human(object: &Map<String, Value>) -> Option<Vec<String>>
     }
     if object.contains_key("valid") && object.contains_key("nextRuns") {
         return Some(format_task_cron_preview(object));
+    }
+    if object.get("sent").is_some_and(Value::is_boolean)
+        && object.get("channels").is_some_and(Value::is_array)
+    {
+        return Some(format_task_notify_send(object));
     }
     if object.get("desktop").is_some_and(Value::is_object)
         && object.get("channels").is_some_and(Value::is_array)
@@ -14246,6 +14519,153 @@ mod tests {
     }
 
     #[test]
+    fn task_notify_send_body_merges_json_and_explicit_fields() {
+        assert_eq!(
+            task_notify_send_body(Some("Deploy"), Some("All jobs passed"), None, None).unwrap(),
+            json!({ "title": "Deploy", "body": "All jobs passed" })
+        );
+        assert_eq!(
+            task_notify_send_body(Some("Deploy"), None, None, None).unwrap(),
+            json!({ "title": "Deploy" })
+        );
+        assert_eq!(
+            task_notify_send_body(None, None, Some("line one\nline two"), None).unwrap(),
+            json!({ "body": "line one\nline two" })
+        );
+
+        let payload_path = task_temp_file(
+            "notify-send",
+            r#"{"title":"Base title","body":"Base body","data":{"env":"staging","source":"example.com"}}"#,
+        );
+        let payload = payload_path.to_str().unwrap();
+        assert_eq!(
+            task_notify_send_body(None, None, None, Some(payload)).unwrap(),
+            json!({
+                "title": "Base title",
+                "body": "Base body",
+                "data": { "env": "staging", "source": "example.com" }
+            })
+        );
+        assert_eq!(
+            task_notify_send_body(Some("Override title"), None, None, Some(payload)).unwrap(),
+            json!({
+                "title": "Override title",
+                "body": "Base body",
+                "data": { "env": "staging", "source": "example.com" }
+            })
+        );
+        assert_eq!(
+            task_notify_send_body(None, None, Some("Stdin body"), Some(payload)).unwrap(),
+            json!({
+                "title": "Base title",
+                "body": "Stdin body",
+                "data": { "env": "staging", "source": "example.com" }
+            })
+        );
+        std::fs::remove_file(&payload_path).ok();
+
+        // Trailing CR/LF is stripped; internal line breaks stay intact.
+        assert_eq!(
+            normalize_notify_stdin_body("first line\r\nsecond line\r\n\r\n"),
+            "first line\r\nsecond line"
+        );
+        assert_eq!(normalize_notify_stdin_body("single line\n"), "single line");
+        assert_eq!(
+            normalize_notify_stdin_body("no trailing newline"),
+            "no trailing newline"
+        );
+
+        // Local validation: missing arguments, blank title+body, conflicting stdin.
+        assert_eq!(
+            task_notify_send_body(None, None, None, None)
+                .unwrap_err()
+                .exit_code(),
+            2
+        );
+        assert_eq!(
+            task_notify_send_body(Some("   "), Some(" \n\t"), None, None)
+                .unwrap_err()
+                .exit_code(),
+            2
+        );
+        assert_eq!(
+            task_notify_send_body(None, Some("body"), Some("stdin"), None)
+                .unwrap_err()
+                .exit_code(),
+            2
+        );
+        assert_eq!(
+            task_notify_send_body(None, None, Some("stdin"), Some("-"))
+                .unwrap_err()
+                .exit_code(),
+            2
+        );
+        let empty_object_path = task_temp_file("notify-send-empty", "{}");
+        assert_eq!(
+            task_notify_send_body(None, None, None, Some(empty_object_path.to_str().unwrap()))
+                .unwrap_err()
+                .exit_code(),
+            2
+        );
+        std::fs::remove_file(&empty_object_path).ok();
+        let blank_fields_path =
+            task_temp_file("notify-send-blank", r#"{"title":"  ","body":"\n"}"#);
+        assert_eq!(
+            task_notify_send_body(None, None, None, Some(blank_fields_path.to_str().unwrap()))
+                .unwrap_err()
+                .exit_code(),
+            2
+        );
+        std::fs::remove_file(&blank_fields_path).ok();
+        let array_path = task_temp_file("notify-send-array", r#"["not","an","object"]"#);
+        assert_eq!(
+            task_notify_send_body(None, None, None, Some(array_path.to_str().unwrap()))
+                .unwrap_err()
+                .exit_code(),
+            2
+        );
+        std::fs::remove_file(&array_path).ok();
+        // An explicit blank --title overrides the JSON title, leaving nothing to send.
+        let titled_path = task_temp_file("notify-send-titled", r#"{"title":"Base title"}"#);
+        assert_eq!(
+            task_notify_send_body(Some("  "), None, None, Some(titled_path.to_str().unwrap()))
+                .unwrap_err()
+                .exit_code(),
+            2
+        );
+        std::fs::remove_file(&titled_path).ok();
+    }
+
+    #[test]
+    fn plugin_page_policy_body_and_path_cover_explicit_switches_and_encoding() {
+        assert_eq!(
+            plugin_page_policy_body(Some(true), None).unwrap(),
+            json!({ "allowExternalCsp": true })
+        );
+        assert_eq!(
+            plugin_page_policy_body(None, Some(false)).unwrap(),
+            json!({ "allowSameOrigin": false })
+        );
+        assert_eq!(
+            plugin_page_policy_body(Some(true), Some(false)).unwrap(),
+            json!({ "allowExternalCsp": true, "allowSameOrigin": false })
+        );
+        assert_eq!(
+            plugin_page_policy_body(None, None).unwrap_err().exit_code(),
+            2
+        );
+
+        assert_eq!(
+            plugin_page_policy_path("demo-plugin"),
+            "/v1/plugins/demo-plugin/page-policy"
+        );
+        assert_eq!(
+            plugin_page_policy_path("demo plugin/demo"),
+            "/v1/plugins/demo%20plugin%2Fdemo/page-policy"
+        );
+    }
+
+    #[test]
     fn plugin_tasks_reject_invalid_arguments_before_connecting() {
         for args in [
             vec!["tasks", "get", "  "],
@@ -14406,6 +14826,45 @@ mod tests {
             };
             let error = run_plugin(&cli, command)
                 .expect_err("invalid task arguments must fail locally");
+            assert_eq!(error.exit_code(), 2, "{args:?}: {error:?}");
+            assert!(matches!(error, Failure::Usage(_)), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn plugin_notify_send_and_page_policy_reject_invalid_arguments_before_connecting() {
+        let missing_control_file = std::env::temp_dir().join(format!(
+            "aitoolbox-cli-missing-control-{}.json",
+            std::process::id()
+        ));
+        for args in [
+            vec!["tasks", "notify", "send"],
+            vec!["tasks", "notify", "send", "--title", "   "],
+            vec!["tasks", "notify", "send", "--json-body", "  "],
+            vec![
+                "tasks",
+                "notify",
+                "send",
+                "--body-stdin",
+                "--json-body",
+                "-",
+            ],
+            vec!["page-policy", "get", "  "],
+            vec!["page-policy", "set", "  ", "--allow-external-csp", "true"],
+            vec!["page-policy", "set", "demo-plugin"],
+        ] {
+            let mut cli = Cli::try_parse_from(
+                std::iter::once("aitoolbox")
+                    .chain(["plugin"].iter().copied())
+                    .chain(args.iter().copied()),
+            )
+            .unwrap_or_else(|error| panic!("failed to parse {args:?}: {error}"));
+            cli.control_file = Some(missing_control_file.clone());
+            let Command::Plugin { command } = &cli.command else {
+                panic!("expected plugin command");
+            };
+            let error =
+                run_plugin(&cli, command).expect_err("invalid arguments must fail locally");
             assert_eq!(error.exit_code(), 2, "{args:?}: {error:?}");
             assert!(matches!(error, Failure::Usage(_)), "{args:?}");
         }
@@ -14888,6 +15347,133 @@ mod tests {
     }
 
     #[test]
+    fn plugin_notify_send_and_page_policy_http_requests_use_expected_routes() {
+        let send_response = json!({
+            "sent": true,
+            "channels": ["webhook", "telegram"],
+            "errors": []
+        });
+        let (value, request) = run_plugin_mock(
+            &[
+                "tasks",
+                "notify",
+                "send",
+                "--title",
+                "Deploy finished",
+                "--body",
+                "All jobs passed",
+            ],
+            send_response.clone(),
+        );
+        assert_eq!(value, send_response);
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "POST");
+        assert_eq!(path, "/v1/plugins/tasks/notify/send");
+        assert_eq!(
+            body,
+            json!({ "title": "Deploy finished", "body": "All jobs passed" })
+        );
+
+        let send_payload_path = task_temp_file(
+            "http-notify-send",
+            r#"{"title":"Base title","body":"Base body","data":{"env":"staging"}}"#,
+        );
+        let send_payload_str = send_payload_path.to_string_lossy().to_string();
+        let (_, request) = run_plugin_mock(
+            &[
+                "tasks",
+                "notify",
+                "send",
+                "--json-body",
+                &send_payload_str,
+                "--title",
+                "Override title",
+            ],
+            json!({ "sent": true, "channels": ["webhook"], "errors": [] }),
+        );
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "POST");
+        assert_eq!(path, "/v1/plugins/tasks/notify/send");
+        assert_eq!(
+            body,
+            json!({
+                "title": "Override title",
+                "body": "Base body",
+                "data": { "env": "staging" }
+            })
+        );
+        std::fs::remove_file(&send_payload_path).ok();
+
+        let page_policy_response = json!({
+            "pluginId": "demo-plugin",
+            "pageCsp": {
+                "scriptSrc": ["'self'", "https://cdn.example.com"],
+                "connectSrc": ["https://api.example.com"],
+                "imgSrc": [],
+                "frameSrc": []
+            },
+            "hasDeclaredPageCsp": true,
+            "allowExternalCsp": true,
+            "allowSameOrigin": false,
+            "effectiveAllowSameOrigin": false,
+            "isolatedOrigin": false,
+            "isolatedOriginReason": ""
+        });
+        let (value, request) = run_plugin_mock(
+            &["page-policy", "get", "demo-plugin"],
+            page_policy_response.clone(),
+        );
+        assert_eq!(value, page_policy_response);
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "GET");
+        assert_eq!(path, "/v1/plugins/demo-plugin/page-policy");
+        assert_eq!(body, Value::Null);
+
+        let (_, request) = run_plugin_mock(
+            &[
+                "page-policy",
+                "set",
+                "demo-plugin",
+                "--allow-external-csp",
+                "true",
+            ],
+            page_policy_response.clone(),
+        );
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "PUT");
+        assert_eq!(path, "/v1/plugins/demo-plugin/page-policy");
+        assert_eq!(body, json!({ "allowExternalCsp": true }));
+
+        let (_, request) = run_plugin_mock(
+            &[
+                "page-policy",
+                "set",
+                "demo-plugin",
+                "--allow-external-csp",
+                "false",
+                "--allow-same-origin",
+                "true",
+            ],
+            page_policy_response.clone(),
+        );
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "PUT");
+        assert_eq!(path, "/v1/plugins/demo-plugin/page-policy");
+        assert_eq!(
+            body,
+            json!({ "allowExternalCsp": false, "allowSameOrigin": true })
+        );
+
+        let (_, request) = run_plugin_mock(
+            &["page-policy", "get", "demo plugin/demo"],
+            page_policy_response,
+        );
+        let (method, path, _) = parse_mock_request(&request);
+        assert_eq!(method, "GET");
+        assert_eq!(path, "/v1/plugins/demo%20plugin%2Fdemo/page-policy");
+    }
+
+    #[test]
     fn plugin_tasks_run_action_and_script_preview_get_longer_socket_timeouts() {
         let base = 120;
         let run = PluginCommand::Tasks {
@@ -15335,5 +15921,122 @@ mod tests {
             json!({ "name": "unrelated" }).as_object().unwrap()
         )
         .is_none());
+    }
+
+    #[test]
+    fn plugin_notify_send_and_page_policy_human_output_is_readable() {
+        let sent = json!({
+            "sent": true,
+            "channels": ["webhook", "telegram"],
+            "errors": []
+        });
+        assert_eq!(
+            format_task_notify_send(sent.as_object().unwrap()),
+            vec!["sent:           yes", "channels:       webhook, telegram"]
+        );
+        assert_eq!(
+            format_plugin_tasks_human(sent.as_object().unwrap()).unwrap(),
+            format_task_notify_send(sent.as_object().unwrap())
+        );
+
+        let partial = json!({
+            "sent": true,
+            "channels": ["webhook", "telegram"],
+            "errors": ["telegram: 400 Bad Request"]
+        });
+        assert_eq!(
+            format_task_notify_send(partial.as_object().unwrap()),
+            vec![
+                "sent:           yes",
+                "channels:       webhook, telegram",
+                "errors:         1",
+                "  telegram: 400 Bad Request",
+            ]
+        );
+
+        let failed = json!({
+            "sent": false,
+            "channels": [],
+            "errors": ["webhook: connection refused"]
+        });
+        assert_eq!(
+            format_task_notify_send(failed.as_object().unwrap()),
+            vec![
+                "sent:           no",
+                "errors:         1",
+                "  webhook: connection refused",
+            ]
+        );
+
+        let unconfigured = json!({
+            "sent": false,
+            "channels": [],
+            "errors": []
+        });
+        assert_eq!(
+            format_task_notify_send(unconfigured.as_object().unwrap()),
+            vec![
+                "sent:           no",
+                "note:           no notification channels are configured or enabled",
+            ]
+        );
+
+        let policy = json!({
+            "pluginId": "demo-plugin",
+            "pageCsp": {
+                "scriptSrc": ["'self'", "https://cdn.example.com"],
+                "connectSrc": ["https://api.example.com"],
+                "imgSrc": [],
+                "frameSrc": []
+            },
+            "hasDeclaredPageCsp": true,
+            "allowExternalCsp": true,
+            "allowSameOrigin": false,
+            "effectiveAllowSameOrigin": false,
+            "isolatedOrigin": true,
+            "isolatedOriginReason": "page declares no CSP"
+        });
+        assert_eq!(
+            format_plugin_page_policy(policy.as_object().unwrap()),
+            vec![
+                "plugin:                 demo-plugin",
+                "external csp:           yes",
+                "same origin:            no",
+                "effective same origin:  no",
+                "isolated origin:        yes",
+                "isolated reason:        page declares no CSP",
+                "declared CSP:           yes",
+                "  script-src: 'self', https://cdn.example.com",
+                "  connect-src: https://api.example.com",
+            ]
+        );
+        assert_eq!(
+            format_plugin_ops_human(policy.as_object().unwrap()).unwrap(),
+            format_plugin_page_policy(policy.as_object().unwrap())
+        );
+
+        let no_csp = json!({
+            "pluginId": "demo-plugin",
+            "pageCsp": { "scriptSrc": [], "connectSrc": [], "imgSrc": [], "frameSrc": [] },
+            "hasDeclaredPageCsp": false,
+            "allowExternalCsp": false,
+            "allowSameOrigin": false,
+            "effectiveAllowSameOrigin": false,
+            "isolatedOrigin": true,
+            "isolatedOriginReason": ""
+        });
+        assert_eq!(
+            format_plugin_page_policy(no_csp.as_object().unwrap()),
+            vec![
+                "plugin:                 demo-plugin",
+                "external csp:           no",
+                "same origin:            no",
+                "effective same origin:  no",
+                "isolated origin:        yes",
+                "isolated reason:        -",
+                "declared CSP:           none",
+            ]
+        );
+        assert!(format_plugin_tasks_human(no_csp.as_object().unwrap()).is_none());
     }
 }

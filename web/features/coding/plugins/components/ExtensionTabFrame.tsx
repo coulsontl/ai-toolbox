@@ -59,6 +59,8 @@ import {
 import { handleExtensionTaskBridgeRequest } from '../utils/extensionTaskBridge';
 import { handleExtensionChannelsBridgeRequest } from '../utils/extensionChannelsBridge';
 import { handleExtensionGatewayBridgeRequest } from '../utils/extensionGatewayBridge';
+import { handleExtensionNotifyBridgeRequest } from '../utils/extensionNotifyBridge';
+import { resolvePluginPageFrameOriginPolicy } from '../utils/pluginPageBridgeGuard';
 import {
   formatPluginError,
   getPluginTabTitle,
@@ -202,6 +204,18 @@ const ExtensionTabFrame: React.FC<ExtensionTabFrameProps> = ({
   );
 
   const sessionUrl = session?.url ?? null;
+
+  // Static extension pages may opt into an isolated `allow-same-origin`
+  // origin. The guard also rejects same-origin `session.url`, so the frame
+  // never gains panel-origin access.
+  const frameOriginPolicy = React.useMemo(
+    () => resolvePluginPageFrameOriginPolicy({
+      sessionUrl,
+      allowSameOrigin: session?.allowSameOrigin,
+      hostOrigin: window.location.origin,
+    }),
+    [session?.allowSameOrigin, sessionUrl],
+  );
 
   const bridgeNonce = React.useMemo(() => {
     if (!sessionUrl) {
@@ -485,9 +499,9 @@ const ExtensionTabFrame: React.FC<ExtensionTabFrameProps> = ({
     }
     iframeRef.current?.contentWindow?.postMessage(
       { magpie: 1, event: 'theme', data: theme },
-      '*',
+      frameOriginPolicy.targetOrigin,
     );
-  }, [handshakeDone, session, theme]);
+  }, [frameOriginPolicy, handshakeDone, session, theme]);
 
   React.useEffect(() => {
     if (!session || !handshakeDone) {
@@ -495,9 +509,9 @@ const ExtensionTabFrame: React.FC<ExtensionTabFrameProps> = ({
     }
     iframeRef.current?.contentWindow?.postMessage(
       { magpie: 1, event: 'visibility', data: { visible } },
-      '*',
+      frameOriginPolicy.targetOrigin,
     );
-  }, [handshakeDone, session, visible]);
+  }, [frameOriginPolicy, handshakeDone, session, visible]);
 
   // Tray clicks arrive window-wide; forward only this tab's clicks after the
   // page handshake and drop duplicates that raced a queued delivery.
@@ -512,10 +526,10 @@ const ExtensionTabFrame: React.FC<ExtensionTabFrameProps> = ({
       deliveredTraySeqRef.current = payload.seq;
       iframeRef.current?.contentWindow?.postMessage(
         { magpie: 1, nonce: bridgeNonce, event: 'trayClick', data: payload },
-        '*',
+        frameOriginPolicy.targetOrigin,
       );
     });
-  }, [bridgeNonce, handshakeDone, session, tab.pluginId, tab.tabId]);
+  }, [bridgeNonce, frameOriginPolicy, handshakeDone, session, tab.pluginId, tab.tabId]);
 
   // Event-runner triggers and task status changes arrive window-wide; forward
   // only this plugin tab's events after the page handshake. Triggers queued
@@ -531,10 +545,10 @@ const ExtensionTabFrame: React.FC<ExtensionTabFrameProps> = ({
       deliveredTaskSeqRef.current = payload.seq;
       iframeRef.current?.contentWindow?.postMessage(
         { magpie: 1, nonce: bridgeNonce, event: 'taskTrigger', data: payload },
-        '*',
+        frameOriginPolicy.targetOrigin,
       );
     });
-  }, [bridgeNonce, handshakeDone, session, tab.pluginId, tab.tabId]);
+  }, [bridgeNonce, frameOriginPolicy, handshakeDone, session, tab.pluginId, tab.tabId]);
 
   React.useEffect(() => {
     if (!session || !handshakeDone) {
@@ -543,10 +557,10 @@ const ExtensionTabFrame: React.FC<ExtensionTabFrameProps> = ({
     return subscribeExtensionTaskStatusChanges(tab.pluginId, (payload) => {
       iframeRef.current?.contentWindow?.postMessage(
         { magpie: 1, nonce: bridgeNonce, event: 'taskStatusChange', data: payload },
-        '*',
+        frameOriginPolicy.targetOrigin,
       );
     });
-  }, [bridgeNonce, handshakeDone, session, tab.pluginId]);
+  }, [bridgeNonce, frameOriginPolicy, handshakeDone, session, tab.pluginId]);
 
   const settleApproval = React.useCallback((response: PluginBridgeResponse) => {
     const resolver = approvalResolverRef.current;
@@ -765,6 +779,9 @@ const ExtensionTabFrame: React.FC<ExtensionTabFrameProps> = ({
       if (!message || message.magpie !== 1) {
         return;
       }
+      if (frameOriginPolicy.allowSameOrigin && event.origin !== frameOriginPolicy.eventOrigin) {
+        return;
+      }
       if (message.method === 'size') {
         return;
       }
@@ -792,7 +809,7 @@ const ExtensionTabFrame: React.FC<ExtensionTabFrameProps> = ({
       const respond = (payload: PluginBridgeResponse) => {
         iframe.contentWindow?.postMessage(
           { magpie: 1, id: requestId, ...payload },
-          '*',
+          frameOriginPolicy.targetOrigin,
         );
       };
 
@@ -1350,6 +1367,14 @@ const ExtensionTabFrame: React.FC<ExtensionTabFrameProps> = ({
             if (gatewayResponse) {
               return gatewayResponse;
             }
+            const notifyResponse = await handleExtensionNotifyBridgeRequest(
+              tab.pluginId,
+              message.method ?? '',
+              params,
+            );
+            if (notifyResponse) {
+              return notifyResponse;
+            }
             return { ok: false, error: `unknown bridge method: ${message.method}` };
           }
         }
@@ -1365,6 +1390,7 @@ const ExtensionTabFrame: React.FC<ExtensionTabFrameProps> = ({
   }, [
     bridgeNonce,
     describeError,
+    frameOriginPolicy,
     handleApproveDeclaredRoot,
     handlePickGrant,
     handleProcessApproval,
@@ -1437,7 +1463,9 @@ const ExtensionTabFrame: React.FC<ExtensionTabFrameProps> = ({
             className={styles.iframe}
             src={frameSrc}
             title={title}
-            sandbox="allow-scripts"
+            sandbox={frameOriginPolicy.allowSameOrigin
+              ? 'allow-scripts allow-same-origin'
+              : 'allow-scripts'}
             referrerPolicy="no-referrer"
             onLoad={handleFrameLoad}
           />

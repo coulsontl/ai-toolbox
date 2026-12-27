@@ -44,24 +44,19 @@ pub fn build_router(state: AppState) -> Router {
             require_panel_auth,
         ));
 
-    Router::new()
+    let mut router = Router::new()
         .route("/health", get(health))
         .route("/api/panel/status", get(panel_status))
         .route("/api/panel/setup", post(panel_setup))
         .route("/api/panel/login", post(panel_login))
         .route("/api/panel/refresh", post(panel_refresh))
-        .route("/api/panel/logout", post(panel_logout))
-        // Plugin pages are not behind panel auth: a page's sandboxed iframe
-        // (`sandbox="allow-scripts"`) has an opaque origin and sends no
-        // cookie, so a SameSite=Lax panel cookie never reaches it. The 128-bit
-        // HMAC page token — minted only for a signed-in
-        // `/_rpc/invoke/plugins_open_page` caller — is the credential, and an
-        // invalid or revoked token is a 404 (Magpie web.go:303-308: a
-        // sandboxed frame's requests carry no cookie, and its token is the
-        // key). Every method is routed because a page's service under
-        // `_magpie/service/` reverse-proxies arbitrary verbs and WebSocket
-        // upgrades.
-        .route("/_plugin/{*rest}", axum::routing::any(plugin_page))
+        .route("/api/panel/logout", post(panel_logout));
+    // With a dedicated plugin listener the panel router must not serve plugin
+    // pages: that listener owns `/_plugin/*` exclusively.
+    if state.config.plugin_port.is_none() {
+        router = router.route("/_plugin/{*rest}", axum::routing::any(plugin_page));
+    }
+    router
         .merge(protected)
         .fallback(fallback_handler)
         .layer(middleware::from_fn_with_state(
@@ -69,6 +64,24 @@ pub fn build_router(state: AppState) -> Router {
             attach_request_context,
         ))
         .with_state(state)
+}
+
+/// Router for the dedicated plugin-page listener. It serves only
+/// `/_plugin/*` and answers everything else with 404; no panel routes,
+/// gateway proxy or static files are mounted.
+pub fn build_plugin_router(state: AppState) -> Router {
+    Router::new()
+        .route("/_plugin/{*rest}", axum::routing::any(plugin_page))
+        .fallback(plugin_listener_fallback)
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            attach_request_context,
+        ))
+        .with_state(state)
+}
+
+async fn plugin_listener_fallback() -> Response {
+    json_error(StatusCode::NOT_FOUND, "not_found", "Not Found")
 }
 
 async fn attach_request_context(
@@ -550,7 +563,8 @@ async fn plugin_page(
         .unwrap_or_else(|| original_uri.path().to_string());
     let headers = request.headers().clone();
     let method = request.method().clone();
-    let external_origin = plugin_page_external_origin(&state, &headers, &request_context);
+    let external_origin =
+        plugin_page_external_origin(&state, &headers, Some(&request_context));
     let page_response = plugin_manager
         .page_server()
         .handle_http_request(method.as_str(), &raw_path, external_origin.as_deref())
@@ -596,20 +610,10 @@ fn plugin_service_subpath(path: &str) -> Option<(&str, &str)> {
         .map(|raw_subpath| (token, raw_subpath))
 }
 
-fn plugin_page_external_origin(
-    state: &AppState,
+pub(crate) fn request_host_origin(
     headers: &HeaderMap,
-    request_context: &ClientRequestContext,
+    request_context: Option<&ClientRequestContext>,
 ) -> Option<String> {
-    if let Some(public_url) = state
-        .config
-        .public_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        return Some(public_url.trim_end_matches('/').to_string());
-    }
     let host = headers
         .get(http::header::HOST)
         .and_then(|value| value.to_str().ok())
@@ -621,8 +625,41 @@ fn plugin_page_external_origin(
     {
         return None;
     }
-    let scheme = if request_context.is_https { "https" } else { "http" };
+    let scheme = if request_context.is_some_and(|context| context.is_https) {
+        "https"
+    } else {
+        "http"
+    };
     Some(format!("{scheme}://{host}"))
+}
+
+pub(crate) fn plugin_page_external_origin(
+    state: &AppState,
+    headers: &HeaderMap,
+    request_context: Option<&ClientRequestContext>,
+) -> Option<String> {
+    if let Some(plugin_origin) = state
+        .config
+        .plugin_origin
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return Some(plugin_origin.trim_end_matches('/').to_string());
+    }
+    if state.config.plugin_port.is_some() {
+        return request_host_origin(headers, request_context);
+    }
+    if let Some(public_url) = state
+        .config
+        .public_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return Some(public_url.trim_end_matches('/').to_string());
+    }
+    request_host_origin(headers, request_context)
 }
 
 async fn fallback_handler(State(state): State<AppState>, request: Request) -> Response {

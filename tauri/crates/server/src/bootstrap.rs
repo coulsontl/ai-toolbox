@@ -17,6 +17,7 @@ use ai_toolbox_lib::db::{self, SqliteDbState};
 use ai_toolbox_lib::host::{
     AppHandle, HeadlessAppHandle, RuntimeCapabilities, RuntimeMode,
 };
+use ai_toolbox_lib::plugins::types::origin_from_url;
 use ai_toolbox_lib::plugins::{self, PluginManagerState};
 use ai_toolbox_lib::settings;
 use ai_toolbox_lib::startup_recovery::StartupRecovery;
@@ -144,6 +145,12 @@ pub async fn run(config: ServerConfig) -> Result<(), String> {
     let _ = app.manage(db.clone());
 
     let plugin_manager = plugins::PluginManager::new(db.clone(), data_dir.clone());
+    let plugin_panel_origin = config.public_url.as_deref().and_then(origin_from_url);
+    plugin_manager.page_server().set_headless_origin_config(
+        config.plugin_port,
+        config.plugin_origin.clone(),
+        plugin_panel_origin,
+    );
     let _ = app.manage(plugin_manager.clone());
 
     let middleware_for_startup = plugin_manager.middleware().clone();
@@ -254,6 +261,19 @@ pub async fn run(config: ServerConfig) -> Result<(), String> {
     let public_listen_addr = panel_listener
         .local_addr()
         .map_err(|error| format!("Failed to read panel listener address: {error}"))?;
+    let plugin_listener = match config.plugin_port {
+        Some(plugin_port) => Some(
+            TcpListener::bind(SocketAddr::new(config.host, plugin_port))
+                .await
+                .map_err(|error| {
+                    format!(
+                        "Failed to bind plugin page listener on {}:{plugin_port}: {error}",
+                        config.host
+                    )
+                })?,
+        ),
+        None => None,
+    };
 
     let internal_peer_secret = if config.single_port() {
         let secret = generate_internal_peer_secret()?;
@@ -283,6 +303,12 @@ pub async fn run(config: ServerConfig) -> Result<(), String> {
             gateway_port
         );
         log::info!("[server] Panel listening on {}:{panel_port}", config.host);
+    }
+    if let Some(plugin_port) = config.plugin_port {
+        log::info!(
+            "[server] Plugin page listener listening on {}:{plugin_port}",
+            config.host
+        );
     }
 
     match auth.is_initialized() {
@@ -329,6 +355,22 @@ pub async fn run(config: ServerConfig) -> Result<(), String> {
         }
         Ok::<(), String>(())
     });
+    let mut plugin_serve_task = plugin_listener.map(|plugin_listener| {
+        let plugin_router = http::build_plugin_router(state.clone());
+        let shutdown_receiver = state.shutdown_receiver();
+        let serve = axum::serve(
+            plugin_listener,
+            plugin_router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(wait_for_shutdown_channel(shutdown_receiver));
+        tokio::spawn(async move {
+            if let Err(error) = serve.await {
+                log::error!("[server] Plugin page server error: {error}");
+                return Err(error.to_string());
+            }
+            Ok::<(), String>(())
+        })
+    });
 
     log::info!("[server] Server is ready");
     let serve_failure = tokio::select! {
@@ -343,7 +385,26 @@ pub async fn run(config: ServerConfig) -> Result<(), String> {
                 Err(error) => Some(format!("HTTP server task failed: {error}")),
             }
         }
+        result = async {
+            match plugin_serve_task.as_mut() {
+                Some(task) => task.await,
+                None => std::future::pending().await,
+            }
+        } => {
+            match result {
+                Ok(Ok(())) => {
+                    log::warn!("[server] Plugin page server stopped unexpectedly");
+                    Some("Plugin page server stopped unexpectedly".to_string())
+                }
+                Ok(Err(error)) => Some(format!("Plugin page server error: {error}")),
+                Err(error) => Some(format!("Plugin page server task failed: {error}")),
+            }
+        }
     };
+    let serve_already_stopped = serve_task.is_finished();
+    let plugin_serve_already_stopped = plugin_serve_task
+        .as_ref()
+        .is_some_and(|task| task.is_finished());
 
     run_shutdown_sequence(
         state,
@@ -351,7 +412,9 @@ pub async fn run(config: ServerConfig) -> Result<(), String> {
         &db,
         &plugin_manager,
         &mut serve_task,
-        serve_failure.is_some(),
+        &mut plugin_serve_task,
+        serve_already_stopped,
+        plugin_serve_already_stopped,
     )
     .await;
 
@@ -485,7 +548,9 @@ async fn run_shutdown_sequence(
     db: &SqliteDbState,
     plugin_manager: &PluginManagerState,
     serve_task: &mut tokio::task::JoinHandle<Result<(), String>>,
+    plugin_serve_task: &mut Option<tokio::task::JoinHandle<Result<(), String>>>,
     serve_already_stopped: bool,
+    plugin_serve_already_stopped: bool,
 ) {
     let deadline = Instant::now() + SHUTDOWN_BUDGET;
 
@@ -498,6 +563,20 @@ async fn run_shutdown_sequence(
             Err(_) => {
                 serve_task.abort();
                 log::warn!("[server] HTTP drain timed out; aborted remaining connections");
+            }
+        }
+    }
+    if let Some(task) = plugin_serve_task.as_mut() {
+        if !plugin_serve_already_stopped {
+            let drain_budget = remaining_budget(deadline).min(HTTP_DRAIN_LIMIT);
+            match tokio::time::timeout(drain_budget, &mut *task).await {
+                Ok(_) => log::info!("[server] Plugin page server drained"),
+                Err(_) => {
+                    task.abort();
+                    log::warn!(
+                        "[server] Plugin page server drain timed out; aborted remaining connections"
+                    );
+                }
             }
         }
     }

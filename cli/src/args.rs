@@ -318,6 +318,11 @@ pub enum PluginCommand {
         #[arg(long, conflicts_with = "order")]
         clear_order: bool,
     },
+    /// Read or update one plugin's page CSP and allow-same-origin policy
+    PagePolicy {
+        #[command(subcommand)]
+        command: PluginPagePolicyCommand,
+    },
     /// Inspect and configure plugin search aggregation
     Search {
         #[command(subcommand)]
@@ -845,6 +850,42 @@ pub enum PluginTaskNotifyCommand {
         /// Draft notification settings patch JSON object (file path or - for stdin)
         #[arg(long, value_name = "PATH|-")]
         json_body: Option<String>,
+    },
+    /// Send a custom notification through the configured notification channels
+    Send {
+        /// Notification title
+        #[arg(long, value_name = "TEXT")]
+        title: Option<String>,
+        /// Notification body (mutually exclusive with --body-stdin)
+        #[arg(long, value_name = "TEXT", conflicts_with = "body_stdin")]
+        body: Option<String>,
+        /// Read the notification body from stdin
+        #[arg(long, conflicts_with = "body")]
+        body_stdin: bool,
+        /// Notification request JSON object (file path or - for stdin); explicit flags override its fields
+        #[arg(long, value_name = "PATH|-")]
+        json_body: Option<String>,
+    },
+}
+
+/// Subcommands of `aitoolbox plugin page-policy`.
+#[derive(Debug, Subcommand)]
+pub enum PluginPagePolicyCommand {
+    /// Show one plugin's page policy
+    Get {
+        /// Plugin id
+        plugin_id: String,
+    },
+    /// Update one plugin's page policy
+    Set {
+        /// Plugin id
+        plugin_id: String,
+        /// Allow external hosts in the page CSP
+        #[arg(long, value_name = "true|false", action = clap::ArgAction::Set)]
+        allow_external_csp: Option<bool>,
+        /// Allow the page iframe to keep its origin (allow-same-origin)
+        #[arg(long, value_name = "true|false", action = clap::ArgAction::Set)]
+        allow_same_origin: Option<bool>,
     },
 }
 
@@ -3166,6 +3207,214 @@ mod tests {
             "test",
         ])
         .is_err());
+    }
+
+    #[test]
+    fn parses_plugin_task_notify_send_command() {
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "tasks",
+            "notify",
+            "send",
+            "--title",
+            "Deploy finished",
+            "--body",
+            "All jobs passed",
+        ])
+        .unwrap();
+        let Command::Plugin {
+            command:
+                PluginCommand::Tasks {
+                    command:
+                        PluginTasksCommand::Notify {
+                            command:
+                                PluginTaskNotifyCommand::Send {
+                                    title,
+                                    body,
+                                    body_stdin,
+                                    json_body,
+                                },
+                        },
+                },
+        } = parsed.command
+        else {
+            panic!("expected `plugin tasks notify send`");
+        };
+        assert_eq!(title.as_deref(), Some("Deploy finished"));
+        assert_eq!(body.as_deref(), Some("All jobs passed"));
+        assert!(!body_stdin);
+        assert!(json_body.is_none());
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "tasks",
+            "notify",
+            "send",
+            "--body-stdin",
+            "--json-body",
+            "payload.json",
+        ])
+        .unwrap();
+        let Command::Plugin {
+            command:
+                PluginCommand::Tasks {
+                    command:
+                        PluginTasksCommand::Notify {
+                            command:
+                                PluginTaskNotifyCommand::Send {
+                                    title,
+                                    body,
+                                    body_stdin,
+                                    json_body,
+                                },
+                        },
+                },
+        } = parsed.command
+        else {
+            panic!("expected `plugin tasks notify send`");
+        };
+        assert!(title.is_none());
+        assert!(body.is_none());
+        assert!(body_stdin);
+        assert_eq!(json_body.as_deref(), Some("payload.json"));
+
+        // No flags still parses here; local validation rejects it with exit 2.
+        let parsed = Cli::try_parse_from(["aitoolbox", "plugin", "tasks", "notify", "send"])
+            .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Plugin {
+                command: PluginCommand::Tasks {
+                    command: PluginTasksCommand::Notify {
+                        command: PluginTaskNotifyCommand::Send {
+                            title: None,
+                            body: None,
+                            body_stdin: false,
+                            json_body: None,
+                        },
+                    },
+                },
+            }
+        ));
+
+        // --body and --body-stdin cannot be combined.
+        assert!(Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "tasks",
+            "notify",
+            "send",
+            "--body",
+            "text",
+            "--body-stdin",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "tasks",
+            "notify",
+            "send",
+            "--body-stdin",
+            "--body",
+            "text",
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn parses_plugin_page_policy_commands() {
+        let parsed =
+            Cli::try_parse_from(["aitoolbox", "plugin", "page-policy", "get", "demo-plugin"])
+                .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Plugin {
+                command: PluginCommand::PagePolicy {
+                    command: PluginPagePolicyCommand::Get { ref plugin_id }
+                }
+            } if plugin_id == "demo-plugin"
+        ));
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "page-policy",
+            "set",
+            "demo-plugin",
+            "--allow-external-csp",
+            "true",
+            "--allow-same-origin",
+            "false",
+        ])
+        .unwrap();
+        let Command::Plugin {
+            command:
+                PluginCommand::PagePolicy {
+                    command:
+                        PluginPagePolicyCommand::Set {
+                            plugin_id,
+                            allow_external_csp,
+                            allow_same_origin,
+                        },
+                },
+        } = parsed.command
+        else {
+            panic!("expected `plugin page-policy set`");
+        };
+        assert_eq!(plugin_id, "demo-plugin");
+        assert_eq!(allow_external_csp, Some(true));
+        assert_eq!(allow_same_origin, Some(false));
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "page-policy",
+            "set",
+            "demo-plugin",
+            "--allow-same-origin",
+            "true",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Plugin {
+                command: PluginCommand::PagePolicy {
+                    command: PluginPagePolicyCommand::Set {
+                        allow_external_csp: None,
+                        allow_same_origin: Some(true),
+                        ..
+                    }
+                }
+            }
+        ));
+
+        // Both switches are explicit true|false values, never bare flags.
+        assert!(Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "page-policy",
+            "set",
+            "demo-plugin",
+            "--allow-external-csp",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "page-policy",
+            "set",
+            "demo-plugin",
+            "--allow-external-csp",
+            "maybe",
+        ])
+        .is_err());
+
+        // The plugin id is required for both subcommands.
+        assert!(Cli::try_parse_from(["aitoolbox", "plugin", "page-policy", "get"]).is_err());
+        assert!(Cli::try_parse_from(["aitoolbox", "plugin", "page-policy", "set"]).is_err());
     }
 
     #[test]

@@ -62,6 +62,59 @@ export interface PluginPanelManifest {
   entryFile: string;
 }
 
+/** One gateway dashboard widget a plugin package declares. */
+export interface PluginGatewayWidgetManifest {
+  id: string;
+  title: string;
+  titles: Record<string, string>;
+  entryFile: string;
+  /** Built-in dashboard slots this widget may replace. */
+  replaces: string[];
+  /** `full` or `half`. */
+  defaultSpan: string;
+  defaultHeight: number;
+}
+
+/** External-resource allowlist a plugin declares for its pages. */
+export interface PluginPageCspDeclaration {
+  scriptSrc: string[];
+  connectSrc: string[];
+  imgSrc: string[];
+  frameSrc: string[];
+}
+
+/** User-controlled page sandbox and external-resource switches. */
+export interface PluginPagePolicy {
+  allowExternalCsp: boolean;
+  allowSameOrigin: boolean;
+}
+
+/** Partial update payload for one plugin's page policy. */
+export interface PluginPagePolicyPatch {
+  allowExternalCsp?: boolean;
+  allowSameOrigin?: boolean;
+}
+
+/** Resolved page policy and isolation state returned by the backend. */
+export interface PluginPagePolicyView {
+  pluginId: string;
+  pageCsp: PluginPageCspDeclaration;
+  hasDeclaredPageCsp: boolean;
+  allowExternalCsp: boolean;
+  allowSameOrigin: boolean;
+  effectiveAllowSameOrigin: boolean;
+  isolatedOrigin: boolean;
+  isolatedOriginReason?: string | null;
+}
+
+/** Delivery outcome of one `extension.notify.send` bridge request. */
+export interface PluginNotifySendResult {
+  sent: boolean;
+  channels: string[];
+  errors: string[];
+  reason?: string | null;
+}
+
 /**
  * What a plugin package declares beyond its provider entry. The host resolves
  * these from the package manifest; `unsupportedFeatures` lists declarations
@@ -448,6 +501,12 @@ export interface InstalledPluginRecord {
   readers?: PluginReaderManifest[];
   /** Custom top-bar tabs the package declares; absent for older records. */
   tabs?: PluginTabManifest[];
+  /** Gateway dashboard widgets the package declares; absent for older records. */
+  gatewayWidgets?: PluginGatewayWidgetManifest[];
+  /** External-resource allowlist declared for plugin pages; absent when undeclared. */
+  pageCsp?: PluginPageCspDeclaration;
+  /** Persisted page sandbox / external-resource switches; absent for older records. */
+  pagePolicy?: PluginPagePolicy;
   /** System-tray shortcut menu the package declares; absent for older records. */
   tray?: PluginTrayManifest | null;
   /** Scheduled tasks the package declares (`aiToolbox.tasks`); absent for older records. */
@@ -1597,6 +1656,10 @@ export interface PluginPageSession {
   options: Record<string, unknown>;
   permissions: string[];
   keepAlive: boolean;
+  /** Whether the user enabled isolated-origin `allow-same-origin` for this page. */
+  allowSameOrigin?: boolean;
+  /** Whether the session is served from an isolated origin (not the panel origin). */
+  isolatedOrigin?: boolean;
 }
 
 /** One action an installed, enabled plugin registers with the host. */
@@ -2867,6 +2930,31 @@ export const openPluginPage = (
 /** Release the host-side token a page session holds. */
 export const closePluginPage = (pluginId: string, pageId: string): Promise<void> =>
   invoke<void>('plugins_close_page', { pluginId, pageId });
+
+/** Ask the host to deliver a desktop notification for one plugin page. */
+export const sendPluginPageNotification = (
+  pluginId: string,
+  title?: string,
+  body?: string,
+  data?: Record<string, unknown>,
+): Promise<PluginNotifySendResult> =>
+  invoke<PluginNotifySendResult>('plugins_page_bridge_notify_send', {
+    pluginId,
+    title,
+    body,
+    data,
+  });
+
+/** Read one plugin's page sandbox / external-resource policy. */
+export const getPluginPagePolicy = (pluginId: string): Promise<PluginPagePolicyView> =>
+  invoke<PluginPagePolicyView>('plugins_get_page_policy', { pluginId });
+
+/** Patch one plugin's page sandbox / external-resource policy. */
+export const savePluginPagePolicy = (
+  pluginId: string,
+  patch: PluginPagePolicyPatch,
+): Promise<PluginPagePolicyView> =>
+  invoke<PluginPagePolicyView>('plugins_save_page_policy', { pluginId, patch });
 
 // ---- extension tabs, grants, fs/sqlite/net and native webviews --------------
 

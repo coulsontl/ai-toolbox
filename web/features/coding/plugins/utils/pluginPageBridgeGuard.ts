@@ -141,6 +141,70 @@ export const resolvePluginPageServiceTarget = (
   };
 };
 
+export interface PluginPageFrameOriginPolicy {
+  /** Whether the iframe may carry `allow-same-origin`. */
+  allowSameOrigin: boolean;
+  /** `MessageEvent.origin` the page document must carry. */
+  eventOrigin: string;
+  /** `postMessage` targetOrigin for messages sent into the frame. */
+  targetOrigin: string;
+}
+
+export interface PluginPageFrameOriginPolicyInput {
+  /** `PluginPageSession.url`; may be absolute or relative to the host window. */
+  sessionUrl: string | null | undefined;
+  /** Backend policy flag (`PluginPageSession.allowSameOrigin`). */
+  allowSameOrigin?: boolean;
+  /** `window.location.origin` of the AI Toolbox window. */
+  hostOrigin: string;
+}
+
+const OPAQUE_FRAME_ORIGIN_POLICY: PluginPageFrameOriginPolicy = {
+  allowSameOrigin: false,
+  eventOrigin: OPAQUE_EVENT_ORIGIN,
+  targetOrigin: '*',
+};
+
+/**
+ * Derive the iframe sandbox origin policy for a static/extension page.
+ *
+ * A page may only be framed with `allow-same-origin` when the backend policy
+ * enables it AND `sessionUrl` resolves to an http(s) origin different from the
+ * host window. The second check is a hard front-end guard: a same-origin
+ * `allow-same-origin` frame would inherit the panel's origin, cookies and
+ * `/_rpc` access, so it is never granted even if a misconfigured session asks
+ * for it. Relative URLs resolve against the host origin and therefore stay
+ * opaque (legacy `allow-scripts` sandbox, `'null'` event origin, `'*'` reply).
+ */
+export const resolvePluginPageFrameOriginPolicy = (
+  input: PluginPageFrameOriginPolicyInput,
+): PluginPageFrameOriginPolicy => {
+  if (input.allowSameOrigin !== true) {
+    return OPAQUE_FRAME_ORIGIN_POLICY;
+  }
+  const sessionUrl = input.sessionUrl?.trim();
+  if (!sessionUrl) {
+    return OPAQUE_FRAME_ORIGIN_POLICY;
+  }
+  let resolvedUrl: URL;
+  try {
+    resolvedUrl = new URL(sessionUrl, `${input.hostOrigin}/`);
+  } catch {
+    return OPAQUE_FRAME_ORIGIN_POLICY;
+  }
+  if (resolvedUrl.protocol !== 'http:' && resolvedUrl.protocol !== 'https:') {
+    return OPAQUE_FRAME_ORIGIN_POLICY;
+  }
+  if (resolvedUrl.origin === input.hostOrigin) {
+    return OPAQUE_FRAME_ORIGIN_POLICY;
+  }
+  return {
+    allowSameOrigin: true,
+    eventOrigin: resolvedUrl.origin,
+    targetOrigin: resolvedUrl.origin,
+  };
+};
+
 export interface EarlyServiceHelloGuardInput {
   /** Service URL from `PluginPageSession.serviceUrl`; `null` for static pages. */
   serviceUrl: string | null;
@@ -214,6 +278,12 @@ export interface PluginPageMessageGuardInput {
   expectedServiceOrigin: string | null;
   /** Service transport mode. Defaults to `'loopback'` for older callers. */
   serviceMode?: PluginPageServiceKind;
+  /**
+   * Expected `MessageEvent.origin` of a static/extension entry document when
+   * its policy grants an isolated `allow-same-origin` origin. `null`/absent
+   * keeps the legacy opaque-origin nonce-only check.
+   */
+  expectedEntryOrigin?: string | null;
   /** `MessageEvent.origin` of the incoming message. */
   eventOrigin: string;
   /** True once the iframe handed over to the page's service UI. */
@@ -229,7 +299,9 @@ export interface PluginPageMessageGuardInput {
  *
  * The static entry must echo the fragment nonce; it is an opaque-origin
  * document (`CSP: sandbox`), so its `event.origin` is `"null"` and the nonce
- * is the credential. Once a service-capable page loads its own UI, every
+ * is the credential. When the page policy grants an isolated
+ * `allow-same-origin` origin, the static entry must additionally come from that
+ * exact `expectedEntryOrigin`. Once a service-capable page loads its own UI, every
  * message must come from exactly the expected service event origin (the
  * loopback origin, or `"null"` for a sandboxed proxied service); nonce-less
  * messages are accepted there because upstream `pagebridge.js` does not know
@@ -254,6 +326,10 @@ export const shouldAcceptPluginPageBridgeMessage = (
       return true;
     }
     return input.messageNonce === input.bridgeNonce;
+  }
+  const expectedEntryOrigin = input.expectedEntryOrigin ?? null;
+  if (expectedEntryOrigin && input.eventOrigin !== expectedEntryOrigin) {
+    return false;
   }
   return input.messageNonce === input.bridgeNonce;
 };

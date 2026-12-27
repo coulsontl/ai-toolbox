@@ -6,11 +6,13 @@
  * matching Skill text still exists. The checks are intentionally mechanical:
  *
  * 1. Every reserved `/v1/plugins/<namespace>` route guard must be documented in
- *    `references/control-cli.md` §5, and every `/v1/plugins/tasks` endpoint the
- *    router actually dispatches must appear there with the same method/path.
+ *    `references/control-cli.md` §5, every `/v1/plugins/tasks` endpoint the
+ *    router actually dispatches must appear there with the same method/path,
+ *    and the `:id/page-policy` route arms in `routes_plugins.rs` must be
+ *    documented as well.
  * 2. Every method of the extension namespaces on `window.aiToolbox`
  *    (`fs`, `sqlite`, `net`, `webview`, `tray`, `tasks`, `process`,
- *    `channels`, `gateway`) must be mentioned in `references/plugins.md`.
+ *    `channels`, `gateway`, `notify`) must be mentioned in `references/plugins.md`.
  * 3. Every permission scope the plugin runtime checks — including nested
  *    scopes such as `channels:quota:read` — must be documented in
  *    `references/plugins.md` §8.2.
@@ -50,6 +52,7 @@ const BRIDGE_NAMESPACES = [
   'process',
   'channels',
   'gateway',
+  'notify',
 ];
 const PERMISSION_PREFIXES = new Set([
   'storage',
@@ -342,6 +345,32 @@ function missingTaskEndpoints(endpoints, endpointBlock) {
   });
 }
 
+/**
+ * Read the `:id/page-policy` match arms of routes_plugins.rs. The route lives
+ * under the generic plugin `:id` arms; each `(&Method::X, id, "page-policy", "")`
+ * arm becomes one `/v1/plugins/:id/page-policy` endpoint.
+ */
+function parsePagePolicyEndpoints(routesSource) {
+  const endpoints = [];
+  const armPattern =
+    /\(\s*&Method::([A-Z]+)\s*,\s*[A-Za-z_][A-Za-z0-9_]*\s*,\s*"page-policy"\s*,\s*""\s*\)/g;
+  for (const match of routesSource.matchAll(armPattern)) {
+    endpoints.push({
+      method: match[1],
+      path: '/v1/plugins/:id/page-policy',
+    });
+  }
+  const seen = new Set();
+  return endpoints.filter(endpoint => {
+    const key = `${endpoint.method} ${endpoint.path}`;
+    if (seen.has(key)) {
+      return false;
+    }
+    seen.add(key);
+    return true;
+  });
+}
+
 /** Brace matching that ignores braces inside strings/comments. */
 function findMatchingBrace(source, openIndex) {
   let depth = 0;
@@ -552,6 +581,7 @@ function runSelfTests() {
     'GET    /v1/plugins/tasks/notify',
     'PUT    /v1/plugins/tasks/notify',
     'POST   /v1/plugins/tasks/notify/test',
+    'POST   /v1/plugins/tasks/notify/send',
   ].join('\n');
 
   assert(
@@ -623,6 +653,7 @@ async fn dispatch_notify(
         (&Method::GET, 3, _) => get_notify(context),
         (&Method::PUT, 3, _) => save_notify(context, body).await,
         (&Method::POST, 4, Some("test")) => test_notify(context, body).await,
+        (&Method::POST, 4, Some("send")) => send_notify(context, body).await,
         _ => Err(task_route_error(method, segments)),
     }
 }
@@ -658,7 +689,7 @@ async fn dispatch_scripts(
 }
 `;
   const endpoints = parseTaskEndpoints(fixtureSource);
-  assert(endpoints.length === 24, 'the dispatch-arm parser must find 24 task endpoints');
+  assert(endpoints.length === 25, 'the dispatch-arm parser must find 25 task endpoints');
   const endpointKeys = new Set(endpoints.map(endpoint => `${endpoint.method} ${endpoint.path}`));
   for (const expected of [
     'POST /v1/plugins/tasks/cron-preview',
@@ -669,6 +700,7 @@ async fn dispatch_scripts(
     'GET /v1/plugins/tasks/notify',
     'PUT /v1/plugins/tasks/notify',
     'POST /v1/plugins/tasks/notify/test',
+    'POST /v1/plugins/tasks/notify/send',
   ]) {
     assert(endpointKeys.has(expected), `the parser must include ${expected}`);
   }
@@ -698,6 +730,17 @@ async fn dispatch_scripts(
     ),
     'a missing notify test endpoint must be flagged',
   );
+  const missingNotifySendBlock = sampleBlock
+    .split('\n')
+    .filter(line => !/^\s*POST\s+\/v1\/plugins\/tasks\/notify\/send(?=\s|\?|$)/.test(line))
+    .join('\n');
+  assert(
+    missingTaskEndpoints(endpoints, missingNotifySendBlock).some(
+      endpoint =>
+        endpoint.method === 'POST' && endpoint.path === '/v1/plugins/tasks/notify/send',
+    ),
+    'a missing notify send endpoint must be flagged',
+  );
   assert(
     missingTaskEndpoints([{ method: 'PATCH', path: '/v1/plugins/tasks/:id' }], sampleBlock)
       .length === 0,
@@ -716,6 +759,36 @@ async fn dispatch_scripts(
     missingTaskEndpoints([{ method: 'PUT', path: '/v1/plugins/tasks/:id' }], sampleBlock)
       .length === 1,
     'a missing method must be flagged',
+  );
+
+  const pagePolicyFixture = `
+    match (method, tail) {
+        (&Method::GET, id, "page-policy", "") => get_page_policy(context, id),
+        (&Method::PUT, id, "page-policy", "") => save_page_policy(context, id, &body).await,
+        (_, _id, "page-policy", "") if is_page_policy_path(segments) => {
+            Err(page_policy_method_error(method, segments))
+        }
+    }
+  `;
+  const pagePolicyEndpoints = parsePagePolicyEndpoints(pagePolicyFixture);
+  assert(
+    pagePolicyEndpoints.map(endpoint => `${endpoint.method} ${endpoint.path}`).join('|') ===
+      'GET /v1/plugins/:id/page-policy|PUT /v1/plugins/:id/page-policy',
+    'the page-policy parser must find the GET and PUT arms',
+  );
+  assert(
+    missingTaskEndpoints(
+      pagePolicyEndpoints,
+      'GET    /v1/plugins/:id/page-policy\nPUT    /v1/plugins/:id/page-policy',
+    ).length === 0,
+    'a fully documented page-policy pair must pass',
+  );
+  assert(
+    missingTaskEndpoints(
+      pagePolicyEndpoints,
+      'GET    /v1/plugins/:id/page-policy',
+    ).length === 1,
+    'a missing PUT page-policy endpoint must be flagged',
   );
 
   const fixtureBridge = `
@@ -737,6 +810,9 @@ async fn dispatch_scripts(
       onFilterChange(fn) {},
       resize(height) {},
     },
+    notify: {
+      send: (title, body, data) => call('extension.notify.send', { title, body, data }),
+    },
   };
 `;
   const bridge = parseBridgeApi(fixtureBridge);
@@ -751,6 +827,10 @@ async fn dispatch_scripts(
     bridge.gateway.join('|') === 'getSummary|onFilterChange|resize',
     'bridge parser must read every gateway method',
   );
+  assert(
+    bridge.notify.join('|') === 'send',
+    'bridge parser must read every notify method',
+  );
   const bridgeDoc = [
     '#### 任务 Bridge（`window.aiToolbox.tasks`）',
     '| `register(spec)` | yes |',
@@ -761,6 +841,8 @@ async fn dispatch_scripts(
     '| `listQuotas()` | yes |',
     '#### 网关统计 API（`aiToolbox.gateway`）',
     '| `getSummary(params)` | yes |',
+    '#### 通知 API（`aiToolbox.notify`）',
+    '| `send(title, body, data?)` | yes |',
   ].join('\n');
   assert(
     missingBridgeMethods({ tasks: ['register', 'ghostBridgeMethod'] }, bridgeDoc).some(
@@ -795,6 +877,16 @@ async fn dispatch_scripts(
       item => item.namespace === 'gateway' && item.method === 'ghostGatewayMethod',
     ),
     'an undocumented aiToolbox.gateway method must be flagged',
+  );
+  assert(
+    missingBridgeMethods({ notify: ['send'] }, bridgeDoc).length === 0,
+    'a documented notify method must pass',
+  );
+  assert(
+    missingBridgeMethods({ notify: ['ghostNotifyMethod'] }, bridgeDoc).some(
+      item => item.namespace === 'notify' && item.method === 'ghostNotifyMethod',
+    ),
+    'an undocumented aiToolbox.notify method must be flagged',
   );
 
   const fixtureScopes = `
@@ -861,7 +953,7 @@ async fn dispatch_scripts(
 
 runSelfTests();
 
-const [cliDoc, pluginsDoc, skillDoc, tasksTypes, pageBridge, reservedNamespaces, taskEndpoints, permissionScopes] =
+const [cliDoc, pluginsDoc, skillDoc, tasksTypes, pageBridge, reservedNamespaces, taskEndpoints, permissionScopes, routesPluginsSource] =
   await Promise.all([
     readText(cliDocPath),
     readText(pluginsDocPath),
@@ -871,7 +963,9 @@ const [cliDoc, pluginsDoc, skillDoc, tasksTypes, pageBridge, reservedNamespaces,
     collectReservedNamespaces(),
     readFile(path.join(controlRoot, 'routes_plugins_tasks.rs'), 'utf8').then(parseTaskEndpoints),
     collectPermissionScopes(),
+    readText(routesPluginsPath),
   ]);
+const pagePolicyEndpoints = parsePagePolicyEndpoints(routesPluginsSource);
 
 const failures = [];
 if (taskEndpoints.length === 0) {
@@ -882,6 +976,17 @@ if (taskEndpoints.length === 0) {
       '/v1/plugins/tasks',
       'could not parse any task endpoints from routes_plugins_tasks.rs',
       'check parseTaskEndpoints or restore the task dispatch arms',
+    ),
+  );
+}
+if (pagePolicyEndpoints.length === 0) {
+  failures.push(
+    fail(
+      CLI_DOC,
+      1,
+      '/v1/plugins/:id/page-policy',
+      'could not parse any page-policy endpoints from routes_plugins.rs',
+      'check parsePagePolicyEndpoints or restore the page-policy arms',
     ),
   );
 }
@@ -909,6 +1014,17 @@ if (!five) {
         lineNumber(cliDoc, five.start),
         `${endpoint.method} ${endpoint.path}`,
         'dispatched task endpoint is missing from §5',
+        'add it to references/control-cli.md §5',
+      ),
+    );
+  }
+  for (const endpoint of missingTaskEndpoints(pagePolicyEndpoints, five.text)) {
+    failures.push(
+      fail(
+        CLI_DOC,
+        lineNumber(cliDoc, five.start),
+        `${endpoint.method} ${endpoint.path}`,
+        'page-policy endpoint is missing from §5',
         'add it to references/control-cli.md §5',
       ),
     );
@@ -1006,7 +1122,8 @@ if (failures.length > 0) {
 
 console.log(
   `Built-in Skill sync check passed (${reservedNamespaces.length} reserved namespaces, ` +
-    `${taskEndpoints.length} task endpoints, ${permissionScopes.length} permission scopes, ` +
+    `${taskEndpoints.length} task endpoints, ${pagePolicyEndpoints.length} page-policy endpoints, ` +
+    `${permissionScopes.length} permission scopes, ` +
     `${Object.values(bridgeApi).reduce((sum, methods) => sum + methods.length, 0)} bridge methods, ` +
     `${vocabulary.fieldTypes.length} field types, ${vocabulary.runners.length} runners; ` +
     'self-tests passed).',

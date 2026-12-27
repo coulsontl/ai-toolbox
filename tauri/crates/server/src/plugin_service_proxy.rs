@@ -41,7 +41,7 @@ use http::{HeaderMap, HeaderValue, Method, Request, StatusCode};
 use http_body_util::BodyExt;
 use hyper_util::rt::TokioIo;
 
-use crate::state::AppState;
+use crate::state::{AppState, ClientRequestContext};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -75,7 +75,10 @@ pub(crate) async fn proxy_service_request(
     let Some(plugin_manager) = state.app.try_state::<PluginManagerState>() else {
         return service_not_found();
     };
-    let Some(port) = plugin_manager.page_server().resolve_service_port(token) else {
+    let Some(access) = plugin_manager.page_server().resolve_route_access(token) else {
+        return service_not_found();
+    };
+    let Some(port) = access.service_port else {
         return service_not_found();
     };
     // A plugin's page token must never open the server's own listeners: the
@@ -84,7 +87,20 @@ pub(crate) async fn proxy_service_request(
     if is_internal_port(&state, port) {
         return service_not_found();
     }
-    if !origin_is_allowed(request.headers()) {
+    let request_context = request
+        .extensions()
+        .get::<ClientRequestContext>()
+        .copied();
+    let external_origin = crate::http::plugin_page_external_origin(
+        &state,
+        request.headers(),
+        request_context.as_ref(),
+    );
+    if !origin_is_allowed(
+        request.headers(),
+        access.allow_same_origin,
+        external_origin.as_deref(),
+    ) {
         return text_response(
             StatusCode::FORBIDDEN,
             "this is a plugin page's service: only its page asks it",
@@ -246,7 +262,12 @@ pub(crate) async fn proxy_service_request(
         return response;
     }
 
-    let self_sources = service_self_sources(&state, &request_headers, token);
+    let self_sources = service_self_sources(
+        &state,
+        &request_headers,
+        token,
+        external_origin.as_deref(),
+    );
     let (response_parts, response_body) = upstream_response.into_parts();
     // nginx in front holds an event stream back until it ends unless told not
     // to.
@@ -298,9 +319,14 @@ pub(crate) async fn proxy_service_request(
             headers.append(name.clone(), value.clone());
         }
     }
+    let service_policy = page_service_policy(
+        access.allow_same_origin,
+        access.panel_frame_ancestor.as_deref(),
+    );
     headers.append(
         CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(PAGE_SERVICE_POLICY),
+        HeaderValue::from_str(&service_policy)
+            .unwrap_or_else(|_| HeaderValue::from_static(PAGE_SERVICE_POLICY)),
     );
     headers.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
     headers.insert(
@@ -313,16 +339,50 @@ pub(crate) async fn proxy_service_request(
     response
 }
 
-fn origin_is_allowed(headers: &HeaderMap) -> bool {
+fn page_service_policy(allow_same_origin: bool, panel_frame_ancestor: Option<&str>) -> String {
+    if !allow_same_origin {
+        return PAGE_SERVICE_POLICY.to_string();
+    }
+    let mut policy = String::from("sandbox allow-scripts allow-same-origin; frame-ancestors 'self'");
+    if let Some(panel) = panel_frame_ancestor
+        .map(str::trim)
+        .filter(|panel| !panel.is_empty())
+    {
+        policy.push(' ');
+        policy.push_str(panel.trim_end_matches('/'));
+    }
+    policy
+}
+
+fn origin_is_allowed(
+    headers: &HeaderMap,
+    allow_same_origin: bool,
+    plugin_origin: Option<&str>,
+) -> bool {
     let mut origins = headers.get_all(ORIGIN).iter();
     match origins.next() {
         None => true,
-        Some(value) => value.as_bytes() == b"null" && origins.next().is_none(),
+        Some(value) if value.as_bytes() == b"null" => origins.next().is_none(),
+        Some(value) if allow_same_origin => {
+            origins.next().is_none()
+                && value
+                    .to_str()
+                    .ok()
+                    .map(str::trim)
+                    .zip(plugin_origin.map(|origin| origin.trim_end_matches('/')))
+                    .is_some_and(|(origin, expected)| {
+                        !expected.is_empty() && origin.eq_ignore_ascii_case(expected)
+                    })
+        }
+        Some(_) => false,
     }
 }
 
 fn is_internal_port(state: &AppState, port: u16) -> bool {
-    if port == state.config.gateway_port || port == state.config.effective_panel_port() {
+    if port == state.config.gateway_port
+        || port == state.config.effective_panel_port()
+        || state.config.plugin_port == Some(port)
+    {
         return true;
     }
     if state
@@ -480,9 +540,17 @@ pub(crate) fn service_location(location: &str, port: u16, up: &str) -> String {
 /// Both schemes are named because a browser's page may come through a
 /// reverse proxy that terminates TLS before this server, and nothing here
 /// says which the browser used.
-fn service_self_sources(state: &AppState, headers: &HeaderMap, token: &str) -> Vec<String> {
+fn service_self_sources(
+    state: &AppState,
+    headers: &HeaderMap,
+    token: &str,
+    plugin_origin: Option<&str>,
+) -> Vec<String> {
     let path = format!("/_plugin/{token}/{PAGE_SERVICE_PATH}");
     let mut hosts: Vec<String> = Vec::new();
+    if let Some(host) = plugin_origin.and_then(public_url_host) {
+        push_valid_host(&mut hosts, host);
+    }
     if let Some(public_url) = state
         .config
         .public_url
@@ -761,15 +829,66 @@ mod tests {
     #[test]
     fn origin_must_be_absent_or_exactly_null() {
         let mut headers = HeaderMap::new();
-        assert!(origin_is_allowed(&headers));
+        assert!(origin_is_allowed(&headers, false, None));
         headers.insert(ORIGIN, HeaderValue::from_static("null"));
-        assert!(origin_is_allowed(&headers));
+        assert!(origin_is_allowed(&headers, false, None));
         headers.insert(ORIGIN, HeaderValue::from_static("https://evil.example"));
-        assert!(!origin_is_allowed(&headers));
+        assert!(!origin_is_allowed(&headers, false, None));
         let mut headers = HeaderMap::new();
         headers.append(ORIGIN, HeaderValue::from_static("null"));
         headers.append(ORIGIN, HeaderValue::from_static("null"));
-        assert!(!origin_is_allowed(&headers));
+        assert!(!origin_is_allowed(&headers, false, None));
+    }
+
+    #[test]
+    fn same_origin_policy_accepts_null_or_exact_plugin_origin() {
+        let mut headers = HeaderMap::new();
+        assert!(origin_is_allowed(&headers, true, Some("https://plugin.example.com")));
+        headers.insert(ORIGIN, HeaderValue::from_static("null"));
+        assert!(origin_is_allowed(&headers, true, Some("https://plugin.example.com")));
+        headers.insert(
+            ORIGIN,
+            HeaderValue::from_static("https://plugin.example.com"),
+        );
+        assert!(origin_is_allowed(&headers, true, Some("https://plugin.example.com")));
+        headers.insert(
+            ORIGIN,
+            HeaderValue::from_static("https://panel.example.com"),
+        );
+        assert!(!origin_is_allowed(&headers, true, Some("https://plugin.example.com")));
+        headers.insert(ORIGIN, HeaderValue::from_static("https://evil.example"));
+        assert!(!origin_is_allowed(&headers, true, Some("https://plugin.example.com")));
+        assert!(!origin_is_allowed(&headers, true, None));
+        let mut duplicate = HeaderMap::new();
+        duplicate.append(
+            ORIGIN,
+            HeaderValue::from_static("https://plugin.example.com"),
+        );
+        duplicate.append(
+            ORIGIN,
+            HeaderValue::from_static("https://plugin.example.com"),
+        );
+        assert!(!origin_is_allowed(
+            &duplicate,
+            true,
+            Some("https://plugin.example.com")
+        ));
+    }
+
+    #[test]
+    fn page_service_policy_allows_same_origin_only_when_enabled() {
+        assert_eq!(
+            page_service_policy(false, Some("https://panel.example.com")),
+            "sandbox allow-scripts; frame-ancestors 'self'"
+        );
+        assert_eq!(
+            page_service_policy(true, Some("https://panel.example.com")),
+            "sandbox allow-scripts allow-same-origin; frame-ancestors 'self' https://panel.example.com"
+        );
+        assert_eq!(
+            page_service_policy(true, None),
+            "sandbox allow-scripts allow-same-origin; frame-ancestors 'self'"
+        );
     }
 
     #[test]

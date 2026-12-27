@@ -30,8 +30,10 @@ use super::page_server::PluginPageServer;
 use super::paths::PluginPaths;
 use super::store;
 use super::types::{
-    normalize_list_sort_mode, normalize_order_ids, InstalledPluginRecord, PluginPageManifest,
-    PluginPageSession, RegisteredPluginGatewayWidget, RegisteredPluginPage, RegisteredPluginTab,
+    normalize_list_sort_mode, normalize_order_ids, InstalledPluginRecord, PluginPageCspManifest,
+    PluginPageManifest, PluginPagePolicyPatch, PluginPagePolicyView,
+    PluginPageSession,
+    RegisteredPluginGatewayWidget, RegisteredPluginPage, RegisteredPluginTab,
     LIST_SORT_MODE_CUSTOM,
 };
 use super::{PluginManager, PluginManagerState};
@@ -210,14 +212,118 @@ fn icon_mime(path: &Path) -> Option<&'static str> {
 
 // ---- opening a page ---------------------------------------------------------
 
+/// Effective page CSP and sandbox policy for one installed plugin.
+pub(crate) struct PagePolicySnapshot {
+    pub external_csp: Option<PluginPageCspManifest>,
+    pub allow_same_origin: bool,
+    pub isolated_origin: bool,
+    pub panel_frame_ancestor: Option<String>,
+}
+
+pub(crate) fn effective_page_policy(
+    page_server: &PluginPageServer,
+    record: &InstalledPluginRecord,
+) -> PagePolicySnapshot {
+    let (isolated_origin, _) = page_server.is_isolated_origin();
+    let headless = page_server.is_headless_configured() || cfg!(not(feature = "desktop"));
+    let request_origin = super::page_server::current_request_origin();
+    let external_csp =
+        if record.page_policy.allow_external_csp && !record.page_csp.is_empty() {
+            Some(record.page_csp.clone())
+        } else {
+            None
+        };
+    let allow_same_origin = record.page_policy.allow_same_origin && isolated_origin;
+    let panel_frame_ancestor = if headless {
+        page_server.resolve_panel_origin(request_origin.as_deref())
+    } else {
+        None
+    };
+    PagePolicySnapshot {
+        external_csp,
+        allow_same_origin,
+        isolated_origin,
+        panel_frame_ancestor,
+    }
+}
+
+/// Read one plugin's page policy and environment capabilities.
+pub fn get_page_policy(
+    manager: &PluginManager,
+    plugin_id: &str,
+) -> Result<PluginPagePolicyView, String> {
+    let record = store::get_installed_plugin(manager.db(), plugin_id)?
+        .ok_or_else(|| format!("Plugin '{plugin_id}' is not installed"))?;
+    let (isolated_origin, isolated_origin_reason) = manager.page_server().is_isolated_origin();
+    Ok(PluginPagePolicyView {
+        plugin_id: record.id,
+        has_declared_page_csp: !record.page_csp.is_empty(),
+        page_csp: record.page_csp,
+        allow_external_csp: record.page_policy.allow_external_csp,
+        allow_same_origin: record.page_policy.allow_same_origin,
+        effective_allow_same_origin: record.page_policy.allow_same_origin && isolated_origin,
+        isolated_origin,
+        isolated_origin_reason,
+    })
+}
+
+/// Persist one plugin's page policy, revoking live page tokens so the next
+/// open picks up the new CSP/sandbox flags.
+pub fn save_page_policy<R: crate::host::Runtime>(
+    app: &AppHandle<R>,
+    manager: &PluginManager,
+    plugin_id: &str,
+    patch: PluginPagePolicyPatch,
+) -> Result<PluginPagePolicyView, String> {
+    let mut record = store::get_installed_plugin(manager.db(), plugin_id)?
+        .ok_or_else(|| format!("Plugin '{plugin_id}' is not installed"))?;
+    if patch.allow_external_csp.is_none() && patch.allow_same_origin.is_none() {
+        return Err(
+            "Provide at least one of 'allowExternalCsp' or 'allowSameOrigin'".to_string(),
+        );
+    }
+    let (isolated_origin, isolated_origin_reason) = manager.page_server().is_isolated_origin();
+    if patch.allow_same_origin == Some(true) && !isolated_origin {
+        return Err(isolated_origin_reason.unwrap_or_else(|| {
+            "Same-origin plugin pages require an isolated plugin origin".to_string()
+        }));
+    }
+    if let Some(allow_external_csp) = patch.allow_external_csp {
+        record.page_policy.allow_external_csp = allow_external_csp;
+    }
+    if let Some(allow_same_origin) = patch.allow_same_origin {
+        record.page_policy.allow_same_origin = allow_same_origin;
+    }
+    store::upsert_installed_plugin(manager.db(), &record)?;
+    manager.page_server().revoke_plugin(plugin_id);
+    let _ = app.emit("plugins-changed", json!({ "id": plugin_id }));
+    get_page_policy(manager, plugin_id)
+}
+
 /// Build the framed page URL. Desktop builds serve plugin pages from their own
-/// loopback listener; headless builds return a same-origin relative path that
-/// the single-port server routes through the shared page handler.
-async fn page_session_url(
+/// loopback listener; headless builds use the configured isolated plugin origin
+/// when present, otherwise a same-origin relative path that the single-port
+/// server routes through the shared page handler.
+pub(crate) async fn page_session_url(
     page_server: &Arc<PluginPageServer>,
     token: &str,
     entry_name: &str,
 ) -> Result<String, String> {
+    let encoded_entry = encode_path_segment(entry_name);
+    let headless = page_server.is_headless_configured() || cfg!(not(feature = "desktop"));
+    if headless {
+        let request_origin = super::page_server::current_request_origin();
+        if let Some(origin) = page_server.resolve_plugin_origin(request_origin.as_deref()) {
+            return Ok(format!("{origin}/_plugin/{token}/{encoded_entry}"));
+        }
+        if page_server.origin_config().plugin_port.is_some() {
+            return Err(
+                "Could not determine the plugin page origin: configure AI_TOOLBOX_PLUGIN_ORIGIN or ensure the request carries a host"
+                    .to_string(),
+            );
+        }
+        return Ok(format!("/_plugin/{token}/{encoded_entry}"));
+    }
     #[cfg(feature = "desktop")]
     {
         let address = page_server.ensure_started().await?;
@@ -270,22 +376,36 @@ pub async fn open_page(
 
     let target = installer::plugin_target_path(manager.paths(), &record);
     let entry = installer::resolve_page_entry(&target, &entry_file)?;
+    let policy = effective_page_policy(manager.page_server(), &record);
     let token = manager
         .page_server()
-        .register_page(plugin_id, &page_id, &entry, service_port)?;
+        .register_page_with_policy(
+            plugin_id,
+            &page_id,
+            &entry,
+            service_port,
+            policy.external_csp,
+            policy.allow_same_origin,
+            policy.panel_frame_ancestor,
+        )?;
 
     let entry_name = entry
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| format!("'{}' has no usable file name", entry.display()))?;
     let url = page_session_url(manager.page_server(), &token, entry_name).await?;
-    #[cfg(feature = "desktop")]
-    let service_url = service_port.map(|port| format!("http://127.0.0.1:{port}"));
+    let headless =
+        manager.page_server().is_headless_configured() || cfg!(not(feature = "desktop"));
     // Headless/Docker: the browser's 127.0.0.1 is not the container. Point the
     // page at the token-scoped reverse proxy on the single-port server
     // (Magpie's `magpie web` does the same with a relative `_magpie/service/`).
-    #[cfg(not(feature = "desktop"))]
-    let service_url = service_port.map(|_| super::page_server::PAGE_SERVICE_PATH.to_string());
+    let service_url = service_port.map(|port| {
+        if headless {
+            super::page_server::PAGE_SERVICE_PATH.to_string()
+        } else {
+            format!("http://127.0.0.1:{port}")
+        }
+    });
 
     Ok(PluginPageSession {
         plugin_id: plugin_id.to_string(),
@@ -295,6 +415,8 @@ pub async fn open_page(
         options: record.options,
         permissions: record.permissions,
         keep_alive,
+        allow_same_origin: policy.allow_same_origin,
+        isolated_origin: policy.isolated_origin,
     })
 }
 
@@ -320,9 +442,18 @@ pub async fn open_tab(
     let target = installer::plugin_target_path(manager.paths(), &record);
     let entry = installer::resolve_page_entry(&target, &tab.entry_file)?;
     let scope = format!("tab:{}", tab.id);
+    let policy = effective_page_policy(manager.page_server(), &record);
     let token = manager
         .page_server()
-        .register_page(plugin_id, &scope, &entry, None)?;
+        .register_page_with_policy(
+            plugin_id,
+            &scope,
+            &entry,
+            None,
+            policy.external_csp,
+            policy.allow_same_origin,
+            policy.panel_frame_ancestor,
+        )?;
 
     let entry_name = entry
         .file_name()
@@ -338,6 +469,8 @@ pub async fn open_tab(
         options: record.options,
         permissions: record.permissions,
         keep_alive: tab.keep_alive,
+        allow_same_origin: policy.allow_same_origin,
+        isolated_origin: policy.isolated_origin,
     })
 }
 
@@ -368,9 +501,18 @@ pub async fn open_gateway_widget(
     let target = installer::plugin_target_path(manager.paths(), &record);
     let entry = installer::resolve_page_entry(&target, &widget.entry_file)?;
     let scope = format!("gateway-widget:{}", widget.id);
+    let policy = effective_page_policy(manager.page_server(), &record);
     let token = manager
         .page_server()
-        .register_page(plugin_id, &scope, &entry, None)?;
+        .register_page_with_policy(
+            plugin_id,
+            &scope,
+            &entry,
+            None,
+            policy.external_csp,
+            policy.allow_same_origin,
+            policy.panel_frame_ancestor,
+        )?;
 
     let entry_name = entry
         .file_name()
@@ -386,6 +528,8 @@ pub async fn open_gateway_widget(
         options: record.options,
         permissions: record.permissions,
         keep_alive: false,
+        allow_same_origin: policy.allow_same_origin,
+        isolated_origin: policy.isolated_origin,
     })
 }
 
@@ -1552,11 +1696,34 @@ pub fn plugins_page_bridge_gateway_stats(
     gateway_stats_query(manager.inner(), &plugin_id, &action, params.as_ref())
 }
 
+#[ai_toolbox_rpc_macros::command]
+pub async fn plugins_page_bridge_notify_send(
+    app: AppHandle,
+    manager: State<'_, PluginManagerState>,
+    plugin_id: String,
+    title: Option<String>,
+    body: Option<String>,
+    data: Option<Value>,
+) -> Result<Value, String> {
+    let manager = manager.inner().clone();
+    super::tasks::notify::send_plugin_notification(
+        Some(&app),
+        &manager,
+        &plugin_id,
+        None,
+        "plugin",
+        title.as_deref().unwrap_or(""),
+        body.as_deref().unwrap_or(""),
+        data.as_ref(),
+    )
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::db::schema::{Cli, DbTable};
-    use crate::plugins::types::PluginKind;
+    use crate::plugins::types::{PluginKind, PluginPagePolicy};
 
     fn test_manager() -> (super::super::PluginManagerState, tempfile::TempDir) {
         let root = tempfile::tempdir().unwrap();
@@ -1964,6 +2131,211 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    fn insert_headless_page_plugin(manager: &PluginManager, id: &str, plugin_dir: &std::path::Path) {
+        store::upsert_installed_plugin(
+            manager.db(),
+            &InstalledPluginRecord {
+                id: id.to_string(),
+                package_name: id.to_string(),
+                display_name: "Headless Page".to_string(),
+                kind: PluginKind::Page,
+                enabled: true,
+                source_type: "local".to_string(),
+                local_path: plugin_dir.to_string_lossy().to_string(),
+                pages: vec![PluginPageManifest {
+                    id: "default".to_string(),
+                    title: "Daily".to_string(),
+                    entry_file: "index.html".to_string(),
+                    ..PluginPageManifest::default()
+                }],
+                page_csp: PluginPageCspManifest {
+                    script_src: vec!["https://cdn.example.com".to_string()],
+                    ..PluginPageCspManifest::default()
+                },
+                page_policy: PluginPagePolicy {
+                    allow_external_csp: true,
+                    allow_same_origin: true,
+                },
+                ..InstalledPluginRecord::default()
+            },
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn headless_origin_config_drives_page_urls_and_policy() {
+        let (manager, root) = test_manager();
+        let plugin_dir = root.path().join("plugin");
+        fs::create_dir_all(&plugin_dir).unwrap();
+        fs::write(plugin_dir.join("index.html"), "<html></html>").unwrap();
+        insert_headless_page_plugin(&manager, "page-demo", &plugin_dir);
+
+        // Explicit plugin origin: absolute URL on that origin, same-origin allowed.
+        manager.page_server().set_headless_origin_config(
+            None,
+            Some("https://plugins.example.com".to_string()),
+            Some("https://panel.example.com".to_string()),
+        );
+        let session = open_page(&manager, "page-demo", None).await.unwrap();
+        assert!(
+            session
+                .url
+                .starts_with("https://plugins.example.com/_plugin/"),
+            "{}",
+            session.url
+        );
+        assert!(session.url.ends_with("/index.html"), "{}", session.url);
+        assert_eq!(
+            session.service_url, None,
+            "pages without a service port stay service-less"
+        );
+        assert!(session.allow_same_origin);
+        assert!(session.isolated_origin);
+
+        // Isolated plugin port derived from the request origin.
+        manager.page_server().set_headless_origin_config(
+            Some(4100),
+            None,
+            Some("https://panel.example.com:8443".to_string()),
+        );
+        let session = super::super::page_server::with_request_origin(
+            Some("https://panel.example.com:8443".to_string()),
+            open_page(&manager, "page-demo", None),
+        )
+        .await
+        .unwrap();
+        assert!(
+            session
+                .url
+                .starts_with("https://panel.example.com:4100/_plugin/"),
+            "{}",
+            session.url
+        );
+
+        // Isolated plugin port derived from the configured panel origin.
+        let session = open_page(&manager, "page-demo", None).await.unwrap();
+        assert!(
+            session
+                .url
+                .starts_with("https://panel.example.com:4100/_plugin/"),
+            "{}",
+            session.url
+        );
+
+        // No origin at all: fail loudly instead of minting an unreachable URL.
+        manager.page_server().set_headless_origin_config(Some(4100), None, None);
+        let error = open_page(&manager, "page-demo", None).await.unwrap_err();
+        assert!(
+            error.contains("Could not determine the plugin page origin"),
+            "{error}"
+        );
+
+        // Single-port headless mode cannot isolate the origin: relative URL and
+        // same-origin stays disabled even though the stored policy asks for it.
+        manager
+            .page_server()
+            .set_headless_origin_config(None, None, None);
+        let session = open_page(&manager, "page-demo", None).await.unwrap();
+        assert!(session.url.starts_with("/_plugin/"), "{}", session.url);
+        assert!(!session.allow_same_origin);
+        assert!(!session.isolated_origin);
+        let view = get_page_policy(&manager, "page-demo").unwrap();
+        assert!(!view.isolated_origin);
+        assert!(view.allow_same_origin);
+        assert!(!view.effective_allow_same_origin);
+        assert!(view.isolated_origin_reason.is_some());
+        assert!(view.has_declared_page_csp);
+    }
+
+    #[cfg(feature = "desktop")]
+    #[tokio::test]
+    async fn page_policy_round_trips_and_revokes_live_pages() {
+        let (manager, root) = test_manager();
+        let plugin_dir = root.path().join("plugin");
+        fs::create_dir_all(&plugin_dir).unwrap();
+        fs::write(plugin_dir.join("index.html"), "<html></html>").unwrap();
+        insert_headless_page_plugin(&manager, "page-demo", &plugin_dir);
+        let app = tauri::test::mock_app();
+        tauri::Manager::manage(&app, manager.clone());
+
+        let view = get_page_policy(&manager, "page-demo").unwrap();
+        assert!(view.isolated_origin);
+        assert!(view.has_declared_page_csp);
+        assert_eq!(view.page_csp.script_src, vec!["https://cdn.example.com"]);
+        assert!(view.allow_external_csp);
+        assert!(view.allow_same_origin);
+        assert!(view.effective_allow_same_origin);
+
+        let entry = plugin_dir.join("index.html");
+        let token = manager
+            .page_server()
+            .register_page_with_policy(
+                "page-demo",
+                "default",
+                &entry,
+                None,
+                Some(view.page_csp.clone()),
+                true,
+                None,
+            )
+            .unwrap();
+        assert!(manager.page_server().resolve_route_access(&token).is_some());
+
+        let saved = save_page_policy(
+            app.handle(),
+            &manager,
+            "page-demo",
+            PluginPagePolicyPatch {
+                allow_external_csp: Some(false),
+                allow_same_origin: None,
+            },
+        )
+        .unwrap();
+        assert!(!saved.allow_external_csp);
+        assert!(saved.allow_same_origin);
+        assert!(
+            manager.page_server().resolve_route_access(&token).is_none(),
+            "saving a policy must revoke live page tokens"
+        );
+        let stored = store::get_installed_plugin(manager.db(), "page-demo")
+            .unwrap()
+            .unwrap();
+        assert!(!stored.page_policy.allow_external_csp);
+        assert!(stored.page_policy.allow_same_origin);
+
+        let error = save_page_policy(
+            app.handle(),
+            &manager,
+            "page-demo",
+            PluginPagePolicyPatch::default(),
+        )
+        .unwrap_err();
+        assert!(error.contains("Provide at least one"), "{error}");
+
+        // Headless single-port mode refuses enabling same-origin.
+        manager
+            .page_server()
+            .set_headless_origin_config(None, None, Some("https://panel.example.com".to_string()));
+        let error = save_page_policy(
+            app.handle(),
+            &manager,
+            "page-demo",
+            PluginPagePolicyPatch {
+                allow_external_csp: None,
+                allow_same_origin: Some(true),
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("AI_TOOLBOX_PLUGIN_PORT"), "{error}");
+    }
+
+    #[test]
+    fn page_bridge_script_exposes_notify_send() {
+        let script = include_str!("page_bridge.js");
+        assert!(script.contains("extension.notify.send"));
+        assert!(script.contains("notify:"));
     }
 
     #[tokio::test]
