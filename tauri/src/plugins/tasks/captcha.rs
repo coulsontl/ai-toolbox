@@ -1642,25 +1642,31 @@ fn known_error_code_description(code: &str) -> Option<&'static str> {
     }
 }
 
-/// English description for a service error code, formatted as
-/// `"<description> (<CODE>)"`. Unknown codes fall back to the server's
-/// `errorDescription`, then to the raw code.
+/// Human-readable description for a service error code.
+///
+/// The service's own `errorDescription` (scrubbed of secrets) takes priority
+/// and is formatted as `"<description> (<CODE>)"`; a description that merely
+/// repeats the code is returned as the raw code. Only when the server
+/// description is missing or blank do known codes fall back to their built-in
+/// English description, and unknown codes to the raw code.
 fn describe_error_code_with_secrets(
     code: &str,
     server_description: Option<&str>,
     known_secrets: &KnownSecrets,
 ) -> String {
-    if let Some(description) = known_error_code_description(code) {
+    let server_description = server_description
+        .map(|description| sanitize_error_message(description, known_secrets))
+        .map(|description| description.trim().to_string())
+        .filter(|description| !description.is_empty());
+    if let Some(description) = server_description {
+        if description.eq_ignore_ascii_case(code) {
+            return code.to_string();
+        }
         return format!("{description} ({code})");
     }
-    let fallback = server_description
-        .map(|description| sanitize_error_message(description, known_secrets))
-        .filter(|description| !description.is_empty())
-        .unwrap_or_else(|| code.to_string());
-    if fallback == code {
-        code.to_string()
-    } else {
-        format!("{fallback} ({code})")
+    match known_error_code_description(code) {
+        Some(description) => format!("{description} ({code})"),
+        None => code.to_string(),
     }
 }
 
@@ -2676,6 +2682,7 @@ mod tests {
         let parse = build_probe_parse();
         let paths = EnvelopePaths::from_probe(&parse);
 
+        // Known code: the server's own description wins and keeps the code suffix.
         let error = envelope_error(
             StatusCode::UNAUTHORIZED,
             Some(&json!({
@@ -2688,11 +2695,84 @@ mod tests {
         )
         .expect("error");
         assert_eq!(error.code.as_deref(), Some("ERROR_KEY_DOES_NOT_EXIST"));
+        assert_eq!(error.message, "ignored (ERROR_KEY_DOES_NOT_EXIST)");
+
+        // Known code with a non-empty server description keeps that wording,
+        // redacts secrets, and appends the code.
+        let wrong_page = envelope_error(
+            StatusCode::OK,
+            Some(&json!({
+                "errorId": 1,
+                "errorCode": "ERROR_WRONG_PAGEURL",
+                "errorDescription": "proxy rejected sk-leak for this page"
+            })),
+            &paths,
+            &secrets,
+        )
+        .expect("known code with server description");
+        assert_eq!(wrong_page.code.as_deref(), Some("ERROR_WRONG_PAGEURL"));
         assert_eq!(
-            error.message,
+            wrong_page.message,
+            "proxy rejected *** for this page (ERROR_WRONG_PAGEURL)"
+        );
+        assert!(!wrong_page.message.contains("sk-leak"));
+
+        // Known code falls back to the built-in description only when the
+        // server description is missing or blank.
+        let missing_description = envelope_error(
+            StatusCode::OK,
+            Some(&json!({
+                "errorId": 1,
+                "errorCode": "ERROR_WRONG_PAGEURL"
+            })),
+            &paths,
+            &secrets,
+        )
+        .expect("known code without description");
+        assert_eq!(
+            missing_description.message,
+            "invalid captcha page URL (ERROR_WRONG_PAGEURL)"
+        );
+        let blank_description = envelope_error(
+            StatusCode::OK,
+            Some(&json!({
+                "errorId": 1,
+                "errorCode": "ERROR_KEY_DOES_NOT_EXIST",
+                "errorDescription": "   "
+            })),
+            &paths,
+            &secrets,
+        )
+        .expect("known code with blank description");
+        assert_eq!(
+            blank_description.message,
             "API key does not exist, is disabled or expired (ERROR_KEY_DOES_NOT_EXIST)"
         );
 
+        // Known code whose server description merely repeats the code must not
+        // duplicate the `(<CODE>)` suffix.
+        let echoed = envelope_error(
+            StatusCode::OK,
+            Some(&json!({
+                "errorId": 1,
+                "errorCode": "ERROR_WRONG_PAGEURL",
+                "errorDescription": "ERROR_WRONG_PAGEURL"
+            })),
+            &paths,
+            &secrets,
+        )
+        .expect("known code echoed as description");
+        assert_eq!(echoed.message, "ERROR_WRONG_PAGEURL");
+        assert_eq!(
+            describe_error_code_with_secrets(
+                "ERROR_WRONG_PAGEURL",
+                Some("error_wrong_pageurl"),
+                &secrets,
+            ),
+            "ERROR_WRONG_PAGEURL"
+        );
+
+        // Unknown codes keep passing through the scrubbed server description.
         let custom = envelope_error(
             StatusCode::OK,
             Some(&json!({
@@ -2705,7 +2785,7 @@ mod tests {
         )
         .expect("custom error");
         assert_eq!(custom.code.as_deref(), Some("ERROR_CUSTOM"));
-        assert!(custom.message.contains("failed with ***"));
+        assert_eq!(custom.message, "failed with *** (ERROR_CUSTOM)");
         assert!(!custom.message.contains("sk-leak"));
 
         let flag = envelope_error(
