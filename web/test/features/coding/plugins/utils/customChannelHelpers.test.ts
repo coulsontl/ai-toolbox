@@ -2417,10 +2417,65 @@ test('summarizePluginChannelQuota picks the tightest account and lists all accou
     ],
     quotaT,
   );
-  assert.equal(errored.level, 'error');
-  assert.equal(errored.primaryText, 'plugins.accounts.quota.errorShort');
+  assert.equal(errored.level, 'warning');
+  assert.equal(errored.primaryText, '5h 10%');
+  assert.equal(
+    errored.secondaryText,
+    'plugins.accounts.quota.accountCount(count=2) · plugins.accounts.quota.abnormalCount(count=1)',
+  );
+  assert.equal(errored.entryCount, 2);
   assert.ok(errored.tooltipLines.includes(
     'plugins.accounts.quota.errorLine(error=token expired)',
+  ));
+
+  const erroredBalanceMix = summarizePluginChannelQuota(
+    [
+      pluginAccountFixture({
+        account: 'failed',
+        displayName: '报错账号',
+        quota: pluginUsageFixture({ error: 'timeout', balance: '$99.00' }),
+      }),
+      pluginAccountFixture({
+        account: 'healthy',
+        displayName: '正常账号',
+        quota: pluginUsageFixture({ balance: '$10.00' }),
+      }),
+    ],
+    quotaT,
+  );
+  assert.equal(erroredBalanceMix.level, 'warning');
+  assert.equal(erroredBalanceMix.primaryText, '$10.00');
+  assert.equal(
+    erroredBalanceMix.secondaryText,
+    'plugins.accounts.quota.accountCount(count=2) · plugins.accounts.quota.abnormalCount(count=1)',
+  );
+  assert.ok(erroredBalanceMix.tooltipLines.includes(
+    'plugins.accounts.quota.errorLine(error=timeout)',
+  ));
+
+  const allErrored = summarizePluginChannelQuota(
+    [
+      pluginAccountFixture({
+        account: 'primary',
+        displayName: '主账号',
+        quota: pluginUsageFixture({ error: 'token expired' }),
+      }),
+      pluginAccountFixture({
+        account: 'backup',
+        displayName: '备用',
+        quota: pluginUsageFixture({ error: 'network failed' }),
+      }),
+    ],
+    quotaT,
+  );
+  assert.equal(allErrored.level, 'error');
+  assert.equal(allErrored.primaryText, 'plugins.accounts.quota.errorShort');
+  assert.equal(allErrored.secondaryText, 'plugins.accounts.quota.accountCount(count=2)');
+  assert.ok(allErrored.tooltipLines.includes(
+    'plugins.accounts.quota.errorLine(error=token expired)',
+  ));
+  assert.ok(allErrored.tooltipLines.includes(
+    'plugins.accounts.quota.errorLine(error=network failed)',
   ));
 
   const allEmpty = summarizePluginChannelQuota(
@@ -2435,4 +2490,248 @@ test('summarizePluginChannelQuota picks the tightest account and lists all accou
   assert.equal(allEmpty.level, 'empty');
   assert.equal(allEmpty.primaryText, '');
   assert.ok(allEmpty.tooltipLines.includes('主账号 · plugins.accounts.quota.emptyShort'));
+});
+
+const pluginBalanceSummary = (balances: readonly string[]) => summarizePluginChannelQuota(
+  balances.map((balance, index) => pluginAccountFixture({
+    account: `acct-${index + 1}`,
+    displayName: `账号 ${index + 1}`,
+    quota: pluginUsageFixture({ balance }),
+  })),
+  quotaT,
+);
+
+test('summarizePluginChannelQuota sums top-level balances across modal-scope accounts', () => {
+  const accounts = Array.from({ length: 6 }, (_, index) => pluginAccountFixture({
+    account: `modelscope-${index + 1}`,
+    displayName: `魔搭 ${index + 1}`,
+    quota: pluginUsageFixture({
+      balance: '250 魔粒',
+      windows: [
+        usageWindowFixture({
+          name: '可用魔粒',
+          used: 0,
+          balance: 250,
+          amount: 250,
+          limit: 250,
+          unit: '魔粒',
+        }),
+        usageWindowFixture({
+          name: '今日发放',
+          used: 0,
+          balance: 250,
+          amount: 250,
+          limit: 250,
+          unit: '魔粒',
+        }),
+        usageWindowFixture({
+          name: '注册并登录',
+          used: 0,
+          balance: 200,
+          amount: 200,
+          limit: 200,
+          unit: '魔粒',
+        }),
+        usageWindowFixture({
+          name: '绑定阿里云账号',
+          used: 0,
+          balance: 50,
+          amount: 50,
+          limit: 50,
+          unit: '魔粒',
+        }),
+      ],
+    }),
+  }));
+
+  const summary = summarizePluginChannelQuota(accounts, quotaT);
+  assert.equal(summary.level, 'normal');
+  assert.equal(summary.primaryText, '1500 魔粒');
+  assert.equal(summary.secondaryText, 'plugins.accounts.quota.accountCount(count=6)');
+  assert.equal(summary.entryCount, 6);
+  assert.ok(summary.tooltipLines.includes('魔搭 1 · 250 魔粒'));
+  assert.ok(summary.tooltipLines.includes('魔搭 6 · 250 魔粒'));
+});
+
+test('summarizePluginChannelQuota keeps a single balance verbatim and sums grouped balances', () => {
+  const singlePrecise = pluginBalanceSummary(['$5237.839116']);
+  assert.equal(singlePrecise.primaryText, '$5237.839116');
+  assert.equal(singlePrecise.level, 'normal');
+  assert.equal(singlePrecise.secondaryText, '');
+
+  assert.equal(pluginBalanceSummary(['$1,200.50', '$300.25']).primaryText, '$1500.75');
+  assert.equal(pluginBalanceSummary(['¥10.1', '¥20.2']).primaryText, '¥30.3');
+  assert.equal(pluginBalanceSummary(['-$12.50', '$20.00']).primaryText, '$7.5');
+  assert.equal(pluginBalanceSummary(['$-12.50', '$20.00']).primaryText, '$7.5');
+  assert.equal(pluginBalanceSummary(['-$30.00', '$17.50']).primaryText, '-$12.5');
+  assert.equal(pluginBalanceSummary(['-250 魔粒', '300 魔粒']).primaryText, '50 魔粒');
+  assert.equal(pluginBalanceSummary(['-100 魔粒', '50 魔粒']).primaryText, '-50 魔粒');
+  assert.equal(pluginBalanceSummary(['US$10.00', 'US$5.50']).primaryText, 'US$15.5');
+  assert.equal(pluginBalanceSummary(['10 USD', '20 usd']).primaryText, '30 USD');
+});
+
+test('summarizePluginChannelQuota joins distinct balance units with a middle dot', () => {
+  const summary = pluginBalanceSummary(['250 魔粒', '$10.00', '250 魔粒']);
+  assert.equal(summary.primaryText, '500 魔粒 · $10.00');
+  assert.equal(summary.level, 'normal');
+  assert.equal(summary.secondaryText, 'plugins.accounts.quota.accountCount(count=3)');
+});
+
+test('summarizePluginChannelQuota skips compound, abbreviated and unparseable balances', () => {
+  const allUnparseable = pluginBalanceSummary(['250 / 500 魔粒', '1.5K tokens']);
+  assert.equal(allUnparseable.primaryText, '250 / 500 魔粒');
+  assert.equal(allUnparseable.level, 'normal');
+
+  const mixedUnparseable = pluginBalanceSummary([
+    '250 / 500 魔粒',
+    '$10.00',
+    '1.5K tokens',
+  ]);
+  assert.equal(mixedUnparseable.primaryText, '$10.00');
+
+  assert.equal(pluginBalanceSummary(['1.5K tokens', '2M credits']).primaryText, '1.5K tokens');
+  assert.equal(pluginBalanceSummary(['10万', '5万']).primaryText, '10万');
+  assert.equal(pluginBalanceSummary(['10 credits', '20 credits']).primaryText, '30 credits');
+});
+
+test('summarizePluginChannelQuota scopes sums to enabled accounts with all-disabled fallback', () => {
+  const mixed = summarizePluginChannelQuota(
+    [
+      pluginAccountFixture({
+        account: 'enabled-a',
+        displayName: '启用 A',
+        enabled: true,
+        quota: pluginUsageFixture({ balance: '$10.00' }),
+      }),
+      pluginAccountFixture({
+        account: 'disabled-b',
+        displayName: '停用 B',
+        enabled: false,
+        quota: pluginUsageFixture({ balance: '$5.00' }),
+      }),
+    ],
+    quotaT,
+  );
+  assert.equal(mixed.primaryText, '$10.00');
+  assert.equal(mixed.secondaryText, '');
+  assert.equal(mixed.entryCount, 1);
+  assert.ok(mixed.tooltipLines.includes('启用 A · $10.00'));
+  assert.ok(mixed.tooltipLines.includes('停用 B · $5.00'));
+
+  const twoEnabledWithDisabled = summarizePluginChannelQuota(
+    [
+      pluginAccountFixture({
+        account: 'enabled-a',
+        displayName: '启用 A',
+        enabled: true,
+        quota: pluginUsageFixture({ balance: '$10.00' }),
+      }),
+      pluginAccountFixture({
+        account: 'enabled-b',
+        displayName: '启用 B',
+        enabled: true,
+        quota: pluginUsageFixture({ balance: '$20.00' }),
+      }),
+      pluginAccountFixture({
+        account: 'disabled-c',
+        displayName: '停用 C',
+        enabled: false,
+        quota: pluginUsageFixture({ balance: '$100.00' }),
+      }),
+    ],
+    quotaT,
+  );
+  assert.equal(twoEnabledWithDisabled.primaryText, '$30');
+  assert.equal(
+    twoEnabledWithDisabled.secondaryText,
+    'plugins.accounts.quota.accountCount(count=2)',
+  );
+  assert.ok(twoEnabledWithDisabled.tooltipLines.includes('停用 C · $100.00'));
+
+  const allDisabled = summarizePluginChannelQuota(
+    [
+      pluginAccountFixture({
+        account: 'disabled-a',
+        displayName: '停用 A',
+        enabled: false,
+        quota: pluginUsageFixture({ balance: '$10.00' }),
+      }),
+      pluginAccountFixture({
+        account: 'disabled-b',
+        displayName: '停用 B',
+        enabled: false,
+        quota: pluginUsageFixture({ balance: '$5.00' }),
+      }),
+    ],
+    quotaT,
+  );
+  assert.equal(allDisabled.level, 'normal');
+  assert.equal(allDisabled.primaryText, '$15');
+  assert.equal(
+    allDisabled.secondaryText,
+    'plugins.accounts.quota.accountCount(count=2)',
+  );
+  assert.equal(allDisabled.entryCount, 2);
+  assert.ok(allDisabled.tooltipLines.includes('停用 A · $10.00'));
+  assert.ok(allDisabled.tooltipLines.includes('停用 B · $5.00'));
+});
+
+test('summarizePluginChannelQuota keeps unqueried null-quota accounts out of the sum', () => {
+  const singleQueried = summarizePluginChannelQuota(
+    [
+      pluginAccountFixture({
+        account: 'queried-a',
+        displayName: '已查询 A',
+        quota: pluginUsageFixture({ balance: '$10.00' }),
+      }),
+      pluginAccountFixture({
+        account: 'idle',
+        displayName: '未查询',
+        quota: null,
+      }),
+    ],
+    quotaT,
+  );
+  assert.equal(singleQueried.primaryText, '$10.00');
+  assert.equal(singleQueried.level, 'normal');
+  assert.equal(
+    singleQueried.secondaryText,
+    'plugins.accounts.quota.accountCount(count=2)',
+  );
+  assert.equal(singleQueried.entryCount, 1);
+  assert.ok(singleQueried.tooltipLines.includes('已查询 A · $10.00'));
+  assert.ok(singleQueried.tooltipLines.includes(
+    '未查询 · plugins.accounts.quota.notQueried',
+  ));
+
+  const twoQueried = summarizePluginChannelQuota(
+    [
+      pluginAccountFixture({
+        account: 'queried-a',
+        displayName: '已查询 A',
+        quota: pluginUsageFixture({ balance: '$10.00' }),
+      }),
+      pluginAccountFixture({
+        account: 'queried-b',
+        displayName: '已查询 B',
+        quota: pluginUsageFixture({ balance: '$20.00' }),
+      }),
+      pluginAccountFixture({
+        account: 'idle',
+        displayName: '未查询',
+        quota: null,
+      }),
+    ],
+    quotaT,
+  );
+  assert.equal(twoQueried.primaryText, '$30');
+  assert.equal(
+    twoQueried.secondaryText,
+    'plugins.accounts.quota.accountCount(count=3)',
+  );
+  assert.equal(twoQueried.entryCount, 2);
+  assert.ok(twoQueried.tooltipLines.includes('已查询 B · $20.00'));
+  assert.ok(twoQueried.tooltipLines.includes(
+    '未查询 · plugins.accounts.quota.notQueried',
+  ));
 });

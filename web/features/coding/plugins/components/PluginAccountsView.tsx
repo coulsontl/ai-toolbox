@@ -116,6 +116,7 @@ import {
   type ChannelColumnVisibility,
   type ChannelListRow,
   type ChannelOptionalColumnKey,
+  type ChannelQuotaSummary,
   type ChannelSourceFilter,
   type ChannelStatusFilterValue,
 } from '../utils/customChannelHelpers';
@@ -1078,34 +1079,13 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
     return counts;
   }, [accounts]);
 
-  const quotaSummaryByProvider = React.useMemo(() => {
-    const summaries = new Map<string, string>();
-    for (const account of accounts) {
-      if (summaries.has(account.provider) || !account.quota) {
-        continue;
-      }
-      const balance = account.quota.balance?.trim();
-      if (balance) {
-        summaries.set(
-          account.provider,
-          t('plugins.accounts.walletBalance', { balance }),
-        );
-        continue;
-      }
-      const window = account.quota.windows?.find(
-        (entry) => typeof entry.used === 'number',
-      );
-      if (window && typeof window.used === 'number') {
-        summaries.set(
-          account.provider,
-          t('plugins.accounts.usedPercent', {
-            percent: `${Math.round(window.used)}%`,
-          }),
-        );
-      }
+  const pluginQuotaSummaryByProvider = React.useMemo(() => {
+    const summaries = new Map<string, ChannelQuotaSummary>();
+    for (const [providerId, providerAccounts] of accountsByProvider) {
+      summaries.set(providerId, summarizePluginChannelQuota(providerAccounts, t));
     }
     return summaries;
-  }, [accounts, t]);
+  }, [accountsByProvider, t]);
 
   const rows = React.useMemo<ChannelListRow[]>(() => {
     const pluginRows: ChannelListRow[] = pluginProviders.map((provider) => ({
@@ -2218,7 +2198,7 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
 
   const renderPluginAccountCell = (provider: PluginProviderRow, accountCount: number) => {
     const enabledCount = enabledAccountCountByProvider[provider.id] ?? 0;
-    const quotaSummary = quotaSummaryByProvider.get(provider.id);
+    const quotaSummary = pluginQuotaSummaryByProvider.get(provider.id);
     if (accountCount === 0) {
       return (
         <div className={styles.cellStack}>
@@ -2239,8 +2219,8 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
             total: accountCount,
           })}
         </span>
-        {quotaSummary ? (
-          <span className={styles.cellMeta}>{quotaSummary}</span>
+        {quotaSummary && quotaSummary.level !== 'empty' && quotaSummary.primaryText ? (
+          <span className={styles.cellMeta}>{quotaSummary.primaryText}</span>
         ) : (
           <span className={styles.cellMuted}>
             {t('plugins.accounts.usageEmpty')}
@@ -2259,11 +2239,8 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
   );
 
   const renderPluginQuotaCell = (provider: PluginProviderRow) => {
-    const summary = summarizePluginChannelQuota(
-      accountsByProvider.get(provider.id) ?? [],
-      t,
-    );
-    if (summary.level === 'empty' || !summary.primaryText) {
+    const summary = pluginQuotaSummaryByProvider.get(provider.id);
+    if (!summary || summary.level === 'empty' || !summary.primaryText) {
       return <span className={styles.cellMuted}>—</span>;
     }
     const pillClass = summary.level === 'error'

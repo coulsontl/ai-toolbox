@@ -2153,6 +2153,10 @@ interface DescribedPluginAccountQuota {
   level: ChannelQuotaLevel;
   tooltipLines: string[];
   tightestPercent: number | null;
+  balanceText: string;
+  windowText: string;
+  hasUsableData: boolean;
+  abnormal: boolean;
 }
 
 function describePluginAccountQuota(
@@ -2190,6 +2194,8 @@ function describePluginAccountQuota(
   const windowText = tightestWindow && tightestPercent !== null
     ? [windowName, `${Math.round(tightestPercent)}%`].filter(Boolean).join(' ')
     : '';
+  const abnormal = Boolean(errorText);
+  const hasUsableData = !abnormal && Boolean(balanceText || windowText);
 
   let primaryText = balanceText || windowText;
   let level = channelQuotaLevelForPercent(tightestPercent);
@@ -2240,13 +2246,127 @@ function describePluginAccountQuota(
     level,
     tooltipLines,
     tightestPercent,
+    balanceText,
+    windowText,
+    hasUsableData,
+    abnormal,
   };
 }
 
 /**
+ * Anchored single-value balance matcher.
+ *
+ * Called-out currency symbols, an optional leading/trailing minus sign,
+ * thousands separators and a unit suffix are accepted; slashes, digits in the
+ * suffix and percentage signs reject compound text such as `250 / 500 魔粒`.
+ */
+const PLUGIN_BALANCE_PATTERN =
+  /^(?<signBefore>-)?(?<prefix>[^\d\s+/-]*)(?<signAfter>-)?(?<number>(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)(?<suffix>[^\d/%]*)$/;
+
+/** Magnitude abbreviations cannot be summed safely without unit conversion. */
+const PLUGIN_BALANCE_SCALE_SUFFIX_PATTERN = /^\s*(?:[kmb](?:\b|[^a-z])|[万亿])/i;
+
+interface ParsedPluginBalance {
+  value: number;
+  prefix: string;
+  suffix: string;
+  groupKey: string;
+}
+
+function parsePluginBalance(raw: string): ParsedPluginBalance | null {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return null;
+  }
+  const groups = PLUGIN_BALANCE_PATTERN.exec(trimmed)?.groups;
+  const signBefore = groups?.signBefore ?? '';
+  const signAfter = groups?.signAfter ?? '';
+  if (!groups || (signBefore && signAfter)) {
+    return null;
+  }
+  const prefix = groups.prefix ?? '';
+  const suffix = groups.suffix ?? '';
+  if (PLUGIN_BALANCE_SCALE_SUFFIX_PATTERN.test(suffix)) {
+    return null;
+  }
+  const magnitude = Number((groups.number ?? '').replace(/,/g, ''));
+  if (!Number.isFinite(magnitude)) {
+    return null;
+  }
+  return {
+    value: signBefore || signAfter ? -magnitude : magnitude,
+    prefix,
+    suffix,
+    groupKey: `${prefix.trim().toUpperCase()}\u0000${suffix.trim().toUpperCase()}`,
+  };
+}
+
+interface PluginBalanceGroup {
+  prefix: string;
+  suffix: string;
+  total: number;
+  count: number;
+  originalText: string;
+}
+
+/**
+ * Sum top-level plugin account balance texts grouped by currency prefix and
+ * unit suffix. A one-account group keeps its original text verbatim; bigger
+ * groups are summed with float rounding and formatted compactly. Unparseable
+ * texts never join a numeric sum and only fall back to the first original
+ * text when nothing is parseable at all.
+ */
+export function summarizePluginAccountBalances(balances: readonly string[]): string {
+  const groups = new Map<string, PluginBalanceGroup>();
+  let firstUnparsedText = '';
+  for (const balance of balances) {
+    const trimmed = balance.trim();
+    if (!trimmed) {
+      continue;
+    }
+    const parsed = parsePluginBalance(trimmed);
+    if (!parsed) {
+      if (!firstUnparsedText) {
+        firstUnparsedText = trimmed;
+      }
+      continue;
+    }
+    const existing = groups.get(parsed.groupKey);
+    if (existing) {
+      existing.total += parsed.value;
+      existing.count += 1;
+      continue;
+    }
+    groups.set(parsed.groupKey, {
+      prefix: parsed.prefix,
+      suffix: parsed.suffix,
+      total: parsed.value,
+      count: 1,
+      originalText: trimmed,
+    });
+  }
+  if (groups.size === 0) {
+    return firstUnparsedText;
+  }
+  return Array.from(groups.values())
+    .map((group) => {
+      if (group.count === 1) {
+        return group.originalText;
+      }
+      const convergedTotal = Math.round(group.total * 1e6) / 1e6;
+      const formattedNumber = formatChannelQuotaNumber(convergedTotal);
+      const isNegative = formattedNumber.startsWith('-');
+      const magnitudeText = isNegative ? formattedNumber.slice(1) : formattedNumber;
+      return `${isNegative ? '-' : ''}${group.prefix}${magnitudeText}${group.suffix}`;
+    })
+    .join(' · ');
+}
+
+/**
  * Aggregate all signed-in plugin accounts' persisted quota into one compact
- * summary. The worst account drives the visible text and status level; every
- * account (including accounts without quota yet) is listed in the tooltip.
+ * summary. Enabled accounts drive the summed balance, tightest window and
+ * status level (falling back to every account when all are disabled); every
+ * account, including disabled and unqueried ones, is listed in the tooltip.
  */
 export function summarizePluginChannelQuota(
   accounts: readonly PluginAccountSummary[],
@@ -2255,10 +2375,8 @@ export function summarizePluginChannelQuota(
   if (accounts.length === 0) {
     return emptyChannelQuotaSummary();
   }
-  const described: Array<{
-    label: string;
-    quotaSummary: DescribedPluginAccountQuota | null;
-  }> = accounts.map((account) => ({
+  const described = accounts.map((account) => ({
+    account,
     label: account.displayName?.trim()
       || account.account
       || t('plugins.accounts.quota.unknownAccount'),
@@ -2272,19 +2390,51 @@ export function summarizePluginChannelQuota(
     return emptyChannelQuotaSummary();
   }
 
-  let worst = quotaSummaries[0];
-  let level = worst.level;
-  for (const candidate of quotaSummaries) {
-    level = higherChannelQuotaLevel(level, candidate.level);
-    const candidateRank = CHANNEL_QUOTA_LEVEL_RANK[candidate.level];
-    const worstRank = CHANNEL_QUOTA_LEVEL_RANK[worst.level];
-    if (
-      candidateRank > worstRank
-      || (candidateRank === worstRank
-        && (candidate.tightestPercent ?? -1) > (worst.tightestPercent ?? -1))
-    ) {
-      worst = candidate;
+  const enabledAccounts = accounts.filter((account) => account.enabled);
+  const scopeEntries = enabledAccounts.length > 0
+    ? described.filter((entry) => entry.account.enabled)
+    : described;
+  const scopeQuotaSummaries = scopeEntries
+    .map((entry) => entry.quotaSummary)
+    .filter((entry): entry is DescribedPluginAccountQuota => Boolean(entry));
+
+  const usableSummaries = scopeQuotaSummaries.filter((entry) => entry.hasUsableData);
+  const abnormalCount = scopeQuotaSummaries.filter((entry) => entry.abnormal).length;
+  const usableCount = usableSummaries.length;
+
+  let primaryText = '';
+  let level: ChannelQuotaLevel = 'empty';
+  if (usableCount > 0) {
+    level = 'normal';
+    const balanceText = summarizePluginAccountBalances(
+      usableSummaries.map((entry) => entry.balanceText),
+    );
+    if (balanceText) {
+      primaryText = balanceText;
+    } else {
+      let tightestSummary: DescribedPluginAccountQuota | null = null;
+      for (const summary of usableSummaries) {
+        if (summary.tightestPercent === null) {
+          continue;
+        }
+        if (
+          tightestSummary === null
+          || summary.tightestPercent > (tightestSummary.tightestPercent ?? -1)
+        ) {
+          tightestSummary = summary;
+        }
+      }
+      primaryText = tightestSummary?.windowText ?? '';
     }
+    for (const summary of usableSummaries) {
+      level = higherChannelQuotaLevel(level, summary.level);
+    }
+    if (abnormalCount > 0) {
+      level = higherChannelQuotaLevel(level, 'warning');
+    }
+  } else if (abnormalCount > 0) {
+    primaryText = t('plugins.accounts.quota.errorShort');
+    level = 'error';
   }
 
   const tooltipLines: string[] = [];
@@ -2299,19 +2449,24 @@ export function summarizePluginChannelQuota(
 
   const isEmpty = level === 'empty';
   const secondaryParts: string[] = [];
-  if (accounts.length > 1) {
+  if (scopeEntries.length > 1) {
     secondaryParts.push(
-      t('plugins.accounts.quota.accountCount', { count: accounts.length }),
+      t('plugins.accounts.quota.accountCount', { count: scopeEntries.length }),
+    );
+  }
+  if (usableCount > 0 && abnormalCount > 0) {
+    secondaryParts.push(
+      t('plugins.accounts.quota.abnormalCount', { count: abnormalCount }),
     );
   }
 
   return {
     level,
-    primaryText: isEmpty ? '' : worst.primaryText,
+    primaryText: isEmpty ? '' : primaryText,
     secondaryText: isEmpty ? '' : secondaryParts.join(' · '),
     tooltipLines,
     stale: false,
-    entryCount: quotaSummaries.length,
+    entryCount: scopeQuotaSummaries.length,
   };
 }
 
