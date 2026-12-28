@@ -663,10 +663,10 @@ test('LeftNavSidebar reuses top-tab icons, bottom entries and keeps the collapse
   );
 });
 
-test('Module Visibility exposes navigation layout and left sidebar label settings', () => {
+test('Module Visibility exposes navigation layout; left sidebar collapse stays toggle-driven', () => {
   assert.match(
     generalSettingsSource,
-    /navLayout,\s*\n\s*setNavLayout,\s*\n\s*leftNavCollapsed,\s*\n\s*setLeftNavCollapsed,/,
+    /navLayout,\s*\n\s*setNavLayout,/,
   );
   assert.match(
     generalSettingsSource,
@@ -676,13 +676,14 @@ test('Module Visibility exposes navigation layout and left sidebar label setting
     generalSettingsSource,
     /<ManagementSegmented<'top' \| 'left'>[\s\S]*?value=\{navLayout\}[\s\S]*?ariaLabel=\{t\('settings\.tabVisibility\.navLayout'\)\}/,
   );
-  assert.match(
-    generalSettingsSource,
-    /<ManagementSegmented<'expanded' \| 'collapsed'>[\s\S]*?value=\{leftNavCollapsed \? 'collapsed' : 'expanded'\}[\s\S]*?ariaLabel=\{t\('settings\.tabVisibility\.leftNavDisplay'\)\}/,
-  );
   assert.match(generalSettingsSource, /setNavLayout\(value === 'left' \? 'left' : 'top'\)/);
-  assert.match(generalSettingsSource, /value=\{leftNavCollapsed \? 'collapsed' : 'expanded'\}/);
-  assert.match(generalSettingsSource, /setLeftNavCollapsed\(value === 'collapsed'\)/);
+  // The label-visibility setting was removed from Module Visibility; the
+  // sidebar header toggle is the only control that flips left_nav_collapsed.
+  assert.doesNotMatch(generalSettingsSource, /leftNavCollapsed/);
+  assert.doesNotMatch(generalSettingsSource, /setLeftNavCollapsed/);
+  assert.doesNotMatch(generalSettingsSource, /settings\.tabVisibility\.leftNavDisplay/);
+  assert.doesNotMatch(generalSettingsSource, /settings\.tabVisibility\.leftNavExpanded/);
+  assert.doesNotMatch(generalSettingsSource, /settings\.tabVisibility\.leftNavCollapsed/);
   assert.match(
     generalSettingsSource,
     /\{navLayout === 'left'\s*\n\s*\? t\('settings\.tabVisibility\.hintLeft'\)\s*\n\s*: t\('settings\.tabVisibility\.hint'\)\}/,
@@ -694,9 +695,6 @@ test('Module Visibility exposes navigation layout and left sidebar label setting
   assert.match(generalSettingsSource, /t\('settings\.tabVisibility\.navLayout'\)/);
   assert.match(generalSettingsSource, /t\('settings\.tabVisibility\.navLayoutTop'\)/);
   assert.match(generalSettingsSource, /t\('settings\.tabVisibility\.navLayoutLeft'\)/);
-  assert.match(generalSettingsSource, /t\('settings\.tabVisibility\.leftNavDisplay'\)/);
-  assert.match(generalSettingsSource, /t\('settings\.tabVisibility\.leftNavExpanded'\)/);
-  assert.match(generalSettingsSource, /t\('settings\.tabVisibility\.leftNavCollapsed'\)/);
   assert.match(generalSettingsSource, /t\('settings\.tabVisibility\.navLayoutHint'\)/);
   assert.match(generalSettingsStylesSource, /\.navLayoutConfig \{/);
 });

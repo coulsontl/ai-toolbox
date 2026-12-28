@@ -384,8 +384,6 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
     setVisibleTabs,
     navLayout,
     setNavLayout,
-    leftNavCollapsed,
-    setLeftNavCollapsed,
     collapsedToolbarTabs,
     setCollapsedToolbarTabs,
     setToolbarTabVisibility,
@@ -1664,26 +1662,6 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
             }}
           />
         </div>
-        {navLayout === 'left' ? (
-          <div className={styles.navLayoutRow}>
-            <Text type="secondary" className={styles.navLayoutLabel}>
-              {t('settings.tabVisibility.leftNavDisplay')}
-            </Text>
-            <ManagementSegmented<'expanded' | 'collapsed'>
-              value={leftNavCollapsed ? 'collapsed' : 'expanded'}
-              ariaLabel={t('settings.tabVisibility.leftNavDisplay')}
-              options={[
-                { value: 'expanded', label: t('settings.tabVisibility.leftNavExpanded') },
-                { value: 'collapsed', label: t('settings.tabVisibility.leftNavCollapsed') },
-              ]}
-              onChange={(value) => {
-                void setLeftNavCollapsed(value === 'collapsed').catch((error) => {
-                  console.error('Failed to update left sidebar collapsed state:', error);
-                });
-              }}
-            />
-          </div>
-        ) : null}
         <Text type="secondary" className={styles.navLayoutHint}>
           {t('settings.tabVisibility.navLayoutHint')}
         </Text>

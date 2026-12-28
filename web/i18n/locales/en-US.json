@@ -2119,10 +2119,7 @@
       "navLayout": "Navigation bar",
       "navLayoutTop": "Top",
       "navLayoutLeft": "Left",
-      "leftNavDisplay": "Left sidebar",
-      "leftNavExpanded": "Show labels",
-      "leftNavCollapsed": "Hide labels",
-      "navLayoutHint": "Switching to the left sidebar hides the top tab bar. The collapse button at the top of the sidebar stays in sync with this setting.",
+      "navLayoutHint": "Switching to the left sidebar hides the top tab bar. Use the collapse button at the top of the sidebar to expand or collapse it.",
       "pluginTabHint": "Provided by a plugin and cannot be hidden here. Click to disable or uninstall it in Plugins.",
       "pluginPageTabHint": "Shown in the top tab bar. Turn off \"Show in Top Bar\" on the plugin page to hide it; enable Sort to drag and reorder.",
       "pluginsEntryHiddenHint": "Enable the Plugins entry on the right row below before opening Plugins."

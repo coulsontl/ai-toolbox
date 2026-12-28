@@ -1,6 +1,6 @@
 import React from 'react';
 import { Alert, Typography } from '@/ui';
-import { InfoCircleOutlined, WarningOutlined } from '@ant-design/icons';
+import { WarningOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import { useRuntimeStore } from '@/stores/runtimeStore';
 import { applyPublicUrl } from '@/utils/publicUrl';
@@ -48,17 +48,18 @@ const AgentPageNotices: React.FC<AgentPageNoticesProps> = ({
   return (
     <>
       {description ? (
-        <Text
-          type="secondary"
+        <div
           style={{
-            display: 'block',
             fontSize: 12,
-            marginBottom: takeoverWarning || warnings.length > 0 ? 4 : 16,
+            color: 'var(--color-text-secondary)',
+            borderLeft: '2px solid var(--color-border)',
+            paddingLeft: 8,
+            marginTop: -12,
+            marginBottom: takeoverWarning || warnings.length > 0 ? 8 : 16,
           }}
         >
-          <InfoCircleOutlined style={{ marginRight: 6 }} />
           {description}
-        </Text>
+        </div>
       ) : null}
 
       {takeoverWarning ? (

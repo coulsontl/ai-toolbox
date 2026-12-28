@@ -2119,10 +2119,7 @@
       "navLayout": "导航栏位置",
       "navLayoutTop": "顶部",
       "navLayoutLeft": "左侧",
-      "leftNavDisplay": "左侧栏显示",
-      "leftNavExpanded": "展开文字",
-      "leftNavCollapsed": "收起文字",
-      "navLayoutHint": "切换为左侧导航栏后会隐藏顶部标签栏；侧栏顶部的折叠按钮与此处设置实时同步。",
+      "navLayoutHint": "切换为左侧导航栏后会隐藏顶部标签栏；可通过侧栏顶部的折叠按钮展开或收起侧栏。",
       "pluginTabHint": "由插件提供，无法在此关闭，点击前往「插件」管理停用或卸载",
       "pluginPageTabHint": "已在顶部显示；可在该插件页面顶部关闭「顶部显示」，开启排序后可拖拽调整顺序",
       "pluginsEntryHiddenHint": "请先在下方右侧开启「插件」入口，再前往插件管理停用或卸载"
