@@ -502,19 +502,17 @@ const CheckinPlanEditorModal: React.FC<CheckinPlanEditorModalProps> = ({
       ? [...notifyChannelOptions, ...fallbackNotifyChannelOptions]
       : notifyChannelOptions;
 
-    let customHint = t('plugins.checkin.editor.followDefault');
-    let customHintError = false;
+    const hasCustomStart = selected && customMinutes !== null;
+    let windowBadgeLabel = t('plugins.checkin.editor.defaultWindowBadge', {
+      window: defaultWindowLabel,
+    });
+    let windowBadgeModifier = '';
     if (hasCustomError) {
-      customHint = t('plugins.checkin.editor.invalidCustomStart');
-      customHintError = true;
-    } else if (selected && customMinutes !== null) {
-      customHint = t('plugins.checkin.editor.effectiveWindow', {
-        window: `${effectiveWindow.start}–${effectiveWindow.end}`,
-      });
-    } else if (selected) {
-      customHint = t('plugins.checkin.editor.followDefaultWithWindow', {
-        window: defaultWindowLabel,
-      });
+      windowBadgeLabel = trimmedCustomStart;
+      windowBadgeModifier = styles.channelWindowBadgeError;
+    } else if (hasCustomStart) {
+      windowBadgeLabel = `${effectiveWindow.start}–${effectiveWindow.end}`;
+      windowBadgeModifier = styles.channelWindowBadgeCustom;
     }
 
     return (
@@ -529,7 +527,7 @@ const CheckinPlanEditorModal: React.FC<CheckinPlanEditorModalProps> = ({
             aria-label={candidate.name}
             onChange={(event) => handleToggleProvider(candidate.providerId, event.target.checked)}
           />
-          <PluginIcon icon={candidate.icon} name={candidate.name} size={26} />
+          <PluginIcon icon={candidate.icon} name={candidate.name} size={24} />
           <div className={styles.channelInfo}>
             <div className={styles.channelNameRow}>
               <span className={styles.channelName} title={candidate.name}>
@@ -554,44 +552,49 @@ const CheckinPlanEditorModal: React.FC<CheckinPlanEditorModalProps> = ({
               </span>
             ) : null}
           </div>
-          <div className={styles.channelCustom}>
-            <span className={styles.customLabel}>
-              {t('plugins.checkin.editor.customStartLabel')}
+          {selected ? (
+            <span className={`${styles.channelWindowBadge} ${windowBadgeModifier}`}>
+              {windowBadgeLabel}
             </span>
-            <Input
-              className={styles.customInput}
-              value={rawCustomStart}
-              allowClear
-              maxLength={5}
-              disabled={!selected || saving}
-              placeholder={t('plugins.checkin.editor.customStartPlaceholder')}
-              aria-label={t('plugins.checkin.editor.customStartAria', { name: candidate.name })}
-              status={hasCustomError ? 'error' : undefined}
-              onChange={(event) => handleCustomStartChange(candidate.providerId, event.target.value)}
-              onBlur={() => handleCustomStartBlur(candidate.providerId)}
-              onPressEnter={() => handleCustomStartBlur(candidate.providerId)}
-            />
-            <span className={customHintError ? styles.customHintError : styles.customHint}>
-              {customHint}
-            </span>
-          </div>
+          ) : null}
         </div>
         {selected ? (
           <>
-            <div className={styles.channelNotifyRow}>
-              <span className={styles.notifyLabel}>
-                <Bell size={12} aria-hidden="true" />
-                <span>{t('plugins.checkin.notify.rowLabel')}</span>
-              </span>
-              <Select<CheckinNotifyModeValue>
-                className={styles.notifyModeSelect}
-                value={notifyMode}
-                disabled={saving}
-                popupMatchSelectWidth={false}
-                aria-label={t('plugins.checkin.notify.modeAria', { name: candidate.name })}
-                options={notifyModeOptions}
-                onChange={(value) => handleNotifyModeChange(candidate.providerId, value)}
-              />
+            <div className={styles.channelConfigRow}>
+              <div className={styles.channelConfigGroup}>
+                <span className={styles.configLabel}>
+                  <Clock size={12} aria-hidden="true" />
+                  <span>{t('plugins.checkin.editor.startShortLabel')}</span>
+                </span>
+                <Input
+                  className={styles.customStartInput}
+                  value={rawCustomStart}
+                  allowClear
+                  maxLength={5}
+                  disabled={saving}
+                  placeholder={t('plugins.checkin.editor.customStartPlaceholder')}
+                  aria-label={t('plugins.checkin.editor.customStartAria', { name: candidate.name })}
+                  status={hasCustomError ? 'error' : undefined}
+                  onChange={(event) => handleCustomStartChange(candidate.providerId, event.target.value)}
+                  onBlur={() => handleCustomStartBlur(candidate.providerId)}
+                  onPressEnter={() => handleCustomStartBlur(candidate.providerId)}
+                />
+              </div>
+              <div className={styles.channelConfigGroup}>
+                <span className={styles.configLabel}>
+                  <Bell size={12} aria-hidden="true" />
+                  <span>{t('plugins.checkin.notify.rowLabel')}</span>
+                </span>
+                <Select<CheckinNotifyModeValue>
+                  className={styles.notifyModeSelect}
+                  value={notifyMode}
+                  disabled={saving}
+                  popupMatchSelectWidth={false}
+                  aria-label={t('plugins.checkin.notify.modeAria', { name: candidate.name })}
+                  options={notifyModeOptions}
+                  onChange={(value) => handleNotifyModeChange(candidate.providerId, value)}
+                />
+              </div>
               {notifyMode !== 'off' ? (
                 <Select
                   mode="multiple"
@@ -609,6 +612,11 @@ const CheckinPlanEditorModal: React.FC<CheckinPlanEditorModalProps> = ({
                 />
               ) : null}
             </div>
+            {hasCustomError ? (
+              <div className={styles.customErrorRow} role="alert">
+                {t('plugins.checkin.editor.invalidCustomStart')}
+              </div>
+            ) : null}
             {showNotifyTargetWarning ? (
               <div className={styles.notifyWarningRow}>
                 <span className={styles.notifyWarningText}>

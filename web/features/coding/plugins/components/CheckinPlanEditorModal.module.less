@@ -268,30 +268,73 @@
 .channelRowMain {
   display: flex;
   min-width: 0;
-  align-items: flex-start;
+  align-items: center;
   gap: 10px;
 }
 
-.channelNotifyRow {
+.channelWindowBadge {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  margin-left: auto;
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid var(--pl-border);
+  border-radius: var(--pl-radius-tag);
+  background: var(--pl-surface);
+  color: var(--pl-text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+.channelWindowBadgeCustom {
+  border-color: var(--pl-accent-border);
+  color: var(--pl-accent-text);
+}
+
+.channelWindowBadgeError {
+  border-color: var(--pl-error-border);
+  color: var(--pl-error);
+}
+
+.channelConfigRow {
   display: flex;
   min-width: 0;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px 8px;
-  margin-left: 62px;
-  padding-top: 7px;
+  gap: 6px 12px;
+  /* Checkbox 14px + gap 10px + PluginIcon 24px + gap 10px = channel name left edge. */
+  margin-left: 58px;
+  padding-top: 8px;
   border-top: 1px solid var(--pl-divider);
 }
 
-.notifyLabel {
+.channelConfigGroup {
+  display: inline-flex;
+  min-width: 0;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 6px;
+}
+
+.configLabel {
   display: inline-flex;
   flex: 0 0 auto;
   align-items: center;
   gap: 4px;
   color: var(--pl-text-secondary);
   font-size: 11px;
-  line-height: 18px;
+  line-height: 16px;
   white-space: nowrap;
+}
+
+.customStartInput {
+  flex: 0 0 96px;
+  width: 96px;
+  font-variant-numeric: tabular-nums;
 }
 
 .notifyModeSelect {
@@ -300,8 +343,16 @@
 }
 
 .notifyChannelSelect {
-  min-width: 200px;
-  flex: 1 1 200px;
+  min-width: 180px;
+  flex: 1 1 260px;
+}
+
+.customErrorRow {
+  margin-left: 58px;
+  color: color-mix(in srgb, var(--pl-error) 90%, var(--pl-text-primary));
+  font-size: 11px;
+  line-height: 16px;
+  overflow-wrap: anywhere;
 }
 
 .notifyWarningRow {
@@ -310,7 +361,7 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 4px 8px;
-  margin-left: 62px;
+  margin-left: 58px;
   color: var(--pl-warning);
   font-size: 11px;
   line-height: 16px;
@@ -416,38 +467,6 @@
   font-size: 10px;
   line-height: 1.45;
   overflow-wrap: anywhere;
-}
-
-.channelCustom {
-  display: flex;
-  flex: 0 0 128px;
-  min-width: 0;
-  flex-direction: column;
-  align-items: stretch;
-  gap: 3px;
-}
-
-.customLabel {
-  color: var(--pl-text-muted);
-  font-size: 10px;
-  line-height: 1.4;
-}
-
-.customInput {
-  width: 100%;
-  font-variant-numeric: tabular-nums;
-}
-
-.customHint,
-.customHintError {
-  color: var(--pl-text-muted);
-  font-size: 10px;
-  line-height: 1.35;
-  overflow-wrap: anywhere;
-}
-
-.customHintError {
-  color: var(--pl-error);
 }
 
 .previewPane {
@@ -637,6 +656,7 @@
 @media (max-width: 760px) {
   .editorBody {
     grid-template-columns: minmax(0, 1fr);
+    grid-auto-rows: max-content;
     overflow-y: auto;
   }
 
@@ -657,12 +677,8 @@
     flex-wrap: wrap;
   }
 
-  .channelCustom {
-    flex: 1 0 100%;
-    padding-left: 42px;
-  }
-
-  .channelNotifyRow,
+  .channelConfigRow,
+  .customErrorRow,
   .notifyWarningRow {
     margin-left: 0;
   }
@@ -673,10 +689,6 @@
     grid-template-columns: minmax(0, 1fr);
     gap: 4px;
     align-items: start;
-  }
-
-  .channelCustom {
-    padding-left: 0;
   }
 }
 
