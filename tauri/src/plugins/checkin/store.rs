@@ -31,9 +31,9 @@ use crate::plugins::types::{InstalledPluginRecord, PluginAccountMetaRecord};
 use super::planner::{self, CheckinAccountInput};
 use super::runs;
 use super::types::{
-    CheckinAccountSlotView, CheckinPlan, CheckinPlanInput, CheckinPlanOverview,
-    CheckinPlanProvider, CheckinRetryConfig, CheckinScheduleConfig, CheckinScheduleSnapshot,
-    CheckinWindowGroupView, RecordCheckinContext,
+    CheckinAccountSlotView, CheckinNotifyMode, CheckinPlan, CheckinPlanInput,
+    CheckinPlanOverview, CheckinPlanProvider, CheckinRetryConfig, CheckinScheduleConfig,
+    CheckinScheduleSnapshot, CheckinWindowGroupView, RecordCheckinContext,
 };
 
 pub const CONFIG_RECORD_ID: &str = "config";
@@ -41,6 +41,20 @@ pub const DEFAULT_PLAN_ID: &str = "default";
 
 fn table() -> DbTable {
     DbTable::PluginEntity(PluginEntityKind::CheckinSchedule)
+}
+
+/// Normalize target notification channel ids: trim, drop blanks and dedupe
+/// while preserving the first-seen order.
+pub fn normalize_notify_channel_ids(ids: &[String]) -> Vec<String> {
+    let mut normalized = Vec::new();
+    for raw in ids {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || normalized.iter().any(|existing| existing == trimmed) {
+            continue;
+        }
+        normalized.push(trimmed.to_string());
+    }
+    normalized
 }
 
 fn now_rfc3339() -> String {
@@ -94,6 +108,8 @@ fn bootstrap_default_config(db: &SqliteDbState) -> Result<CheckinScheduleConfig,
         .map(|provider_id| CheckinPlanProvider {
             provider_id,
             custom_start_time: None,
+            notify_mode: CheckinNotifyMode::Off,
+            notify_channel_ids: Vec::new(),
         })
         .collect();
     Ok(CheckinScheduleConfig {
@@ -196,6 +212,8 @@ pub fn upsert_plan(
         providers.push(CheckinPlanProvider {
             provider_id: provider_id.to_string(),
             custom_start_time,
+            notify_mode: provider.notify_mode,
+            notify_channel_ids: normalize_notify_channel_ids(&provider.notify_channel_ids),
         });
     }
 
@@ -403,6 +421,8 @@ pub fn apply_provider_switch_to_plans(
                 .push(CheckinPlanProvider {
                     provider_id: provider_id.to_string(),
                     custom_start_time: None,
+                    notify_mode: CheckinNotifyMode::Off,
+                    notify_channel_ids: Vec::new(),
                 });
             changed = true;
         }
@@ -652,6 +672,8 @@ pub fn build_account_inputs(
                     window_end_mins,
                     scheduled_secs: slot.scheduled_secs,
                     meta,
+                    notify_mode: plan_provider.notify_mode,
+                    notify_channel_ids: plan_provider.notify_channel_ids.clone(),
                 });
             }
         }
@@ -1013,6 +1035,7 @@ mod tests {
                 .map(|provider_id| CheckinPlanProvider {
                     provider_id: (*provider_id).to_string(),
                     custom_start_time: None,
+                    ..CheckinPlanProvider::default()
                 })
                 .collect(),
         }
@@ -1352,6 +1375,7 @@ mod tests {
             providers: vec![CheckinPlanProvider {
                 provider_id: "demo".to_string(),
                 custom_start_time: None,
+                ..CheckinPlanProvider::default()
             }],
             last_run_at: None,
         }];
@@ -1446,10 +1470,12 @@ mod tests {
                 CheckinPlanProvider {
                     provider_id: "alpha".to_string(),
                     custom_start_time: None,
+                    ..CheckinPlanProvider::default()
                 },
                 CheckinPlanProvider {
                     provider_id: "beta".to_string(),
                     custom_start_time: Some("08:00".to_string()),
+                    ..CheckinPlanProvider::default()
                 },
             ],
             last_run_at: None,
@@ -1518,6 +1544,7 @@ mod tests {
             providers: vec![CheckinPlanProvider {
                 provider_id: "demo".to_string(),
                 custom_start_time: None,
+                ..CheckinPlanProvider::default()
             }],
             ..CheckinPlan::default()
         }];
@@ -1643,6 +1670,7 @@ mod tests {
                 .map(|provider_id| CheckinPlanProvider {
                     provider_id: (*provider_id).to_string(),
                     custom_start_time: None,
+                    ..CheckinPlanProvider::default()
                 })
                 .collect(),
             last_run_at: None,
@@ -2182,6 +2210,127 @@ mod tests {
     }
 
     #[test]
+    fn normalize_notify_channel_ids_trims_drops_blanks_and_preserves_order() {
+        let ids = vec![
+            " ch-a ".to_string(),
+            String::new(),
+            "   ".to_string(),
+            "ch-b".to_string(),
+            "ch-a".to_string(),
+            "ch-c".to_string(),
+        ];
+        assert_eq!(
+            normalize_notify_channel_ids(&ids),
+            vec!["ch-a".to_string(), "ch-b".to_string(), "ch-c".to_string()]
+        );
+        assert!(normalize_notify_channel_ids(&[]).is_empty());
+    }
+
+    #[test]
+    fn upsert_plan_preserves_and_normalizes_notify_settings() {
+        let db = test_db();
+        let mut input = plan_input(Some("notify"), "Notify", &["demo"]);
+        input.providers[0].notify_mode = CheckinNotifyMode::OnFailure;
+        input.providers[0].notify_channel_ids = vec![
+            " ch-a ".to_string(),
+            String::new(),
+            "ch-b".to_string(),
+            "ch-a".to_string(),
+        ];
+        let saved = upsert_plan(&db, input).unwrap();
+        assert_eq!(saved.providers[0].notify_mode, CheckinNotifyMode::OnFailure);
+        assert_eq!(
+            saved.providers[0].notify_channel_ids,
+            vec!["ch-a".to_string(), "ch-b".to_string()]
+        );
+
+        // Turning notifications off keeps the normalized target list so the
+        // user can toggle the mode back without losing the selection.
+        let mut update = plan_input(Some("notify"), "Notify", &["demo"]);
+        update.providers[0].notify_mode = CheckinNotifyMode::Off;
+        update.providers[0].notify_channel_ids = vec![" ch-b ".to_string(), "ch-b".to_string()];
+        let saved = upsert_plan(&db, update).unwrap();
+        assert_eq!(saved.providers[0].notify_mode, CheckinNotifyMode::Off);
+        assert_eq!(
+            saved.providers[0].notify_channel_ids,
+            vec!["ch-b".to_string()]
+        );
+        let reloaded = load_config(&db).unwrap();
+        let reloaded_plan = reloaded
+            .plans
+            .iter()
+            .find(|plan| plan.id == "notify")
+            .expect("saved notify plan");
+        assert_eq!(
+            reloaded_plan.providers[0].notify_channel_ids,
+            vec!["ch-b".to_string()]
+        );
+
+        // Older records without the notification fields decode with defaults.
+        let legacy: CheckinPlan = serde_json::from_value(json!({
+            "id": "legacy",
+            "name": "Legacy",
+            "enabled": true,
+            "startTime": "07:00",
+            "endTime": "07:30",
+            "providers": [{ "providerId": "demo", "customStartTime": null }],
+        }))
+        .unwrap();
+        assert_eq!(legacy.providers[0].notify_mode, CheckinNotifyMode::Off);
+        assert!(legacy.providers[0].notify_channel_ids.is_empty());
+    }
+
+    #[test]
+    fn build_account_inputs_forwards_notify_settings() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(temp.path());
+        paths.ensure_dirs().unwrap();
+        let db = test_db();
+        plugin_store::upsert_installed_plugin(
+            &db,
+            &InstalledPluginRecord {
+                id: "demo-plugin".to_string(),
+                package_name: "demo-plugin".to_string(),
+                enabled: true,
+                providers: vec!["demo".to_string()],
+                ..InstalledPluginRecord::default()
+            },
+        )
+        .unwrap();
+        std::fs::write(
+            paths.auth_path(),
+            json!({"demo": {"type": "api", "key": "token"}}).to_string(),
+        )
+        .unwrap();
+        let mut config = load_config(&db).unwrap();
+        config.plans = vec![CheckinPlan {
+            id: "p1".to_string(),
+            name: "Notify".to_string(),
+            enabled: true,
+            start_time: "07:00".to_string(),
+            end_time: "07:30".to_string(),
+            providers: vec![CheckinPlanProvider {
+                provider_id: "demo".to_string(),
+                custom_start_time: None,
+                notify_mode: CheckinNotifyMode::OnFailure,
+                notify_channel_ids: vec!["ch-a".to_string(), "ch-b".to_string()],
+            }],
+            last_run_at: None,
+        }];
+        config.random_seed = "seed-for-notify".to_string();
+        save_config(&db, &config).unwrap();
+
+        let runtime = load_runtime_accounts(&db, &paths, &[]).unwrap();
+        let inputs = build_account_inputs(&config, "2026-12-19", &runtime, &HashMap::new());
+        assert_eq!(inputs.len(), 1);
+        assert_eq!(inputs[0].notify_mode, CheckinNotifyMode::OnFailure);
+        assert_eq!(
+            inputs[0].notify_channel_ids,
+            vec!["ch-a".to_string(), "ch-b".to_string()]
+        );
+    }
+
+    #[test]
     fn legacy_settings_api_keeps_auto_checkin_map_untouched() {
         // Guards the contract that saving the runtime settings form never
         // clobbers switches written by plan syncing.
@@ -2193,6 +2342,7 @@ mod tests {
             providers: vec![CheckinPlanProvider {
                 provider_id: "demo".to_string(),
                 custom_start_time: None,
+                ..CheckinPlanProvider::default()
             }],
             ..CheckinPlan::default()
         });

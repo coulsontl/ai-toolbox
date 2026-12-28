@@ -6,6 +6,7 @@
 //! only `http` / `https` URLs are accepted. Secrets are decrypted per send and
 //! never logged.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -867,8 +868,51 @@ pub async fn dispatch_notification(
     body: &str,
     data: &Value,
 ) -> Vec<(String, Result<(), String>)> {
+    dispatch_notification_to_targets(
+        app, client, paths, settings, None, event, title, body, data,
+    )
+    .await
+}
+
+/// Dispatch one event to enabled channels, optionally restricted to target
+/// channel ids.
+///
+/// `target_channel_ids == None`, an empty slice, or a list with only blank
+/// entries fans out to every enabled channel (desktop included). A non-empty
+/// list is normalized (trim, drop blanks, dedupe) and restricts delivery:
+/// `"desktop"` selects the desktop channel when enabled, and only enabled
+/// channels whose id matches are contacted. Disabled channels are never sent
+/// to, even when listed, and unknown ids are ignored without error.
+pub async fn dispatch_notification_to_targets(
+    app: Option<&crate::host::AppHandle>,
+    client: &Client,
+    paths: &PluginPaths,
+    settings: &TaskNotifySettingsRecord,
+    target_channel_ids: Option<&[String]>,
+    event: &str,
+    title: &str,
+    body: &str,
+    data: &Value,
+) -> Vec<(String, Result<(), String>)> {
+    let target_set: Option<HashSet<String>> = target_channel_ids.and_then(|ids| {
+        let normalized: HashSet<String> = ids
+            .iter()
+            .map(|id| id.trim())
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+            .collect();
+        if normalized.is_empty() {
+            None
+        } else {
+            Some(normalized)
+        }
+    });
     let mut results = Vec::new();
-    if settings.desktop.enabled {
+    if settings.desktop.enabled
+        && target_set
+            .as_ref()
+            .map_or(true, |targets| targets.contains("desktop"))
+    {
         let result = match app {
             Some(app) => show_desktop(app, title, body),
             None => Ok(()),
@@ -878,6 +922,11 @@ pub async fn dispatch_notification(
     for channel in store::effective_channels(settings) {
         if !channel.enabled {
             continue;
+        }
+        if let Some(targets) = &target_set {
+            if !targets.contains(channel.id.trim()) {
+                continue;
+            }
         }
         let name = channel_result_name(&channel);
         let result = send_channel(client, paths, &channel, event, title, body, data).await;
@@ -1412,6 +1461,181 @@ mod tests {
         assert!(results[0].1.is_ok(), "{:?}", results[0].1);
         assert_eq!(results[1].0, "DingTalk: Alerts");
         assert!(results[1].1.is_ok(), "{:?}", results[1].1);
+    }
+
+    #[tokio::test]
+    async fn dispatch_without_targets_fans_out_to_all_enabled_channels() {
+        let wecom_url = serve_once("200 OK", r#"{"errcode":0,"errmsg":"ok"}"#).await;
+        let temp = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(temp.path());
+        let settings = TaskNotifySettingsRecord {
+            desktop: TaskNotifyDesktopSettings { enabled: true },
+            channels: vec![
+                TaskNotifyChannelRecord {
+                    id: "ch-a".to_string(),
+                    kind: TaskNotifyChannelKind::Wecom,
+                    name: "Ops".to_string(),
+                    enabled: true,
+                    url: wecom_url,
+                    ..Default::default()
+                },
+                TaskNotifyChannelRecord {
+                    id: "ch-off".to_string(),
+                    kind: TaskNotifyChannelKind::Wecom,
+                    name: "Off".to_string(),
+                    enabled: false,
+                    url: "http://127.0.0.1:9/unused".to_string(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let results = dispatch_notification(
+            None,
+            &Client::new(),
+            &paths,
+            &settings,
+            "test",
+            "title",
+            "body",
+            &json!({}),
+        )
+        .await;
+        let names: Vec<&str> = results.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, vec!["desktop", "WeCom: Ops"]);
+        assert!(results[0].1.is_ok(), "{:?}", results[0].1);
+        assert!(results[1].1.is_ok(), "{:?}", results[1].1);
+    }
+
+    #[tokio::test]
+    async fn dispatch_with_empty_or_blank_targets_matches_untargeted_fan_out() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(temp.path());
+        let target_cases: [Option<Vec<String>>; 2] = [
+            Some(Vec::new()),
+            Some(vec!["   ".to_string(), String::new()]),
+        ];
+        for targets in target_cases {
+            let wecom_url = serve_once("200 OK", r#"{"errcode":0,"errmsg":"ok"}"#).await;
+            let settings = TaskNotifySettingsRecord {
+                desktop: TaskNotifyDesktopSettings { enabled: true },
+                channels: vec![TaskNotifyChannelRecord {
+                    id: "ch-a".to_string(),
+                    kind: TaskNotifyChannelKind::Wecom,
+                    name: "Ops".to_string(),
+                    enabled: true,
+                    url: wecom_url,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let results = dispatch_notification_to_targets(
+                None,
+                &Client::new(),
+                &paths,
+                &settings,
+                targets.as_deref(),
+                "test",
+                "title",
+                "body",
+                &json!({}),
+            )
+            .await;
+            let names: Vec<&str> = results.iter().map(|(name, _)| name.as_str()).collect();
+            assert_eq!(names, vec!["desktop", "WeCom: Ops"]);
+            assert!(results.iter().all(|(_, result)| result.is_ok()), "{results:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn targeted_dispatch_sends_only_to_selected_enabled_channels_and_desktop() {
+        let wecom_url = serve_once("200 OK", r#"{"errcode":0,"errmsg":"ok"}"#).await;
+        let temp = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(temp.path());
+        let settings = TaskNotifySettingsRecord {
+            desktop: TaskNotifyDesktopSettings { enabled: true },
+            channels: vec![
+                TaskNotifyChannelRecord {
+                    id: "ch-a".to_string(),
+                    kind: TaskNotifyChannelKind::Wecom,
+                    name: "Ops".to_string(),
+                    enabled: true,
+                    url: wecom_url,
+                    ..Default::default()
+                },
+                TaskNotifyChannelRecord {
+                    id: "ch-b".to_string(),
+                    kind: TaskNotifyChannelKind::Dingtalk,
+                    name: "Alerts".to_string(),
+                    enabled: true,
+                    url: "http://127.0.0.1:9/never".to_string(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let targets = vec![" desktop ".to_string(), " ch-a ".to_string(), "ch-a".to_string()];
+        let results = dispatch_notification_to_targets(
+            None,
+            &Client::new(),
+            &paths,
+            &settings,
+            Some(&targets),
+            "test",
+            "title",
+            "body",
+            &json!({}),
+        )
+        .await;
+        let names: Vec<&str> = results.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, vec!["desktop", "WeCom: Ops"]);
+        assert!(results.iter().all(|(_, result)| result.is_ok()), "{results:?}");
+    }
+
+    #[tokio::test]
+    async fn targeted_dispatch_skips_disabled_channels_and_ignores_unknown_ids() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(temp.path());
+        let settings = TaskNotifySettingsRecord {
+            desktop: TaskNotifyDesktopSettings { enabled: false },
+            channels: vec![
+                TaskNotifyChannelRecord {
+                    id: "ch-disabled".to_string(),
+                    kind: TaskNotifyChannelKind::Wecom,
+                    name: "Disabled".to_string(),
+                    enabled: false,
+                    url: "http://127.0.0.1:9/never".to_string(),
+                    ..Default::default()
+                },
+                TaskNotifyChannelRecord {
+                    id: "ch-enabled".to_string(),
+                    kind: TaskNotifyChannelKind::Wecom,
+                    name: "Enabled".to_string(),
+                    enabled: true,
+                    url: "http://127.0.0.1:9/never".to_string(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let targets = vec![
+            "ch-disabled".to_string(),
+            "desktop".to_string(),
+            "missing-channel".to_string(),
+        ];
+        let results = dispatch_notification_to_targets(
+            None,
+            &Client::new(),
+            &paths,
+            &settings,
+            Some(&targets),
+            "test",
+            "title",
+            "body",
+            &json!({}),
+        )
+        .await;
+        assert!(results.is_empty(), "{results:?}");
     }
 
     #[tokio::test]

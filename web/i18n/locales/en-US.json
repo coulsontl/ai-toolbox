@@ -10827,7 +10827,27 @@
       "drawerSchedule": "{{window}} · Today {{times}}",
       "drawerScheduleNoAccounts": "{{window}} · no enabled accounts today",
       "drawerOpen": "Open check-in orchestration",
-      "retryAction": "Retry"
+      "retryAction": "Retry",
+      "notify": {
+        "manageChannels": "Notification channels",
+        "manageChannelsAction": "Manage channels",
+        "badgeOnFailure": "On failure",
+        "badgeAlways": "On completion",
+        "pushTargets": "Targets: {{targets}}",
+        "allEnabledTargets": "All enabled channels",
+        "desktopOption": "Desktop",
+        "disabledSuffix": " (disabled)",
+        "deletedOption": "{{id}} (deleted)",
+        "rowLabel": "Notify",
+        "modeOff": "Off",
+        "modeOnFailure": "On failure",
+        "modeAlways": "On completion",
+        "modeAria": "{{name}} notification policy",
+        "channelsPlaceholder": "All enabled channels (default)",
+        "channelsAria": "{{name}} notification channels",
+        "noEnabledTargets": "No enabled notification channel is available",
+        "goConfigure": "Configure"
+      }
     }
   },
   "agentCli": {

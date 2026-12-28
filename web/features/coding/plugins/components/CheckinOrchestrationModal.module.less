@@ -48,6 +48,12 @@
   align-items: center;
   gap: 8px;
   margin-left: auto;
+
+  .iconButton {
+    width: 28px;
+    height: 28px;
+    border-radius: 7px;
+  }
 }
 
 .scheduleStatus {
@@ -483,6 +489,23 @@
 .channelFailedText {
   color: var(--pl-error);
   font-weight: 500;
+}
+
+.notifyBadge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 18px;
+  padding: 0 6px;
+  border: 1px solid var(--pl-border);
+  border-radius: 999px;
+  background: var(--pl-surface);
+  color: var(--pl-text-secondary);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 16px;
+  white-space: nowrap;
+  cursor: help;
 }
 
 .slotList {

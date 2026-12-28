@@ -10824,7 +10824,27 @@
       "drawerSchedule": "{{window}} · 今日 {{times}}",
       "drawerScheduleNoAccounts": "{{window}} · 今日暂无启用账号",
       "drawerOpen": "打开自动签到编排",
-      "retryAction": "重试"
+      "retryAction": "重试",
+      "notify": {
+        "manageChannels": "通知渠道",
+        "manageChannelsAction": "管理通知渠道",
+        "badgeOnFailure": "失败通知",
+        "badgeAlways": "完成通知",
+        "pushTargets": "推送目标：{{targets}}",
+        "allEnabledTargets": "全部已启用渠道",
+        "desktopOption": "桌面通知",
+        "disabledSuffix": "（已停用）",
+        "deletedOption": "{{id}}（已删除）",
+        "rowLabel": "通知",
+        "modeOff": "不通知",
+        "modeOnFailure": "仅失败通知",
+        "modeAlways": "完成时通知",
+        "modeAria": "{{name}} 通知策略",
+        "channelsPlaceholder": "全部已启用渠道（默认）",
+        "channelsAria": "{{name}} 通知渠道",
+        "noEnabledTargets": "当前没有可用的已启用通知渠道",
+        "goConfigure": "去配置"
+      }
     }
   },
   "agentCli": {

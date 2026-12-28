@@ -158,6 +158,8 @@ export function buildPlanWindowPreviewGroups(
 export interface CheckinPlanProviderLike {
   providerId: string;
   customStartTime?: string | null;
+  notifyMode?: string | null;
+  notifyChannelIds?: readonly string[] | null;
 }
 
 export interface CheckinPlanLike {
@@ -305,5 +307,152 @@ export function summarizeCheckinHeaderBadge(
     todayFailed: snapshot.todayFailedAccounts ?? 0,
     nextRunAt,
     nextRunShort: formatBeijingShortTime(nextRunAt),
+  };
+}
+
+/** When a check-in channel sends result notifications. */
+export type CheckinNotifyModeValue = 'off' | 'on_failure' | 'always';
+
+/** Channel id representing the built-in desktop notification target. */
+export const CHECKIN_DESKTOP_NOTIFY_CHANNEL_ID = 'desktop';
+
+/** Normalize an untrusted notification mode; unknown / empty values fall back to `'off'`. */
+export function normalizeCheckinNotifyMode(raw?: string | null): CheckinNotifyModeValue {
+  const value = typeof raw === 'string' ? raw.trim() : '';
+  if (value === 'on_failure' || value === 'always') {
+    return value;
+  }
+  return 'off';
+}
+
+/** Trim, drop empty entries and de-duplicate channel ids while preserving order. */
+export function normalizeCheckinNotifyChannelIds(
+  ids?: readonly string[] | null,
+): string[] {
+  if (!Array.isArray(ids)) {
+    return [];
+  }
+  const result: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of ids) {
+    if (typeof raw !== 'string') {
+      continue;
+    }
+    const id = raw.trim();
+    if (!id || seen.has(id)) {
+      continue;
+    }
+    seen.add(id);
+    result.push(id);
+  }
+  return result;
+}
+
+/** Minimal notify settings shape needed to resolve check-in notification targets. */
+export interface CheckinNotifySettingsLike {
+  desktop: { enabled: boolean };
+  channels: ReadonlyArray<{ id: string; enabled: boolean }>;
+}
+
+export interface CheckinNotifyTargetStatus {
+  /** Normalized notification mode. */
+  mode: CheckinNotifyModeValue;
+  /** True when notifications are enabled (`mode !== 'off'`). */
+  active: boolean;
+  /** False when settings have not loaded yet; target checks are skipped. */
+  settingsLoaded: boolean;
+  /** True when an empty channel list targets every enabled channel. */
+  targetsAllEnabled: boolean;
+  /** Ids that will actually receive notifications (enabled targets only). */
+  enabledIds: string[];
+  /** Selected ids that exist but are disabled globally. */
+  disabledIds: string[];
+  /** Selected ids that no longer exist in the notification settings. */
+  missingIds: string[];
+  /** Whether at least one enabled notification target is available. */
+  hasEnabledTarget: boolean;
+}
+
+/**
+ * Resolve a channel's notification targets against the global task notify
+ * settings. An empty channel list means "every enabled channel" (desktop +
+ * enabled external channels); non-empty ids are classified one by one as
+ * enabled / disabled / missing.
+ */
+export function resolveCheckinNotifyTargetStatus(
+  mode: string | null | undefined,
+  channelIds: readonly string[] | null | undefined,
+  notifySettings: CheckinNotifySettingsLike | null | undefined,
+): CheckinNotifyTargetStatus {
+  const normalizedMode = normalizeCheckinNotifyMode(mode);
+  const active = normalizedMode !== 'off';
+  const normalizedIds = normalizeCheckinNotifyChannelIds(channelIds);
+  const targetsAllEnabled = normalizedIds.length === 0;
+
+  if (!notifySettings) {
+    return {
+      mode: normalizedMode,
+      active,
+      settingsLoaded: false,
+      targetsAllEnabled,
+      enabledIds: [],
+      disabledIds: [],
+      missingIds: [],
+      hasEnabledTarget: false,
+    };
+  }
+
+  const desktopEnabled = Boolean(notifySettings.desktop?.enabled);
+  const channelById = new Map<string, { id: string; enabled: boolean }>();
+  for (const channel of notifySettings.channels ?? []) {
+    const id = typeof channel?.id === 'string' ? channel.id.trim() : '';
+    if (id && !channelById.has(id)) {
+      channelById.set(id, channel);
+    }
+  }
+
+  const enabledIds: string[] = [];
+  const disabledIds: string[] = [];
+  const missingIds: string[] = [];
+
+  if (targetsAllEnabled) {
+    if (desktopEnabled) {
+      enabledIds.push(CHECKIN_DESKTOP_NOTIFY_CHANNEL_ID);
+    }
+    for (const channel of channelById.values()) {
+      if (channel.enabled) {
+        enabledIds.push(channel.id);
+      }
+    }
+  } else {
+    for (const id of normalizedIds) {
+      if (id === CHECKIN_DESKTOP_NOTIFY_CHANNEL_ID) {
+        if (desktopEnabled) {
+          enabledIds.push(id);
+        } else {
+          disabledIds.push(id);
+        }
+        continue;
+      }
+      const channel = channelById.get(id);
+      if (!channel) {
+        missingIds.push(id);
+      } else if (channel.enabled) {
+        enabledIds.push(id);
+      } else {
+        disabledIds.push(id);
+      }
+    }
+  }
+
+  return {
+    mode: normalizedMode,
+    active,
+    settingsLoaded: true,
+    targetsAllEnabled,
+    enabledIds,
+    disabledIds,
+    missingIds,
+    hasEnabledTarget: enabledIds.length > 0,
   };
 }

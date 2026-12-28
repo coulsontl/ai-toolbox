@@ -1150,11 +1150,22 @@ export interface PluginAccountCheckResult {
 
 // ---- check-in orchestration ------------------------------------------------
 
+/** When a check-in channel sends result notifications. */
+export type CheckinNotifyMode = 'off' | 'on_failure' | 'always';
+
 /** One provider enrolled in a check-in plan, with an optional custom start. */
 export interface CheckinPlanProvider {
   providerId: string;
   /** `HH:mm`; keeps the plan window duration and is clamped to 23:59. */
   customStartTime?: string | null;
+  /** Notification trigger; missing falls back to `'off'`. */
+  notifyMode?: CheckinNotifyMode;
+  /**
+   * Empty (or missing) notifies every enabled channel; non-empty sends only to
+   * the listed channel ids (`'desktop'` targets desktop notifications). The
+   * global notification settings' enabled state still applies.
+   */
+  notifyChannelIds?: string[];
 }
 
 /** One persisted daily check-in plan. */

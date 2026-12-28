@@ -1,7 +1,9 @@
 import React from 'react';
-import { App, Checkbox, Input, Modal } from '@/ui';
+import { App, Checkbox, Input, Modal, Select } from '@/ui';
 import {
+  Bell,
   CalendarClock,
+  CircleAlert,
   Clock,
   CornerDownRight,
   Save,
@@ -17,17 +19,23 @@ import {
   type CheckinScheduleSnapshot,
   type PluginAccountSummary,
   type PluginProviderRow,
+  type PluginTaskNotifySettings,
 } from '@/services';
 import PluginIcon from './PluginIcon';
 import {
+  CHECKIN_DESKTOP_NOTIFY_CHANNEL_ID,
   DEFAULT_CHECKIN_END_TIME,
   DEFAULT_CHECKIN_START_TIME,
   buildPlanWindowPreviewGroups,
   findProviderPlanConflicts,
   formatBeijingShortTime,
   formatHhmm,
+  normalizeCheckinNotifyChannelIds,
+  normalizeCheckinNotifyMode,
   parseHhmm,
+  resolveCheckinNotifyTargetStatus,
   resolvePlanProviderWindow,
+  type CheckinNotifyModeValue,
 } from '../utils/checkinHelpers';
 import { formatPluginError } from '../utils/pluginFormatters';
 import styles from './CheckinPlanEditorModal.module.less';
@@ -41,6 +49,10 @@ interface CheckinPlanEditorModalProps {
   providers: readonly PluginProviderRow[];
   accounts: readonly PluginAccountSummary[];
   snapshot: CheckinScheduleSnapshot | null;
+  /** Shared task notification settings; `null` when unavailable. */
+  notifySettings?: PluginTaskNotifySettings | null;
+  /** Opens the shared notification channel manager above this editor. */
+  onOpenNotifySettings?: () => void;
   onClose: () => void;
   onSaved: (plan: CheckinPlan) => void | Promise<void>;
 }
@@ -59,6 +71,8 @@ const CheckinPlanEditorModal: React.FC<CheckinPlanEditorModalProps> = ({
   providers,
   accounts,
   snapshot,
+  notifySettings = null,
+  onOpenNotifySettings,
   onClose,
   onSaved,
 }) => {
@@ -73,6 +87,12 @@ const CheckinPlanEditorModal: React.FC<CheckinPlanEditorModalProps> = ({
   );
   const [customStartByProvider, setCustomStartByProvider] = React.useState<
     Record<string, string>
+  >({});
+  const [notifyModeByProvider, setNotifyModeByProvider] = React.useState<
+    Record<string, CheckinNotifyModeValue>
+  >({});
+  const [notifyChannelsByProvider, setNotifyChannelsByProvider] = React.useState<
+    Record<string, string[]>
   >({});
   const [channelSearch, setChannelSearch] = React.useState('');
   const [saving, setSaving] = React.useState(false);
@@ -89,6 +109,8 @@ const CheckinPlanEditorModal: React.FC<CheckinPlanEditorModalProps> = ({
     setEndTime(plan?.endTime || DEFAULT_CHECKIN_END_TIME);
     const nextSelected = new Set<string>();
     const nextCustomStarts: Record<string, string> = {};
+    const nextNotifyModes: Record<string, CheckinNotifyModeValue> = {};
+    const nextNotifyChannels: Record<string, string[]> = {};
     for (const provider of plan?.providers ?? []) {
       const providerId = provider.providerId.trim();
       if (!providerId) {
@@ -98,9 +120,15 @@ const CheckinPlanEditorModal: React.FC<CheckinPlanEditorModalProps> = ({
       const rawCustom = (provider.customStartTime ?? '').trim();
       const parsedCustom = rawCustom ? parseHhmm(rawCustom) : null;
       nextCustomStarts[providerId] = parsedCustom === null ? '' : formatHhmm(parsedCustom);
+      nextNotifyModes[providerId] = normalizeCheckinNotifyMode(provider.notifyMode);
+      nextNotifyChannels[providerId] = normalizeCheckinNotifyChannelIds(
+        provider.notifyChannelIds,
+      );
     }
     setSelectedProviderIds(nextSelected);
     setCustomStartByProvider(nextCustomStarts);
+    setNotifyModeByProvider(nextNotifyModes);
+    setNotifyChannelsByProvider(nextNotifyChannels);
     setChannelSearch('');
     setSaving(false);
     setSaveError(null);
@@ -109,6 +137,62 @@ const CheckinPlanEditorModal: React.FC<CheckinPlanEditorModalProps> = ({
   const providerById = React.useMemo(
     () => new Map(providers.map((provider) => [provider.id, provider])),
     [providers],
+  );
+
+  const notifyChannelKindLabel = React.useCallback((kind: string): string => {
+    switch (kind) {
+      case 'wecom':
+        return t('plugins.tasks.notify.kindWecom');
+      case 'dingtalk':
+        return t('plugins.tasks.notify.kindDingtalk');
+      case 'webhook':
+        return t('plugins.tasks.notify.kindWebhook');
+      case 'telegram':
+        return t('plugins.tasks.notify.kindTelegram');
+      case 'bark':
+        return t('plugins.tasks.notify.kindBark');
+      default:
+        return kind;
+    }
+  }, [t]);
+
+  const notifyModeOptions = React.useMemo<
+    Array<{ value: CheckinNotifyModeValue; label: string }>
+  >(
+    () => [
+      { value: 'off', label: t('plugins.checkin.notify.modeOff') },
+      { value: 'on_failure', label: t('plugins.checkin.notify.modeOnFailure') },
+      { value: 'always', label: t('plugins.checkin.notify.modeAlways') },
+    ],
+    [t],
+  );
+
+  const notifyChannelOptions = React.useMemo(() => {
+    const desktopSuffix = notifySettings && !notifySettings.desktop.enabled
+      ? t('plugins.checkin.notify.disabledSuffix')
+      : '';
+    const options: Array<{ value: string; label: string }> = [
+      {
+        value: CHECKIN_DESKTOP_NOTIFY_CHANNEL_ID,
+        label: `${t('plugins.checkin.notify.desktopOption')}${desktopSuffix}`,
+      },
+    ];
+    for (const channel of notifySettings?.channels ?? []) {
+      const kindLabel = notifyChannelKindLabel(channel.kind);
+      const name = channel.name.trim() || kindLabel;
+      options.push({
+        value: channel.id,
+        label: `${kindLabel}: ${name}${
+          channel.enabled ? '' : t('plugins.checkin.notify.disabledSuffix')
+        }`,
+      });
+    }
+    return options;
+  }, [notifyChannelKindLabel, notifySettings, t]);
+
+  const notifyChannelOptionValues = React.useMemo(
+    () => new Set(notifyChannelOptions.map((option) => option.value)),
+    [notifyChannelOptions],
   );
 
   const channelCandidates = React.useMemo<ChannelCandidate[]>(() => {
@@ -315,6 +399,22 @@ const CheckinPlanEditorModal: React.FC<CheckinPlanEditorModalProps> = ({
     });
   };
 
+  const handleNotifyModeChange = (
+    providerId: string,
+    mode: CheckinNotifyModeValue,
+  ) => {
+    setSaveError(null);
+    setNotifyModeByProvider((current) => ({ ...current, [providerId]: mode }));
+  };
+
+  const handleNotifyChannelsChange = (providerId: string, ids: string[]) => {
+    setSaveError(null);
+    setNotifyChannelsByProvider((current) => ({
+      ...current,
+      [providerId]: normalizeCheckinNotifyChannelIds(ids),
+    }));
+  };
+
   const handleSave = async () => {
     if (!canSave || startMinutes === null || endMinutes === null) {
       return;
@@ -329,6 +429,12 @@ const CheckinPlanEditorModal: React.FC<CheckinPlanEditorModalProps> = ({
         return {
           providerId: candidate.providerId,
           customStartTime: parsed === null ? null : formatHhmm(parsed),
+          notifyMode: normalizeCheckinNotifyMode(
+            notifyModeByProvider[candidate.providerId],
+          ),
+          notifyChannelIds: normalizeCheckinNotifyChannelIds(
+            notifyChannelsByProvider[candidate.providerId],
+          ),
         };
       });
     const input: CheckinPlanInput = {
@@ -372,6 +478,29 @@ const CheckinPlanEditorModal: React.FC<CheckinPlanEditorModalProps> = ({
       ? (conflict.planName || t('plugins.checkin.defaultPlanName'))
       : '';
     const vendorUntil = vendorUntilByProvider.get(candidate.providerId);
+    const notifyMode = normalizeCheckinNotifyMode(notifyModeByProvider[candidate.providerId]);
+    const notifyChannelIds = normalizeCheckinNotifyChannelIds(
+      notifyChannelsByProvider[candidate.providerId],
+    );
+    const notifyTargetStatus = resolveCheckinNotifyTargetStatus(
+      notifyMode,
+      notifyChannelIds,
+      notifySettings,
+    );
+    const showNotifyTargetWarning = notifyMode !== 'off'
+      && notifyTargetStatus.settingsLoaded
+      && !notifyTargetStatus.hasEnabledTarget;
+    const fallbackNotifyChannelOptions = notifyChannelIds
+      .filter((id) => !notifyChannelOptionValues.has(id))
+      .map((id) => ({
+        value: id,
+        label: notifySettings
+          ? t('plugins.checkin.notify.deletedOption', { id })
+          : id,
+      }));
+    const notifyChannelSelectOptions = fallbackNotifyChannelOptions.length > 0
+      ? [...notifyChannelOptions, ...fallbackNotifyChannelOptions]
+      : notifyChannelOptions;
 
     let customHint = t('plugins.checkin.editor.followDefault');
     let customHintError = false;
@@ -393,58 +522,113 @@ const CheckinPlanEditorModal: React.FC<CheckinPlanEditorModalProps> = ({
         key={candidate.providerId}
         className={`${styles.channelRow} ${selected ? styles.channelRowSelected : ''}`}
       >
-        <Checkbox
-          checked={selected}
-          disabled={saving}
-          aria-label={candidate.name}
-          onChange={(event) => handleToggleProvider(candidate.providerId, event.target.checked)}
-        />
-        <PluginIcon icon={candidate.icon} name={candidate.name} size={26} />
-        <div className={styles.channelInfo}>
-          <div className={styles.channelNameRow}>
-            <span className={styles.channelName} title={candidate.name}>
-              {candidate.name}
+        <div className={styles.channelRowMain}>
+          <Checkbox
+            checked={selected}
+            disabled={saving}
+            aria-label={candidate.name}
+            onChange={(event) => handleToggleProvider(candidate.providerId, event.target.checked)}
+          />
+          <PluginIcon icon={candidate.icon} name={candidate.name} size={26} />
+          <div className={styles.channelInfo}>
+            <div className={styles.channelNameRow}>
+              <span className={styles.channelName} title={candidate.name}>
+                {candidate.name}
+              </span>
+              <span className={accountCount === 0 ? styles.channelAccountMuted : styles.channelAccountMeta}>
+                {accountCount === 0
+                  ? t('plugins.checkin.editor.noAccounts')
+                  : t('plugins.checkin.editor.accountCount', { count: accountCount })}
+              </span>
+            </div>
+            {conflict ? (
+              <span className={styles.conflictHint}>
+                <CornerDownRight size={11} aria-hidden="true" />
+                <span>{t('plugins.checkin.editor.conflictRow', { plan: conflictPlanName })}</span>
+              </span>
+            ) : null}
+            {vendorUntil ? (
+              <span className={styles.vendorHint}>
+                <Clock size={11} aria-hidden="true" />
+                <span>{t('plugins.checkin.editor.vendorUntil', { time: vendorUntil })}</span>
+              </span>
+            ) : null}
+          </div>
+          <div className={styles.channelCustom}>
+            <span className={styles.customLabel}>
+              {t('plugins.checkin.editor.customStartLabel')}
             </span>
-            <span className={accountCount === 0 ? styles.channelAccountMuted : styles.channelAccountMeta}>
-              {accountCount === 0
-                ? t('plugins.checkin.editor.noAccounts')
-                : t('plugins.checkin.editor.accountCount', { count: accountCount })}
+            <Input
+              className={styles.customInput}
+              value={rawCustomStart}
+              allowClear
+              maxLength={5}
+              disabled={!selected || saving}
+              placeholder={t('plugins.checkin.editor.customStartPlaceholder')}
+              aria-label={t('plugins.checkin.editor.customStartAria', { name: candidate.name })}
+              status={hasCustomError ? 'error' : undefined}
+              onChange={(event) => handleCustomStartChange(candidate.providerId, event.target.value)}
+              onBlur={() => handleCustomStartBlur(candidate.providerId)}
+              onPressEnter={() => handleCustomStartBlur(candidate.providerId)}
+            />
+            <span className={customHintError ? styles.customHintError : styles.customHint}>
+              {customHint}
             </span>
           </div>
-          {conflict ? (
-            <span className={styles.conflictHint}>
-              <CornerDownRight size={11} aria-hidden="true" />
-              <span>{t('plugins.checkin.editor.conflictRow', { plan: conflictPlanName })}</span>
-            </span>
-          ) : null}
-          {vendorUntil ? (
-            <span className={styles.vendorHint}>
-              <Clock size={11} aria-hidden="true" />
-              <span>{t('plugins.checkin.editor.vendorUntil', { time: vendorUntil })}</span>
-            </span>
-          ) : null}
         </div>
-        <div className={styles.channelCustom}>
-          <span className={styles.customLabel}>
-            {t('plugins.checkin.editor.customStartLabel')}
-          </span>
-          <Input
-            className={styles.customInput}
-            value={rawCustomStart}
-            allowClear
-            maxLength={5}
-            disabled={!selected || saving}
-            placeholder={t('plugins.checkin.editor.customStartPlaceholder')}
-            aria-label={t('plugins.checkin.editor.customStartAria', { name: candidate.name })}
-            status={hasCustomError ? 'error' : undefined}
-            onChange={(event) => handleCustomStartChange(candidate.providerId, event.target.value)}
-            onBlur={() => handleCustomStartBlur(candidate.providerId)}
-            onPressEnter={() => handleCustomStartBlur(candidate.providerId)}
-          />
-          <span className={customHintError ? styles.customHintError : styles.customHint}>
-            {customHint}
-          </span>
-        </div>
+        {selected ? (
+          <>
+            <div className={styles.channelNotifyRow}>
+              <span className={styles.notifyLabel}>
+                <Bell size={12} aria-hidden="true" />
+                <span>{t('plugins.checkin.notify.rowLabel')}</span>
+              </span>
+              <Select<CheckinNotifyModeValue>
+                className={styles.notifyModeSelect}
+                value={notifyMode}
+                disabled={saving}
+                popupMatchSelectWidth={false}
+                aria-label={t('plugins.checkin.notify.modeAria', { name: candidate.name })}
+                options={notifyModeOptions}
+                onChange={(value) => handleNotifyModeChange(candidate.providerId, value)}
+              />
+              {notifyMode !== 'off' ? (
+                <Select
+                  mode="multiple"
+                  className={styles.notifyChannelSelect}
+                  value={notifyChannelIds}
+                  disabled={saving}
+                  allowClear
+                  maxTagCount="responsive"
+                  popupMatchSelectWidth={false}
+                  placeholder={t('plugins.checkin.notify.channelsPlaceholder')}
+                  aria-label={t('plugins.checkin.notify.channelsAria', { name: candidate.name })}
+                  options={notifyChannelSelectOptions}
+                  onChange={(values: string[]) =>
+                    handleNotifyChannelsChange(candidate.providerId, values ?? [])}
+                />
+              ) : null}
+            </div>
+            {showNotifyTargetWarning ? (
+              <div className={styles.notifyWarningRow}>
+                <span className={styles.notifyWarningText}>
+                  <CircleAlert size={12} aria-hidden="true" />
+                  <span>{t('plugins.checkin.notify.noEnabledTargets')}</span>
+                </span>
+                {onOpenNotifySettings ? (
+                  <button
+                    type="button"
+                    className={styles.notifyWarningAction}
+                    disabled={saving}
+                    onClick={onOpenNotifySettings}
+                  >
+                    {t('plugins.checkin.notify.goConfigure')}
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
+          </>
+        ) : null}
       </div>
     );
   };
@@ -543,12 +727,25 @@ const CheckinPlanEditorModal: React.FC<CheckinPlanEditorModalProps> = ({
                 <h3 className={styles.sectionTitle}>
                   {t('plugins.checkin.editor.channelsSection')}
                 </h3>
-                <span className={styles.sectionMeta}>
-                  {t('plugins.checkin.editor.selectedCount', {
-                    selected: selectedProviderIds.size,
-                    total: channelCandidates.length,
-                  })}
-                </span>
+                <div className={styles.sectionHeaderActions}>
+                  <span className={styles.sectionMeta}>
+                    {t('plugins.checkin.editor.selectedCount', {
+                      selected: selectedProviderIds.size,
+                      total: channelCandidates.length,
+                    })}
+                  </span>
+                  {onOpenNotifySettings ? (
+                    <button
+                      type="button"
+                      className={styles.textButton}
+                      disabled={saving}
+                      onClick={onOpenNotifySettings}
+                    >
+                      <Bell size={13} aria-hidden="true" />
+                      <span>{t('plugins.checkin.notify.manageChannelsAction')}</span>
+                    </button>
+                  ) : null}
+                </div>
               </div>
               <div className={styles.channelToolbar}>
                 <Input

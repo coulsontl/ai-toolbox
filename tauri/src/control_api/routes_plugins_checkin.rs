@@ -26,16 +26,21 @@ use super::ServerContext;
 use crate::plugins::checkin::planner;
 use crate::plugins::checkin::store as checkin_store;
 use crate::plugins::checkin::types::{
-    CheckinPlan, CheckinPlanInput, CheckinPlanProvider, CheckinRetryConfig, CheckinRunsQuery,
-    DEFAULT_CHECKIN_END_TIME, DEFAULT_CHECKIN_START_TIME, MAX_FIXED_RETRY_TIMES,
-    MAX_MAX_RETRIES_PER_DAY, MAX_RETRY_DELAY_MINUTES, MIN_MAX_RETRIES_PER_DAY,
-    MIN_RETRY_DELAY_MINUTES,
+    CheckinNotifyMode, CheckinPlan, CheckinPlanInput, CheckinPlanProvider, CheckinRetryConfig,
+    CheckinRunsQuery, DEFAULT_CHECKIN_END_TIME, DEFAULT_CHECKIN_START_TIME,
+    MAX_FIXED_RETRY_TIMES, MAX_MAX_RETRIES_PER_DAY, MAX_RETRY_DELAY_MINUTES,
+    MIN_MAX_RETRIES_PER_DAY, MIN_RETRY_DELAY_MINUTES,
 };
 use crate::plugins::checkin::commands as checkin_commands;
 use crate::plugins::PluginManagerState;
 
 const PLAN_FIELDS: [&str; 6] = ["id", "name", "enabled", "startTime", "endTime", "providers"];
-const PLAN_PROVIDER_FIELDS: [&str; 2] = ["providerId", "customStartTime"];
+const PLAN_PROVIDER_FIELDS: [&str; 4] = [
+    "providerId",
+    "customStartTime",
+    "notifyMode",
+    "notifyChannelIds",
+];
 const RETRY_FIELDS: [&str; 5] = [
     "autoRetryEnabled",
     "retryDelayMinutes",
@@ -433,9 +438,57 @@ fn parse_plan_provider(value: &Value) -> ApiResult<CheckinPlanProvider> {
             ))
         }
     };
+    let notify_mode = match object.get("notifyMode") {
+        None | Some(Value::Null) => CheckinNotifyMode::Off,
+        Some(Value::String(value)) => match value.trim() {
+            "off" => CheckinNotifyMode::Off,
+            "on_failure" => CheckinNotifyMode::OnFailure,
+            "always" => CheckinNotifyMode::Always,
+            _ => {
+                return Err(ApiError::bad_request(
+                    "'notifyMode' must be one of off, on_failure, always",
+                ))
+            }
+        },
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "'notifyMode' must be one of off, on_failure, always",
+            ))
+        }
+    };
+    let notify_channel_ids = match object.get("notifyChannelIds") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => {
+            let mut ids: Vec<String> = Vec::with_capacity(items.len());
+            for item in items {
+                let raw = item.as_str().ok_or_else(|| {
+                    ApiError::bad_request(
+                        "'notifyChannelIds' entries must be non-empty strings",
+                    )
+                })?;
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(ApiError::bad_request(
+                        "'notifyChannelIds' entries must be non-empty strings",
+                    ));
+                }
+                if !ids.iter().any(|existing| existing == trimmed) {
+                    ids.push(trimmed.to_string());
+                }
+            }
+            ids
+        }
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "'notifyChannelIds' must be an array of channel ids",
+            ))
+        }
+    };
     Ok(CheckinPlanProvider {
         provider_id,
         custom_start_time,
+        notify_mode,
+        notify_channel_ids,
     })
 }
 
@@ -868,6 +921,70 @@ mod tests {
 
         for body in [json!({ "id": "other" }), json!({ "id": 42 })] {
             let error = parse_plan_input(&body, Some("plan-1")).unwrap_err();
+            assert_eq!(error.status, 400, "{body}");
+        }
+    }
+
+    #[test]
+    fn plan_provider_notify_fields_are_parsed_and_normalized() {
+        let input = parse_plan_input(
+            &json!({
+                "providers": [
+                    {
+                        "providerId": "alpha",
+                        "notifyMode": "on_failure",
+                        "notifyChannelIds": [" ch-a ", "ch-b", "ch-a", " ch-b "]
+                    },
+                    {
+                        "providerId": "beta",
+                        "notifyMode": "always",
+                        "notifyChannelIds": []
+                    },
+                    {
+                        "providerId": "gamma",
+                        "notifyMode": "off",
+                        "notifyChannelIds": ["ch-c"]
+                    },
+                    { "providerId": "delta" },
+                    { "providerId": "epsilon", "notifyMode": null, "notifyChannelIds": null }
+                ]
+            }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(input.providers[0].notify_mode, CheckinNotifyMode::OnFailure);
+        assert_eq!(
+            input.providers[0].notify_channel_ids,
+            vec!["ch-a".to_string(), "ch-b".to_string()]
+        );
+        assert_eq!(input.providers[1].notify_mode, CheckinNotifyMode::Always);
+        assert!(input.providers[1].notify_channel_ids.is_empty());
+        assert_eq!(input.providers[2].notify_mode, CheckinNotifyMode::Off);
+        assert_eq!(
+            input.providers[2].notify_channel_ids,
+            vec!["ch-c".to_string()]
+        );
+        assert_eq!(input.providers[3].notify_mode, CheckinNotifyMode::Off);
+        assert!(input.providers[3].notify_channel_ids.is_empty());
+        assert_eq!(input.providers[4].notify_mode, CheckinNotifyMode::Off);
+        assert!(input.providers[4].notify_channel_ids.is_empty());
+
+        let cases = [
+            json!({ "providers": [{ "providerId": "demo", "notifyMode": "sometimes" }] }),
+            json!({ "providers": [{ "providerId": "demo", "notifyMode": "ON_FAILURE" }] }),
+            json!({ "providers": [{ "providerId": "demo", "notifyMode": "" }] }),
+            json!({ "providers": [{ "providerId": "demo", "notifyMode": 1 }] }),
+            json!({ "providers": [{ "providerId": "demo", "notifyMode": true }] }),
+            json!({ "providers": [{ "providerId": "demo", "notifyChannelIds": "ch-a" }] }),
+            json!({ "providers": [{ "providerId": "demo", "notifyChannelIds": 1 }] }),
+            json!({ "providers": [{ "providerId": "demo", "notifyChannelIds": [42] }] }),
+            json!({ "providers": [{ "providerId": "demo", "notifyChannelIds": [null] }] }),
+            json!({ "providers": [{ "providerId": "demo", "notifyChannelIds": [""] }] }),
+            json!({ "providers": [{ "providerId": "demo", "notifyChannelIds": ["   "] }] }),
+            json!({ "providers": [{ "providerId": "demo", "notifyMode": "always", "extra": 1 }] }),
+        ];
+        for body in cases {
+            let error = parse_plan_input(&body, None).unwrap_err();
             assert_eq!(error.status, 400, "{body}");
         }
     }

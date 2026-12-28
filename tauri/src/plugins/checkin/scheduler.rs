@@ -26,6 +26,9 @@ use super::types::{CheckinRunRecord, RecordCheckinContext, RunCheckinPlanResult}
 const DEFAULT_INITIAL_DELAY: Duration = Duration::from_secs(30);
 const DEFAULT_TICK_INTERVAL: Duration = Duration::from_secs(30);
 const DEFAULT_INTER_ACCOUNT_GAP_SECS: (u64, u64) = (2, 6);
+const MAX_NOTIFY_TITLE_CHARS: usize = 120;
+const MAX_NOTIFY_BODY_CHARS: usize = 2000;
+const MAX_NOTIFY_MESSAGE_CHARS: usize = 200;
 
 /// Tunable scheduler timings, exposed so tests can disable real sleeps.
 #[derive(Clone, Debug)]
@@ -389,6 +392,290 @@ fn emit_run_changed(app: Option<&AppHandle>, record: &CheckinRunRecord) {
     }
 }
 
+/// One finished scheduled check-in waiting to be aggregated into a
+/// per-provider notification.
+#[derive(Clone, Debug, PartialEq)]
+struct PendingCheckinNotification {
+    plan_id: String,
+    plan_name: String,
+    provider_id: String,
+    provider_name: String,
+    account_key: String,
+    account_display_name: String,
+    source: String,
+    label: String,
+    outcome: String,
+    credit: Option<f64>,
+    streak: Option<u64>,
+    message: Option<String>,
+    notify_channel_ids: Vec<String>,
+    beijing_day: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct CheckinNotificationPayload {
+    event_name: &'static str,
+    title: String,
+    body: String,
+    data: Value,
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut truncated: String = text.chars().take(max_chars - 1).collect();
+    truncated.push('…');
+    truncated
+}
+
+fn sanitized_notification_message(message: Option<&str>) -> Option<String> {
+    let raw = message?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let redacted = crate::plugins::bun_host::redact_secrets(raw);
+    let single_line = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = single_line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(truncate_chars(trimmed, MAX_NOTIFY_MESSAGE_CHARS))
+}
+
+fn outcome_label(outcome: &str) -> &'static str {
+    match outcome.trim() {
+        "claimed" => "签到成功",
+        "done" => "今日已签",
+        "ineligible" => "无资格",
+        "inactive" => "账号未激活",
+        "captcha" => "需要验证",
+        "action_required" => "需要处理",
+        _ => "失败",
+    }
+}
+
+fn is_failure_outcome(outcome: &str) -> bool {
+    !matches!(
+        outcome.trim(),
+        "claimed" | "done" | "ineligible" | "inactive"
+    )
+}
+
+fn display_account_name(item: &PendingCheckinNotification) -> String {
+    let name = item.account_display_name.trim();
+    if !name.is_empty() {
+        return name.to_string();
+    }
+    let key = item.account_key.trim();
+    if !key.is_empty() {
+        return key.to_string();
+    }
+    "未知账号".to_string()
+}
+
+/// Group pending results by provider, preserving first-seen provider order.
+fn group_pending_notifications(
+    items: Vec<PendingCheckinNotification>,
+) -> Vec<Vec<PendingCheckinNotification>> {
+    let mut groups: Vec<Vec<PendingCheckinNotification>> = Vec::new();
+    for item in items {
+        let provider_id = item.provider_id.clone();
+        match groups.iter_mut().find(|group| {
+            group
+                .first()
+                .map(|first| first.provider_id == provider_id)
+                .unwrap_or(false)
+        }) {
+            Some(group) => group.push(item),
+            None => groups.push(vec![item]),
+        }
+    }
+    groups
+}
+
+/// Build one aggregated notification for a provider's pending results.
+fn build_checkin_notification(
+    items: &[PendingCheckinNotification],
+) -> Option<CheckinNotificationPayload> {
+    let first = items.first()?;
+    let provider_name = {
+        let name = first.provider_name.trim();
+        if name.is_empty() {
+            let id = first.provider_id.trim();
+            if id.is_empty() {
+                "签到渠道".to_string()
+            } else {
+                id.to_string()
+            }
+        } else {
+            name.to_string()
+        }
+    };
+    let plan_name = {
+        let name = first.plan_name.trim();
+        if name.is_empty() {
+            "默认计划".to_string()
+        } else {
+            name.to_string()
+        }
+    };
+    let total = items.len();
+    let failed = items
+        .iter()
+        .filter(|item| is_failure_outcome(&item.outcome))
+        .count();
+    let succeeded = total - failed;
+
+    let title = if failed == total {
+        if total == 1 {
+            format!(
+                "自动签到失败：{provider_name}（{}）",
+                display_account_name(first)
+            )
+        } else {
+            format!("自动签到失败：{provider_name}（{failed} 个账号失败）")
+        }
+    } else if failed == 0 {
+        if total == 1 {
+            format!(
+                "自动签到完成：{provider_name}（{}）",
+                display_account_name(first)
+            )
+        } else {
+            format!("自动签到完成：{provider_name}（{total} 个账号）")
+        }
+    } else {
+        format!("自动签到完成：{provider_name}（成功 {succeeded} / 失败 {failed}）")
+    };
+    let title = truncate_chars(&title, MAX_NOTIFY_TITLE_CHARS);
+
+    let mut labels: Vec<&str> = Vec::new();
+    for item in items {
+        let label = item.label.trim();
+        if !label.is_empty() && !labels.contains(&label) {
+            labels.push(label);
+        }
+    }
+    let trigger = if labels.is_empty() {
+        "定时签到".to_string()
+    } else {
+        labels.join(" / ")
+    };
+    let mut body_lines = vec![format!("计划：{plan_name}"), format!("触发：{trigger}")];
+    for item in items {
+        let account = display_account_name(item);
+        let mut line = format!("- {account}：{}", outcome_label(&item.outcome));
+        let mut details = Vec::new();
+        if let Some(credit) = item.credit {
+            details.push(format!("积分 {credit}"));
+        }
+        if let Some(streak) = item.streak {
+            details.push(format!("连签 {streak} 天"));
+        }
+        if !details.is_empty() {
+            line.push_str(&format!("（{}）", details.join("，")));
+        }
+        if let Some(message) = sanitized_notification_message(item.message.as_deref()) {
+            line.push_str(&format!(" — {message}"));
+        }
+        body_lines.push(line);
+    }
+    let body = truncate_chars(&body_lines.join("\n"), MAX_NOTIFY_BODY_CHARS);
+
+    let data_items: Vec<Value> = items
+        .iter()
+        .map(|item| {
+            json!({
+                "accountKey": &item.account_key,
+                "accountDisplayName": display_account_name(item),
+                "source": &item.source,
+                "outcome": &item.outcome,
+                "credit": item.credit,
+                "streak": item.streak,
+                "message": sanitized_notification_message(item.message.as_deref()),
+            })
+        })
+        .collect();
+    let event_name = if failed > 0 {
+        "checkin_failed"
+    } else {
+        "checkin_completed"
+    };
+    let data = json!({
+        "providerId": &first.provider_id,
+        "providerName": provider_name,
+        "planId": &first.plan_id,
+        "planName": plan_name,
+        "beijingDay": &first.beijing_day,
+        "total": total,
+        "succeeded": succeeded,
+        "failed": failed,
+        "items": data_items,
+    });
+    Some(CheckinNotificationPayload {
+        event_name,
+        title,
+        body,
+        data,
+    })
+}
+
+async fn dispatch_checkin_notifications(
+    app: &AppHandle,
+    manager: &PluginManagerState,
+    pending: Vec<PendingCheckinNotification>,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    let settings = match crate::plugins::tasks::store::get_notify_settings_record(manager.db()) {
+        Ok(settings) => settings,
+        Err(error) => {
+            log::warn!("Failed to read notification settings for check-in alerts: {error}");
+            return;
+        }
+    };
+    let client = match manager.http_client().await {
+        Ok(client) => client,
+        Err(error) => {
+            log::warn!("Failed to build the HTTP client for check-in alerts: {error}");
+            return;
+        }
+    };
+    for group in group_pending_notifications(pending) {
+        let Some(payload) = build_checkin_notification(&group) else {
+            continue;
+        };
+        let Some(first) = group.first() else {
+            continue;
+        };
+        let results = crate::plugins::tasks::notify::dispatch_notification_to_targets(
+            Some(app),
+            &client,
+            manager.paths(),
+            &settings,
+            Some(&first.notify_channel_ids),
+            payload.event_name,
+            &payload.title,
+            &payload.body,
+            &payload.data,
+        )
+        .await;
+        for (channel, result) in results {
+            if let Err(error) = result {
+                log::warn!(
+                    "Failed to send a check-in alert for {} via {channel}: {error}",
+                    first.provider_id
+                );
+            }
+        }
+    }
+}
+
 /// Why an immediate plan run skips one account. Manual runs ignore schedule
 /// enablement, terminal results and the vendor's `until` guard; only a
 /// disabled account or plugin cannot run.
@@ -480,6 +767,7 @@ async fn run_scheduled_tick(
     let scheduler_claims = SchedulerClaims {
         active_accounts: active_accounts.clone(),
     };
+    let mut pending_notifications: Vec<PendingCheckinNotification> = Vec::new();
     for (index, action) in actions.iter().enumerate() {
         if stop_requested.load(Ordering::SeqCst) {
             break;
@@ -502,13 +790,69 @@ async fn run_scheduled_tick(
         let recorded = execute_account_checkin(manager, &context).await;
         drop(claim);
         match recorded {
-            Ok(record) => emit_run_changed(Some(app), &record),
+            Ok(record) => {
+                emit_run_changed(Some(app), &record);
+                if planner::should_notify_checkin_result(
+                    action.notify_mode,
+                    &config.retry,
+                    &action.source,
+                    action.fixed_retry_slot.as_deref(),
+                    action.retry_count_before_run,
+                    &record.outcome,
+                ) {
+                    pending_notifications.push(PendingCheckinNotification {
+                        plan_id: action.plan_id.clone(),
+                        plan_name: action.plan_name.clone(),
+                        provider_id: action.provider_id.clone(),
+                        provider_name: action.provider_name.clone(),
+                        account_key: action.account_key.clone(),
+                        account_display_name: action.account_display_name.clone(),
+                        source: action.source.clone(),
+                        label: action.label.clone(),
+                        outcome: record.outcome.clone(),
+                        credit: record.credit,
+                        streak: record.streak,
+                        message: record.message.clone(),
+                        notify_channel_ids: action.notify_channel_ids.clone(),
+                        beijing_day: if record.beijing_day.trim().is_empty() {
+                            today.clone()
+                        } else {
+                            record.beijing_day.clone()
+                        },
+                    });
+                }
+            }
             Err(error) => {
                 log::warn!(
                     "Scheduled check-in for {}/{} could not be saved: {error}",
                     action.provider_id,
                     action.account_key
                 );
+                if planner::should_notify_checkin_result(
+                    action.notify_mode,
+                    &config.retry,
+                    &action.source,
+                    action.fixed_retry_slot.as_deref(),
+                    action.retry_count_before_run,
+                    "failed",
+                ) {
+                    pending_notifications.push(PendingCheckinNotification {
+                        plan_id: action.plan_id.clone(),
+                        plan_name: action.plan_name.clone(),
+                        provider_id: action.provider_id.clone(),
+                        provider_name: action.provider_name.clone(),
+                        account_key: action.account_key.clone(),
+                        account_display_name: action.account_display_name.clone(),
+                        source: action.source.clone(),
+                        label: action.label.clone(),
+                        outcome: "failed".to_string(),
+                        credit: None,
+                        streak: None,
+                        message: Some(error.clone()),
+                        notify_channel_ids: action.notify_channel_ids.clone(),
+                        beijing_day: today.clone(),
+                    });
+                }
                 emit_checkin_changed(
                     app,
                     json!({
@@ -531,6 +875,7 @@ async fn run_scheduled_tick(
             }
         }
     }
+    dispatch_checkin_notifications(app, manager, pending_notifications).await;
 }
 
 /// Claim helper for the tick loop; mirrors `CheckinScheduler::try_claim_account`
@@ -622,6 +967,8 @@ mod tests {
             window_end_mins: 7 * 60 + 30,
             scheduled_secs: 7 * 60 * 60,
             meta,
+            notify_mode: crate::plugins::checkin::types::CheckinNotifyMode::Off,
+            notify_channel_ids: Vec::new(),
         }
     }
 
@@ -808,6 +1155,7 @@ mod tests {
                 providers: vec![CheckinPlanProvider {
                     provider_id: "anyrouter".to_string(),
                     custom_start_time: None,
+                    ..CheckinPlanProvider::default()
                 }],
             },
         )
@@ -870,6 +1218,187 @@ mod tests {
         assert!(result.results.is_empty());
     }
 
+    fn pending_item(
+        provider_id: &str,
+        provider_name: &str,
+        account_key: &str,
+        account_display_name: &str,
+        outcome: &str,
+    ) -> PendingCheckinNotification {
+        PendingCheckinNotification {
+            plan_id: "plan-1".to_string(),
+            plan_name: "Morning".to_string(),
+            provider_id: provider_id.to_string(),
+            provider_name: provider_name.to_string(),
+            account_key: account_key.to_string(),
+            account_display_name: account_display_name.to_string(),
+            source: "scheduled".to_string(),
+            label: "定时签到".to_string(),
+            outcome: outcome.to_string(),
+            credit: None,
+            streak: None,
+            message: None,
+            notify_channel_ids: vec!["ch-a".to_string()],
+            beijing_day: "2026-12-19".to_string(),
+        }
+    }
+
+    #[test]
+    fn notification_titles_and_events_follow_outcome_mix() {
+        let failed = pending_item("demo", "Demo Channel", "demo#1", "Primary", "failed");
+        let payload = build_checkin_notification(std::slice::from_ref(&failed)).unwrap();
+        assert_eq!(payload.event_name, "checkin_failed");
+        assert_eq!(payload.title, "自动签到失败：Demo Channel（Primary）");
+        assert!(payload.body.contains("计划：Morning"), "{}", payload.body);
+        assert!(payload.body.contains("触发：定时签到"), "{}", payload.body);
+        assert!(payload.body.contains("- Primary：失败"), "{}", payload.body);
+        assert_eq!(payload.data["providerId"], "demo");
+        assert_eq!(payload.data["planId"], "plan-1");
+        assert_eq!(payload.data["beijingDay"], "2026-12-19");
+        assert_eq!(payload.data["total"], 1);
+        assert_eq!(payload.data["succeeded"], 0);
+        assert_eq!(payload.data["failed"], 1);
+        assert_eq!(payload.data["items"][0]["accountKey"], "demo#1");
+        assert_eq!(payload.data["items"][0]["outcome"], "failed");
+
+        let mut captcha = pending_item("demo", "Demo Channel", "demo#1", "Primary", "captcha");
+        captcha.message = Some("Open the page to solve the captcha".to_string());
+        let payload = build_checkin_notification(&[captcha]).unwrap();
+        assert_eq!(payload.event_name, "checkin_failed");
+        assert_eq!(payload.title, "自动签到失败：Demo Channel（Primary）");
+        assert!(payload.body.contains("- Primary：需要验证"), "{}", payload.body);
+        assert!(payload.body.contains("Open the page"), "{}", payload.body);
+
+        let action_required = pending_item(
+            "demo",
+            "Demo Channel",
+            "demo#1",
+            "Primary",
+            "action_required",
+        );
+        let payload = build_checkin_notification(&[action_required]).unwrap();
+        assert!(payload.body.contains("- Primary：需要处理"), "{}", payload.body);
+
+        let mut claimed = pending_item("demo", "Demo Channel", "demo#1", "Primary", "claimed");
+        claimed.credit = Some(1.5);
+        claimed.streak = Some(4);
+        let payload = build_checkin_notification(&[claimed]).unwrap();
+        assert_eq!(payload.event_name, "checkin_completed");
+        assert_eq!(payload.title, "自动签到完成：Demo Channel（Primary）");
+        assert!(payload.body.contains("- Primary：签到成功"), "{}", payload.body);
+        assert!(payload.body.contains("积分 1.5"), "{}", payload.body);
+        assert!(payload.body.contains("连签 4 天"), "{}", payload.body);
+        assert_eq!(payload.data["items"][0]["credit"], 1.5);
+        assert_eq!(payload.data["items"][0]["streak"], 4);
+
+        let multi_failed = vec![
+            pending_item("demo", "Demo Channel", "demo#1", "Primary", "failed"),
+            pending_item("demo", "Demo Channel", "demo#2", "Backup", "action_required"),
+        ];
+        let payload = build_checkin_notification(&multi_failed).unwrap();
+        assert_eq!(payload.event_name, "checkin_failed");
+        assert_eq!(payload.title, "自动签到失败：Demo Channel（2 个账号失败）");
+        assert_eq!(payload.data["failed"], 2);
+        assert_eq!(payload.data["succeeded"], 0);
+
+        let multi_success = vec![
+            pending_item("demo", "Demo Channel", "demo#1", "Primary", "claimed"),
+            pending_item("demo", "Demo Channel", "demo#2", "Backup", "done"),
+        ];
+        let payload = build_checkin_notification(&multi_success).unwrap();
+        assert_eq!(payload.event_name, "checkin_completed");
+        assert_eq!(payload.title, "自动签到完成：Demo Channel（2 个账号）");
+        assert!(payload.body.contains("今日已签"), "{}", payload.body);
+
+        let mixed = vec![
+            pending_item("demo", "Demo Channel", "demo#1", "Primary", "claimed"),
+            pending_item("demo", "Demo Channel", "demo#2", "Backup", "failed"),
+        ];
+        let payload = build_checkin_notification(&mixed).unwrap();
+        assert_eq!(payload.event_name, "checkin_failed");
+        assert_eq!(payload.title, "自动签到完成：Demo Channel（成功 1 / 失败 1）");
+        assert_eq!(payload.data["total"], 2);
+        assert_eq!(payload.data["succeeded"], 1);
+        assert_eq!(payload.data["failed"], 1);
+        assert_eq!(payload.data["items"][0]["outcome"], "claimed");
+        assert_eq!(payload.data["items"][1]["outcome"], "failed");
+    }
+
+    #[test]
+    fn notification_body_redacts_retains_trigger_labels_and_truncates() {
+        let mut first = pending_item("demo", "Demo Channel", "demo#1", "Primary", "failed");
+        first.label = "失败重试 #3".to_string();
+        first.message = Some(
+            "request failed: api_key=sk-live-secret12345\nsecond line".to_string(),
+        );
+        let mut second = pending_item("demo", "Demo Channel", "demo#2", "Backup", "failed");
+        second.label = "定时补签 12:00".to_string();
+        let payload = build_checkin_notification(&[first, second]).unwrap();
+        assert!(payload.body.contains("触发：失败重试 #3 / 定时补签 12:00"), "{}", payload.body);
+        assert!(!payload.body.contains("sk-live-secret12345"), "{}", payload.body);
+        assert!(payload.body.contains("***"), "{}", payload.body);
+        assert!(
+            payload.body.contains("request failed: api_key=*** second line"),
+            "{}",
+            payload.body
+        );
+        assert_eq!(
+            payload.data["items"][0]["message"],
+            "request failed: api_key=*** second line"
+        );
+
+        let mut long_message = pending_item("demo", "Demo Channel", "demo#1", "Primary", "failed");
+        long_message.message = Some("x".repeat(500));
+        let payload = build_checkin_notification(&[long_message]).unwrap();
+        let message = payload.data["items"][0]["message"].as_str().unwrap();
+        assert_eq!(message.chars().count(), MAX_NOTIFY_MESSAGE_CHARS);
+        assert!(message.ends_with('…'));
+
+        let many: Vec<PendingCheckinNotification> = (0..100)
+            .map(|index| {
+                let mut item = pending_item(
+                    "demo",
+                    "Demo Channel",
+                    &format!("demo#{index}"),
+                    &format!("Account {index}"),
+                    "failed",
+                );
+                item.message = Some("y".repeat(200));
+                item
+            })
+            .collect();
+        let payload = build_checkin_notification(&many).unwrap();
+        assert!(
+            payload.body.chars().count() <= MAX_NOTIFY_BODY_CHARS,
+            "body length {}",
+            payload.body.chars().count()
+        );
+        assert!(payload.title.chars().count() <= MAX_NOTIFY_TITLE_CHARS);
+
+        // Empty names fall back to readable defaults.
+        let mut anonymous = pending_item("  ", "  ", "demo#1", "  ", "failed");
+        anonymous.plan_name = "   ".to_string();
+        let payload = build_checkin_notification(&[anonymous]).unwrap();
+        assert!(payload.body.contains("计划：默认计划"), "{}", payload.body);
+        assert_eq!(payload.data["planName"], "默认计划");
+        assert_eq!(payload.title, "自动签到失败：签到渠道（demo#1）");
+    }
+
+    #[test]
+    fn pending_notifications_group_by_provider_in_first_seen_order() {
+        let items = vec![
+            pending_item("alpha", "Alpha", "alpha#1", "A1", "claimed"),
+            pending_item("beta", "Beta", "beta#1", "B1", "failed"),
+            pending_item("alpha", "Alpha", "alpha#2", "A2", "failed"),
+        ];
+        let groups = group_pending_notifications(items);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].len(), 2);
+        assert!(groups[0].iter().all(|item| item.provider_id == "alpha"));
+        assert_eq!(groups[1].len(), 1);
+        assert_eq!(groups[1][0].provider_id, "beta");
+    }
+
     #[tokio::test]
     async fn run_plan_now_rejects_unknown_plans_and_returns_empty_results_for_empty_plans() {
         let (manager, _dir) = test_manager();
@@ -909,6 +1438,7 @@ mod tests {
                 providers: vec![CheckinPlanProvider {
                     provider_id: "demo".to_string(),
                     custom_start_time: None,
+                    ..CheckinPlanProvider::default()
                 }],
             },
         )

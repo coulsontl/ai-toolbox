@@ -84,6 +84,8 @@ interface TaskNotifyModalProps {
   open: boolean;
   onClose: () => void;
   onSaved?: (settings: PluginTaskNotifySettings) => void;
+  /** Optional stacking order, e.g. when opened above another plugin modal. */
+  zIndex?: number;
 }
 
 const channelDraftFromView = (channel: PluginTaskNotifyChannel): ChannelDraft => ({
@@ -192,7 +194,12 @@ const effectiveHeaderCount = (channel: ChannelDraft): number => {
   return channel.headerNames.length;
 };
 
-const TaskNotifyModal: React.FC<TaskNotifyModalProps> = ({ open, onClose, onSaved }) => {
+const TaskNotifyModal: React.FC<TaskNotifyModalProps> = ({
+  open,
+  onClose,
+  onSaved,
+  zIndex,
+}) => {
   const { t } = useTranslation();
   const { message } = App.useApp();
   const channelSeqRef = React.useRef(0);
@@ -1041,6 +1048,7 @@ const TaskNotifyModal: React.FC<TaskNotifyModalProps> = ({ open, onClose, onSave
     <Modal
       open={open}
       onCancel={onClose}
+      zIndex={zIndex}
       rootClassName={`${styles.modalRoot} ${styles.notifyModal}`}
       title={t('plugins.tasks.notify.title')}
       closable={!saving}

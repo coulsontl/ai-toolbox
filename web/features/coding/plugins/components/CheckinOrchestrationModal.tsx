@@ -1,6 +1,7 @@
 import React from 'react';
 import {
   App,
+  AppButton,
   Input,
   InputNumber,
   Modal,
@@ -10,6 +11,7 @@ import {
   Tooltip,
 } from '@/ui';
 import {
+  Bell,
   CalendarCheck,
   ChevronDown,
   ChevronRight,
@@ -31,6 +33,7 @@ import { SegmentedTabs } from '@/components/common/SegmentedTabs';
 import {
   clearCheckinRuns,
   deleteCheckinPlan,
+  getPluginTaskNotifySettings,
   listCheckinRuns,
   runCheckinPlanNow,
   saveCheckinRetryConfig,
@@ -46,10 +49,13 @@ import {
   type CheckinWindowGroupView,
   type PluginAccountSummary,
   type PluginProviderRow,
+  type PluginTaskNotifySettings,
 } from '@/services';
 import PluginIcon from './PluginIcon';
 import CheckinPlanEditorModal from './CheckinPlanEditorModal';
+import TaskNotifyModal from './TaskNotifyModal';
 import {
+  CHECKIN_DESKTOP_NOTIFY_CHANNEL_ID,
   DEFAULT_MAX_RETRIES_PER_DAY,
   DEFAULT_RETRY_DELAY_MINUTES,
   MAX_FIXED_RETRY_TIMES,
@@ -60,6 +66,8 @@ import {
   formatBeijingDateTime,
   formatBeijingShortTime,
   formatHhmm,
+  normalizeCheckinNotifyChannelIds,
+  normalizeCheckinNotifyMode,
   normalizeWindowLabel,
   parseHhmm,
   resolvePlanProviderWindow,
@@ -155,6 +163,11 @@ const CheckinOrchestrationModal: React.FC<CheckinOrchestrationModalProps> = ({
   const [runningPlanId, setRunningPlanId] = React.useState<string | null>(null);
   const [editorOpen, setEditorOpen] = React.useState(false);
   const [editingPlan, setEditingPlan] = React.useState<CheckinPlan | null>(null);
+  const [notifySettings, setNotifySettings] = React.useState<PluginTaskNotifySettings | null>(
+    null,
+  );
+  const [notifyModalOpen, setNotifyModalOpen] = React.useState(false);
+  const notifySettingsRequestSeqRef = React.useRef(0);
 
   const [retryDraft, setRetryDraft] = React.useState<CheckinRetryConfig>(
     () => cloneRetryConfig(null),
@@ -201,6 +214,8 @@ const CheckinOrchestrationModal: React.FC<CheckinOrchestrationModalProps> = ({
     setRefreshing(false);
     setEditorOpen(false);
     setEditingPlan(null);
+    setNotifyModalOpen(false);
+    setNotifySettings(null);
     const serverRetry = cloneRetryConfig(snapshot?.config.retry);
     setRetryDraft(serverRetry);
     setRetryBaseline(serverRetry);
@@ -220,6 +235,28 @@ const CheckinOrchestrationModal: React.FC<CheckinOrchestrationModalProps> = ({
     setRunsLoading(false);
     setClearingRuns(false);
     runsRequestSeqRef.current += 1;
+  }, [open]);
+
+  // Silently prime the shared notification settings so channel choices can
+  // explain disabled / missing targets. Failure never blocks the workbench.
+  React.useEffect(() => {
+    if (!open) {
+      notifySettingsRequestSeqRef.current += 1;
+      return;
+    }
+    const seq = notifySettingsRequestSeqRef.current + 1;
+    notifySettingsRequestSeqRef.current = seq;
+    void getPluginTaskNotifySettings()
+      .then((settings) => {
+        if (seq === notifySettingsRequestSeqRef.current) {
+          setNotifySettings(settings);
+        }
+      })
+      .catch(() => {
+        if (seq === notifySettingsRequestSeqRef.current) {
+          setNotifySettings(null);
+        }
+      });
   }, [open]);
 
   // Follow server-side retry changes only while the form is clean.
@@ -255,6 +292,53 @@ const CheckinOrchestrationModal: React.FC<CheckinOrchestrationModalProps> = ({
     (overview) => overview.plan.providers.length > 0,
   ) ?? false;
   const hasAnyCheckinChannel = checkinProviders.length > 0 || snapshotHasPlanChannels;
+
+  const notifyChannelKindLabel = React.useCallback((kind: string): string => {
+    switch (kind) {
+      case 'wecom':
+        return t('plugins.tasks.notify.kindWecom');
+      case 'dingtalk':
+        return t('plugins.tasks.notify.kindDingtalk');
+      case 'webhook':
+        return t('plugins.tasks.notify.kindWebhook');
+      case 'telegram':
+        return t('plugins.tasks.notify.kindTelegram');
+      case 'bark':
+        return t('plugins.tasks.notify.kindBark');
+      default:
+        return kind;
+    }
+  }, [t]);
+
+  const formatNotifyTargets = (rawChannelIds?: readonly string[] | null): string => {
+    const channelIds = normalizeCheckinNotifyChannelIds(rawChannelIds);
+    if (channelIds.length === 0) {
+      return t('plugins.checkin.notify.allEnabledTargets');
+    }
+    const channelById = new Map(
+      (notifySettings?.channels ?? []).map((channel) => [channel.id, channel]),
+    );
+    const labels = channelIds.map((id) => {
+      if (id === CHECKIN_DESKTOP_NOTIFY_CHANNEL_ID) {
+        const desktopLabel = t('plugins.checkin.notify.desktopOption');
+        return notifySettings && !notifySettings.desktop.enabled
+          ? `${desktopLabel}${t('plugins.checkin.notify.disabledSuffix')}`
+          : desktopLabel;
+      }
+      const channel = channelById.get(id);
+      if (!channel) {
+        return notifySettings
+          ? t('plugins.checkin.notify.deletedOption', { id })
+          : id;
+      }
+      const kindLabel = notifyChannelKindLabel(channel.kind);
+      const name = channel.name.trim() || kindLabel;
+      return channel.enabled
+        ? name
+        : `${name}${t('plugins.checkin.notify.disabledSuffix')}`;
+    });
+    return labels.join(t('plugins.checkin.listSeparator'));
+  };
 
   const globalEnabled = Boolean(snapshot?.config.enabled);
   const nextRunShort = formatBeijingShortTime(snapshot?.nextRunAt);
@@ -848,6 +932,9 @@ const CheckinOrchestrationModal: React.FC<CheckinOrchestrationModalProps> = ({
                 ).length;
                 const failed = slots.filter((slot) => slot.status === 'failed').length;
                 const total = slots.length;
+                const providerNotifyMode = normalizeCheckinNotifyMode(
+                  planProvider.notifyMode,
+                );
                 return (
                   <div key={providerId} className={styles.channelItem}>
                     <div className={styles.channelItemHead}>
@@ -877,6 +964,25 @@ const CheckinOrchestrationModal: React.FC<CheckinOrchestrationModalProps> = ({
                               <span className={styles.channelFailedText}>
                                 {t('plugins.checkin.plans.channelFailed', { failed })}
                               </span>
+                            </>
+                          ) : null}
+                          {providerNotifyMode !== 'off' ? (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <Tooltip
+                                title={t('plugins.checkin.notify.pushTargets', {
+                                  targets: formatNotifyTargets(planProvider.notifyChannelIds),
+                                })}
+                              >
+                                <span className={styles.notifyBadge} tabIndex={0}>
+                                  <Bell size={11} aria-hidden="true" />
+                                  <span>
+                                    {providerNotifyMode === 'always'
+                                      ? t('plugins.checkin.notify.badgeAlways')
+                                      : t('plugins.checkin.notify.badgeOnFailure')}
+                                  </span>
+                                </span>
+                              </Tooltip>
                             </>
                           ) : null}
                         </span>
@@ -1381,6 +1487,13 @@ const CheckinOrchestrationModal: React.FC<CheckinOrchestrationModalProps> = ({
               onChange={setActiveTab}
             />
             <div className={styles.topActions}>
+              <AppButton
+                size="md"
+                icon={<Bell size={14} aria-hidden="true" />}
+                onClick={() => setNotifyModalOpen(true)}
+              >
+                {t('plugins.checkin.notify.manageChannels')}
+              </AppButton>
               <span className={styles.scheduleStatus}>
                 <span className={`${styles.statusDot} ${statusDotClass}`} aria-hidden="true" />
                 <span>{scheduleStatusText}</span>
@@ -1458,11 +1571,20 @@ const CheckinOrchestrationModal: React.FC<CheckinOrchestrationModalProps> = ({
         providers={providers}
         accounts={accounts}
         snapshot={snapshot}
+        notifySettings={notifySettings}
+        onOpenNotifySettings={() => setNotifyModalOpen(true)}
         onClose={() => {
           setEditorOpen(false);
           setEditingPlan(null);
         }}
         onSaved={handleEditorSaved}
+      />
+
+      <TaskNotifyModal
+        open={open && notifyModalOpen}
+        zIndex={1300}
+        onClose={() => setNotifyModalOpen(false)}
+        onSaved={(saved) => setNotifySettings(saved)}
       />
     </>
   );

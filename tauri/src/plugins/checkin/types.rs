@@ -46,8 +46,19 @@ fn default_end_time() -> String {
     DEFAULT_CHECKIN_END_TIME.to_string()
 }
 
+/// When a scheduled check-in should notify the user's notification channels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckinNotifyMode {
+    #[default]
+    Off,
+    OnFailure,
+    Always,
+}
+
 /// One provider inside a check-in plan, with an optional per-channel start
-/// override that keeps the plan's window duration.
+/// override that keeps the plan's window duration and optional notification
+/// routing. Records written by older builds decode with notifications off.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CheckinPlanProvider {
@@ -55,6 +66,10 @@ pub struct CheckinPlanProvider {
     pub provider_id: String,
     #[serde(default)]
     pub custom_start_time: Option<String>,
+    #[serde(default)]
+    pub notify_mode: CheckinNotifyMode,
+    #[serde(default)]
+    pub notify_channel_ids: Vec<String>,
 }
 
 /// One persisted check-in plan.

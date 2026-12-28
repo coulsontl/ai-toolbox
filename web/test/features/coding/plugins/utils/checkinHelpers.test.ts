@@ -4,6 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  CHECKIN_DESKTOP_NOTIFY_CHANNEL_ID,
   DEFAULT_CHECKIN_END_TIME,
   DEFAULT_CHECKIN_START_TIME,
   buildPlanWindowPreviewGroups,
@@ -11,8 +12,11 @@ import {
   formatBeijingDateTime,
   formatBeijingShortTime,
   formatHhmm,
+  normalizeCheckinNotifyChannelIds,
+  normalizeCheckinNotifyMode,
   normalizeWindowLabel,
   parseHhmm,
+  resolveCheckinNotifyTargetStatus,
   resolvePlanProviderWindow,
   summarizeCheckinHeaderBadge,
 } from '../../../../../features/coding/plugins/utils/checkinHelpers.ts';
@@ -240,4 +244,158 @@ test('summarizeCheckinHeaderBadge reports progress, next run and active state', 
     plans: [{ plan: { enabled: false }, totalAccounts: 5 }],
   };
   assert.equal(summarizeCheckinHeaderBadge(disabledPlanSnapshot)?.active, false);
+});
+
+test('normalizeCheckinNotifyMode keeps known modes and falls back to off', () => {
+  assert.equal(CHECKIN_DESKTOP_NOTIFY_CHANNEL_ID, 'desktop');
+  assert.equal(normalizeCheckinNotifyMode('off'), 'off');
+  assert.equal(normalizeCheckinNotifyMode('on_failure'), 'on_failure');
+  assert.equal(normalizeCheckinNotifyMode('always'), 'always');
+  assert.equal(normalizeCheckinNotifyMode(' on_failure '), 'on_failure');
+  assert.equal(normalizeCheckinNotifyMode(''), 'off');
+  assert.equal(normalizeCheckinNotifyMode('   '), 'off');
+  assert.equal(normalizeCheckinNotifyMode(null), 'off');
+  assert.equal(normalizeCheckinNotifyMode(undefined), 'off');
+  assert.equal(normalizeCheckinNotifyMode('ALWAYS'), 'off');
+  assert.equal(normalizeCheckinNotifyMode('unknown'), 'off');
+});
+
+test('normalizeCheckinNotifyChannelIds trims, drops empties and de-duplicates in order', () => {
+  assert.deepEqual(normalizeCheckinNotifyChannelIds(undefined), []);
+  assert.deepEqual(normalizeCheckinNotifyChannelIds(null), []);
+  assert.deepEqual(normalizeCheckinNotifyChannelIds([]), []);
+  assert.deepEqual(normalizeCheckinNotifyChannelIds(['', '   ']), []);
+  assert.deepEqual(
+    normalizeCheckinNotifyChannelIds([
+      ' desktop ',
+      'chan-b',
+      '',
+      '  ',
+      'chan-b',
+      'desktop',
+      'chan-a',
+    ]),
+    ['desktop', 'chan-b', 'chan-a'],
+  );
+});
+
+test('resolveCheckinNotifyTargetStatus handles all-enabled targets and null settings', () => {
+  const settings = {
+    desktop: { enabled: true },
+    channels: [
+      { id: 'chan-a', enabled: true },
+      { id: 'chan-b', enabled: false },
+      { id: 'chan-c', enabled: true },
+    ],
+  };
+
+  assert.deepEqual(resolveCheckinNotifyTargetStatus('always', [], settings), {
+    mode: 'always',
+    active: true,
+    settingsLoaded: true,
+    targetsAllEnabled: true,
+    enabledIds: ['desktop', 'chan-a', 'chan-c'],
+    disabledIds: [],
+    missingIds: [],
+    hasEnabledTarget: true,
+  });
+
+  assert.deepEqual(resolveCheckinNotifyTargetStatus('bogus', [], settings), {
+    mode: 'off',
+    active: false,
+    settingsLoaded: true,
+    targetsAllEnabled: true,
+    enabledIds: ['desktop', 'chan-a', 'chan-c'],
+    disabledIds: [],
+    missingIds: [],
+    hasEnabledTarget: true,
+  });
+
+  assert.deepEqual(
+    resolveCheckinNotifyTargetStatus('on_failure', [], {
+      desktop: { enabled: false },
+      channels: [{ id: 'chan-b', enabled: false }],
+    }),
+    {
+      mode: 'on_failure',
+      active: true,
+      settingsLoaded: true,
+      targetsAllEnabled: true,
+      enabledIds: [],
+      disabledIds: [],
+      missingIds: [],
+      hasEnabledTarget: false,
+    },
+  );
+
+  assert.deepEqual(resolveCheckinNotifyTargetStatus('always', ['chan-a'], null), {
+    mode: 'always',
+    active: true,
+    settingsLoaded: false,
+    targetsAllEnabled: false,
+    enabledIds: [],
+    disabledIds: [],
+    missingIds: [],
+    hasEnabledTarget: false,
+  });
+});
+
+test('resolveCheckinNotifyTargetStatus classifies selected targets', () => {
+  const settings = {
+    desktop: { enabled: false },
+    channels: [
+      { id: 'chan-a', enabled: false },
+      { id: 'chan-b', enabled: true },
+      { id: 'chan-c', enabled: true },
+    ],
+  };
+
+  assert.deepEqual(
+    resolveCheckinNotifyTargetStatus(
+      'always',
+      [' desktop ', 'chan-a', 'chan-b', 'chan-a', 'missing-x', 'chan-c'],
+      settings,
+    ),
+    {
+      mode: 'always',
+      active: true,
+      settingsLoaded: true,
+      targetsAllEnabled: false,
+      enabledIds: ['chan-b', 'chan-c'],
+      disabledIds: ['desktop', 'chan-a'],
+      missingIds: ['missing-x'],
+      hasEnabledTarget: true,
+    },
+  );
+
+  assert.deepEqual(
+    resolveCheckinNotifyTargetStatus('on_failure', ['desktop', 'chan-a', 'gone'], settings),
+    {
+      mode: 'on_failure',
+      active: true,
+      settingsLoaded: true,
+      targetsAllEnabled: false,
+      enabledIds: [],
+      disabledIds: ['desktop', 'chan-a'],
+      missingIds: ['gone'],
+      hasEnabledTarget: false,
+    },
+  );
+
+  assert.deepEqual(
+    resolveCheckinNotifyTargetStatus('on_failure', ['desktop'], {
+      desktop: { enabled: true },
+      channels: [],
+    }),
+    {
+      mode: 'on_failure',
+      active: true,
+      settingsLoaded: true,
+      targetsAllEnabled: false,
+      enabledIds: ['desktop'],
+      disabledIds: [],
+      missingIds: [],
+      hasEnabledTarget: true,
+    },
+  );
 });

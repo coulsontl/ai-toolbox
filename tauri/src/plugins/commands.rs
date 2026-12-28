@@ -4952,10 +4952,12 @@ mod tests {
                     crate::plugins::checkin::types::CheckinPlanProvider {
                         provider_id: "plan-only".to_string(),
                         custom_start_time: None,
+                        ..Default::default()
                     },
                     crate::plugins::checkin::types::CheckinPlanProvider {
                         provider_id: "qoder".to_string(),
                         custom_start_time: None,
+                        ..Default::default()
                     },
                 ],
             },

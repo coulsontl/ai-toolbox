@@ -15,8 +15,8 @@ use sha2::{Digest, Sha256};
 use crate::plugins::types::PluginAccountMetaRecord;
 
 use super::types::{
-    CheckinPlan, CheckinRetryConfig, CheckinScheduleConfig, DEFAULT_CHECKIN_END_TIME,
-    DEFAULT_CHECKIN_START_TIME,
+    CheckinNotifyMode, CheckinPlan, CheckinRetryConfig, CheckinScheduleConfig,
+    DEFAULT_CHECKIN_END_TIME, DEFAULT_CHECKIN_START_TIME,
 };
 
 const ORDER_HASH_PREFIX: &str = "ai-toolbox:checkin-order:v1";
@@ -250,6 +250,8 @@ pub struct CheckinAccountInput {
     /// Today's deterministic slot in seconds since Beijing midnight.
     pub scheduled_secs: u32,
     pub meta: PluginAccountMetaRecord,
+    pub notify_mode: CheckinNotifyMode,
+    pub notify_channel_ids: Vec<String>,
 }
 
 pub struct CheckinEvaluationInputs<'a> {
@@ -275,6 +277,11 @@ pub struct DueCheckinAction {
     /// `YYYY-MM-DD HH:mm` marker for a fixed retry slot, if this action is
     /// one; persisted so the same slot never fires twice on a day.
     pub fixed_retry_slot: Option<String>,
+    /// Same-day retry counter before this action runs, matching the value
+    /// `apply_checkin_result_to_record` would have read.
+    pub retry_count_before_run: u32,
+    pub notify_mode: CheckinNotifyMode,
+    pub notify_channel_ids: Vec<String>,
 }
 
 fn parsed_outcome(meta: &PluginAccountMetaRecord) -> Option<&str> {
@@ -397,6 +404,11 @@ fn action_for_account(
     let scheduled_at = beijing_datetime(today_date, input.scheduled_secs)
         .map(|dt| dt.to_rfc3339())
         .unwrap_or_default();
+    let effective_retries = if same_day {
+        meta.last_checkin_retry_count
+    } else {
+        0
+    };
     let base_action = |source: &str, label: String, fixed_retry_slot: Option<String>| {
         DueCheckinAction {
             plan_id: input.plan_id.clone(),
@@ -410,6 +422,9 @@ fn action_for_account(
             window_label: label_window.clone(),
             scheduled_at: scheduled_at.clone(),
             fixed_retry_slot,
+            retry_count_before_run: effective_retries,
+            notify_mode: input.notify_mode,
+            notify_channel_ids: input.notify_channel_ids.clone(),
         }
     };
 
@@ -417,12 +432,6 @@ fn action_for_account(
     if !has_checked_today && now_secs >= input.scheduled_secs {
         return Some(base_action("scheduled", "定时签到".to_string(), None));
     }
-
-    let effective_retries = if same_day {
-        meta.last_checkin_retry_count
-    } else {
-        0
-    };
     let retry = &config.retry;
     if same_day && outcome == Some("failed") {
         if retry.auto_retry_enabled && effective_retries < retry.max_retries_per_day {
@@ -493,6 +502,56 @@ pub fn evaluate_due_actions(
             )
         })
         .collect()
+}
+
+/// Retry counter after one check-in run, matching
+/// `store::apply_checkin_result_to_record`: `source == "retry"` increments the
+/// previous same-day count; every other source resets it to zero.
+pub fn retry_count_after_checkin(source: &str, retry_count_before_run: u32) -> u32 {
+    if source.trim() == "retry" {
+        retry_count_before_run.saturating_add(1)
+    } else {
+        0
+    }
+}
+
+/// Whether a scheduled check-in result should trigger a notification.
+///
+/// Only automatic ticks call this; manual runs never notify.
+/// - `Off` never notifies.
+/// - `claimed` / `done` / `ineligible` / `inactive` notify only under `Always`.
+/// - `captcha` / `action_required` need manual action and notify under
+///   `OnFailure` and `Always`.
+/// - Any other outcome (including `failed` and unknown errors) is a retryable
+///   failure: it stays silent while another automatic delayed retry is still
+///   scheduled (`autoRetryEnabled`, not a fixed retry slot, and the retry
+///   counter after this run is below `maxRetriesPerDay`), otherwise it
+///   notifies under `OnFailure` and `Always`.
+pub fn should_notify_checkin_result(
+    notify_mode: CheckinNotifyMode,
+    retry: &CheckinRetryConfig,
+    source: &str,
+    fixed_retry_slot: Option<&str>,
+    retry_count_before_run: u32,
+    outcome: &str,
+) -> bool {
+    if notify_mode == CheckinNotifyMode::Off {
+        return false;
+    }
+    let outcome = outcome.trim();
+    match outcome {
+        "claimed" | "done" | "ineligible" | "inactive" => {
+            notify_mode == CheckinNotifyMode::Always
+        }
+        "captcha" | "action_required" => true,
+        _ => {
+            let retry_count_after_run = retry_count_after_checkin(source, retry_count_before_run);
+            let will_auto_retry = retry.auto_retry_enabled
+                && fixed_retry_slot.is_none()
+                && retry_count_after_run < retry.max_retries_per_day;
+            !will_auto_retry
+        }
+    }
 }
 
 fn keep_earliest(slot: &mut Option<DateTime<FixedOffset>>, candidate: DateTime<FixedOffset>) {
@@ -746,6 +805,7 @@ mod tests {
             providers: vec![CheckinPlanProvider {
                 provider_id: "demo".to_string(),
                 custom_start_time: None,
+                ..CheckinPlanProvider::default()
             }],
             last_run_at: None,
         }
@@ -777,6 +837,8 @@ mod tests {
             window_end_mins: end_mins,
             scheduled_secs,
             meta,
+            notify_mode: CheckinNotifyMode::Off,
+            notify_channel_ids: Vec::new(),
         }
     }
 
@@ -1357,6 +1419,197 @@ mod tests {
             &meta,
             at("2026-12-19T10:05:00+08:00")
         ));
+    }
+
+    #[test]
+    fn notification_decision_respects_mode_and_outcome_class() {
+        let retry = CheckinRetryConfig::default();
+        for outcome in [
+            "claimed",
+            "done",
+            "ineligible",
+            "inactive",
+            "captcha",
+            "action_required",
+            "failed",
+            "unknown_error",
+        ] {
+            assert!(
+                !should_notify_checkin_result(
+                    CheckinNotifyMode::Off,
+                    &retry,
+                    "scheduled",
+                    None,
+                    0,
+                    outcome,
+                ),
+                "off must never notify for {outcome}"
+            );
+        }
+
+        for outcome in ["claimed", "done", "ineligible", "inactive"] {
+            assert!(
+                !should_notify_checkin_result(
+                    CheckinNotifyMode::OnFailure,
+                    &retry,
+                    "scheduled",
+                    None,
+                    0,
+                    outcome,
+                ),
+                "on_failure must ignore {outcome}"
+            );
+            assert!(
+                should_notify_checkin_result(
+                    CheckinNotifyMode::Always,
+                    &retry,
+                    "scheduled",
+                    None,
+                    0,
+                    outcome,
+                ),
+                "always must notify for {outcome}"
+            );
+        }
+
+        for outcome in ["captcha", "action_required"] {
+            for mode in [CheckinNotifyMode::OnFailure, CheckinNotifyMode::Always] {
+                assert!(
+                    should_notify_checkin_result(mode, &retry, "scheduled", None, 0, outcome),
+                    "{mode:?} must notify for {outcome}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn notification_decision_waits_while_an_automatic_retry_is_still_due() {
+        let retry = CheckinRetryConfig {
+            auto_retry_enabled: true,
+            max_retries_per_day: 3,
+            ..CheckinRetryConfig::default()
+        };
+        for mode in [CheckinNotifyMode::OnFailure, CheckinNotifyMode::Always] {
+            // Scheduled failure resets the counter to 0 < 3: retries remain.
+            assert!(!should_notify_checkin_result(
+                mode, &retry, "scheduled", None, 2, "failed",
+            ));
+            // Retry #1 / #2 still leave room for another delayed retry.
+            assert!(!should_notify_checkin_result(
+                mode, &retry, "retry", None, 0, "failed",
+            ));
+            assert!(!should_notify_checkin_result(
+                mode, &retry, "retry", None, 1, "failed",
+            ));
+            // Retry #3 reaches max_retries_per_day: exhausted, notify.
+            assert!(should_notify_checkin_result(
+                mode, &retry, "retry", None, 2, "failed",
+            ));
+            // Unknown failure outcomes follow the same retry rules.
+            assert!(!should_notify_checkin_result(
+                mode, &retry, "scheduled", None, 0, "weird_error",
+            ));
+            assert!(should_notify_checkin_result(
+                mode, &retry, "retry", None, 2, "weird_error",
+            ));
+            // Fixed retry slots notify immediately even with retries left.
+            assert!(should_notify_checkin_result(
+                mode,
+                &retry,
+                "retry",
+                Some("2026-12-19 12:00"),
+                0,
+                "failed",
+            ));
+        }
+
+        // Auto retry off: the very first failure is final.
+        let no_auto = CheckinRetryConfig {
+            auto_retry_enabled: false,
+            max_retries_per_day: 3,
+            ..CheckinRetryConfig::default()
+        };
+        for mode in [CheckinNotifyMode::OnFailure, CheckinNotifyMode::Always] {
+            assert!(should_notify_checkin_result(
+                mode, &no_auto, "scheduled", None, 0, "failed",
+            ));
+        }
+
+        // Single allowed retry: retry #1 exhausts the daily budget.
+        let single = CheckinRetryConfig {
+            auto_retry_enabled: true,
+            max_retries_per_day: 1,
+            ..CheckinRetryConfig::default()
+        };
+        assert!(!should_notify_checkin_result(
+            CheckinNotifyMode::OnFailure,
+            &single,
+            "scheduled",
+            None,
+            0,
+            "failed",
+        ));
+        assert!(should_notify_checkin_result(
+            CheckinNotifyMode::OnFailure,
+            &single,
+            "retry",
+            None,
+            0,
+            "failed",
+        ));
+    }
+
+    #[test]
+    fn retry_count_after_checkin_matches_result_recording() {
+        assert_eq!(retry_count_after_checkin("scheduled", 5), 0);
+        assert_eq!(retry_count_after_checkin("manual", 5), 0);
+        assert_eq!(retry_count_after_checkin("retry", 0), 1);
+        assert_eq!(retry_count_after_checkin("retry", 2), 3);
+    }
+
+    #[test]
+    fn due_actions_carry_notify_config_and_retry_count_before_run() {
+        let plan = plan("p", "07:00", "07:30");
+        let config = config_with_plan(plan.clone());
+        let mut scheduled_input = input(&plan, 420 * 60, base_meta("demo"));
+        scheduled_input.notify_mode = CheckinNotifyMode::OnFailure;
+        scheduled_input.notify_channel_ids = vec!["ch-a".to_string(), "ch-b".to_string()];
+        let due = evaluate_due_actions(
+            &CheckinEvaluationInputs {
+                config: &config,
+                accounts: &[scheduled_input],
+            },
+            at("2026-12-19T07:05:00+08:00"),
+        );
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].source, "scheduled");
+        assert_eq!(due[0].retry_count_before_run, 0);
+        assert_eq!(due[0].notify_mode, CheckinNotifyMode::OnFailure);
+        assert_eq!(
+            due[0].notify_channel_ids,
+            vec!["ch-a".to_string(), "ch-b".to_string()]
+        );
+
+        let mut failed_meta = base_meta("demo");
+        failed_meta.last_checkin_day = Some("2026-12-19".to_string());
+        failed_meta.last_checkin_outcome = Some("failed".to_string());
+        failed_meta.last_checkin_at = Some("2026-12-19T07:05:00+08:00".to_string());
+        failed_meta.last_checkin_retry_count = 1;
+        let mut retry_input = input(&plan, 420 * 60, failed_meta);
+        retry_input.notify_mode = CheckinNotifyMode::Always;
+        let due = evaluate_due_actions(
+            &CheckinEvaluationInputs {
+                config: &config,
+                accounts: &[retry_input],
+            },
+            at("2026-12-19T07:35:00+08:00"),
+        );
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].source, "retry");
+        assert_eq!(due[0].label, "失败重试 #2");
+        assert_eq!(due[0].retry_count_before_run, 1);
+        assert_eq!(due[0].notify_mode, CheckinNotifyMode::Always);
+        assert!(due[0].notify_channel_ids.is_empty());
     }
 
     #[test]

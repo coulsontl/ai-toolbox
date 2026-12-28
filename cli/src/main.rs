@@ -5762,7 +5762,8 @@ fn print_value(json_mode: bool, value: &Value) {
     print_human(value);
 }
 
-/// `providers=alpha@08:00,beta` for one plan; `(none)` when empty.
+/// `providers=alpha@08:00,beta` for one plan; `(none)` when empty. Providers
+/// with notifications enabled append `[notify=<mode>: <channels|all>]`.
 fn checkin_provider_list(plan: &Map<String, Value>) -> String {
     let providers = plan
         .get("providers")
@@ -5777,7 +5778,7 @@ fn checkin_provider_list(plan: &Map<String, Value>) -> String {
         .filter_map(Value::as_object)
         .map(|provider| {
             let id = text(provider.get("providerId"));
-            match provider
+            let mut entry = match provider
                 .get("customStartTime")
                 .and_then(Value::as_str)
                 .map(str::trim)
@@ -5785,7 +5786,29 @@ fn checkin_provider_list(plan: &Map<String, Value>) -> String {
             {
                 Some(custom) => format!("{id}@{custom}"),
                 None => id,
+            };
+            let notify_mode = provider
+                .get("notifyMode")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty() && *value != "off");
+            if let Some(notify_mode) = notify_mode {
+                let channels = provider
+                    .get("notifyChannelIds")
+                    .and_then(Value::as_array)
+                    .map(|ids| {
+                        ids.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .filter(|value| !value.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    })
+                    .filter(|channels| !channels.is_empty())
+                    .unwrap_or_else(|| "all".to_string());
+                entry.push_str(&format!("[notify={notify_mode}: {channels}]"));
             }
+            entry
         })
         .collect::<Vec<_>>()
         .join(", ")
@@ -10303,6 +10326,69 @@ mod tests {
         );
         assert!(lines.iter().any(|line| line == "auto retry:     no"), "{lines:?}");
         assert!(lines.iter().any(|line| line == "fixed retry:    no"), "{lines:?}");
+    }
+
+    #[test]
+    fn checkin_provider_summaries_show_notify_mode_and_targets() {
+        let mut plan = json!({
+            "id": "plan-1",
+            "name": "Morning",
+            "enabled": true,
+            "startTime": "07:00",
+            "endTime": "07:30",
+            "providers": [
+                { "providerId": "alpha", "customStartTime": "08:00", "notifyMode": "on_failure", "notifyChannelIds": ["ch-a", "ch-b"] },
+                { "providerId": "beta", "notifyMode": "always", "notifyChannelIds": [] },
+                { "providerId": "gamma", "notifyMode": "off", "notifyChannelIds": ["ignored"] },
+                { "providerId": "delta" }
+            ]
+        });
+        assert_eq!(
+            checkin_provider_list(plan.as_object().unwrap()),
+            "alpha@08:00[notify=on_failure: ch-a,ch-b], beta[notify=always: all], gamma, delta"
+        );
+
+        // The snapshot and saved-plan formatters share the provider summary.
+        let lines = format_checkin_plan(plan.as_object().unwrap());
+        assert_eq!(
+            lines[3],
+            "providers:      alpha@08:00[notify=on_failure: ch-a,ch-b], beta[notify=always: all], gamma, delta"
+        );
+
+        let snapshot = json!({
+            "beijingDay": "2026-12-20",
+            "config": { "enabled": true, "retry": { "autoRetryEnabled": false, "retryDelayMinutes": 30, "maxRetriesPerDay": 3, "fixedRetryEnabled": false, "fixedRetryTimes": [] } },
+            "plans": [{
+                "plan": {
+                    "id": "plan-1",
+                    "name": "Morning",
+                    "enabled": true,
+                    "startTime": "07:00",
+                    "endTime": "07:30",
+                    "providers": [
+                        { "providerId": "alpha", "notifyMode": "on_failure", "notifyChannelIds": ["ch-a"] },
+                        { "providerId": "beta", "notifyMode": "always", "notifyChannelIds": [] }
+                    ],
+                    "lastRunAt": null
+                },
+                "totalAccounts": 1,
+                "completedAccounts": 0,
+                "failedAccounts": 1,
+                "windows": [],
+                "slots": []
+            }]
+        });
+        let lines = format_checkin_snapshot(snapshot.as_object().unwrap());
+        assert!(
+            lines.iter().any(|line| line.contains(
+                "Morning  plan-1  [enabled]  07:00-07:30  providers=alpha[notify=on_failure: ch-a], beta[notify=always: all]"
+            )),
+            "{lines:?}"
+        );
+
+        // Missing notify fields on older payloads keep the plain summary.
+        plan = json!({ "providers": [{ "providerId": "alpha", "customStartTime": null }] });
+        assert_eq!(checkin_provider_list(plan.as_object().unwrap()), "alpha");
     }
 
     #[test]
