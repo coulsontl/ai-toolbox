@@ -27,6 +27,7 @@ import {
   PI_INPUT_TYPES,
   buildPiThinkingLevelMapFromPreset,
 } from '../../../../utils/piModelMetadata.ts';
+import { normalizePiModelCost } from '../../../../utils/piModelCost.ts';
 
 /** Native 支持的 `api` 值，来自上游 provider 适配器表。 */
 export const OMO_NATIVE_API_OPTIONS = [
@@ -157,16 +158,7 @@ export const buildOmoNativeModelFromPreset = (
   fallbackName: string,
 ): Record<string, unknown> => {
   const inputTypes = (preset.modalities?.input ?? []).filter((entry) => PI_INPUT_TYPES.has(entry));
-  const cost = asRecord(preset.cost);
-  const nextCost: Record<string, number> = {};
-  const inputCost = getNumberField(cost, 'input');
-  const outputCost = getNumberField(cost, 'output');
-  const cacheReadCost = getNumberField(cost, 'cacheRead') ?? getNumberField(cost, 'cache_read');
-  const cacheWriteCost = getNumberField(cost, 'cacheWrite') ?? getNumberField(cost, 'cache_write');
-  if (inputCost !== undefined) nextCost.input = inputCost;
-  if (outputCost !== undefined) nextCost.output = outputCost;
-  if (cacheReadCost !== undefined) nextCost.cacheRead = cacheReadCost;
-  if (cacheWriteCost !== undefined) nextCost.cacheWrite = cacheWriteCost;
+  const nextCost = normalizePiModelCost(preset.cost);
   // 上游的 `null` 表示「该级别不支持」，是有效语义，但预设里那些只是「没这个变体」
   // ——滤掉 null 与空串，避免把「未声明」写成「显式不支持」。
   const thinkingLevelMap = Object.fromEntries(
@@ -182,7 +174,7 @@ export const buildOmoNativeModelFromPreset = (
     ...(inputTypes.length > 0 ? { input: inputTypes } : {}),
     ...(preset.contextLimit ? { contextWindow: preset.contextLimit } : {}),
     ...(preset.outputLimit ? { maxTokens: preset.outputLimit } : {}),
-    ...(!isRecordEmpty(nextCost) ? { cost: nextCost } : {}),
+    ...(nextCost !== undefined ? { cost: nextCost } : {}),
     ...(!isRecordEmpty(thinkingLevelMap) ? { thinkingLevelMap } : {}),
   };
 };

@@ -50,6 +50,9 @@ pub mod pi;
 // Resolver for Pi-style config values (env interpolation / !command) used by the
 // common model-discovery and connectivity commands.
 pub mod pi_config_value;
+// Shared `models[].cost` normalization for Pi-family schemas (Pi / OmO Native /
+// Oh My Pi / OpenClaw).
+pub(crate) mod pi_model_cost;
 pub mod preset_models;
 // Rebuild a provider map in a new key order; shared by the drag-sortable CLIs
 // (pi / oh_my_pi / dsh) so the rule cannot drift between their reorder commands.

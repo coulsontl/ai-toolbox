@@ -11,7 +11,11 @@ import {
   stringifyInputTypes,
   stringifyRecordField,
 } from '../../../../../features/coding/omo_native/utils/omoNativeProviders.ts';
-import type { PresetModel } from '../../../../../constants/presetModels.ts';
+import {
+  findPresetModelById,
+  updateModelsDevCatalog,
+  type PresetModel,
+} from '../../../../../constants/presetModels.ts';
 
 /**
  * 这些断言守的是 `models.json` 的**字段形状**。
@@ -121,4 +125,34 @@ test('buildFetchedOmoNativeModel uses the id as the fallback name', () => {
   const model = buildFetchedOmoNativeModel({ id: 'grok-4.5', name: '' }, presetWithThinking);
 
   assert.equal(model.name, 'Grok 4.5', 'preset name wins over the empty upstream name');
+});
+
+test('buildFetchedOmoNativeModel fills a missing L2 cacheWrite rate with 0', () => {
+  updateModelsDevCatalog({
+    status: {
+      source: 'cache',
+      updatedAt: '2026-12-16T00:00:00Z',
+      providerCount: 1,
+      modelCount: 1,
+    },
+    models: [
+      {
+        id: 'l2-missing-cache-write',
+        name: 'L2 Missing Cache Write',
+        npm: '@ai-sdk/anthropic',
+        providerId: 'anthropic',
+        cost: { input: 0.3, output: 1.2, cacheRead: 0.03 },
+      },
+    ],
+  });
+
+  const preset = findPresetModelById('l2-missing-cache-write', '@ai-sdk/anthropic');
+  const model = buildFetchedOmoNativeModel({ id: 'l2-missing-cache-write' }, preset);
+
+  assert.deepEqual(model.cost, {
+    input: 0.3,
+    output: 1.2,
+    cacheRead: 0.03,
+    cacheWrite: 0,
+  });
 });

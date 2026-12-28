@@ -58,7 +58,6 @@ import {
 } from '../utils/providerConfig';
 import {
   asRecord,
-  getNumberField,
   getProviderModelRecords,
   getStringField,
 } from '../utils/providerModels';
@@ -132,6 +131,11 @@ import {
   buildPiThinkingLevelMapFromPreset,
   isPiThinkingLevelMapEntrySupported,
 } from '@/utils/piModelMetadata';
+import {
+  buildPiModelCostFromFormValues,
+  normalizePiModelCost,
+  readPiModelCostFormValues,
+} from '@/utils/piModelCost';
 import {
   deletePiRuntimeProvider,
   getPiSettingsConfig,
@@ -289,7 +293,7 @@ const buildPiModelFromOpenCodeModel = (
   const thinkingLevelMap = hasSourceVariants
     ? buildPiThinkingLevelMapFromPreset(model.variants)
     : undefined;
-  const sourceCost = asRecord(model.cost);
+  const sourceCost = normalizePiModelCost(model.cost);
   const presetName = typeof presetModel?.name === 'string' ? presetModel.name : undefined;
 
   const merged: Record<string, unknown> = {
@@ -308,7 +312,7 @@ const buildPiModelFromOpenCodeModel = (
     ...(typeof model.limit?.output === 'number'
       ? { maxTokens: model.limit.output }
       : presetModel?.maxTokens !== undefined ? { maxTokens: presetModel.maxTokens } : {}),
-    ...(!isRecordEmpty(sourceCost)
+    ...(sourceCost !== undefined
       ? { cost: sourceCost }
       : presetModel?.cost !== undefined ? { cost: presetModel.cost } : {}),
   };
@@ -1059,21 +1063,8 @@ const PiPage: React.FC = () => {
     } else {
       delete nextModel.compat;
     }
-    const nextCost = asRecord(nextModel.cost);
-    const costFields: Array<[string, number | undefined]> = [
-      ['input', values.costInput],
-      ['output', values.costOutput],
-      ['cacheRead', values.costCacheRead],
-      ['cacheWrite', values.costCacheWrite],
-    ];
-    costFields.forEach(([key, value]) => {
-      if (typeof value === 'number' && Number.isFinite(value)) {
-        nextCost[key] = value;
-      } else {
-        delete nextCost[key];
-      }
-    });
-    if (!isRecordEmpty(nextCost)) {
+    const nextCost = buildPiModelCostFromFormValues(nextModel.cost, values);
+    if (nextCost !== undefined) {
       nextModel.cost = nextCost;
     } else {
       delete nextModel.cost;
@@ -2225,10 +2216,7 @@ const PiPage: React.FC = () => {
             outputLimit: typeof piModelModal.model?.maxTokens === 'number'
               ? piModelModal.model.maxTokens
               : undefined,
-            costInput: getNumberField(asRecord(piModelModal.model?.cost), 'input'),
-            costOutput: getNumberField(asRecord(piModelModal.model?.cost), 'output'),
-            costCacheRead: getNumberField(asRecord(piModelModal.model?.cost), 'cacheRead'),
-            costCacheWrite: getNumberField(asRecord(piModelModal.model?.cost), 'cacheWrite'),
+            ...readPiModelCostFormValues(piModelModal.model?.cost),
           } : undefined}
           existingIds={piModelModal && !piModelModal.modelId
             ? getProviderModelRecords(piModelModal.provider.modelsProvider).map((entry) => entry.id)

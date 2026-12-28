@@ -2696,7 +2696,7 @@
       "contextLimitPlaceholder": "如 128000（可选）",
       "outputLimitPlaceholder": "如 8000（可选）",
       "idPlaceholder": "模型标识符",
-      "costHint": "单位为每百万 token 的费用。",
+      "costHint": "单位为每百万 token 的费用；未填项会自动按 0 补齐，全部留空则删除 cost 配置。",
       "extraParamsHint": "模型的额外参数（如输入类型、兼容性标记等），将原样保留在配置文件中。",
       "thinkingLevelHint": "覆盖默认思考等级；留空则继承全局默认设置。",
       "thinkingLevelMapHint": "不是默认思考等级；这是模型级支持/映射表。",
@@ -5721,7 +5721,7 @@
       "reasoning": "支持思考",
       "thinkingLevelHint": "覆盖默认思考等级（写入 agent.reasoning_overrides）；留空则继承全局默认设置。",
       "thinkingLevelMapHint": "不是默认思考等级；这是模型级支持/映射表。key 为 off/minimal/low/medium/high/xhigh/max，字符串会发送给上游，null 表示该等级不支持并隐藏；xhigh/max 必须显式映射才算支持。",
-      "costHint": "单位为每百万 token 的费用；留空则删除 cost 配置。"
+      "costHint": "单位为每百万 token 的费用；未填项会自动按 0 补齐，全部留空则删除 cost 配置。"
     },
     "connectivity": {
       "button": "模型测试"
@@ -6249,7 +6249,7 @@
       "outputLimitPlaceholder": "例如：16384",
       "reasoning": "支持思考",
       "thinkingLevelMapHint": "不是默认思考等级；这是模型级支持/映射表。key 为 off/minimal/low/medium/high/xhigh/max，字符串会发送给上游，null 表示该等级不支持并隐藏；xhigh/max 必须显式映射才算支持。",
-      "costHint": "单位为每百万 token 的费用；留空则删除 cost 配置。"
+      "costHint": "单位为每百万 token 的费用；未填项会自动按 0 补齐，全部留空则删除 cost 配置。"
     },
     "connectivity": {
       "button": "模型测试"

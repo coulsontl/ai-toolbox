@@ -24,6 +24,7 @@
 - 「获取模型」与「连通性测试」必须带 `configValueMode: 'pi'`，让后端按 Pi 的配置值语法解析 `apiKey` / header 再发请求。前端不解析模板，也不能把模板值拼进预览 URL。
 - **出网请求的 apiKey 走 `resolvePiProviderApiKey()`（`utils/providerConfig.ts`），不要只读 `models.json`**（issue #435）。Pi 的解析优先级是「`auth.json` 存储凭据 > `models.json` 的 `apiKey` > 环境变量」（上游 `packages/ai/README.md` 的 Credential Store 与 `provider-composer.ts` 的 `composeApiKeyAuth.resolve`）。只读 `models.json` 会让 `/login` 或弹窗「高级 JSON」写入的 key 在「模型测试 / 获取模型」时完全不发送，后端兜底读的是 **OpenCode** 的 `auth.json`，对 Pi 的 provider key 取不到值，于是裸请求 401。OAuth 凭据（`type: 'oauth'` 或无 `type` 的未知形状）不取——它与页面已有的 `credentialUnavailable` 判定一致。`buildPiOpenCodeProvider()` 保持「存储渠道」形状（收藏/分享按它的 `apiKey` 去重），只在出网调用点用 `withResolvedPiApiKey()` 覆盖，不要改 builder 本身。回归：`web/test/features/coding/pi/utils/providerConfig.test.ts`。
 - Fetch Models 命中 preset 时只借用能力元数据：写回 `models.json` 的 model id 必须是上游返回的原文（含大小写）。
+- **`models[].cost` 归一化走共享 `web/utils/piModelCost.ts`**（Pi / OmO Native / Oh My Pi / OpenClaw 同 schema）：`cost` 存在时 `input` / `output` / `cacheRead` / `cacheWrite` 四字段全部必填，缺任意一个都会让整份配置校验失败（fail-closed）。`normalizePiModelCost` 用于导入 / preset / Fetch Models：蛇形 `cache_read` / `cache_write` 折叠为 camelCase（camelCase 优先），缺失项补 `0`，无有效费率或非对象则删除 `cost`，并保留 `imageOutput` / `tiers` 等扩展字段；`buildPiModelCostFromFormValues` 用于模型表单保存：填了任一费率则缺项补 `0`，全部留空才删除 `cost`；模型弹窗预填必须走 `readPiModelCostFormValues`（把蛇形别名折进表单），否则编辑/复制蛇形 `cost` 的模型保存时会把原缓存费率清零。`modelOverrides.<id>.cost` 允许部分覆盖，**不要**归一化它。回归：`web/test/utils/piModelCost.test.ts`、`web/test/features/coding/pi/utils/piFetchedModels.test.ts`。
 
 ## 关键流程
 

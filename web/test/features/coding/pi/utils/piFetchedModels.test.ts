@@ -3,7 +3,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import type { PresetModel } from '../../../../../constants/presetModels.ts';
+import {
+  findPresetModelById,
+  updateModelsDevCatalog,
+  type PresetModel,
+} from '../../../../../constants/presetModels.ts';
 import {
   buildFetchedPiModel,
   buildPiModelFromPreset,
@@ -96,4 +100,34 @@ test('buildFetchedPiModel omits thinkingLevelMap when preset has no variants', (
   );
 
   assert.equal('thinkingLevelMap' in model, false);
+});
+
+test('buildFetchedPiModel fills a missing L2 cacheWrite rate with 0', () => {
+  updateModelsDevCatalog({
+    status: {
+      source: 'cache',
+      updatedAt: '2026-12-16T00:00:00Z',
+      providerCount: 1,
+      modelCount: 1,
+    },
+    models: [
+      {
+        id: 'l2-missing-cache-write',
+        name: 'L2 Missing Cache Write',
+        npm: '@ai-sdk/anthropic',
+        providerId: 'anthropic',
+        cost: { input: 0.3, output: 1.2, cacheRead: 0.03 },
+      },
+    ],
+  });
+
+  const preset = findPresetModelById('l2-missing-cache-write', '@ai-sdk/anthropic');
+  const model = buildFetchedPiModel({ id: 'l2-missing-cache-write' }, preset);
+
+  assert.deepEqual(model.cost, {
+    input: 0.3,
+    output: 1.2,
+    cacheRead: 0.03,
+    cacheWrite: 0,
+  });
 });

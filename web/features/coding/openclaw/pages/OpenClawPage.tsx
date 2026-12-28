@@ -77,12 +77,14 @@ import type {
   OpenClawConfigPathInfo,
   OpenClawProviderConfig,
   OpenClawModel,
+  OpenClawModelCost,
   OpenClawAgentsDefaults,
   OpenClawEnvConfig,
   OpenClawHealthWarning,
   OpenClawToolsConfig,
   ReadOpenClawConfigResult,
 } from '@/types/openclaw';
+import { buildPiModelCostFromFormValues } from '@/utils/piModelCost';
 import type { OpenCodeProvider } from '@/types/opencode';
 
 import JsonEditor from '@/components/common/JsonEditor';
@@ -1007,15 +1009,7 @@ const OpenClawPage: React.FC = () => {
         contextWindow: values.contextWindow,
         maxTokens: values.maxTokens,
         reasoning: values.reasoning || undefined,
-        cost:
-          values.costInput !== undefined || values.costOutput !== undefined
-            ? {
-              input: values.costInput || 0,
-              output: values.costOutput || 0,
-              cacheRead: values.costCacheRead,
-              cacheWrite: values.costCacheWrite,
-            }
-            : undefined,
+        cost: buildPiModelCostFromFormValues(editingModel?.cost, values) as OpenClawModelCost | undefined,
         ...(values.extraParams || {}),
       };
 

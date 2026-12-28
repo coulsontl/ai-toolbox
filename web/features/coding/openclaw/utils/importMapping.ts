@@ -1,6 +1,7 @@
 import type { CcSwitchProviderCandidate } from '@/services/ccSwitchApi';
-import type { OpenClawModel, OpenClawProviderConfig } from '@/types/openclaw';
+import type { OpenClawModel, OpenClawModelCost, OpenClawProviderConfig } from '@/types/openclaw';
 import { findPresetModelById } from '../../../../constants/presetModels.ts';
+import { normalizePiModelCost } from '../../../../utils/piModelCost.ts';
 import { openClawApiToNpm } from './apiToNpm.ts';
 import {
   buildFetchedOpenClawModel,
@@ -115,6 +116,14 @@ const buildOpenClawModelFromCandidate = (
     : undefined;
 
   const model = { ...rawModel, id: rawId } as OpenClawModel;
+  if ('cost' in rawModel) {
+    const normalizedCost = normalizePiModelCost(rawModel.cost);
+    if (normalizedCost !== undefined) {
+      model.cost = normalizedCost as OpenClawModelCost;
+    } else {
+      delete model.cost;
+    }
+  }
   if (!model.name?.trim()) {
     model.name = presetModel?.name || rawId;
   }

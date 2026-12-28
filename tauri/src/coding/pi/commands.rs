@@ -834,8 +834,9 @@ pub async fn save_pi_models_provider<R: crate::host::Runtime>(
 pub(crate) fn upsert_pi_models_provider_at(
     models_path: &Path,
     provider_key: &str,
-    provider: Value,
+    mut provider: Value,
 ) -> Result<(), String> {
+    crate::coding::pi_model_cost::normalize_pi_provider_models_cost(&mut provider);
     let mut models = read_json_object_or_empty(models_path)?;
     let models_object = object_mut(&mut models)?;
     if !models_object
@@ -1498,5 +1499,108 @@ mod tests {
 
         fs::write(selected_root.join(PI_SETTINGS_FILE), "{}").expect("write custom Pi settings");
         assert!(!should_use_pi_agent_subdirectory(&selected_root));
+    }
+
+    #[test]
+    fn upsert_pi_models_provider_normalizes_model_cost_fields() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let models_path = temp_dir.path().join("models.json");
+
+        upsert_pi_models_provider_at(
+            &models_path,
+            "demo",
+            json!({
+                "api": "openai-completions",
+                "models": [
+                    {
+                        "id": "missing-cache-write",
+                        "cost": { "input": 1.0, "output": 2.0, "cacheRead": 0.1 }
+                    },
+                    {
+                        "id": "snake-case",
+                        "cost": {
+                            "input": 1.0,
+                            "output": 2.0,
+                            "cache_read": 0.1,
+                            "cache_write": 0.2
+                        }
+                    },
+                    { "id": "empty-cost", "cost": {} },
+                    { "id": "scalar-cost", "cost": 3 },
+                    "not-an-object"
+                ],
+                "modelOverrides": {
+                    "override-model": { "cost": { "input": 9.0 } }
+                }
+            }),
+        )
+        .expect("upsert provider");
+
+        let models: Value =
+            serde_json::from_str(&fs::read_to_string(&models_path).unwrap()).unwrap();
+        let provider = &models["providers"]["demo"];
+        assert_eq!(
+            provider["models"][0]["cost"],
+            json!({ "input": 1.0, "output": 2.0, "cacheRead": 0.1, "cacheWrite": 0 })
+        );
+        assert_eq!(
+            provider["models"][1]["cost"],
+            json!({ "input": 1.0, "output": 2.0, "cacheRead": 0.1, "cacheWrite": 0.2 })
+        );
+        assert!(provider["models"][1]["cost"].get("cache_read").is_none());
+        assert!(provider["models"][1]["cost"].get("cache_write").is_none());
+        assert!(provider["models"][2].get("cost").is_none());
+        assert!(provider["models"][3].get("cost").is_none());
+        assert_eq!(provider["models"][4], json!("not-an-object"));
+        // Overrides intentionally allow partial cost overrides.
+        assert_eq!(
+            provider["modelOverrides"]["override-model"]["cost"],
+            json!({ "input": 9.0 })
+        );
+    }
+
+    #[test]
+    fn upsert_pi_models_provider_preserves_other_providers() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let models_path = temp_dir.path().join("models.json");
+        fs::write(
+            &models_path,
+            serde_json::to_string_pretty(&json!({
+                "providers": {
+                    "other": {
+                        "api": "anthropic-messages",
+                        "models": [
+                            { "id": "legacy", "cost": { "input": 1.0 } }
+                        ]
+                    }
+                },
+                "customTopLevel": true
+            }))
+            .unwrap(),
+        )
+        .expect("write existing models.json");
+
+        upsert_pi_models_provider_at(
+            &models_path,
+            "demo",
+            json!({
+                "api": "openai-completions",
+                "models": [{ "id": "m", "cost": { "output": 2.0 } }]
+            }),
+        )
+        .expect("upsert provider");
+
+        let models: Value =
+            serde_json::from_str(&fs::read_to_string(&models_path).unwrap()).unwrap();
+        assert_eq!(models["customTopLevel"], json!(true));
+        // Unrelated providers are not rewritten by this upsert.
+        assert_eq!(
+            models["providers"]["other"]["models"][0]["cost"],
+            json!({ "input": 1.0 })
+        );
+        assert_eq!(
+            models["providers"]["demo"]["models"][0]["cost"],
+            json!({ "input": 0, "output": 2.0, "cacheRead": 0, "cacheWrite": 0 })
+        );
     }
 }

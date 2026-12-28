@@ -318,6 +318,7 @@ pub(crate) fn upsert_omo_native_provider_at(
     }
 
     let mut config_to_store = config.clone();
+    crate::coding::pi_model_cost::normalize_pi_provider_models_cost(&mut config_to_store);
     // 显式传入的 key 优先（空串表示不动）；没传就沿用已有的 `apiKey`
     // ——包括从 `auth.json` 迁移过来的那个。
     let api_key_to_store = match api_key {
@@ -843,5 +844,102 @@ mod tests {
                 raw
             );
         }
+    }
+
+    #[test]
+    fn upsert_provider_normalizes_model_cost_and_keeps_overrides() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        upsert_omo_native_provider_at(
+            dir.path(),
+            "demo",
+            json!({
+                "api": "openai-completions",
+                "models": [
+                    { "id": "a", "cost": { "input": 1.0 } },
+                    {
+                        "id": "b",
+                        "cost": {
+                            "input": 1.0,
+                            "output": 2.0,
+                            "cache_read": 0.1,
+                            "cache_write": 0.2
+                        }
+                    },
+                    { "id": "c", "cost": {} },
+                    "not-an-object"
+                ],
+                "modelOverrides": {
+                    "a": { "cost": { "output": 3.0 } }
+                }
+            }),
+            Some("sk-test"),
+        )
+        .expect("upsert provider");
+
+        let models: Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join(constants::OMO_NATIVE_MODELS_FILE)).unwrap(),
+        )
+        .unwrap();
+        let provider = &models["providers"]["demo"];
+        assert_eq!(
+            provider["models"][0]["cost"],
+            json!({ "input": 1.0, "output": 0, "cacheRead": 0, "cacheWrite": 0 })
+        );
+        assert_eq!(
+            provider["models"][1]["cost"],
+            json!({ "input": 1.0, "output": 2.0, "cacheRead": 0.1, "cacheWrite": 0.2 })
+        );
+        assert!(provider["models"][1]["cost"].get("cache_read").is_none());
+        assert!(provider["models"][1]["cost"].get("cache_write").is_none());
+        assert!(provider["models"][2].get("cost").is_none());
+        assert_eq!(provider["models"][3], json!("not-an-object"));
+        assert_eq!(
+            provider["modelOverrides"]["a"]["cost"],
+            json!({ "output": 3.0 })
+        );
+    }
+
+    #[test]
+    fn upsert_provider_preserves_other_providers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let models_path = dir.path().join(constants::OMO_NATIVE_MODELS_FILE);
+        std::fs::write(
+            &models_path,
+            serde_json::to_string_pretty(&json!({
+                "providers": {
+                    "other": {
+                        "api": "anthropic-messages",
+                        "models": [{ "id": "legacy", "cost": { "input": 1.0 } }]
+                    }
+                },
+                "customTopLevel": true
+            }))
+            .unwrap(),
+        )
+        .expect("write existing models.json");
+
+        upsert_omo_native_provider_at(
+            dir.path(),
+            "demo",
+            json!({
+                "api": "openai-completions",
+                "models": [{ "id": "m", "cost": { "output": 2.0 } }]
+            }),
+            Some("sk-test"),
+        )
+        .expect("upsert provider");
+
+        let models: Value =
+            serde_json::from_str(&std::fs::read_to_string(&models_path).unwrap()).unwrap();
+        assert_eq!(models["customTopLevel"], json!(true));
+        // Unrelated providers are not rewritten by this upsert.
+        assert_eq!(
+            models["providers"]["other"]["models"][0]["cost"],
+            json!({ "input": 1.0 })
+        );
+        assert_eq!(
+            models["providers"]["demo"]["models"][0]["cost"],
+            json!({ "input": 0, "output": 2.0, "cacheRead": 0, "cacheWrite": 0 })
+        );
     }
 }

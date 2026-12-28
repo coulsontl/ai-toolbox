@@ -150,6 +150,35 @@ test('native openclaw rows keep explicit fields and fill missing model metadata 
   ]);
 });
 
+test('native openclaw rows normalize partial model costs', () => {
+  const provider = extractOpenClawProviderFromCcSwitch(
+    candidate(
+      {
+        api: 'openai-completions',
+        models: [
+          {
+            id: 'partial-cost',
+            cost: { input: 1, output: 2, cache_read: 0.5 },
+          },
+          { id: 'empty-cost', cost: {} },
+          { id: 'null-cost', cost: null },
+        ],
+      },
+      { appType: 'openclaw', providerId: 'relay', rawId: 'relay' },
+    ),
+  );
+
+  const models = provider?.models ?? [];
+  assert.deepEqual(models[0].cost, {
+    input: 1,
+    output: 2,
+    cacheRead: 0.5,
+    cacheWrite: 0,
+  });
+  assert.equal('cost' in models[1], false);
+  assert.equal('cost' in models[2], false);
+});
+
 test('native openclaw rows fill a missing name from the preset and reject broken settings', () => {
   const provider = extractOpenClawProviderFromCcSwitch(
     candidate(

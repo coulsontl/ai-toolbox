@@ -137,6 +137,11 @@ import {
   getProviderModelRecords,
 } from '@/utils/ompModelMetadata';
 import {
+  buildPiModelCostFromFormValues,
+  normalizePiModelCost,
+  readPiModelCostFormValues,
+} from '@/utils/piModelCost';
+import {
   deleteOmpRuntimeProvider,
   getOmpSettingsConfig,
   refreshOmpCodexCatalog,
@@ -190,11 +195,6 @@ const SIDEBAR_ICON_BY_SECTION_ID: Record<string, React.ReactNode> = {
   'pi-global-prompt': <FileTextOutlined />,
   'pi-other-configuration': <ToolOutlined />,
   'pi-session-manager': <MessageOutlined />,
-};
-
-const getNumberField = (value: Record<string, unknown>, key: string): number | undefined => {
-  const fieldValue = value[key];
-  return typeof fieldValue === 'number' && Number.isFinite(fieldValue) ? fieldValue : undefined;
 };
 
 const stringifyRecordField = (value: unknown): string | undefined => {
@@ -281,7 +281,7 @@ const buildOmpModelFromOpenCodeModel = (
   const thinking = hasSourceVariants
     ? buildOmpThinkingFromPreset(model.variants, api)
     : undefined;
-  const sourceCost = asRecord(model.cost);
+  const sourceCost = normalizePiModelCost(model.cost);
   const presetName = typeof presetModel?.name === 'string' ? presetModel.name : undefined;
 
   const merged: Record<string, unknown> = {
@@ -300,7 +300,7 @@ const buildOmpModelFromOpenCodeModel = (
     ...(typeof model.limit?.output === 'number'
       ? { maxTokens: model.limit.output }
       : presetModel?.maxTokens !== undefined ? { maxTokens: presetModel.maxTokens } : {}),
-    ...(!isRecordEmpty(sourceCost)
+    ...(sourceCost !== undefined
       ? { cost: sourceCost }
       : presetModel?.cost !== undefined ? { cost: presetModel.cost } : {}),
   };
@@ -1095,21 +1095,12 @@ const OhMyPiPage: React.FC = () => {
     } else {
       delete nextModel.compat;
     }
-    // OMP 的 cost 必须 input/output/cacheRead/cacheWrite 四字段齐全,
-    // 否则整个 models.yml 校验失败、自定义 provider 被禁用。只填部分则整个 cost 不写。
-    const costInput = values.costInput;
-    const costOutput = values.costOutput;
-    const costCacheRead = values.costCacheRead;
-    const costCacheWrite = values.costCacheWrite;
-    const costComplete = [costInput, costOutput, costCacheRead, costCacheWrite]
-      .every((value) => typeof value === 'number' && Number.isFinite(value));
-    if (costComplete) {
-      nextModel.cost = {
-        input: costInput,
-        output: costOutput,
-        cacheRead: costCacheRead,
-        cacheWrite: costCacheWrite,
-      };
+    // OMP 的 cost 必须 input/output/cacheRead/cacheWrite 四字段齐全，
+    // 否则整个 models.yml 校验失败、自定义 provider 被禁用。共享 helper 会把
+    // 未填项补 0、保留扩展字段，全部留空时删除 cost。
+    const nextCost = buildPiModelCostFromFormValues(nextModel.cost, values);
+    if (nextCost !== undefined) {
+      nextModel.cost = nextCost;
     } else {
       delete nextModel.cost;
     }
@@ -2266,10 +2257,7 @@ const OhMyPiPage: React.FC = () => {
             outputLimit: typeof ompModelModal.model?.maxTokens === 'number'
               ? ompModelModal.model.maxTokens
               : undefined,
-            costInput: getNumberField(asRecord(ompModelModal.model?.cost), 'input'),
-            costOutput: getNumberField(asRecord(ompModelModal.model?.cost), 'output'),
-            costCacheRead: getNumberField(asRecord(ompModelModal.model?.cost), 'cacheRead'),
-            costCacheWrite: getNumberField(asRecord(ompModelModal.model?.cost), 'cacheWrite'),
+            ...readPiModelCostFormValues(ompModelModal.model?.cost),
           } : undefined}
           existingIds={ompModelModal && !ompModelModal.modelId
             ? getProviderModelRecords(ompModelModal.provider.modelsProvider).map((entry) => entry.id)

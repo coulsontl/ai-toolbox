@@ -254,9 +254,10 @@ fn apply_omp_other_settings(
 
 /// 将 provider 配置规范化为 OMP models.yml schema 可接受的形式。
 ///
-/// OMP 的 schema 严格:model 的 `cost` 必须 input/output/cacheRead/cacheWrite
-/// 四个字段齐全,否则整个 models.yml 校验失败、所有自定义 provider 被禁用;
-/// OMP 用 `thinking` 结构表达思考级别,不识别 Pi 的 `thinkingLevelMap`,写了也会被忽略。
+/// OMP 的 schema 严格:model 的 `cost` 存在时 input/output/cacheRead/cacheWrite
+/// 四个字段必须齐全(缺项补 0,空/非法 cost 删除),否则整个 models.yml 校验失败、
+/// 所有自定义 provider 被禁用;OMP 用 `thinking` 结构表达思考级别,不识别 Pi 的
+/// `thinkingLevelMap`,写了也会被忽略。
 fn normalize_omp_provider_for_omptype(provider: &mut Value) {
     let Some(provider_obj) = provider.as_object_mut() else {
         return;
@@ -272,14 +273,7 @@ fn normalize_omp_provider_for_omptype(provider: &mut Value) {
         let Some(model_obj) = model.as_object_mut() else {
             continue;
         };
-        if let Some(cost) = model_obj.get("cost") {
-            let complete = ["input", "output", "cacheRead", "cacheWrite"]
-                .iter()
-                .all(|key| cost.get(*key).and_then(Value::as_f64).is_some());
-            if !complete {
-                model_obj.remove("cost");
-            }
-        }
+        crate::coding::pi_model_cost::normalize_pi_model_cost_value(model_obj);
         model_obj.remove("thinkingLevelMap");
         // OMP 的 thinking schema 将 `mode` 视为必填,缺失时整个 models.yml
         // 校验失败、所有自定义 provider 被禁用。这里按 provider api 兜底补上
@@ -1634,7 +1628,7 @@ mod tests {
     }
 
     #[test]
-    fn normalize_omptype_drops_incomplete_cost_and_thinking_level_map() {
+    fn normalize_omptype_fills_incomplete_cost_and_drops_thinking_level_map() {
         let mut provider = json!({
             "api": "openai-responses",
             "baseUrl": "http://127.0.0.1:8787/v1",
@@ -1643,7 +1637,24 @@ mod tests {
                 { "id": "a", "cost": { "input": 0.1 } },
                 {
                     "id": "b",
-                    "cost": { "input": 0.1, "output": 0.3, "cacheRead": 0.1, "cacheWrite": 0.2 },
+                    "cost": {
+                        "input": 0.1,
+                        "output": 0.3,
+                        "cache_read": 0.1,
+                        "cache_write": 0.2
+                    },
+                    "thinkingLevelMap": { "high": "high" }
+                },
+                { "id": "c", "cost": {} },
+                { "id": "d", "cost": "free" },
+                {
+                    "id": "e",
+                    "cost": {
+                        "input": 0.1,
+                        "output": 0.3,
+                        "cacheRead": 0.1,
+                        "cacheWrite": 0.2
+                    },
                     "thinkingLevelMap": { "high": "high" }
                 }
             ]
@@ -1651,11 +1662,28 @@ mod tests {
 
         normalize_omp_provider_for_omptype(&mut provider);
 
-        assert_eq!(provider["models"][0], json!({ "id": "a" }));
+        assert_eq!(
+            provider["models"][0],
+            json!({
+                "id": "a",
+                "cost": { "input": 0.1, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
+            })
+        );
         assert_eq!(
             provider["models"][1],
             json!({
                 "id": "b",
+                "cost": { "input": 0.1, "output": 0.3, "cacheRead": 0.1, "cacheWrite": 0.2 }
+            })
+        );
+        assert!(provider["models"][1]["cost"].get("cache_read").is_none());
+        assert!(provider["models"][1]["cost"].get("cache_write").is_none());
+        assert_eq!(provider["models"][2], json!({ "id": "c" }));
+        assert_eq!(provider["models"][3], json!({ "id": "d" }));
+        assert_eq!(
+            provider["models"][4],
+            json!({
+                "id": "e",
                 "cost": { "input": 0.1, "output": 0.3, "cacheRead": 0.1, "cacheWrite": 0.2 }
             })
         );

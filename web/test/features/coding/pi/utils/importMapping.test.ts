@@ -174,6 +174,41 @@ test('extractPiProviderFromCcSwitch applies L2 models.dev catalog entries throug
   assert.equal(models[0].reasoning, true);
 });
 
+test('extractPiProviderFromCcSwitch fills a missing L2 cacheWrite rate with 0', () => {
+  updateModelsDevCatalog({
+    status: {
+      source: 'cache',
+      updatedAt: '2026-12-16T00:00:00Z',
+      providerCount: 1,
+      modelCount: 1,
+    },
+    models: [
+      {
+        id: 'catalog-missing-cache-write',
+        name: 'Catalog Missing Cache Write',
+        npm: '@ai-sdk/openai-compatible',
+        providerId: 'openrouter',
+        cost: { input: 1, output: 2, cache_read: 0.1 },
+      },
+    ],
+  });
+
+  const imported = extractPiProviderFromCcSwitch(
+    candidate({
+      ANTHROPIC_BASE_URL: 'https://relay.test',
+      ANTHROPIC_MODEL: 'catalog-missing-cache-write',
+    }),
+  );
+
+  const models = imported?.modelsProvider.models as Record<string, unknown>[];
+  assert.deepEqual(models[0].cost, {
+    input: 1,
+    output: 2,
+    cacheRead: 0.1,
+    cacheWrite: 0,
+  });
+});
+
 test('extractPiProviderFromCcSwitch returns empty models without model env vars and null without credentials', () => {
   const imported = extractPiProviderFromCcSwitch(
     candidate({

@@ -2696,7 +2696,7 @@
       "contextLimitPlaceholder": "e.g. 128000 (optional)",
       "outputLimitPlaceholder": "e.g. 8000 (optional)",
       "idPlaceholder": "Model identifier",
-      "costHint": "Cost per million tokens.",
+      "costHint": "Cost per million tokens. Unset fields default to 0; leave all fields empty to remove cost config.",
       "extraParamsHint": "Extra model params (input types, compatibility flags, …) are preserved verbatim in the config file.",
       "thinkingLevelHint": "Overrides the default thinking level; leave empty to inherit the global default.",
       "thinkingLevelMapHint": "This is not the default thinking level; it is the model-level support/mapping table.",
@@ -5724,7 +5724,7 @@
       "reasoning": "Supports Thinking",
       "thinkingLevelHint": "Overrides the default thinking level (written to agent.reasoning_overrides); empty inherits the global default.",
       "thinkingLevelMapHint": "This is not the default thinking level. It is a model-level support/mapping table: keys are off/minimal/low/medium/high/xhigh/max, strings are sent upstream, and null hides unsupported levels; xhigh/max require explicit mappings.",
-      "costHint": "Cost per million tokens. Leave all fields empty to remove cost config."
+      "costHint": "Cost per million tokens. Unset fields default to 0; leave all fields empty to remove cost config."
     },
     "connectivity": {
       "button": "Model test"
@@ -6252,7 +6252,7 @@
       "outputLimitPlaceholder": "e.g. 16384",
       "reasoning": "Supports Thinking",
       "thinkingLevelMapHint": "This is not the default thinking level. It is a model-level support/mapping table: keys are off/minimal/low/medium/high/xhigh/max, strings are sent upstream, and null hides unsupported levels; xhigh/max require explicit mappings.",
-      "costHint": "Cost per million tokens. Leave all fields empty to remove cost config."
+      "costHint": "Cost per million tokens. Unset fields default to 0; leave all fields empty to remove cost config."
     },
     "connectivity": {
       "button": "Model test"

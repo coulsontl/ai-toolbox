@@ -128,6 +128,7 @@
   | 模型级 `api` | 可选**覆盖**项；provider 已有时**不要写** | — |
 
   对应 `ModelFormModal` 的开关是 **`showThinkingLevelMap`**（不是 `showOmpThinking`）。回归测试在 `web/test/features/coding/omo_native/utils/omoNativeProviders.test.ts`。
+- **`models[].cost` 归一化走共享 `web/utils/piModelCost.ts`**：引擎要求 `cost` 一旦存在就必须 `input` / `output` / `cacheRead` / `cacheWrite` 四字段齐全（缺一个整份配置校验失败）。preset / Fetch Models 走 `normalizePiModelCost`（蛇形键折叠、缺失补 `0`、无有效费率或非对象删除 `cost`、保留扩展字段）；模型表单保存走 `buildPiModelCostFromFormValues`（填了任一费率则缺项补 `0`，全部留空才删除），模型弹窗编辑/复制预填走 `readPiModelCostFormValues`（把蛇形别名折进表单，避免保存时清零）。`modelOverrides.<id>.cost` 允许部分覆盖，不要归一化。回归：`web/test/utils/piModelCost.test.ts`、`web/test/features/coding/omo_native/utils/omoNativeProviders.test.ts`。
 - **provider 编辑弹窗的 JSON 编辑器校验失败时必须禁用保存**：`providerHeadersJsonValid` 为假时 `handleSaveProvider` 直接返回，否则会把非法 JSON 写进 `models.json`。
 
 ## 跨模块依赖

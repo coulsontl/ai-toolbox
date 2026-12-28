@@ -70,6 +70,10 @@ import {
   type OmoNativeModelEntry,
 } from '../utils/omoNativeProviders';
 import { findPresetModelById } from '@/constants/presetModels';
+import {
+  buildPiModelCostFromFormValues,
+  readPiModelCostFormValues,
+} from '@/utils/piModelCost';
 import OmoNativeProviderCard from './OmoNativeProviderCard';
 import OmoNativeProviderFormModal from './OmoNativeProviderFormModal';
 
@@ -348,23 +352,10 @@ const OmoNativeProvidersSection: React.FC<OmoNativeProvidersSectionProps> = ({
     } else {
       delete nextModel.compat;
     }
-    // cost 的四个字段按「有值才写」处理：只填部分时不补 0，缺的键保持缺失
-    // （「键缺失 = 让引擎用默认」与「显式 0 = 免费」语义不同）。
-    const nextCost = asRecord(nextModel.cost);
-    const costFields: Array<[string, number | undefined]> = [
-      ['input', values.costInput],
-      ['output', values.costOutput],
-      ['cacheRead', values.costCacheRead],
-      ['cacheWrite', values.costCacheWrite],
-    ];
-    costFields.forEach(([key, value]) => {
-      if (typeof value === 'number' && Number.isFinite(value)) {
-        nextCost[key] = value;
-      } else {
-        delete nextCost[key];
-      }
-    });
-    if (!isRecordEmpty(nextCost)) {
+    // 引擎（senpi）要求 `cost` 一旦存在就必须四个费率字段齐全；共享 helper 会把
+    // 未填项补 0、保留扩展字段，全部留空时删除 `cost`。
+    const nextCost = buildPiModelCostFromFormValues(nextModel.cost, values);
+    if (nextCost !== undefined) {
       nextModel.cost = nextCost;
     } else {
       delete nextModel.cost;
@@ -419,10 +410,7 @@ const OmoNativeProvidersSection: React.FC<OmoNativeProvidersSectionProps> = ({
         outputLimit: getNumberField(entry.model, 'maxTokens'),
         thinkingLevelMap: stringifyRecordField(entry.model.thinkingLevelMap),
         compat: stringifyRecordField(entry.model.compat),
-        costInput: getNumberField(asRecord(entry.model.cost), 'input'),
-        costOutput: getNumberField(asRecord(entry.model.cost), 'output'),
-        costCacheRead: getNumberField(asRecord(entry.model.cost), 'cacheRead'),
-        costCacheWrite: getNumberField(asRecord(entry.model.cost), 'cacheWrite'),
+        ...readPiModelCostFormValues(entry.model.cost),
       },
     });
   };
@@ -825,10 +813,7 @@ const OmoNativeProvidersSection: React.FC<OmoNativeProvidersSectionProps> = ({
                   outputLimit: getNumberField(entry.model, 'maxTokens'),
                   thinkingLevelMap: stringifyRecordField(entry.model.thinkingLevelMap),
                   compat: stringifyRecordField(entry.model.compat),
-                  costInput: getNumberField(asRecord(entry.model.cost), 'input'),
-                  costOutput: getNumberField(asRecord(entry.model.cost), 'output'),
-                  costCacheRead: getNumberField(asRecord(entry.model.cost), 'cacheRead'),
-                  costCacheWrite: getNumberField(asRecord(entry.model.cost), 'cacheWrite'),
+                  ...readPiModelCostFormValues(entry.model.cost),
                 };
               })()
             : undefined)

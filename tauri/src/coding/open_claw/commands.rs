@@ -62,6 +62,7 @@ pub async fn apply_config_internal<R: crate::host::Runtime>(
     let mut new_value =
         serde_json::to_value(&config).map_err(|e| format!("Failed to serialize config: {}", e))?;
     roundtrip::migrate_legacy_timeout(&mut new_value);
+    normalize_openclaw_providers_cost(&mut new_value);
 
     let mut document = roundtrip::OpenClawConfigDocument::load(config_path)?;
     let old_value: serde_json::Value = match &document.original_source {
@@ -80,6 +81,22 @@ pub async fn apply_config_internal<R: crate::host::Runtime>(
     let _ = app.emit("wsl-sync-request-openclaw", ());
 
     Ok(())
+}
+
+/// Normalize `models.providers.<key>.models[].cost` on a serialized config
+/// value. Only `provider.models` entries are touched — override maps such as
+/// `modelOverrides` intentionally allow partial cost overrides.
+fn normalize_openclaw_providers_cost(config_value: &mut serde_json::Value) {
+    let Some(providers) = config_value
+        .get_mut("models")
+        .and_then(|models| models.get_mut("providers"))
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return;
+    };
+    for provider in providers.values_mut() {
+        crate::coding::pi_model_cost::normalize_pi_provider_models_cost(provider);
+    }
 }
 
 /// 备份保留数:`settings.auto_backup_max_keep`(0 = 不限),读取失败按不限处理。
@@ -117,10 +134,11 @@ pub(crate) fn upsert_openclaw_provider_at(
     backup_dir: &Path,
     retain_count: usize,
     provider_key: &str,
-    provider: serde_json::Value,
+    mut provider: serde_json::Value,
 ) -> Result<(), String> {
     use super::roundtrip;
 
+    crate::coding::pi_model_cost::normalize_pi_provider_models_cost(&mut provider);
     let mut document = roundtrip::OpenClawConfigDocument::load(config_path)?;
     let mut root: serde_json::Value = match &document.original_source {
         Some(source) => json5::from_str(source)
@@ -663,4 +681,149 @@ pub async fn launch_openclaw_gateway() -> Result<(), String> {
     use super::web_ui;
 
     web_ui::launch_gateway_in_terminal()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn apply_path_normalizes_openclaw_provider_model_costs() {
+        let config: OpenClawConfig = serde_json::from_value(json!({
+            "models": {
+                "providers": {
+                    "demo": {
+                        "api": "openai-completions",
+                        "models": [
+                            {
+                                "id": "snake-case",
+                                "cost": {
+                                    "input": 1.0,
+                                    "output": 2.0,
+                                    "cache_read": 0.1,
+                                    "cache_write": 0.2
+                                }
+                            },
+                            {
+                                "id": "partial",
+                                "cost": { "input": 1.0, "imageOutput": 3.0 }
+                            }
+                        ],
+                        "modelOverrides": {
+                            "override-model": { "cost": { "input": 9.0 } }
+                        }
+                    }
+                }
+            }
+        }))
+        .expect("OpenClaw config");
+
+        let mut new_value = serde_json::to_value(&config).expect("serialize config");
+        normalize_openclaw_providers_cost(&mut new_value);
+
+        let provider = &new_value["models"]["providers"]["demo"];
+        let models = &provider["models"];
+        assert_eq!(
+            models[0]["cost"],
+            json!({ "input": 1.0, "output": 2.0, "cacheRead": 0.1, "cacheWrite": 0.2 })
+        );
+        assert!(models[0]["cost"].get("cache_read").is_none());
+        assert!(models[0]["cost"].get("cache_write").is_none());
+        assert_eq!(
+            models[1]["cost"],
+            json!({
+                "input": 1.0,
+                "output": 0.0,
+                "imageOutput": 3.0,
+                "cacheRead": 0,
+                "cacheWrite": 0
+            })
+        );
+        // Overrides intentionally allow partial cost overrides.
+        assert_eq!(
+            provider["modelOverrides"]["override-model"]["cost"],
+            json!({ "input": 9.0 })
+        );
+    }
+
+    #[test]
+    fn upsert_openclaw_provider_normalizes_cost_and_preserves_other_providers() {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let config_path = temp_dir.path().join("openclaw.json");
+        let backup_dir = temp_dir.path().join("backups");
+        std::fs::write(
+            &config_path,
+            r#"{
+  models: {
+    mode: 'merge',
+    providers: {
+      other: {
+        api: 'anthropic-messages',
+        models: [{ id: 'legacy', cost: { input: 1 } }],
+      },
+    },
+  },
+  tools: { profile: 'coding' },
+}
+"#,
+        )
+        .expect("write config");
+
+        upsert_openclaw_provider_at(
+            &config_path,
+            &backup_dir,
+            10,
+            "demo",
+            json!({
+                "api": "openai-completions",
+                "models": [
+                    { "id": "a", "cost": { "input": 1.0 } },
+                    {
+                        "id": "b",
+                        "cost": {
+                            "input": 1.0,
+                            "output": 2.0,
+                            "cache_read": 0.1,
+                            "cache_write": 0.2
+                        }
+                    },
+                    { "id": "c", "cost": {} }
+                ],
+                "modelOverrides": {
+                    "a": { "cost": { "output": 3.0 } }
+                }
+            }),
+        )
+        .expect("upsert provider");
+
+        let saved = read_openclaw_provider_at(&config_path, "demo")
+            .expect("read provider")
+            .expect("provider present");
+        assert_eq!(
+            saved["models"][0]["cost"],
+            json!({ "input": 1.0, "output": 0, "cacheRead": 0, "cacheWrite": 0 })
+        );
+        assert_eq!(
+            saved["models"][1]["cost"],
+            json!({ "input": 1.0, "output": 2.0, "cacheRead": 0.1, "cacheWrite": 0.2 })
+        );
+        assert!(saved["models"][1]["cost"].get("cache_read").is_none());
+        assert!(saved["models"][1]["cost"].get("cache_write").is_none());
+        assert!(saved["models"][2].get("cost").is_none());
+        assert_eq!(
+            saved["modelOverrides"]["a"]["cost"],
+            json!({ "output": 3.0 })
+        );
+
+        // Unrelated providers and sections are preserved as-is.
+        let other = read_openclaw_provider_at(&config_path, "other")
+            .expect("read other provider")
+            .expect("other provider present");
+        assert_eq!(other["models"][0]["cost"], json!({ "input": 1 }));
+        let root: serde_json::Value =
+            json5::from_str(&std::fs::read_to_string(&config_path).expect("read config"))
+                .expect("parse saved config");
+        assert_eq!(root["tools"]["profile"], json!("coding"));
+    }
 }

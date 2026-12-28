@@ -37,6 +37,7 @@ sequenceDiagram
 - 不要把 OpenClaw 当成根目录模块。它和 OpenCode 一样，保存的是配置文件路径。
 - 页面保存时修改的是整份配置对象；改某个子 section 时要小心不要把其它 section 顺手丢掉。
 - `openclaw-config-changed` 是专有事件，做跨模块抽象时不要误以为它会自动被通用 `config-changed` 监听逻辑覆盖。
+- `models.providers.<key>.models[].cost` 必须走共享 `coding::pi_model_cost` 归一化：`apply_config_internal` 序列化 `new_value` 后、diff 写盘前对全部 provider 归一化，`upsert_openclaw_provider_at` 在写盘前归一化传入的 provider。规则同 Pi 家族：`cost` 存在时 `input` / `output` / `cacheRead` / `cacheWrite` 齐全（缺项补 `0`），`cache_read` / `cache_write`（`OpenClawModelCost` 的 `extra` 会捕获蛇形键）折叠为 camelCase 并删掉蛇形键，空/非对象 `cost` 删除，保留 `imageOutput` / `tiers` 等扩展字段。`modelOverrides` 允许部分 `cost` 覆盖，不得补 0。
 
 ## 跨模块依赖
 

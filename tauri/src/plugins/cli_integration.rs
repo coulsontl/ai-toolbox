@@ -20,6 +20,7 @@ use serde_json::{json, Map, Value};
 use crate::host::{AppHandle, Emitter, State};
 
 use crate::coding::dsh::types::DshCredentialInput;
+use crate::coding::pi_model_cost::pi_cost_value_from_preset;
 use crate::coding::preset_models::{find_preset_model_for_id_with_npms, PresetModelCost};
 use crate::coding::proxy_gateway::settings::load_settings_from_sqlite_state;
 use crate::coding::proxy_gateway::transformer::AiProtocol;
@@ -715,7 +716,7 @@ fn openclaw_model_entries(profiles: &[ResolvedCliModelProfile]) -> Vec<Value> {
             } else if !profile.matched_preset {
                 entry.insert("input".to_string(), json!(["text"]));
             }
-            if let Some(cost) = profile.cost.as_ref().and_then(pi_cost_value) {
+            if let Some(cost) = profile.cost.as_ref().and_then(pi_cost_value_from_preset) {
                 entry.insert("cost".to_string(), cost);
             }
             Value::Object(entry)
@@ -746,7 +747,7 @@ fn pi_like_model_entry(profile: &ResolvedCliModelProfile) -> Map<String, Value> 
     if let Some(max_tokens) = positive(profile.output_limit) {
         entry.insert("maxTokens".to_string(), json!(max_tokens));
     }
-    if let Some(cost) = profile.cost.as_ref().and_then(pi_cost_value) {
+    if let Some(cost) = profile.cost.as_ref().and_then(pi_cost_value_from_preset) {
         entry.insert("cost".to_string(), cost);
     }
     entry
@@ -815,23 +816,6 @@ fn dsh_model_entries(profiles: &[ResolvedCliModelProfile]) -> Vec<Value> {
 
 fn positive(value: Option<u64>) -> Option<u64> {
     value.filter(|value| *value > 0)
-}
-
-fn pi_cost_value(cost: &PresetModelCost) -> Option<Value> {
-    let mut value = Map::new();
-    if let Some(input) = cost.input {
-        value.insert("input".to_string(), json!(input));
-    }
-    if let Some(output) = cost.output {
-        value.insert("output".to_string(), json!(output));
-    }
-    if let Some(cache_read) = cost.cache_read {
-        value.insert("cacheRead".to_string(), json!(cache_read));
-    }
-    if let Some(cache_write) = cost.cache_write {
-        value.insert("cacheWrite".to_string(), json!(cache_write));
-    }
-    (!value.is_empty()).then_some(Value::Object(value))
 }
 
 /// Port of `buildPiThinkingLevelMapFromPreset` minus the `null` entries: they
@@ -4449,6 +4433,70 @@ mod tests {
             assert_eq!(entries[0]["cost"], expected_plugin_cost);
             assert_eq!(entries[1]["cost"], expected_route_cost);
         }
+    }
+
+    #[test]
+    fn pi_cost_value_fills_missing_cache_rates_with_zero() {
+        let missing_cache_write = PresetModelCost {
+            input: Some(1.5),
+            output: Some(6.0),
+            cache_read: Some(0.15),
+            cache_write: None,
+        };
+        assert_eq!(
+            pi_cost_value_from_preset(&missing_cache_write),
+            Some(json!({
+                "input": 1.5,
+                "output": 6.0,
+                "cacheRead": 0.15,
+                "cacheWrite": 0,
+            }))
+        );
+
+        let missing_cache_read = PresetModelCost {
+            input: Some(2.0),
+            output: Some(8.0),
+            cache_read: None,
+            cache_write: Some(2.5),
+        };
+        assert_eq!(
+            pi_cost_value_from_preset(&missing_cache_read),
+            Some(json!({
+                "input": 2.0,
+                "output": 8.0,
+                "cacheRead": 0,
+                "cacheWrite": 2.5,
+            }))
+        );
+
+        assert_eq!(
+            pi_cost_value_from_preset(&PresetModelCost::default()),
+            None
+        );
+    }
+
+    #[test]
+    fn pi_family_model_entries_emit_complete_cost_when_cache_rate_is_missing() {
+        let profiles = vec![ResolvedCliModelProfile {
+            id: "demo-model".to_string(),
+            name: "Demo".to_string(),
+            cost: Some(PresetModelCost {
+                input: Some(1.5),
+                output: Some(6.0),
+                cache_read: None,
+                cache_write: None,
+            }),
+            ..ResolvedCliModelProfile::default()
+        }];
+        let expected = json!({
+            "input": 1.5,
+            "output": 6.0,
+            "cacheRead": 0,
+            "cacheWrite": 0,
+        });
+        assert_eq!(pi_model_entries(&profiles)[0]["cost"], expected);
+        assert_eq!(omp_model_entries(&profiles)[0]["cost"], expected);
+        assert_eq!(openclaw_model_entries(&profiles)[0]["cost"], expected);
     }
 
     #[test]

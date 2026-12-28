@@ -11,6 +11,7 @@ import {
 } from '@/constants/presetModels';
 import JsonEditor from '@/components/common/JsonEditor';
 import ModelPresetSearchPanel from '@/components/common/ModelPresetSearchPanel';
+import { readPiModelCostFormValues } from '@/utils/piModelCost';
 import type { OpenClawModel } from '@/types/openclaw';
 
 import {
@@ -144,7 +145,8 @@ const OpenClawModelFormModal: React.FC<Props> = ({
 
   // Check if cost fields or extra params have content
   const hasAdvancedContent = React.useMemo(() => {
-    const hasCost = editingModel?.cost && (editingModel.cost.input !== undefined || editingModel.cost.output !== undefined);
+    const hasCost = Object.values(readPiModelCostFormValues(editingModel?.cost))
+      .some((value) => value !== undefined);
     const hasExtra = editingModel && Object.keys(extractExtraFields(editingModel) || {}).length > 0;
     return hasCost || hasExtra;
   }, [editingModel]);
@@ -164,10 +166,7 @@ const OpenClawModelFormModal: React.FC<Props> = ({
           contextWindow: editingModel.contextWindow,
           maxTokens: editingModel.maxTokens,
           reasoning: editingModel.reasoning || false,
-          costInput: editingModel.cost?.input,
-          costOutput: editingModel.cost?.output,
-          costCacheRead: editingModel.cost?.cacheRead,
-          costCacheWrite: editingModel.cost?.cacheWrite,
+          ...readPiModelCostFormValues(editingModel.cost),
         });
         const extra = extractExtraFields(editingModel);
         setExtraParamsValue(extra);
