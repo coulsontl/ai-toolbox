@@ -673,7 +673,7 @@
 
 .formFieldRowTop .formLabel {
   display: inline-flex;
-  min-height: 32px;
+  min-height: 28px;
   align-items: center;
 }
 
@@ -718,7 +718,7 @@
 
 .smallButton {
   display: inline-flex;
-  height: 32px;
+  height: 28px;
   align-items: center;
   gap: 4px;
   padding: 0 10px;
@@ -748,79 +748,63 @@
   }
 }
 
+.fixedTimesCount {
+  color: var(--pl-text-muted);
+  font-size: 11px;
+  line-height: 20px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
 .fieldError {
   color: var(--pl-error);
   font-size: 11px;
   line-height: 1.45;
 }
 
-.timeList {
+.timeChipList {
   display: flex;
-  width: min(100%, 280px);
-  min-width: 0;
-  flex-direction: column;
-  border: 1px solid var(--pl-border);
-  border-radius: 10px;
-  background: var(--pl-surface-raised);
-}
-
-.timeListHead {
-  padding: 6px 10px;
-  border-bottom: 1px solid var(--pl-divider);
-  color: var(--pl-text-muted);
-  font-size: 10.5px;
-  line-height: 1.45;
-  font-variant-numeric: tabular-nums;
-}
-
-.timeListBody {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  padding: 4px;
-}
-
-.timeListItem {
-  display: flex;
-  min-width: 0;
-  height: 28px;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
-  padding: 0 4px 0 8px;
-  border-radius: 6px;
-  color: var(--pl-text-primary);
-  font-size: 12px;
-  font-variant-numeric: tabular-nums;
-
-  &:hover {
-    background: var(--pl-surface-hover);
-  }
 }
 
-.timeListItemIcon {
+.timeChip {
+  display: inline-flex;
+  height: 26px;
+  align-items: center;
+  gap: 5px;
+  padding: 0 4px 0 8px;
+  border: 1px solid var(--pl-border);
+  border-radius: 6px;
+  background: var(--pl-surface-raised);
+  color: var(--pl-text-primary);
+  font-size: 12px;
+  line-height: 16px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.timeChipIcon {
   flex-shrink: 0;
   color: var(--pl-text-muted);
 }
 
-.timeListItemValue {
-  min-width: 0;
-  flex: 1;
-}
-
-.timeListItemRemove {
+.timeChipRemove {
   display: inline-flex;
-  width: 22px;
-  height: 22px;
+  width: 20px;
+  height: 20px;
   flex-shrink: 0;
   align-items: center;
   justify-content: center;
   padding: 0;
   border: 0;
-  border-radius: 6px;
+  border-radius: 4px;
   background: transparent;
   color: var(--pl-text-muted);
   font: inherit;
   cursor: pointer;
+  transition: color 0.18s var(--pl-ease), background-color 0.18s var(--pl-ease);
 
   &:hover:not(:disabled) {
     color: var(--pl-error);
@@ -838,11 +822,10 @@
   }
 }
 
-.timeListEmpty {
-  padding: 8px 10px;
+.timeChipEmpty {
   color: var(--pl-text-muted);
-  font-size: 11px;
-  line-height: 1.5;
+  font-size: 11.5px;
+  line-height: 18px;
 }
 
 .retryFooter {
@@ -1128,7 +1111,8 @@
   .iconButton,
   .actionButton,
   .planActionButton,
-  .smallButton {
+  .smallButton,
+  .timeChipRemove {
     transition: none;
   }
 }

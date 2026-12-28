@@ -1172,47 +1172,43 @@ const CheckinOrchestrationModal: React.FC<CheckinOrchestrationModalProps> = ({
                 <Plus size={13} aria-hidden="true" />
                 <span>{t('plugins.checkin.retry.addTime')}</span>
               </button>
+              <span className={styles.fixedTimesCount}>
+                {t('plugins.checkin.retry.timesCount', {
+                  count: retryDraft.fixedRetryTimes.length,
+                })}
+              </span>
             </div>
             {retryTimeError ? (
               <span className={styles.fieldError} role="alert">{retryTimeError}</span>
             ) : null}
-            <div className={styles.timeList}>
-              <div className={styles.timeListHead}>
-                <span>
-                  {t('plugins.checkin.retry.timesCount', {
-                    count: retryDraft.fixedRetryTimes.length,
-                  })}
-                </span>
+            {retryDraft.fixedRetryTimes.length > 0 ? (
+              <div className={styles.timeChipList} role="list">
+                {retryDraft.fixedRetryTimes.map((time) => (
+                  <div key={time} className={styles.timeChip} role="listitem">
+                    <Clock
+                      size={12}
+                      className={styles.timeChipIcon}
+                      aria-hidden="true"
+                    />
+                    <span>{time}</span>
+                    <button
+                      type="button"
+                      className={styles.timeChipRemove}
+                      disabled={retrySaving}
+                      aria-label={t('plugins.checkin.retry.removeTime', { time })}
+                      title={t('plugins.checkin.retry.removeTime', { time })}
+                      onClick={() => handleRetryRemove(time)}
+                    >
+                      <X size={12} aria-hidden="true" />
+                    </button>
+                  </div>
+                ))}
               </div>
-              {retryDraft.fixedRetryTimes.length > 0 ? (
-                <div className={styles.timeListBody} role="list">
-                  {retryDraft.fixedRetryTimes.map((time) => (
-                    <div key={time} className={styles.timeListItem} role="listitem">
-                      <Clock
-                        size={13}
-                        className={styles.timeListItemIcon}
-                        aria-hidden="true"
-                      />
-                      <span className={styles.timeListItemValue}>{time}</span>
-                      <button
-                        type="button"
-                        className={styles.timeListItemRemove}
-                        disabled={retrySaving}
-                        aria-label={t('plugins.checkin.retry.removeTime', { time })}
-                        title={t('plugins.checkin.retry.removeTime', { time })}
-                        onClick={() => handleRetryRemove(time)}
-                      >
-                        <X size={13} aria-hidden="true" />
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              ) : (
-                <div className={styles.timeListEmpty}>
-                  {t('plugins.checkin.retry.noTimes')}
-                </div>
-              )}
-            </div>
+            ) : (
+              <div className={styles.timeChipEmpty}>
+                {t('plugins.checkin.retry.noTimes')}
+              </div>
+            )}
           </div>
         </div>
       </section>
