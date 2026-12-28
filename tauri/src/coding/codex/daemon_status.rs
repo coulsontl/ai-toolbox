@@ -34,10 +34,16 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::coding::cli_resolver;
+#[cfg(any(target_os = "windows", test))]
+use crate::coding::runtime_location::{RuntimeLocationInfo, RuntimeLocationMode};
 
 /// A single local socket round-trip; a slow answer means the holder is wedged.
 const DAEMON_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const DAEMON_RESTART_TIMEOUT: Duration = Duration::from_secs(60);
+/// WSL probing spawns `wsl.exe`; keep it short so a stopped/unresponsive
+/// distro never stalls the UI. The probe is pure and does not start a daemon.
+#[cfg(target_os = "windows")]
+const WSL_DAEMON_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long to wait for the desktop app to actually exit after `taskkill` /
 /// `pkill`. Mirrors zcode-switch's 8s budget: long enough for a browser-based
 /// app to tear down, short enough that a wedged process fails visibly.
@@ -79,6 +85,67 @@ pub struct CodexDaemonStatus {
     pub app_server_version: Option<String>,
 }
 
+/// The WSL distribution and Linux Codex root a WSL Direct runtime points at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WslCodexTarget {
+    distro: String,
+    linux_root: String,
+}
+
+/// Resolve a WSL Direct runtime location into the `wsl.exe` target used for
+/// daemon probes and restarts. Local Windows roots and malformed distro names
+/// yield `None` so the local behavior stays unchanged.
+#[cfg(any(target_os = "windows", test))]
+fn wsl_codex_target_from_location(location: &RuntimeLocationInfo) -> Option<WslCodexTarget> {
+    if location.mode != RuntimeLocationMode::WslDirect {
+        return None;
+    }
+    let wsl = location.wsl.as_ref()?;
+    let distro = wsl.distro.trim();
+    if distro.is_empty() || distro.starts_with('-') {
+        return None;
+    }
+    let linux_root = wsl.linux_path.trim();
+    if linux_root.is_empty() {
+        return None;
+    }
+    Some(WslCodexTarget {
+        distro: distro.to_string(),
+        linux_root: linux_root.to_string(),
+    })
+}
+
+/// `env` arguments for running `codex app-server daemon <args>` inside WSL.
+/// `CODEX_HOME` must be the Linux root path, not the Windows UNC path.
+#[cfg(any(target_os = "windows", test))]
+fn wsl_codex_daemon_env_args(target: &WslCodexTarget, arguments: &[&str]) -> Vec<String> {
+    let mut args = vec![
+        "LC_ALL=C".to_string(),
+        format!("CODEX_HOME={}", target.linux_root),
+        "codex".to_string(),
+        "app-server".to_string(),
+        "daemon".to_string(),
+    ];
+    args.extend(arguments.iter().map(|argument| (*argument).to_string()));
+    args
+}
+
+/// The holders that should be reported, in stable order (daemon first).
+fn collect_holders(
+    local_daemon_running: bool,
+    wsl_daemon_running: bool,
+    desktop_app_running: bool,
+) -> Vec<CodexConfigHolder> {
+    let mut holders = Vec::new();
+    if local_daemon_running || wsl_daemon_running {
+        holders.push(CodexConfigHolder::Daemon);
+    }
+    if desktop_app_running {
+        holders.push(CodexConfigHolder::DesktopApp);
+    }
+    holders
+}
+
 fn resolve_codex_program() -> Result<PathBuf, String> {
     cli_resolver::resolve_local_cli_by_command_name("codex")
         .map(|program| program.path)
@@ -100,6 +167,32 @@ async fn run_daemon_subcommand(
         Ok(Err(error)) => Err(format!("无法执行 `codex app-server daemon`: {error}")),
         Err(_) => Err(format!(
             "`codex app-server daemon {}` 超时（{}s）",
+            arguments.join(" "),
+            timeout.as_secs()
+        )),
+    }
+}
+
+/// Run `codex app-server daemon <args>` inside the WSL distribution that owns
+/// the Codex root. Uses `wsl.exe --exec` directly (no login shell) with
+/// `CREATE_NO_WINDOW` and a bounded timeout.
+#[cfg(target_os = "windows")]
+async fn run_wsl_daemon_subcommand(
+    target: &WslCodexTarget,
+    arguments: &[&str],
+    timeout: Duration,
+) -> Result<std::process::Output, String> {
+    let env_args = wsl_codex_daemon_env_args(target, arguments);
+    let arg_refs: Vec<&str> = env_args.iter().map(String::as_str).collect();
+    let mut command =
+        crate::coding::config_value_host::wsl_command(&target.distro, "env", &arg_refs);
+    command.kill_on_drop(true);
+
+    match tokio::time::timeout(timeout, command.output()).await {
+        Ok(Ok(output)) => Ok(output),
+        Ok(Err(error)) => Err(format!("无法在 WSL 中执行 `codex app-server daemon`: {error}")),
+        Err(_) => Err(format!(
+            "WSL 中 `codex app-server daemon {}` 超时（{}s）",
             arguments.join(" "),
             timeout.as_secs()
         )),
@@ -178,37 +271,81 @@ fn desktop_app_running() -> bool {
     false
 }
 
-/// Every process currently holding the Codex config.
-#[ai_toolbox_rpc_macros::command]
-pub async fn get_codex_daemon_status() -> Result<CodexDaemonStatus, String> {
-    let mut holders = Vec::new();
-    let mut app_server_version = None;
+#[cfg(target_os = "windows")]
+async fn resolve_wsl_codex_target(db: &crate::db::SqliteDbState) -> Option<WslCodexTarget> {
+    let location = crate::coding::runtime_location::get_codex_runtime_location_async(db)
+        .await
+        .ok()?;
+    wsl_codex_target_from_location(&location)
+}
 
-    // A missing CLI (or one without the `daemon` subcommand) is not an error:
-    // nothing can be holding the config through this path.
+#[cfg(not(target_os = "windows"))]
+async fn resolve_wsl_codex_target(_db: &crate::db::SqliteDbState) -> Option<WslCodexTarget> {
+    None
+}
+
+#[derive(Debug, Default)]
+struct DaemonProbe {
+    local_running: bool,
+    wsl_running: Option<WslCodexTarget>,
+    app_server_version: Option<String>,
+}
+
+/// Probe both the local CLI daemon and, on Windows with a WSL Direct root, the
+/// daemon inside that WSL distribution. A missing CLI or a failed probe is not
+/// an error: nothing can be holding the config through that path.
+async fn probe_codex_daemon(wsl_target: Option<&WslCodexTarget>) -> DaemonProbe {
+    let mut probe = DaemonProbe::default();
+
     if resolve_codex_program().is_ok() {
-        match run_daemon_subcommand(&["version"], DAEMON_PROBE_TIMEOUT).await {
-            Ok(output) if output.status.success() => {
-                holders.push(CodexConfigHolder::Daemon);
-                app_server_version = parse_app_server_version(&output_text(&output));
+        if let Ok(output) = run_daemon_subcommand(&["version"], DAEMON_PROBE_TIMEOUT).await {
+            if output.status.success() {
+                probe.local_running = true;
+                probe.app_server_version = parse_app_server_version(&output_text(&output));
             }
-            // Non-zero means nothing answered on the control socket; timeouts are
-            // not proof of absence but are not actionable either.
-            Ok(_) | Err(_) => {}
         }
     }
+
+    #[cfg(target_os = "windows")]
+    if let Some(target) = wsl_target {
+        if let Ok(output) =
+            run_wsl_daemon_subcommand(target, &["version"], WSL_DAEMON_PROBE_TIMEOUT).await
+        {
+            if output.status.success() {
+                probe.wsl_running = Some(target.clone());
+                if let Some(version) = parse_app_server_version(&output_text(&output)) {
+                    probe.app_server_version = Some(version);
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = wsl_target;
+
+    probe
+}
+
+/// Every process currently holding the Codex config.
+#[ai_toolbox_rpc_macros::command]
+pub async fn get_codex_daemon_status(
+    state: crate::host::State<'_, crate::db::SqliteDbState>,
+) -> Result<CodexDaemonStatus, String> {
+    let wsl_target = resolve_wsl_codex_target(state.db()).await;
+    let probe = probe_codex_daemon(wsl_target.as_ref()).await;
 
     let desktop_running = tokio::task::spawn_blocking(desktop_app_running)
         .await
         .unwrap_or(false);
-    if desktop_running {
-        holders.push(CodexConfigHolder::DesktopApp);
-    }
+    let holders = collect_holders(
+        probe.local_running,
+        probe.wsl_running.is_some(),
+        desktop_running,
+    );
 
     Ok(CodexDaemonStatus {
         running: !holders.is_empty(),
         holders,
-        app_server_version,
+        app_server_version: probe.app_server_version,
     })
 }
 
@@ -220,15 +357,22 @@ pub async fn get_codex_daemon_status() -> Result<CodexDaemonStatus, String> {
 /// server. The desktop app has no CLI entry point, so it is terminated and
 /// relaunched through the shell.
 #[ai_toolbox_rpc_macros::command]
-pub async fn restart_codex_daemon() -> Result<(), String> {
-    let status = get_codex_daemon_status().await?;
-    if status.holders.is_empty() {
+pub async fn restart_codex_daemon(
+    state: crate::host::State<'_, crate::db::SqliteDbState>,
+) -> Result<(), String> {
+    let wsl_target = resolve_wsl_codex_target(state.db()).await;
+    let probe = probe_codex_daemon(wsl_target.as_ref()).await;
+    let desktop_running = tokio::task::spawn_blocking(desktop_app_running)
+        .await
+        .unwrap_or(false);
+
+    if !probe.local_running && probe.wsl_running.is_none() && !desktop_running {
         return Ok(());
     }
 
     let mut failures = Vec::new();
 
-    if status.holders.contains(&CodexConfigHolder::Daemon) {
+    if probe.local_running {
         match run_daemon_subcommand(&["restart"], DAEMON_RESTART_TIMEOUT).await {
             Ok(output) if output.status.success() => {}
             Ok(output) => {
@@ -243,7 +387,26 @@ pub async fn restart_codex_daemon() -> Result<(), String> {
         }
     }
 
-    if status.holders.contains(&CodexConfigHolder::DesktopApp) {
+    #[cfg(target_os = "windows")]
+    if let Some(target) = probe.wsl_running.as_ref() {
+        match run_wsl_daemon_subcommand(target, &["restart"], DAEMON_RESTART_TIMEOUT).await {
+            Ok(output) if output.status.success() => {}
+            Ok(output) => {
+                let detail = output_text(&output);
+                failures.push(if detail.is_empty() {
+                    format!(
+                        "WSL 内 Codex 后台服务重启失败（退出码 {:?}）",
+                        output.status.code()
+                    )
+                } else {
+                    format!("WSL 内 Codex 后台服务重启失败：{detail}")
+                });
+            }
+            Err(error) => failures.push(error),
+        }
+    }
+
+    if desktop_running {
         if let Err(error) = restart_desktop_app().await {
             failures.push(error);
         }
@@ -467,5 +630,112 @@ mod tests {
             app_server_version: None,
         };
         assert!(desktop_only.running);
+    }
+
+    fn runtime_location(
+        mode: RuntimeLocationMode,
+        wsl: Option<crate::coding::runtime_location::WslLocationInfo>,
+    ) -> RuntimeLocationInfo {
+        RuntimeLocationInfo {
+            mode,
+            source: "test".to_string(),
+            host_path: PathBuf::from(r"\\wsl.localhost\Ubuntu\home\me\.codex"),
+            wsl,
+        }
+    }
+
+    #[test]
+    fn wsl_target_is_built_only_for_a_wsl_direct_location() {
+        let wsl = crate::coding::runtime_location::WslLocationInfo {
+            distro: "Ubuntu".to_string(),
+            linux_path: "/home/me/.codex".to_string(),
+            linux_user_root: Some("/home/me".to_string()),
+        };
+        assert_eq!(
+            wsl_codex_target_from_location(&runtime_location(
+                RuntimeLocationMode::WslDirect,
+                Some(wsl.clone())
+            )),
+            Some(WslCodexTarget {
+                distro: "Ubuntu".to_string(),
+                linux_root: "/home/me/.codex".to_string(),
+            })
+        );
+        assert_eq!(
+            wsl_codex_target_from_location(&runtime_location(
+                RuntimeLocationMode::LocalWindows,
+                None
+            )),
+            None
+        );
+        assert_eq!(
+            wsl_codex_target_from_location(&runtime_location(
+                RuntimeLocationMode::WslDirect,
+                None
+            )),
+            None
+        );
+        let invalid_distro = crate::coding::runtime_location::WslLocationInfo {
+            distro: "-bad".to_string(),
+            ..wsl
+        };
+        assert_eq!(
+            wsl_codex_target_from_location(&runtime_location(
+                RuntimeLocationMode::WslDirect,
+                Some(invalid_distro)
+            )),
+            None
+        );
+    }
+
+    #[test]
+    fn wsl_daemon_arguments_use_linux_codex_home_and_subcommand() {
+        let target = WslCodexTarget {
+            distro: "Ubuntu-24.04".to_string(),
+            linux_root: "/home/me/.codex".to_string(),
+        };
+        assert_eq!(
+            wsl_codex_daemon_env_args(&target, &["version"]),
+            vec![
+                "LC_ALL=C",
+                "CODEX_HOME=/home/me/.codex",
+                "codex",
+                "app-server",
+                "daemon",
+                "version",
+            ]
+        );
+        assert_eq!(
+            wsl_codex_daemon_env_args(&target, &["restart"]),
+            vec![
+                "LC_ALL=C",
+                "CODEX_HOME=/home/me/.codex",
+                "codex",
+                "app-server",
+                "daemon",
+                "restart",
+            ]
+        );
+    }
+
+    #[test]
+    fn holders_aggregate_local_wsl_and_desktop_sources() {
+        assert!(collect_holders(false, false, false).is_empty());
+        assert_eq!(
+            collect_holders(true, false, false),
+            vec![CodexConfigHolder::Daemon]
+        );
+        assert_eq!(
+            collect_holders(false, true, false),
+            vec![CodexConfigHolder::Daemon]
+        );
+        assert_eq!(
+            collect_holders(true, true, true),
+            vec![CodexConfigHolder::Daemon, CodexConfigHolder::DesktopApp]
+        );
+        assert_eq!(
+            collect_holders(false, false, true),
+            vec![CodexConfigHolder::DesktopApp]
+        );
     }
 }

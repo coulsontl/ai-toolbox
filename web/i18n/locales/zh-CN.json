@@ -2099,7 +2099,9 @@
       "lightweightOnClose": "关闭窗口时进入轻量模式",
       "keepComputerAwake": "保持电脑运行",
       "keepComputerAwakeDesc": "打开后阻止系统因空闲进入休眠（仍可手动睡眠/合盖休眠）",
-      "keepComputerAwakeFailed": "未能应用保持电脑运行设置：{{error}}"
+      "keepComputerAwakeFailed": "未能应用保持电脑运行设置：{{error}}",
+      "confirmBeforeDesktopAppRestart": "重启桌面应用前确认",
+      "confirmBeforeDesktopAppRestartDesc": "关闭后，重启正在运行的桌面应用将不再弹出确认框；可随时在此重新开启"
     },
     "tabVisibility": {
       "hint": "选择在顶部标签栏中显示的模块，拖拽调整模块排序，可收起不常用的右侧入口",
@@ -6977,7 +6979,16 @@
     "tryBeta": "尝试 Beta 版",
     "betaUpdateFailed": "Beta 版检查失败：正式版已无法读取当前数据库，Beta 版是唯一可以打开现有数据的通道，请重试或前往下载页手动安装。",
     "updateMirrorLabel": "下载源",
-    "checkFailedReason": "失败原因"
+    "checkFailedReason": "失败原因",
+    "preMigrationBackupFailed": {
+      "title": "升级前备份失败",
+      "description": "当前数据库需要升级，但升级前未能创建安全备份。为避免数据风险，应用已停止写入，数据库保持原样。",
+      "checkDiskSpace": "确认数据库所在磁盘有足够的可用空间，且备份目录（sqlite-migration-backups）可写。",
+      "checkPermissions": "确认应用对数据库目录及其父目录有读写权限，且没有被其他程序占用或拦截。",
+      "continueWarning": "选择「不备份，继续升级」会直接升级数据库，升级失败时可能无法回退。仅在确认磁盘空间或权限问题无法立即解决时使用。",
+      "continueWithoutBackup": "不备份，继续升级",
+      "actionFailed": "操作失败"
+    }
   },
   "providerModelRewrites": {
     "title": "模型改写",
@@ -11032,7 +11043,10 @@
       "restartCliStopped": "已结束旧的 agy 进程，新会话将使用最新状态。",
       "restartDesktopRestarted": "Antigravity 桌面端已重启，最新状态已生效。",
       "restartCliStoppedDesktopRestarted": "已结束旧的 agy 进程并重启 Antigravity 桌面端，最新状态已生效。",
-      "restartFailed": "处理旧的 Antigravity 进程失败：{{error}}"
+      "restartFailed": "处理旧的 Antigravity 进程失败：{{error}}",
+      "manualRestart": "重启 Antigravity",
+      "notRunning": "未检测到运行中的 Antigravity 进程。",
+      "probeFailed": "无法检测 Antigravity 进程状态：{{error}}"
     },
     "commonConfigTitle": "通用配置",
     "commonConfigDescription": "只编辑网关未接管的字段：由 AI Toolbox 接管的字段不会显示，也不会被这里的保存覆盖。",
@@ -11114,5 +11128,20 @@
       "success": "回调 URL 已提交，正在完成授权。",
       "failed": "提交回调 URL 失败"
     }
+  },
+  "desktopApp": {
+    "dismiss": "稍后再说",
+    "restartAction": "重启 {{name}}",
+    "restartNoticeTitle": "{{name}} 配置已更新",
+    "restartNoticeDescription": "重启 {{name}} 后新配置才会生效。",
+    "restarted": "{{name}} 已重启",
+    "restartFailed": "重启 {{name}} 失败：{{error}}",
+    "confirmRestartTitle": "重启 {{name}}？",
+    "confirmRestartDescription": "重启会关闭并重新打开 {{name}}，其中正在进行的对话会中断。",
+    "confirmRestartOk": "重启 {{name}}",
+    "dontAskAgain": "不再提示",
+    "notInstalled": "未检测到已安装的 {{name}}",
+    "notSupported": "当前平台不支持控制 {{name}}",
+    "probeFailed": "无法检测 {{name}} 状态：{{error}}"
   }
 }

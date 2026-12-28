@@ -18,11 +18,11 @@ use super::super::types::{
     GatewayLiveRequestItem, GatewayLiveRequestPhase, GatewayRequestKind, GatewayRequestTransport,
     GatewayUsageTool,
 };
+use crate::host::{AppHandle, Emitter};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use crate::host::{AppHandle, Emitter};
 
 /// Emitted with the full `Vec<GatewayLiveRequestItem>` snapshot on every change.
 pub(super) const LIVE_REQUESTS_EVENT: &str = "gateway-live-requests-changed";
@@ -392,6 +392,22 @@ impl LiveRequestBodyHints {
 }
 
 fn reasoning_effort_from_value(value: &Value, is_responses_api: bool) -> Option<String> {
+    // Codex records a mid-session effort change only as a trailing
+    // `configuration_update` input item, leaving the top-level value at the
+    // session start; prefer the latest update for live rows.
+    if is_responses_api {
+        if let Some(effort) =
+            super::compat::codex_responses::codex_configuration_update_effort(value)
+                .map(str::trim)
+                .filter(|effort| !effort.is_empty())
+                .map(str::to_ascii_lowercase)
+        {
+            if effort == "disabled" {
+                return Some("persistent".to_string());
+            }
+            return Some(effort);
+        }
+    }
     [
         "/reasoning/effort",
         "/reasoning_effort",
@@ -642,11 +658,7 @@ mod tests {
         );
         // Only `/reasoning/effort` and only Responses routes are normalized.
         assert_eq!(
-            effort(
-                br#"{"reasoning_effort":"disabled"}"#,
-                "/v1/responses"
-            )
-            .as_deref(),
+            effort(br#"{"reasoning_effort":"disabled"}"#, "/v1/responses").as_deref(),
             Some("disabled")
         );
         assert_eq!(
@@ -672,6 +684,51 @@ mod tests {
             )
             .as_deref(),
             Some("disabled")
+        );
+    }
+
+    #[test]
+    fn body_hints_prefer_latest_configuration_update_effort() {
+        let effort = |body: &[u8], forwarded_path: &str| {
+            LiveRequestBodyHints::extract(body, forwarded_path, forwarded_path).reasoning_effort
+        };
+        let with_updates = br#"{
+            "reasoning": {"effort": "medium"},
+            "input": [
+                {"type": "configuration_update", "reasoning": {"effort": "high"}},
+                {"type": "configuration_update", "reasoning": {"effort": " Low "}}
+            ]
+        }"#;
+        assert_eq!(
+            effort(with_updates, "/v1/responses").as_deref(),
+            Some("low")
+        );
+        assert_eq!(
+            effort(with_updates, "/v1/responses/compact").as_deref(),
+            Some("low")
+        );
+        // Responses `disabled` is the wire spelling of Codex's persistent tier.
+        assert_eq!(
+            effort(
+                br#"{"reasoning":{"effort":"medium"},"input":[{"type":"configuration_update","reasoning":{"effort":"disabled"}}]}"#,
+                "/v1/responses"
+            )
+            .as_deref(),
+            Some("persistent")
+        );
+        // Empty trailing updates are ignored and the top-level effort wins.
+        assert_eq!(
+            effort(
+                br#"{"reasoning":{"effort":"medium"},"input":[{"type":"configuration_update","reasoning":{"effort":" "}}]}"#,
+                "/v1/responses"
+            )
+            .as_deref(),
+            Some("medium")
+        );
+        // Non-Responses routes never read configuration_update items.
+        assert_eq!(
+            effort(with_updates, "/v1/messages").as_deref(),
+            Some("medium")
         );
     }
 }

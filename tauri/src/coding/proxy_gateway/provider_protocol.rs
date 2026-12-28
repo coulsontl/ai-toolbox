@@ -29,6 +29,60 @@ pub(crate) fn gateway_profile_tool_for_cli(cli_key: GatewayCliKey) -> Option<&'s
     }
 }
 
+/// Claude 代际别名：客户端按这个名字查自己的模型表，网关再按家族关键字映射到上游。
+pub(crate) const CLAUDE_SONNET_ALIAS: &str = "claude-sonnet-5";
+pub(crate) const CLAUDE_OPUS_ALIAS: &str = "claude-opus-5";
+pub(crate) const CLAUDE_FABLE_ALIAS: &str = "claude-fable-5";
+
+/// 代际别名 + 上游小版本 -> 客户端目录 id 的映射表。
+/// 每项：(代际别名, 家族前缀, 小版本号, 目录 id)。
+/// 上游配成 5.5 / 5.6 时，客户端必须看到对应的小版本目录 id，否则会按代际别名
+/// 选错输出上限与思考参数；映射表里的代际键保持不变，旧请求仍按家族关键字路由。
+const POINT_RELEASE_CLIENT_IDS: &[(&str, &str, &str, &str)] = &[
+    (CLAUDE_OPUS_ALIAS, "opus-5", "6", "claude-opus-5-6"),
+    (CLAUDE_OPUS_ALIAS, "opus-5", "5", "claude-opus-5-5"),
+    (CLAUDE_SONNET_ALIAS, "sonnet-5", "6", "claude-sonnet-5-6"),
+    (CLAUDE_SONNET_ALIAS, "sonnet-5", "5", "claude-sonnet-5-5"),
+    (CLAUDE_FABLE_ALIAS, "fable-5", "2", "claude-fable-5-2"),
+    (CLAUDE_FABLE_ALIAS, "fable-5", "1", "claude-fable-5-1"),
+];
+
+fn strip_one_m_context_suffix(model: &str) -> &str {
+    let trimmed = model.trim_end();
+    const MARKER: &[u8] = b"[1m]";
+    if trimmed.len() >= MARKER.len()
+        && trimmed.as_bytes()[trimmed.len() - MARKER.len()..].eq_ignore_ascii_case(MARKER)
+    {
+        trimmed[..trimmed.len() - MARKER.len()].trim_end()
+    } else {
+        trimmed
+    }
+}
+
+/// 上游模型指向代际别名更新的小版本时，返回客户端目录里对应的模型 id。
+/// 上游 id 的分隔符各家不同（`.` / `-`、带供应商前缀、带日期），按版本号匹配。
+pub(crate) fn point_release_client_id(family_alias: &str, upstream: &str) -> Option<&'static str> {
+    let id = strip_one_m_context_suffix(upstream).to_ascii_lowercase();
+    POINT_RELEASE_CLIENT_IDS
+        .iter()
+        .filter(|(alias, _, _, _)| *alias == family_alias)
+        .find(|(_, stem, minor, _)| {
+            ['.', '-'].iter().any(|separator| {
+                let needle = format!("{stem}{separator}{minor}");
+                id.find(&needle).is_some_and(|at| {
+                    let rest = &id[at + needle.len()..];
+                    !rest.starts_with(|c: char| c.is_ascii_digit() || c == '.')
+                })
+            })
+        })
+        .map(|(_, _, _, client_id)| *client_id)
+}
+
+/// 把上游模型换算成要写给客户端的模型 id；没有对应的小版本目录 id 时保留代际别名。
+pub(crate) fn client_alias_for_upstream<'a>(default_alias: &'a str, upstream: &str) -> &'a str {
+    point_release_client_id(default_alias, upstream).unwrap_or(default_alias)
+}
+
 pub(crate) fn native_cli_protocol(cli_key: GatewayCliKey) -> Option<AiProtocol> {
     match cli_key {
         GatewayCliKey::Claude | GatewayCliKey::ClaudeDesktop => Some(AiProtocol::AnthropicMessages),
@@ -433,6 +487,73 @@ pub(crate) fn json_bool_value(value: &Value) -> Option<bool> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn point_release_client_ids_cover_5_5_5_6_and_fable() {
+        for (alias, upstream, client) in [
+            (CLAUDE_OPUS_ALIAS, "claude-opus-5.6", "claude-opus-5-6"),
+            (CLAUDE_OPUS_ALIAS, "claude-opus-5-6[1M]", "claude-opus-5-6"),
+            (
+                CLAUDE_OPUS_ALIAS,
+                "anthropic/claude-opus-5-6-20261221",
+                "claude-opus-5-6",
+            ),
+            (CLAUDE_OPUS_ALIAS, "claude-opus-5.5", "claude-opus-5-5"),
+            (CLAUDE_OPUS_ALIAS, "claude-opus-5-5", "claude-opus-5-5"),
+            (
+                CLAUDE_SONNET_ALIAS,
+                "claude-sonnet-5.6",
+                "claude-sonnet-5-6",
+            ),
+            (CLAUDE_SONNET_ALIAS, "claude-sonnet-5-6", "claude-sonnet-5-6"),
+            (
+                CLAUDE_SONNET_ALIAS,
+                "anthropic/claude-sonnet-5.6",
+                "claude-sonnet-5-6",
+            ),
+            (
+                CLAUDE_SONNET_ALIAS,
+                "claude-sonnet-5-6-20261221",
+                "claude-sonnet-5-6",
+            ),
+            (
+                CLAUDE_SONNET_ALIAS,
+                "claude-sonnet-5.5",
+                "claude-sonnet-5-5",
+            ),
+            (CLAUDE_FABLE_ALIAS, "claude-fable-5.2[1M]", "claude-fable-5-2"),
+            (CLAUDE_FABLE_ALIAS, "claude-fable-5-1", "claude-fable-5-1"),
+        ] {
+            assert_eq!(
+                client_alias_for_upstream(alias, upstream),
+                client,
+                "{alias} -> {upstream}"
+            );
+        }
+    }
+
+    #[test]
+    fn point_release_client_ids_keep_generation_aliases_for_other_versions() {
+        for (alias, upstream) in [
+            (CLAUDE_OPUS_ALIAS, "claude-opus-5"),
+            (CLAUDE_OPUS_ALIAS, "claude-opus-5.55"),
+            (CLAUDE_OPUS_ALIAS, "claude-opus-4.5"),
+            (CLAUDE_OPUS_ALIAS, "glm-5.2"),
+            (CLAUDE_SONNET_ALIAS, "claude-sonnet-5"),
+            (CLAUDE_SONNET_ALIAS, "claude-sonnet-5.65"),
+            (CLAUDE_SONNET_ALIAS, "claude-opus-5.6"),
+            (CLAUDE_FABLE_ALIAS, "claude-fable-5"),
+            (CLAUDE_FABLE_ALIAS, "claude-fable-5-20260609"),
+            (CLAUDE_FABLE_ALIAS, "claude-fable-5.25"),
+            (CLAUDE_FABLE_ALIAS, "claude-fable-5.5"),
+        ] {
+            assert_eq!(
+                client_alias_for_upstream(alias, upstream),
+                alias,
+                "{alias} -> {upstream}"
+            );
+        }
+    }
 
     #[test]
     fn websocket_capability_uses_the_selected_provider_table() {

@@ -31,7 +31,7 @@
 - 单连接 + 单 `Mutex`（`SqliteDbState { conn: Arc<Mutex<Connection>> }`）而不是连接池：本地单机、并发低，串行化换来「不用考虑多连接写锁争用」的简单性；代价是所有 DB 操作全局串行，长闭包会阻塞其它读写。
 - 用 JSONB 单表承载业务实体，而不是每个实体一张宽表：字段演进不需要迁移，默认值由各模块 adapter 兜底；代价是查询只能走 `json_extract`，需要过滤/排序的字段必须显式建 JSON 索引。
 - 迁移是「每步一个 SAVEPOINT + 单调整数版本号」，没有 down migration；失败即该步回滚并把错误抛给启动流程。
-- 升级真实文件库前先落一份迁移前快照，快照失败直接阻断升级——宁可打不开，也不能在没有回退点的情况下改用户库。
+- 升级真实文件库前先落一份迁移前快照，快照失败默认阻断升级（fail-closed）——宁可打不开，也不能在没有回退点的情况下改用户库。桌面端据此进入恢复界面（重试 / 用户明确选择「不备份，继续升级」/ 退出）；无头服务保持失败退出。
 
 ## 关键流程
 
@@ -45,9 +45,10 @@ sequenceDiagram
 
   App->>Open: open(app_data/ai-toolbox.db)
   Open->>Open: PRAGMA user_version 只读检查（过新立即报错）
-  Open->>Open: busy_timeout + WAL / synchronous / foreign_keys / cache_size
+  Open->>Open: busy_timeout + 空库在 WAL 之前设 auto_vacuum=INCREMENTAL
   Open->>Open: health::verify_jsonb_support
-  Open->>Open: 需要升级时先写 sqlite-migration-backups/ 快照
+  Open->>Open: 需要升级时先写 sqlite-migration-backups/ 快照（失败即中止，不写库）
+  Open->>Open: PRAGMA journal_mode=WAL / synchronous / foreign_keys / cache_size
   Open->>Mig: 逐版本 SAVEPOINT 迁移 + 递增 user_version
   Open->>Seed: ensure_seeded（缓存 + 内置，INSERT OR IGNORE）
   Open->>Open: health::quick_check
@@ -63,14 +64,22 @@ sequenceDiagram
 - **`db_patch_where_bool` + 单条 patch 表达不了互斥状态**：`is_applied` 这类「同表至多一条为真」的切换必须用 `db_update_applied_status`（单事务内先全清再置位，目标不存在则整体回滚），不能在业务层先 `db_patch_where_bool` 再单独 patch 目标记录。
 - **`db_query_by_field` 的类型语义是手写的**：bool 走 `CAST(... AS INTEGER) = 1/0`；整数/浮点分别 CAST；字符串按文本等值（JSON number 不会等于同值字符串）；数组/对象用 `json(a) = json(b)` 做结构比较；`Value::Null` 是 `IS NULL`。过滤/排序字段要有对应 JSON 索引（`is_applied`/`sort_index` 等由 `migrations` 建）。
 - **`data` 里是否带 `id` 不可依赖**：写入不会自动剔除，读取时 `db_get` 用列值覆盖 `id`，所以读回再写不会污染读取结果；`db_patch_fields` 在写回前显式移除 `id`。新代码不要假设 `data` 里有或没有 `id`。
-- **版本过新必须硬失败**：`ensure_supported_user_version` 在设置任何 PRAGMA 之前跑；`user_version > TARGET_SCHEMA_VERSION` 时返回带 `AI_TOOLBOX_SQLITE_SCHEMA_TOO_NEW` 前缀的错误，`lib.rs` 据此进入无数据库的恢复界面（`startup_recovery` + 前端 `get_startup_recovery`），既不降级 schema 也不 `panic!`。回归见 `tauri/tests/sqlite_jsonb.rs` 的「过新版本时文件不被改动」用例。
+- **版本过新必须硬失败**：`ensure_supported_user_version` 在设置任何 PRAGMA 之前跑；`user_version > TARGET_SCHEMA_VERSION` 时返回带 `AI_TOOLBOX_SQLITE_SCHEMA_TOO_NEW` 前缀的错误，`lib.rs` 据此进入无数据库的恢复界面（`startup_recovery` + 前端 `get_startup_recovery_info`，兼容旧的 `get_startup_recovery`），既不降级 schema 也不 `panic!`。回归见 `tauri/tests/sqlite_jsonb.rs` 的「过新版本时文件不被改动」用例。
+- **迁移前备份失败默认 fail-closed，且失败时主库字节不变**：`SqliteDbState::open` 保持默认要求备份，失败返回带 `AI_TOOLBOX_PRE_MIGRATION_BACKUP_FAILED` 前缀的错误。备份检查已前移到任何会写库的 PRAGMA（尤其 `PRAGMA journal_mode = WAL` 会写 page 1）之前，失败时直接中止，主库文件字节与 `user_version` 都不变；半成品备份文件会被删除。`initialize_connection` / 内存库仍跳过备份。
+  - 用户明确选择「不备份，继续升级」时，桌面端 `continue_startup_without_pre_migration_backup` 写一次性短时效标记（temp 目录，TTL 120 秒）并调用 `restart_app`；重启后 `lib.rs` 通过 `startup_recovery::take_skip_pre_migration_backup_request()` 消费标记并调用内部入口 `SqliteDbState::open_without_pre_migration_backup`（也支持一次性环境变量 `AI_TOOLBOX_ALLOW_PRE_MIGRATION_BACKUP_FAILURE=1`）。重启失败会删除标记，保持备份闸门有效；过期或畸形标记视为无效。
+  - 无头 server（`crates/server/src/bootstrap.rs`）只调用 `SqliteDbState::open`，不消费标记也不提供绕过命令，继续保持 fail-closed 退出语义。
+  - 恢复界面状态由 `StartupRecoveryInfo { kind, message }` 表达：`schema_too_new` 走自动更新界面；`pre_migration_backup_failed` 显示检查磁盘空间/目录权限说明与「重试 / 不备份，继续升级 / 退出」三个操作。回归见 `tauri/tests/sqlite_jsonb.rs` 的 `sqlite_state_open_fails_closed_when_pre_migration_backup_cannot_be_created`。
 - **`TARGET_SCHEMA_VERSION` 是全局单调游标，分叉期间极易撞号且双向静默**：在 worktree/分支上新增迁移时，若分叉之后 `main` 也推了迁移，两边可能选中同一个 `vN`。此时 `run_all` 的 `if current_version < N` 对**已经把版本号推上去的库**永不成立——你新加的表/列一张也不会建，且不报任何错；反过来，如果你改写了 main 那一段，全新库则会**永久缺少 main 的列**，在别人的功能上造成回归。写迁移前必须 `git log --oneline $(git merge-base HEAD main)..main -- tauri/src/db/migrations.rs` 确认 main 这期间有没有动版本号，新版本号取 `max(分叉点, main 当前) + 1`。撞号时把 main 那一段**逐字还原**，自己的内容顺延到更高版本号，不要合并进同一个 `migrate_vN`。回归用例必须从「`user_version` 已是旧迁移版本、但缺新表/新列」的真实形状起步（`v32_migration_adds_workbuddy_tables_to_an_already_v31_database`）；把版本号降回去再跑是假通过。
 - **迁移前快照只对真实文件库做**：`in_memory_for_test` / `initialize_connection` 不产生快照；文件库在 `0 < user_version < TARGET` 时写到 `<db 目录>/sqlite-migration-backups/`，写不出来就阻断升级（错误信息里带 from/to 版本）。
 - **`change_hook` 目前只在测试里用**：`install_change_recorder` 记录 `(action, database, table, row_id)`，但生产启动路径没有安装它——**DB 层不发任何 Tauri 事件**。需要「改完通知前端」的模块必须自己 `emit`（如 `config-changed`），不要假设写库会触发同步或缓存失效。
 - **SQLite 快照与自动收缩入口**：
   - `backup::backup_to_path` 保留「先 `wal_checkpoint(TRUNCATE)` 再 `conn.backup`」语义，用于迁移前快照、恢复前安全回滚点、会话导入前备份等需要完整旧态的场景；不要在业务代码里另写 `conn.backup` 直调。
   - `backup::backup_compact_to_path` 用于用户备份 zip 的 `sqlite/ai-toolbox.db` 快照：先 `wal_checkpoint(TRUNCATE)`，目标文件已存在则先删除（忽略 `NotFound`，`VACUUM INTO` 要求目标不存在），再执行 `VACUUM INTO ?1`，导出的快照不含 freelist 空闲页；目标路径必须是 UTF-8，失败信息带路径。恢复前安全回滚点继续使用 `backup_to_path`。
-  - `backup::vacuum_if_bloated` 在 `initialize_connection_inner` 的 `quick_check` 之后执行，且仅当 `db_path_for_migration_backup.is_some()`（真实文件库；内存库跳过）：默认阈值为 freelist ≥ 16 MiB 且占页数 ≥ 25%（`vacuum_if_bloated_with_thresholds` 为可测内部入口）。命中后执行 `vacuum` + `wal_checkpoint(TRUNCATE)`，返回 `(before_bytes, after_bytes)` 并记 `info!`；失败只记 `warn!`，绝不阻断数据库打开和启动。`vacuum` 目前只由该自动收缩路径调用。
+  - **空闲页回收走后台增量架构，启动路径不再同步全量 `VACUUM`**：
+    - 新库/空库在 `initialize_connection_inner` 中、`PRAGMA journal_mode = WAL` **之前**执行 `PRAGMA auto_vacuum = INCREMENTAL`（`backup::enable_incremental_auto_vacuum`）。顺序不能颠倒：WAL 会写 page 1 使库非空，之后再设 `auto_vacuum` 变成 no-op。已有页的非空旧库无法靠 PRAGMA 切换，必须全量 `VACUUM` 重建才生效；`auto_vacuum=NONE` 时 `PRAGMA incremental_vacuum` 什么都不做。
+    - `lib.rs` 启动后延迟 10 秒在后台任务（`spawn_blocking`）首次运行 `SqliteDbState::run_incremental_vacuum_maintenance`，之后每 24 小时一次；失败只记 `warn!`，绝不阻断启动。维护任务本身不持有连接锁：`incremental_vacuum_in_batches` 先读一次初始 `freelist_count` 设界，再按每批 `VACUUM_BATCH_PAGES = 512` 页拆批；**每一批**都单独获取 `SqliteDbState` 的连接锁，把 `PRAGMA incremental_vacuum(512)` 的所有返回行 step 完再释放锁，批次之间调用 `between_batches`（维护任务里 `sleep(1ms)`）让业务读写插队，不会长时间阻塞供应商列表/启动。回收完成后 best-effort 执行 `wal_checkpoint(TRUNCATE)`。
+    - 模式已是 `INCREMENTAL`（mode 2）的库走分批回收；仍是 `NONE`（mode 0）的旧库只在超过原阈值（freelist ≥ 16 MiB 且占页数 ≥ 25%，`rebuild_if_bloated_with_incremental_auto_vacuum_with_thresholds` 为可测入口）时由后台执行一次 `auto_vacuum = INCREMENTAL` + 全量 `VACUUM` 重建并切换模式，返回 `(before_bytes, after_bytes)` 记 `info!`；内存库跳过。
+    - `backup::vacuum_if_bloated` / `vacuum_if_bloated_with_thresholds` / `vacuum` 仍保留为显式 helper 与既有测试入口，但 `initialize_connection_inner` 不再调用它们。回归见 `tauri/src/db/backup.rs` 与 `tauri/tests/sqlite_jsonb.rs` 的增量回收、锁交接、阈值重建与新库模式用例。
 - **模型定价 seed 只增不改**：缓存文件、内置资源、远端同步都以 `INSERT OR IGNORE` 补齐缺失行，绝不覆盖用户改过的价格；已有行只在该官方模型尚未做过一次性分档回填（`settings/model_pricing_tier_backfilled`）、`context_tiers = '[]'` 且基础四列仍等于官方默认价时，才用 v2 条目的非空 `context_tiers` 补齐一次分档，绝不覆盖改过基础价的行、自定义分档或用户清空后的分档。缓存文件解析失败只 `warn` 并跳过（不阻断启动）；远端同步成功后用 tmp + rename 写 `model_pricing_v2.json` 缓存。`set_cache_dir` 是 `OnceLock`，只能在启动时设置一次。唯一的价格修正例外是 `repair_known_outdated_pricing`：它只修正内置默认价变更过的行，且要求四列仍精确等于旧默认值，用户手改过的行不受影响；改默认价必须同时维护 `PRICING_REPAIRS`。分档校验统一复用 `proxy_gateway::pricing::normalize_context_tiers` / `parse_context_tiers_json`，禁止在 seed 里另写一套。
 - **v2 切换后清理 v1 定价缓存**：`model_pricing_seed::cleanup_legacy_cache_file` 在启动时删除 app data 里遗留的 v1 `model_pricing.json`（只删不迁移，因为旧文件只是官方默认价缓存，事实源是 SQLite `model_pricing` 表与 `model_pricing_v2.json` 缓存）；文件不存在时静默无操作，删除失败只 `warn` 不阻断启动。
 - **远端/缓存模型 JSON 禁用 `deny_unknown_fields` 是铁律**：`ModelPricingSeedItem` 等解析结构都不能加 `#[serde(deny_unknown_fields)]`，新字段一律 `#[serde(default)]`（可选输出字段用 `skip_serializing_if` 保持缓存形状整洁）。已发布的老客户端必须能忽略未知字段解析新版本远端 `model_pricing_v2.json`；一旦拒绝未知字段，老客户端同步官方价格会整批失败。回归测试 `seed_pricing_json_ignores_unknown_fields_for_forward_compatibility` 守住这一点。
@@ -80,7 +89,7 @@ sequenceDiagram
 ## 跨模块依赖
 
 - 被全仓依赖：业务模块通过 `db::helpers` + `db::schema::DbTable` 读写，通过 `db::SqliteDbState`（`lib.rs` re-export）拿连接。
-- 对外契约：JSONB 记录形状与 `id`/`created_at`/`updated_at` 注入语义、`DbTable` 枚举与它的作用域语义（新增表必须同时进 `ALL_TABLES`）、`TARGET_SCHEMA_VERSION` 与迁移函数顺序、`AI_TOOLBOX_SQLITE_SCHEMA_TOO_NEW` 前缀。
+- 对外契约：JSONB 记录形状与 `id`/`created_at`/`updated_at` 注入语义、`DbTable` 枚举与它的作用域语义（新增表必须同时进 `ALL_TABLES`）、`TARGET_SCHEMA_VERSION` 与迁移函数顺序、`AI_TOOLBOX_SQLITE_SCHEMA_TOO_NEW` 与 `AI_TOOLBOX_PRE_MIGRATION_BACKUP_FAILED` 前缀、`StartupRecoveryInfo.kind`（`schema_too_new` / `pre_migration_backup_failed`）。
 - 被 `settings/backup` 依赖：用户备份 zip 打包用 `backup_compact_to_path` + `migrations::get_user_version`（恢复前安全回滚点、迁移前快照与会话使用量重建前备份仍用 `backup_to_path`），恢复用「原地 `conn.restore` → 同连接 `run_all` 迁移 → 失败回滚」。
 - 新增**表**：`DbTable` + `ALL_TABLES` + 一个新的 `migrate_vN`（建表 + `create_json_index`）；只加普通业务字段不需要迁移。
 - 新增一个 **CLI**：只在 `schema::Cli` 里加一行，**不建表、不写迁移**。这是 v33/v34 合并的目的——`cli_provider` / `cli_official_account` / `cli_config` 三张表以 `cli_key` 承载所有 CLI。
@@ -91,7 +100,8 @@ sequenceDiagram
 
 ## 最小验证
 
-- `cd tauri && cargo test --test sqlite_jsonb --jobs 2`：覆盖 JSONB 探针、全表建表、迁移幂等与旧行保留、迁移前快照、过新版本拒绝、helper 语义（时间戳对齐、patch 保留未知字段、事务回滚、update hook）。
+- `cd tauri && cargo test --test sqlite_jsonb --jobs 2`：覆盖 JSONB 探针、全表建表、迁移幂等与旧行保留、迁移前快照与备份失败 fail-closed/显式跳过、过新版本拒绝、新库增量 auto_vacuum、helper 语义（时间戳对齐、patch 保留未知字段、事务回滚、update hook）。
+- `cd tauri && cargo test --lib db:: --jobs 2`：覆盖增量回收分批/锁交接/阈值重建与迁移前备份保留策略。
 - 改 helper 或迁移后至少验证：`user_version` 停在旧值且缺新字段的老库能升到 `TARGET_SCHEMA_VERSION`，已有行数据不变。
 - 涉及文件库行为（快照、WAL、过新版本拒绝）的改动必须用真实临时文件跑；`in_memory_for_test` 覆盖不到快照路径。
 - 只改文档或纯内存逻辑时，明确说明没有跑真实文件库迁移。

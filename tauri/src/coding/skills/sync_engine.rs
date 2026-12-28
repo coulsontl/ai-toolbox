@@ -624,4 +624,29 @@ mod tests {
             "---\nname: valid\n---\n"
         );
     }
+
+    #[test]
+    fn sync_engine_overwrite_replaces_user_directory_after_confirmation() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let source = temp.path().join("source");
+        let target = temp.path().join("target");
+        std::fs::create_dir(&source).expect("create source");
+        std::fs::write(
+            source.join("SKILL.md"),
+            "---\nname: valid\n---\nmanaged\n",
+        )
+        .expect("write source file");
+        std::fs::create_dir(&target).expect("create target");
+        std::fs::write(target.join("SKILL.md"), "---\nname: valid\n---\nuser\n")
+            .expect("write user file");
+
+        let outcome = sync_dir_copy_with_overwrite(&source, &target, true)
+            .expect("explicit overwrite replaces the existing target");
+
+        assert!(outcome.replaced);
+        assert_eq!(
+            std::fs::read_to_string(target.join("SKILL.md")).unwrap(),
+            "---\nname: valid\n---\nmanaged\n"
+        );
+    }
 }

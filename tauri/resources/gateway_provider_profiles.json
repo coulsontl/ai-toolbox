@@ -1262,7 +1262,7 @@
                   {
                     "model": "kimi-for-coding",
                     "displayName": "Kimi For Coding",
-                    "contextWindow": 262144
+                    "contextWindow": 1048576
                   }
                 ]
               },
@@ -1297,7 +1297,7 @@
                   {
                     "model": "kimi-for-coding",
                     "displayName": "Kimi For Coding",
-                    "contextWindow": 262144
+                    "contextWindow": 1048576
                   }
                 ]
               }
@@ -1325,7 +1325,7 @@
                   {
                     "model": "kimi-for-coding",
                     "displayName": "Kimi For Coding",
-                    "contextWindow": 262144
+                    "contextWindow": 1048576
                   }
                 ]
               },

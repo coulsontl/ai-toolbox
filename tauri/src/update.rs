@@ -735,6 +735,131 @@ pub async fn install_update(
     result
 }
 
+/// Directory name pattern the updater leaves in the temp folder on Windows:
+/// `{app_name}-{version}-updater-{6 random alphanumeric chars}`.
+#[cfg(any(target_os = "windows", test))]
+fn leftover_installer_version<'a>(dir_name: &'a str, app_name: &str) -> Option<&'a str> {
+    let (version, random) = dir_name
+        .strip_prefix(app_name)?
+        .strip_prefix('-')?
+        .rsplit_once("-updater-")?;
+    (random.len() == 6 && random.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+        .then_some(version)
+}
+
+/// Whether `version` is a semver release/prerelease with a three-part numeric
+/// core (e.g. `1.2.8` or `1.2.9-beta.261228a`).
+#[cfg(any(target_os = "windows", test))]
+fn is_installer_version(version: &str) -> bool {
+    let (core, prerelease) = match version.split_once('-') {
+        Some((core, prerelease)) => (core, Some(prerelease)),
+        None => (version, None),
+    };
+    let core_parts: Vec<&str> = core.split('.').collect();
+    if core_parts.len() != 3
+        || core_parts
+            .iter()
+            .any(|part| part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()))
+    {
+        return false;
+    }
+    match prerelease {
+        None => true,
+        Some(prerelease) => {
+            !prerelease.is_empty()
+                && prerelease.split('.').all(|identifier| {
+                    !identifier.is_empty()
+                        && identifier
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                })
+        }
+    }
+}
+
+/// Installer file names `tauri-plugin-updater` writes inside its temp
+/// directory for the raw MSI and NSIS payloads.
+#[cfg(any(target_os = "windows", test))]
+fn expected_installer_file_names(app_name: &str, version: &str) -> [String; 2] {
+    [
+        format!("{app_name}-{version}-installer.msi"),
+        format!("{app_name}-{version}-installer.exe"),
+    ]
+}
+
+/// Remove update installer directories the updater left in the temp folder,
+/// returning how many directories were removed.
+///
+/// On Windows `tauri-plugin-updater` writes the installer into a temp
+/// directory it deliberately keeps, launches msiexec / the NSIS installer and
+/// exits the process immediately, leaving one directory behind per in-app
+/// update. Only directories whose name matches the updater's own pattern are
+/// touched, only the expected MSI/NSIS installer file is deleted, and the
+/// directory is removed only once it is empty. Directories for versions newer
+/// than the running build are kept because they may be about to be installed;
+/// a file the installer still holds is skipped and retried on the next start.
+#[cfg(any(target_os = "windows", test))]
+fn remove_leftover_installers(
+    temp_dir: &std::path::Path,
+    app_name: &str,
+    current_version: &str,
+) -> usize {
+    let Ok(entries) = std::fs::read_dir(temp_dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(version) = name
+            .to_str()
+            .and_then(|name| leftover_installer_version(name, app_name))
+            .filter(|version| is_installer_version(version))
+        else {
+            continue;
+        };
+        if compare_versions(version, current_version) > 0
+            || !entry.file_type().is_ok_and(|kind| kind.is_dir())
+        {
+            continue;
+        }
+
+        let dir = entry.path();
+        let mut failed = false;
+        for file_name in expected_installer_file_names(app_name, version) {
+            let installer = dir.join(&file_name);
+            match std::fs::remove_file(&installer) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    log::warn!("清理旧安装包失败 ({}): {error}", installer.display());
+                    failed = true;
+                }
+            }
+        }
+        if failed {
+            continue;
+        }
+        match std::fs::remove_dir(&dir) {
+            Ok(()) => removed += 1,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => log::warn!("清理旧安装包目录失败 ({}): {error}", dir.display()),
+        }
+    }
+    removed
+}
+
+/// Clean up leftover Windows update installer directories one minute after
+/// startup. Called on a blocking worker because it touches the filesystem.
+#[cfg(target_os = "windows")]
+pub fn clean_up_leftover_installers(app: &tauri::AppHandle) {
+    let package = app.package_info();
+    let version = package.version.to_string();
+    let removed = remove_leftover_installers(&std::env::temp_dir(), &package.name, &version);
+    if removed > 0 {
+        log::info!("已清理 {removed} 个旧的更新安装包目录");
+    }
+}
+
 /// Compare two version strings (e.g., "1.2.3" vs "1.2.4")
 /// Returns: 1 if v1 > v2, -1 if v1 < v2, 0 if equal
 /// One dot- or hyphen-separated semver identifier. Numeric identifiers
@@ -835,7 +960,8 @@ fn compare_versions(v1: &str, v2: &str) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::{
-        github_release_tag, is_deb_install_path, is_scoop_install_path, release_body_from_payload,
+        github_release_tag, is_deb_install_path, is_scoop_install_path,
+        leftover_installer_version, release_body_from_payload, remove_leftover_installers,
         resolve_release_notes,
     };
 
@@ -1052,5 +1178,147 @@ mod tests {
             apply(target, "https://mirror.example/?url="),
             "https://mirror.example/?url=https%3A%2F%2Fgithub.com%2Fcoulsontl%2Fai-toolbox%2Freleases%2Flatest%2Fdownload%2Flatest.json"
         );
+    }
+
+    const APP_NAME: &str = "AI Toolbox";
+    const CURRENT_VERSION: &str = "1.2.8";
+
+    fn installer_dir(
+        temp_dir: &std::path::Path,
+        version: &str,
+        random: &str,
+        extension: &str,
+    ) -> std::path::PathBuf {
+        let dir = temp_dir.join(format!("{APP_NAME}-{version}-updater-{random}"));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(
+            dir.join(format!("{APP_NAME}-{version}-installer.{extension}")),
+            b"installer",
+        )
+        .unwrap();
+        dir
+    }
+
+    #[test]
+    fn leftover_installer_version_matches_only_updater_directory_pattern() {
+        assert_eq!(
+            leftover_installer_version("AI Toolbox-1.2.8-updater-VJUvlP", APP_NAME),
+            Some("1.2.8")
+        );
+        assert_eq!(
+            leftover_installer_version("AI Toolbox-1.2.9-beta.261228a-updater-a1B2c3", APP_NAME),
+            Some("1.2.9-beta.261228a")
+        );
+        assert_eq!(
+            leftover_installer_version("AI Toolbox-1.2.8-updater-VJUvlPx", APP_NAME),
+            None
+        );
+        assert_eq!(
+            leftover_installer_version("AI Toolbox-1.2.8-updater-VJU_lP", APP_NAME),
+            None
+        );
+        assert_eq!(
+            leftover_installer_version("AI Toolbox-1.2.8-updater-", APP_NAME),
+            None
+        );
+        assert_eq!(
+            leftover_installer_version("AI Toolbox Dev-1.2.8-updater-VJUvlP", APP_NAME),
+            None
+        );
+        assert_eq!(
+            leftover_installer_version("Other-1.2.8-updater-VJUvlP", APP_NAME),
+            None
+        );
+    }
+
+    #[test]
+    fn leftover_installers_up_to_the_running_version_are_removed() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let old_msi = installer_dir(temp_dir.path(), "1.2.6", "VJUvlP", "msi");
+        let same_nsis = installer_dir(temp_dir.path(), "1.2.8", "a1B2c3", "exe");
+        let current_msi = installer_dir(temp_dir.path(), "1.2.8", "D3iWSF", "msi");
+        let newer = installer_dir(temp_dir.path(), "1.2.9", "qXobOZ", "msi");
+        // Last run deleted the installer but failed to remove the directory.
+        let empty = temp_dir
+            .path()
+            .join(format!("{APP_NAME}-1.2.7-updater-qXobOZ"));
+        std::fs::create_dir(&empty).unwrap();
+
+        assert_eq!(
+            remove_leftover_installers(temp_dir.path(), APP_NAME, CURRENT_VERSION),
+            4
+        );
+
+        for dir in [old_msi, same_nsis, current_msi, empty] {
+            assert!(!dir.exists(), "{} should be gone", dir.display());
+        }
+        assert!(newer
+            .join(format!("{APP_NAME}-1.2.9-installer.msi"))
+            .is_file());
+    }
+
+    #[test]
+    fn leftover_cleanup_respects_prerelease_version_order() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let older_beta = installer_dir(temp_dir.path(), "1.2.9-beta.261227a", "abc123", "exe");
+        let same_beta = installer_dir(temp_dir.path(), "1.2.9-beta.261228a", "def456", "msi");
+        let newer_beta = installer_dir(temp_dir.path(), "1.2.9-beta.261229a", "ghi789", "exe");
+        let older_stable = installer_dir(temp_dir.path(), "1.2.8", "jkl012", "exe");
+
+        assert_eq!(
+            remove_leftover_installers(temp_dir.path(), APP_NAME, "1.2.9-beta.261228a"),
+            3,
+            "older beta, same beta and older stable should be removed"
+        );
+        assert!(!older_beta.exists());
+        assert!(!same_beta.exists());
+        assert!(!older_stable.exists());
+        assert!(newer_beta
+            .join(format!("{APP_NAME}-1.2.9-beta.261229a-installer.exe"))
+            .is_file());
+    }
+
+    #[test]
+    fn leftover_cleanup_leaves_everything_else_in_temp_alone() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let lookalikes = [
+            "AI Toolbox-1.2.8-updater-VJUvlPx",
+            "AI Toolbox-1.2.8-updater-VJU_lP",
+            "AI Toolbox-1.2.8-updater-",
+            "AI Toolbox-1.2-updater-VJUvlP",
+            "AI Toolbox-1.2.8-beta..x-updater-VJUvlP",
+            "AI Toolbox-1.2.8-+bad-updater-VJUvlP",
+            "AI Toolbox-+1.2.8-updater-VJUvlP",
+            "AI Toolbox-backup-updater-VJUvlP",
+            "AI Toolbox Dev-1.2.8-updater-VJUvlP",
+            "Other-1.2.8-updater-VJUvlP",
+            "claude-lsremote-1gRfnh",
+        ];
+        for name in lookalikes {
+            std::fs::create_dir(temp_dir.path().join(name)).unwrap();
+        }
+        let same_name_file = temp_dir.path().join("AI Toolbox-1.2.8-updater-fIlEpA");
+        std::fs::write(&same_name_file, b"file").unwrap();
+        // Matching name, but with an extra user file inside: only the
+        // expected installer is deleted and the directory stays.
+        let shared = installer_dir(temp_dir.path(), "1.2.8", "VJUvlP", "msi");
+        std::fs::write(shared.join("notes.txt"), b"mine").unwrap();
+
+        assert_eq!(
+            remove_leftover_installers(temp_dir.path(), APP_NAME, CURRENT_VERSION),
+            0
+        );
+
+        for name in lookalikes {
+            assert!(
+                temp_dir.path().join(name).is_dir(),
+                "{name} should stay untouched"
+            );
+        }
+        assert!(same_name_file.is_file());
+        assert!(shared.join("notes.txt").is_file());
+        assert!(!shared
+            .join(format!("{APP_NAME}-1.2.8-installer.msi"))
+            .exists());
     }
 }

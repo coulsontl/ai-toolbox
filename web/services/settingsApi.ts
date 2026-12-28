@@ -206,6 +206,12 @@ export interface AppSettings {
    * already normalises unknown values to `prompt`.
    */
   codex_daemon_restart_mode: CodexDaemonRestartMode;
+  /**
+   * Ask before restarting a running desktop app. The restart confirmation
+   * dialog's "don't ask again" checkbox sets this to `false`; the general
+   * settings switch can turn it back on at any time.
+   */
+  confirm_before_desktop_app_restart: boolean;
   codex_unified_session_history_enabled: boolean;
   claude_cli_launch_full_access: boolean;
   /** Append `--dangerously-bypass-approvals-and-sandbox` to the Codex CLI launch. */
@@ -308,6 +314,7 @@ export const defaultSettings: AppSettings = {
   codex_preserve_official_auth_on_switch: false,
   antigravity_process_restart_mode: 'prompt',
   codex_daemon_restart_mode: 'prompt',
+  confirm_before_desktop_app_restart: true,
   codex_unified_session_history_enabled: false,
   claude_cli_launch_full_access: false,
   codex_cli_launch_full_access: false,
@@ -349,6 +356,7 @@ export const getSettings = async (): Promise<AppSettings> => {
       active_proxy_id: settings.active_proxy_id ?? null,
       codex_preserve_official_auth_on_switch: settings.codex_preserve_official_auth_on_switch ?? false,
       codex_daemon_restart_mode: settings.codex_daemon_restart_mode ?? 'prompt',
+      confirm_before_desktop_app_restart: settings.confirm_before_desktop_app_restart ?? true,
       opencode_runtime_restart_mode: settings.opencode_runtime_restart_mode ?? 'prompt',
       codex_unified_session_history_enabled: settings.codex_unified_session_history_enabled ?? false,
       collapsed_toolbar_tabs: settings.collapsed_toolbar_tabs ?? [],

@@ -165,6 +165,19 @@ winreg = "0.55"
 # `GetGUIThreadInfo` tells the tray refresh whether its popup menu is open, so a
 # rebuild cannot swap the menu (and its WM_COMMAND subclass) out from under a
 # click. Already in the tree via tray-icon/muda.
+# The `windows` crate powers the RedirectionGuard escape in
+# `windows_launch_guard.rs` (COM `IShellDispatch2::ShellExecute`). It is already
+# in the dependency tree via tauri-plugin-opener.
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security_Credentials",

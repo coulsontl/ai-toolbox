@@ -103,6 +103,8 @@ interface ClaudeDesktopProviderCardProps {
   gatewayTakeoverActive?: boolean;
   gatewayStatus?: GatewayCliTakeoverStatus | null;
   onGatewayStatusChange?: (status: GatewayCliTakeoverStatus) => void | Promise<void>;
+  /** Called after a gateway action rewrote the on-disk config (shows the restart notice). */
+  onConfigApplied?: (successMessage: string) => void;
   selectable?: boolean;
   selected?: boolean;
   onSelectChange?: (checked: boolean) => void;
@@ -141,6 +143,7 @@ const ClaudeDesktopProviderCard: React.FC<ClaudeDesktopProviderCardProps> = ({
   gatewayTakeoverActive = false,
   gatewayStatus = null,
   onGatewayStatusChange,
+  onConfigApplied,
   selectable = false,
   selected = false,
   onSelectChange,
@@ -151,6 +154,16 @@ const ClaudeDesktopProviderCard: React.FC<ClaudeDesktopProviderCardProps> = ({
   const [engagingGatewayProxy, setEngagingGatewayProxy] = React.useState(false);
   const [restoringDirect, setRestoringDirect] = React.useState(false);
   const [switchingGatewayProvider, setSwitchingGatewayProvider] = React.useState(false);
+  const reportSuccess = React.useCallback(
+    (content: string) => {
+      if (onConfigApplied) {
+        onConfigApplied(content);
+      } else {
+        message.success(content);
+      }
+    },
+    [onConfigApplied],
+  );
 
   const settingsConfig = React.useMemo(
     () => parseClaudeSettingsConfig(provider.settingsConfig),
@@ -326,7 +339,7 @@ const ClaudeDesktopProviderCard: React.FC<ClaudeDesktopProviderCardProps> = ({
     try {
       const nextStatus = await engageProxyGatewaySingle('claude_desktop', provider.id);
       await onGatewayStatusChange?.(nextStatus);
-      message.success(t('gateway.proxy.notice.enabled'));
+      reportSuccess(t('gateway.proxy.notice.enabled'));
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : String(error);
       message.error(t('gateway.proxy.notice.enableFailed', { error: errorMessage }));
@@ -342,7 +355,7 @@ const ClaudeDesktopProviderCard: React.FC<ClaudeDesktopProviderCardProps> = ({
     try {
       const nextStatus = await switchProxyGatewayPrimaryProvider('claude_desktop', provider.id);
       await onGatewayStatusChange?.(nextStatus);
-      message.success(t('gateway.proxy.notice.enabled'));
+      reportSuccess(t('gateway.proxy.notice.enabled'));
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : String(error);
       message.error(t('gateway.proxy.notice.enableFailed', { error: errorMessage }));
@@ -358,7 +371,7 @@ const ClaudeDesktopProviderCard: React.FC<ClaudeDesktopProviderCardProps> = ({
     try {
       const nextStatus = await restoreProxyGatewayCliDirect('claude_desktop');
       await onGatewayStatusChange?.(nextStatus);
-      message.success(t('gateway.proxy.notice.restored'));
+      reportSuccess(t('gateway.proxy.notice.restored'));
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : String(error);
       message.error(t('gateway.proxy.notice.restoreFailed', { error: errorMessage }));
@@ -374,7 +387,7 @@ const ClaudeDesktopProviderCard: React.FC<ClaudeDesktopProviderCardProps> = ({
     try {
       const nextStatus = await switchProxyGatewayPrimaryProvider('claude_desktop', provider.id);
       await onGatewayStatusChange?.(nextStatus);
-      message.success(t('gateway.proxy.notice.switched'));
+      reportSuccess(t('gateway.proxy.notice.switched'));
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : String(error);
       message.error(t('gateway.proxy.notice.switchFailed', { error: errorMessage }));
@@ -389,7 +402,7 @@ const ClaudeDesktopProviderCard: React.FC<ClaudeDesktopProviderCardProps> = ({
     try {
       const nextStatus = await switchProxyGatewayPrimaryProvider('claude_desktop', provider.id);
       await onGatewayStatusChange?.(nextStatus);
-      message.success(t('gateway.proxy.notice.restored'));
+      reportSuccess(t('gateway.proxy.notice.restored'));
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : String(error);
       message.error(t('gateway.proxy.notice.restoreFailed', { error: errorMessage }));

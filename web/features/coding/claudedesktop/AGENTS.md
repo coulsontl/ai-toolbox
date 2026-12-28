@@ -45,6 +45,7 @@
 - 保存一个**已应用**的 provider 时会走 `saveProviderWithGatewayReengage`：网关接管中先 `restoreProxyGatewayCliDirect('claude_desktop')`，保存，再按原模式重新接管（single → `engageSingle(savedProvider.id)`，failover → 再叠 `engageFailover`）。**顺序不能改**——后端 `update_claude_desktop_provider` 在 `is_applied` 时会自动重新 apply，而 apply 又被 `ensure_claude_desktop_gateway_direct` 拒绝（"已由网关接管"）。所以必须在保存前脱离接管。**本页没有 `engageAggregate`**：聚合是 Codex 专属，`resolveGatewayReengageMode` 对 Claude Desktop 永远不会返回 `aggregate`；不要照抄 codex 页补上这个回调。
 - `saveProviderWithGatewayReengage` 的 `engageSingle` 闭包读的是 `savedProvider`（在外层声明、由 `saveProvider` 赋值），不是 `editingProvider`。**新建（`isCopyMode` 或 `!editingProvider`）时 `shouldReengageGatewayProxy` 必为 false**（它要求 `editingProvider.isApplied`），所以这条闭包在新建路径上不会被调用；但仍不能把它改成读 `editingProvider`。
 - 通用配置保存后，后端会自动重新 apply 当前已应用的 provider（同样被网关接管守卫拦截，失败只打日志）。前端只负责保存与提示，不要自己再调一次 apply。
+- **配置写入后的桌面应用重启提示**：页面通过 `shared/desktopAppRestart/useDesktopAppRestart` 探测 `claude_desktop` 是否安装；切换/应用供应商、编辑保存已应用 provider、卡片网关接管/切主/恢复直连/恢复官方、`GatewayFailoverButton` 的 failover/恢复直连以及保存通用配置（已有已应用 provider 时）成功后，都会在成功 toast 之外弹出带「重启 Claude Desktop」按钮的常驻通知；页头 `CodingPageHeader.extraActions` 在已安装时提供同款手动按钮。点击重启时若应用正在运行且 `confirm_before_desktop_app_restart` 为 `true` 才弹确认框（含「不再提示」勾选，确认后持久化为 `false`，可在通用设置重新开启）；未运行或关闭确认时直接拉起。
 
 ## 关键流程
 

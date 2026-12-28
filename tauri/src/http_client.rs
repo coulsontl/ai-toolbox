@@ -773,7 +773,8 @@ pub async fn test_proxy_url_with_target(proxy_url: &str, test_url: &str) -> Prox
 /// Supports:
 /// - HTTP proxy: http://[user:pass@]host:port
 /// - HTTPS proxy: https://[user:pass@]host:port
-/// - SOCKS5 proxy: socks5://[user:pass@]host:port
+/// - SOCKS5 proxy: socks5://[user:pass@]host:port (sent to reqwest as socks5h://)
+/// - SOCKS5 remote DNS proxy: socks5h://[user:pass@]host:port
 ///
 /// Auto-detects protocol from URL scheme.
 fn build_proxy(url: &str) -> Result<Option<Proxy>, String> {
@@ -782,9 +783,15 @@ fn build_proxy(url: &str) -> Result<Option<Proxy>, String> {
     }
 
     let normalized_url = normalize_proxy_url(url);
+    // reqwest resolves `socks5://` targets locally and only sends the IP to the
+    // proxy, so domain-based routing never matches and polluted or IPv6-first
+    // DNS answers break the connection. `socks5h://` and HTTP(S) proxies let the
+    // proxy resolve the hostname, so unify on remote DNS. The saved proxy URL
+    // keeps its original scheme; only the URL handed to reqwest is rewritten.
+    let proxy_url = with_socks5_remote_dns(&normalized_url);
 
     // Use Proxy::all() to apply proxy to all protocols (HTTP and HTTPS)
-    let proxy = Proxy::all(&normalized_url).map_err(|error| {
+    let proxy = Proxy::all(&proxy_url).map_err(|error| {
         format!(
             "Invalid proxy URL '{}': {}",
             redacted_proxy_url(url),
@@ -823,6 +830,25 @@ fn normalize_proxy_url(url: &str) -> String {
     } else {
         // Default to http:// if no scheme provided
         format!("http://{}", url)
+    }
+}
+
+/// Upgrade a `socks5://` proxy URL to `socks5h://` so reqwest leaves target
+/// hostname resolution to the proxy.
+///
+/// The scheme match is case-insensitive; `socks5h://` and every other scheme
+/// are returned unchanged. Credentials, host, port and path are preserved.
+/// This only affects the URL handed to reqwest; saved proxy settings keep
+/// their original scheme.
+pub(crate) fn with_socks5_remote_dns(proxy_url: &str) -> String {
+    const SOCKS5_PREFIX: &str = "socks5://";
+    if proxy_url.len() >= SOCKS5_PREFIX.len()
+        && proxy_url.as_bytes()[..SOCKS5_PREFIX.len()]
+            .eq_ignore_ascii_case(SOCKS5_PREFIX.as_bytes())
+    {
+        format!("socks5h://{}", &proxy_url[SOCKS5_PREFIX.len()..])
+    } else {
+        proxy_url.to_string()
     }
 }
 
@@ -889,6 +915,193 @@ mod tests {
         let result = build_proxy("http://user:password@proxy.example.com:8080");
         assert!(result.is_ok());
         assert!(result.unwrap().is_some());
+    }
+
+    #[test]
+    fn with_socks5_remote_dns_upgrades_only_socks5() {
+        assert_eq!(
+            with_socks5_remote_dns("socks5://127.0.0.1:1080"),
+            "socks5h://127.0.0.1:1080"
+        );
+        assert_eq!(
+            with_socks5_remote_dns("SOCKS5://127.0.0.1:1080"),
+            "socks5h://127.0.0.1:1080"
+        );
+        assert_eq!(
+            with_socks5_remote_dns("socks5://user:pass@proxy.example.com:1080"),
+            "socks5h://user:pass@proxy.example.com:1080"
+        );
+        assert_eq!(
+            with_socks5_remote_dns("socks5h://127.0.0.1:1080"),
+            "socks5h://127.0.0.1:1080"
+        );
+        assert_eq!(
+            with_socks5_remote_dns("http://127.0.0.1:7890"),
+            "http://127.0.0.1:7890"
+        );
+        assert_eq!(
+            with_socks5_remote_dns("https://proxy.example.com:443"),
+            "https://proxy.example.com:443"
+        );
+    }
+
+    #[test]
+    fn test_build_proxy_socks5_variants() {
+        for url in [
+            "socks5://proxy.example.com:1080",
+            "SOCKS5://proxy.example.com:1080",
+            "socks5://user:password@proxy.example.com:1080",
+            "socks5h://proxy.example.com:1080",
+        ] {
+            assert!(build_proxy(url).unwrap().is_some(), "{url}");
+        }
+    }
+
+    #[test]
+    fn invalid_socks5_proxy_url_error_redacts_credentials() {
+        let error = build_proxy("socks5://user:secretpass@127.0.0.1:invalid")
+            .expect_err("invalid port should be rejected");
+        assert!(error.contains("Invalid proxy URL"), "{error}");
+        assert!(!error.contains("secretpass"), "{error}");
+    }
+
+    async fn start_mock_socks5_proxy(
+        expected_auth: Option<(String, String)>,
+        expected_connections: usize,
+    ) -> (
+        u16,
+        tokio::sync::mpsc::UnboundedReceiver<(Option<(String, String)>, String)>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let handle = tokio::spawn(async move {
+            for _ in 0..expected_connections {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut greeting = [0u8; 2];
+                stream.read_exact(&mut greeting).await.unwrap();
+                let mut methods = vec![0u8; greeting[1] as usize];
+                stream.read_exact(&mut methods).await.unwrap();
+                let wants_auth = expected_auth.is_some();
+                if wants_auth && !methods.contains(&0x02) {
+                    stream.write_all(&[0x05, 0xff]).await.unwrap();
+                    continue;
+                }
+                stream
+                    .write_all(&[0x05, if wants_auth { 0x02 } else { 0x00 }])
+                    .await
+                    .unwrap();
+                let mut auth = None;
+                if wants_auth {
+                    let mut auth_header = [0u8; 2];
+                    stream.read_exact(&mut auth_header).await.unwrap();
+                    let mut username = vec![0u8; auth_header[1] as usize];
+                    stream.read_exact(&mut username).await.unwrap();
+                    let mut password_len = [0u8; 1];
+                    stream.read_exact(&mut password_len).await.unwrap();
+                    let mut password = vec![0u8; password_len[0] as usize];
+                    stream.read_exact(&mut password).await.unwrap();
+                    let username = String::from_utf8(username).unwrap();
+                    let password = String::from_utf8(password).unwrap();
+                    let expected = expected_auth.as_ref().unwrap();
+                    let accepted =
+                        auth_header[0] == 0x01 && username == expected.0 && password == expected.1;
+                    stream
+                        .write_all(&[0x01, if accepted { 0x00 } else { 0x01 }])
+                        .await
+                        .unwrap();
+                    if !accepted {
+                        continue;
+                    }
+                    auth = Some((username, password));
+                }
+                let mut request_header = [0u8; 4];
+                stream.read_exact(&mut request_header).await.unwrap();
+                assert_eq!(request_header[0], 0x05);
+                assert_eq!(request_header[1], 0x01);
+                assert_eq!(
+                    request_header[3], 0x03,
+                    "expected a domain in SOCKS5 CONNECT"
+                );
+                let mut domain_len = [0u8; 1];
+                stream.read_exact(&mut domain_len).await.unwrap();
+                let mut domain = vec![0u8; domain_len[0] as usize];
+                stream.read_exact(&mut domain).await.unwrap();
+                let mut port_bytes = [0u8; 2];
+                stream.read_exact(&mut port_bytes).await.unwrap();
+                let _ = sender.send((auth, String::from_utf8(domain).unwrap()));
+                // Refuse CONNECT so clients fail fast; the test only inspects
+                // the SOCKS5 handshake.
+                let _ = stream
+                    .write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                    .await;
+            }
+        });
+        (port, receiver, handle)
+    }
+
+    #[tokio::test]
+    async fn socks5_global_and_test_clients_send_target_hostname_to_proxy() {
+        let (port, mut seen, server) = start_mock_socks5_proxy(None, 2).await;
+
+        let global_proxy = format!("socks5://127.0.0.1:{port}");
+        let client = build_client(ProxyMode::Custom, &global_proxy, Some(5), false).unwrap();
+        let _ = client
+            .head("https://localhost/")
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await;
+        let (auth, host) = tokio::time::timeout(Duration::from_secs(5), seen.recv())
+            .await
+            .expect("global client handshake timed out")
+            .expect("global client handshake was not recorded");
+        assert!(auth.is_none());
+        assert_eq!(host, "localhost");
+
+        let test_proxy_url = format!("SOCKS5://127.0.0.1:{port}");
+        let error = test_proxy(&test_proxy_url)
+            .await
+            .expect_err("mock proxy refuses CONNECT");
+        assert!(error.starts_with("Proxy connection failed:"), "{error}");
+        let (auth, host) = tokio::time::timeout(Duration::from_secs(5), seen.recv())
+            .await
+            .expect("proxy test handshake timed out")
+            .expect("proxy test handshake was not recorded");
+        assert!(auth.is_none());
+        assert_eq!(host, "httpbin.org");
+
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn authenticated_socks5_proxy_url_uses_remote_dns() {
+        let expected_auth = ("alice".to_string(), "secret".to_string());
+        let (port, mut seen, server) =
+            start_mock_socks5_proxy(Some(expected_auth.clone()), 1).await;
+        let proxy_url = format!("socks5://alice:secret@127.0.0.1:{port}");
+        let result = test_proxy_url_with_target(&proxy_url, "https://localhost/").await;
+        assert!(!result.ok);
+        let error = result.error.expect("connection error");
+        assert!(error.starts_with("Proxy connection failed:"), "{error}");
+
+        let (auth, host) = tokio::time::timeout(Duration::from_secs(5), seen.recv())
+            .await
+            .expect("authenticated proxy handshake timed out")
+            .expect("authenticated proxy handshake was not recorded");
+        assert_eq!(auth, Some(expected_auth));
+        assert_eq!(host, "localhost");
+
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[test]

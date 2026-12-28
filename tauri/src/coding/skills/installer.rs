@@ -566,7 +566,7 @@ pub async fn install_git_skill(
 
     // Clone first, then read skill name from SKILL.md
     let ttl = get_git_cache_ttl_secs(state).await;
-    let (repo_dir, rev) = clone_to_cache(app, ttl, &parsed.clone_url, effective_branch)?;
+    let (repo_dir, rev) = clone_to_cache(app, ttl, &parsed.clone_url, effective_branch, None)?;
 
     let copy_src = if let Some(subpath) = &parsed.subpath {
         let sub_src = repo_dir.join(subpath);
@@ -659,7 +659,7 @@ pub fn list_git_skills(
     // Use provided branch, or fall back to parsed branch from URL
     let effective_branch = branch.or(parsed.branch.as_deref());
     let (repo_dir, _rev) =
-        clone_to_cache(app, cache_ttl_secs, &parsed.clone_url, effective_branch)?;
+        clone_to_cache(app, cache_ttl_secs, &parsed.clone_url, effective_branch, None)?;
 
     let mut out: Vec<GitSkillCandidate> = Vec::new();
 
@@ -722,7 +722,7 @@ pub async fn install_git_skill_from_selection(
 
     // Clone first, then read skill name from SKILL.md
     let ttl = get_git_cache_ttl_secs(state).await;
-    let (repo_dir, revision) = clone_to_cache(app, ttl, &parsed.clone_url, effective_branch)?;
+    let (repo_dir, revision) = clone_to_cache(app, ttl, &parsed.clone_url, effective_branch, None)?;
 
     let copy_src = if subpath == "." {
         repo_dir.clone()
@@ -1018,8 +1018,13 @@ pub async fn update_managed_skill_from_source(
         let parsed = parse_github_url(repo_url);
 
         let ttl = get_git_cache_ttl_secs(state).await;
-        let (repo_dir, rev) =
-            clone_to_cache(app, ttl, &parsed.clone_url, parsed.branch.as_deref())?;
+        let (repo_dir, rev) = clone_to_cache(
+            app,
+            ttl,
+            &parsed.clone_url,
+            parsed.branch.as_deref(),
+            record.source_revision.as_deref(),
+        )?;
         new_revision = Some(rev);
 
         let copy_src = if let Some(subpath) = &parsed.subpath {
@@ -1513,11 +1518,55 @@ fn clone_to_cache(
     cache_ttl_secs: i64,
     clone_url: &str,
     branch: Option<&str>,
+    known_revision: Option<&str>,
 ) -> Result<(PathBuf, String)> {
     let _ = app;
-    let cache_dir = crate::app_paths::resolved_cache_dir();
-    let cache_root = cache_dir.join("skills-git-cache");
-    std::fs::create_dir_all(&cache_root)
+    let cache_root = crate::app_paths::resolved_cache_dir().join("skills-git-cache");
+    clone_to_cache_in_dir(
+        &cache_root,
+        cache_ttl_secs,
+        clone_url,
+        branch,
+        known_revision,
+    )
+}
+
+fn read_repo_cache_meta(repo_dir: &Path, meta_path: &Path) -> Option<RepoCacheMeta> {
+    if !repo_dir.join(".git").exists() {
+        return None;
+    }
+    let raw = std::fs::read_to_string(meta_path).ok()?;
+    let meta = serde_json::from_str::<RepoCacheMeta>(&raw).ok()?;
+    meta.head.as_ref()?;
+    Some(meta)
+}
+
+fn write_repo_cache_meta(meta_path: &Path, head: &str) -> std::io::Result<()> {
+    std::fs::write(
+        meta_path,
+        serde_json::to_string(&RepoCacheMeta {
+            last_fetched_ms: now_ms(),
+            head: Some(head.to_string()),
+        })
+        .unwrap_or_else(|_| "{}".to_string()),
+    )
+}
+
+/// Clone or update a repo in the git cache rooted at `cache_root`.
+///
+/// `known_revision` is the commit recorded on the skill record (the
+/// `source_revision` column). When present, a lightweight `git ls-remote`
+/// probe checks whether the remote branch tip still equals the cached commit;
+/// an unchanged repo reuses the existing checkout without running `git fetch`.
+/// Probe failures fall back to the normal fetch path.
+fn clone_to_cache_in_dir(
+    cache_root: &Path,
+    cache_ttl_secs: i64,
+    clone_url: &str,
+    branch: Option<&str>,
+    known_revision: Option<&str>,
+) -> Result<(PathBuf, String)> {
+    std::fs::create_dir_all(cache_root)
         .with_context(|| format!("failed to create cache dir {:?}", cache_root))?;
 
     let repo_dir = cache_root.join(repo_cache_key(clone_url, branch));
@@ -1526,16 +1575,54 @@ fn clone_to_cache(
     let lock = GIT_CACHE_LOCK.get_or_init(|| Mutex::new(()));
     let _guard = lock.lock().unwrap_or_else(|err| err.into_inner());
 
+    let cached_meta = read_repo_cache_meta(&repo_dir, &meta_path);
+
     // Check cache freshness
-    if repo_dir.join(".git").exists() {
-        if let Ok(meta) = std::fs::read_to_string(&meta_path) {
-            if let Ok(meta) = serde_json::from_str::<RepoCacheMeta>(&meta) {
-                if let Some(head) = meta.head {
-                    let ttl_ms = cache_ttl_secs.saturating_mul(1000);
-                    if ttl_ms > 0 && now_ms().saturating_sub(meta.last_fetched_ms) < ttl_ms {
-                        return Ok((repo_dir, head));
-                    }
-                }
+    if let Some(meta) = cached_meta.as_ref() {
+        if let Some(head) = meta.head.as_deref() {
+            let ttl_ms = cache_ttl_secs.saturating_mul(1000);
+            if ttl_ms > 0 && now_ms().saturating_sub(meta.last_fetched_ms) < ttl_ms {
+                return Ok((repo_dir, head.to_string()));
+            }
+        }
+    }
+
+    // Update fast path: ask the remote for the branch tip before paying for a
+    // full fetch. Reuse the cached checkout when it already sits on that
+    // commit (normally the recorded `source_revision`, or a commit fetched by
+    // an earlier update that did not finish recording it).
+    if let (Some(known_revision), Some(cached_head)) = (
+        known_revision,
+        cached_meta
+            .as_ref()
+            .and_then(|meta| meta.head.as_deref()),
+    ) {
+        match crate::coding::skills::git_fetcher::probe_remote_head(clone_url, branch) {
+            Ok(remote_head) if remote_head == cached_head => {
+                log::debug!(
+                    "[skills] git remote unchanged ({}), reusing cache for {} (recorded {})",
+                    remote_head,
+                    clone_url,
+                    known_revision
+                );
+                let _ = write_repo_cache_meta(&meta_path, &remote_head);
+                return Ok((repo_dir, remote_head));
+            }
+            Ok(remote_head) => {
+                log::debug!(
+                    "[skills] git remote moved for {}: recorded {} cached {} remote {}",
+                    clone_url,
+                    known_revision,
+                    cached_head,
+                    remote_head
+                );
+            }
+            Err(err) => {
+                log::debug!(
+                    "[skills] git ls-remote probe failed for {}, falling back to fetch: {:#}",
+                    clone_url,
+                    err
+                );
             }
         }
     }
@@ -1551,14 +1638,7 @@ fn clone_to_cache(
         }
     };
 
-    let _ = std::fs::write(
-        &meta_path,
-        serde_json::to_string(&RepoCacheMeta {
-            last_fetched_ms: now_ms(),
-            head: Some(rev.clone()),
-        })
-        .unwrap_or_else(|_| "{}".to_string()),
-    );
+    let _ = write_repo_cache_meta(&meta_path, &rev);
 
     Ok((repo_dir, rev))
 }
@@ -2008,5 +2088,121 @@ mod tests {
         assert!(outside_dir.join("precious.txt").is_file());
         assert!(std::fs::symlink_metadata(&junction_path).is_ok());
         assert!(junction::exists(&junction_path).unwrap_or(false));
+    }
+
+    fn run_git_in(dir: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .expect("run git");
+        assert!(
+            output.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    fn init_git_skill_repo(dir: &Path, skill_md: &str) -> String {
+        std::fs::create_dir_all(dir).expect("create git repo dir");
+        run_git_in(dir, &["init", "--initial-branch=main"]);
+        run_git_in(dir, &["config", "user.email", "test@example.com"]);
+        run_git_in(dir, &["config", "user.name", "Test User"]);
+        std::fs::write(dir.join("SKILL.md"), skill_md).expect("write SKILL.md");
+        run_git_in(dir, &["add", "."]);
+        run_git_in(dir, &["commit", "-m", "initial"]);
+        run_git_in(dir, &["rev-parse", "HEAD"])
+    }
+
+    #[test]
+    fn git_probe_reports_remote_branch_head() {
+        let workspace = tempfile::tempdir().expect("temp workspace");
+        let remote = workspace.path().join("remote");
+        let head = init_git_skill_repo(&remote, "---\nname: demo\n---\nfirst\n");
+        let remote_url = remote.to_string_lossy().to_string();
+
+        assert_eq!(
+            crate::coding::skills::git_fetcher::probe_remote_head(&remote_url, Some("main"))
+                .expect("probe branch head"),
+            head
+        );
+        assert_eq!(
+            crate::coding::skills::git_fetcher::probe_remote_head(&remote_url, None).expect("probe HEAD"),
+            head
+        );
+        assert!(crate::coding::skills::git_fetcher::probe_remote_head(&remote_url, Some("missing")).is_err());
+    }
+
+    #[test]
+    fn git_cache_reuses_unchanged_remote_without_fetching() {
+        let workspace = tempfile::tempdir().expect("temp workspace");
+        let remote = workspace.path().join("remote");
+        let head = init_git_skill_repo(&remote, "---\nname: demo\n---\nfirst\n");
+        let remote_url = remote.to_string_lossy().to_string();
+        let cache_root = workspace.path().join("cache");
+
+        let (repo_dir, first_rev) =
+            clone_to_cache_in_dir(&cache_root, 0, &remote_url, Some("main"), Some(&head))
+                .expect("initial clone into cache");
+        assert_eq!(first_rev, head);
+        assert_eq!(
+            std::fs::read_to_string(repo_dir.join("SKILL.md"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "---\nname: demo\n---\nfirst\n"
+        );
+
+        // Break the cached checkout's origin so any `git fetch` would fail,
+        // and leave an untracked marker that only survives when the cache is
+        // reused untouched.
+        run_git_in(&repo_dir, &["remote", "set-url", "origin", "missing-origin"]);
+        let marker = repo_dir.join("cache-reuse-marker.txt");
+        std::fs::write(&marker, "kept").expect("write marker");
+
+        let (reused_dir, reused_rev) =
+            clone_to_cache_in_dir(&cache_root, 0, &remote_url, Some("main"), Some(&head))
+                .expect("reuse unchanged cache");
+        assert_eq!(reused_dir, repo_dir);
+        assert_eq!(reused_rev, head);
+        assert!(marker.is_file(), "unchanged remote must skip git fetch");
+    }
+
+    #[test]
+    fn git_cache_fetches_when_remote_has_a_new_commit() {
+        let workspace = tempfile::tempdir().expect("temp workspace");
+        let remote = workspace.path().join("remote");
+        let first_head = init_git_skill_repo(&remote, "---\nname: demo\n---\nfirst\n");
+        let remote_url = remote.to_string_lossy().to_string();
+        let cache_root = workspace.path().join("cache");
+
+        let (_repo_dir, first_rev) =
+            clone_to_cache_in_dir(&cache_root, 0, &remote_url, Some("main"), Some(&first_head))
+                .expect("initial clone");
+        assert_eq!(first_rev, first_head);
+
+        std::fs::write(
+            remote.join("SKILL.md"),
+            "---\nname: demo\n---\nsecond\n",
+        )
+        .expect("write updated SKILL.md");
+        run_git_in(&remote, &["add", "."]);
+        run_git_in(&remote, &["commit", "-m", "second"]);
+        let second_head = run_git_in(&remote, &["rev-parse", "HEAD"]);
+        assert_ne!(first_head, second_head);
+
+        let (repo_dir, second_rev) =
+            clone_to_cache_in_dir(&cache_root, 0, &remote_url, Some("main"), Some(&first_head))
+                .expect("pull new commit");
+        assert_eq!(second_rev, second_head);
+        assert_eq!(
+            std::fs::read_to_string(repo_dir.join("SKILL.md"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "---\nname: demo\n---\nsecond\n"
+        );
     }
 }

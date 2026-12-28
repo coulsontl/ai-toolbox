@@ -62,6 +62,8 @@ mod tray_usage;
 #[cfg(feature = "desktop")]
 pub mod update;
 mod update_mirror;
+#[cfg(all(feature = "desktop", target_os = "windows"))]
+mod windows_launch_guard;
 
 // Re-export SqliteDbState for use in other modules
 pub use db::SqliteDbState;
@@ -1088,9 +1090,63 @@ fn setup_linux_wayland_webview_workaround() -> u8 {
     level
 }
 
+/// Upper bound for blocking cleanup in `RunEvent::Exit`.
+///
+/// Windows treats an application that does not process window messages for
+/// roughly five seconds as not responding during shutdown/sign-out, so its
+/// cleanup must finish well before that; other platforms keep a more generous
+/// budget.
+#[cfg(feature = "desktop")]
+const SYSTEM_EXIT_CLEANUP_TIMEOUT: Duration =
+    Duration::from_secs(if cfg!(target_os = "windows") { 4 } else { 8 });
+
+#[cfg(feature = "desktop")]
+fn cleanup_before_exit_impl(app_handle: &tauri::AppHandle) {
+    // A terminal/ACP Antigravity sign-in may have temporarily removed the
+    // credential; never leave it empty on quit.
+    crate::plugins::antigravity_accounts::abandon_pending_logins_blocking();
+    // Reader workers are external processes; kill and reap them before the
+    // app exits so none survive as orphans.
+    if let Some(manager) = app_handle.try_state::<plugins::PluginManagerState>() {
+        manager.readers().shutdown_all();
+    }
+    // Pending plugin-conflict restore sessions hold decrypted backup copies in
+    // the temp directory.
+    settings::backup::restore::cleanup_pending_restore_sessions();
+    control_api::shutdown_on_exit(app_handle);
+}
+
+/// Run the blocking exit cleanup on a worker thread and wait at most
+/// [`SYSTEM_EXIT_CLEANUP_TIMEOUT`]. `RunEvent::Exit` has no `ExitRequested`
+/// hook to defer to, so a stuck step must not keep the process from exiting
+/// (especially on Windows session end).
+#[cfg(feature = "desktop")]
+fn cleanup_before_system_exit(app_handle: &tauri::AppHandle) {
+    let app = app_handle.clone();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        cleanup_before_exit_impl(&app);
+        let _ = done_tx.send(());
+    });
+    if done_rx.recv_timeout(SYSTEM_EXIT_CLEANUP_TIMEOUT).is_err() {
+        warn!(
+            "System exit cleanup did not finish within {:?}; continuing exit",
+            SYSTEM_EXIT_CLEANUP_TIMEOUT
+        );
+    }
+}
+
 #[cfg(feature = "desktop")]
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Windows: an in-app update launched by msiexec inherits its
+    // RedirectionGuard policy, which breaks junction/symlink traversal used by
+    // CLI discovery and relocated config directories. Check as early as
+    // possible (before single-instance locks and any file/CLI probing) and
+    // relaunch through the desktop shell when the policy is enforced.
+    #[cfg(all(feature = "desktop", target_os = "windows"))]
+    windows_launch_guard::maybe_relaunch_without_redirection_guard();
+
     // Resolve the app data directory *before* anything else: logging, panic
     // dumps and the Wayland workaround-level file all derive from it, and the
     // main SQLite DB is opened from it later in setup(). Reading the bootstrap
@@ -1232,27 +1288,45 @@ pub fn run() {
             let sqlite_db_path = app_data_dir.join(db::SQLITE_DATABASE_FILE);
             info!("正在初始化 SQLite 主数据库: {:?}", sqlite_db_path);
             app.manage(startup_recovery::StartupRecovery::new());
-            let db_state = match SqliteDbState::open(sqlite_db_path) {
+            let allow_failed_pre_migration_backup =
+                startup_recovery::take_skip_pre_migration_backup_request();
+            let open_result = if allow_failed_pre_migration_backup {
+                info!("用户已确认在迁移前备份失败时继续升级，本次启动允许跳过备份");
+                SqliteDbState::open_without_pre_migration_backup(sqlite_db_path)
+            } else {
+                SqliteDbState::open(sqlite_db_path)
+            };
+            let db_state = match open_result {
                 Ok(state) => {
                     info!("SQLite 主数据库初始化成功");
                     state
                 }
                 Err(e) => {
                     error!("SQLite 主数据库初始化失败: {}", e);
-                    if db::migrations::is_future_schema_error(&e) {
-                        #[cfg(not(test))]
-                        {
-                            // DB schema is too new to open. Instead of a native
-                            // dialog + browser, record the recovery message and
-                            // build the main window so the frontend can render
-                            // the auto-upgrade recovery screen (no DB access).
-                            let message = db::migrations::future_schema_user_message(&e);
+                    #[cfg(not(test))]
+                    {
+                        let recovery_info = if db::migrations::is_future_schema_error(&e) {
+                            Some(startup_recovery::StartupRecoveryInfo {
+                                kind: startup_recovery::StartupRecoveryKind::SchemaTooNew,
+                                message: db::migrations::future_schema_user_message(&e),
+                            })
+                        } else if db::sqlite_state::is_pre_migration_backup_failure(&e) {
+                            Some(startup_recovery::StartupRecoveryInfo {
+                                kind: startup_recovery::StartupRecoveryKind::PreMigrationBackupFailed,
+                                message: db::sqlite_state::pre_migration_backup_user_message(&e),
+                            })
+                        } else {
+                            None
+                        };
+                        if let Some(info) = recovery_info {
+                            // The database cannot be opened. Instead of a native
+                            // dialog + panic, record the structured recovery
+                            // state and build the main window so the frontend
+                            // can render the DB-free recovery screen.
                             if let Some(recovery) =
                                 app_handle.try_state::<startup_recovery::StartupRecovery>()
                             {
-                                if let Ok(mut guard) = recovery.message.lock() {
-                                    *guard = Some(message);
-                                }
+                                recovery.set(info);
                             }
                             // Startup settings are only read after the database
                             // opens, so the main window has not been created yet.
@@ -1529,6 +1603,54 @@ pub fn run() {
                 panic!("Failed to create system tray: {}", e);
             }
             info!("系统托盘创建成功");
+
+            // Reclaim SQLite free pages in bounded batches after startup so
+            // the first paint and provider list are never blocked by a long
+            // VACUUM. Runs once after a short delay and then daily; each pass
+            // is bounded by the freelist observed when it starts.
+            {
+                let app_vacuum = app_handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    loop {
+                        let db_state = app_vacuum.state::<SqliteDbState>().inner().clone();
+                        let maintenance = tauri::async_runtime::spawn_blocking(move || {
+                            db_state.run_incremental_vacuum_maintenance()
+                        })
+                        .await;
+                        match maintenance {
+                            Ok(Ok(())) => {}
+                            Ok(Err(error)) => {
+                                warn!(
+                                    "[SQLite] Incremental vacuum maintenance failed (will retry later): {error}"
+                                );
+                            }
+                            Err(error) => {
+                                warn!("[SQLite] Incremental vacuum task failed: {error}");
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_secs(24 * 60 * 60)).await;
+                    }
+                });
+            }
+
+            // Windows: `tauri-plugin-updater` keeps the temp directory holding
+            // the installer and exits immediately, leaving one directory per
+            // in-app update. Clean them one minute after startup whether or not
+            // automatic updates are enabled (the delay also lets a freshly
+            // launched installer exit first).
+            #[cfg(target_os = "windows")]
+            {
+                let app_cleanup = app_handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    let cleanup_app = app_cleanup.clone();
+                    let _ = tauri::async_runtime::spawn_blocking(move || {
+                        update::clean_up_leftover_installers(&cleanup_app);
+                    })
+                    .await;
+                });
+            }
 
             // Listen for config changes to refresh tray menu
             let app_handle_clone = app_handle.clone();
@@ -2494,6 +2616,8 @@ pub fn run() {
             update::install_update,
             // Startup recovery (DB-free; usable when database is not opened)
             startup_recovery::get_startup_recovery,
+            startup_recovery::get_startup_recovery_info,
+            startup_recovery::continue_startup_without_pre_migration_backup,
             startup_recovery::exit_app,
             // Settings
             settings::get_settings,
@@ -2819,6 +2943,9 @@ pub fn run() {
             coding::codex::launch_codex_provider_cli,
             coding::codex::get_codex_daemon_status,
             coding::codex::restart_codex_daemon,
+            // Shared desktop app control (Claude Desktop / Antigravity)
+            coding::desktop_app::get_desktop_app_status,
+            coding::desktop_app::restart_desktop_app,
             coding::codex::get_codex_root_path_info,
             coding::codex::get_codex_history_sync_status,
             coding::codex::get_codex_history_legacy_hint,
@@ -3443,20 +3570,26 @@ pub fn run() {
                 // before the process disappears, so a restart never reads a
                 // token that no listener serves.
                 tauri::RunEvent::Exit => {
-                    // A terminal/ACP Antigravity sign-in may have temporarily
-                    // removed the credential; never leave it empty on quit.
-                    crate::plugins::antigravity_accounts::abandon_pending_logins_blocking();
-                    // Reader workers are external processes; kill and reap
-                    // them before the app exits so none survive as orphans.
-                    if let Some(manager) =
-                        app_handle.try_state::<plugins::PluginManagerState>()
+                    // On macOS ⌘Q / Dock quit and Windows WM_ENDSESSION
+                    // (shutdown, sign-out or Restart Manager closing the app)
+                    // there is no ExitRequested hook to defer to, so the
+                    // blocking cleanup runs here with a bounded wait.
+                    cleanup_before_system_exit(app_handle);
+                    #[cfg(target_os = "windows")]
                     {
-                        manager.readers().shutdown_all();
+                        // tao 0.34 marks the event loop destroyed on
+                        // WM_ENDSESSION and returns, expecting Windows to end
+                        // the process. Restart Manager only sends the message
+                        // and waits, so the next window message would panic
+                        // ("cannot move state from Destroyed") or leave a
+                        // windowless process behind. Plugin Exit hooks already
+                        // ran; remove the tray and exit now. In-app restarts
+                        // spawn the next process and terminate directly, so
+                        // they never reach this branch.
+                        tray::remove_tray_icon_before_exit(app_handle);
+                        info!("系统要求退出，清理结束，主动退出进程");
+                        std::process::exit(0);
                     }
-                    // Pending plugin-conflict restore sessions hold decrypted
-                    // backup copies in the temp directory.
-                    settings::backup::restore::cleanup_pending_restore_sessions();
-                    control_api::shutdown_on_exit(app_handle);
                 }
 
                 _ => {}

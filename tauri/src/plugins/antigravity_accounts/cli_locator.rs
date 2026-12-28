@@ -422,11 +422,14 @@ pub fn launch_desktop_app() -> Result<(), String> {
 /// Stop and relaunch the desktop app. Returns whether a restart happened, i.e.
 /// the app was running when called. A failed launch is an error so the caller
 /// can tell the user the app stayed closed.
+///
+/// Delegates to the shared desktop app module so the manual restart follows the
+/// same graceful-close → timeout-terminate → relaunch flow as Claude Desktop.
 pub fn restart_desktop_app() -> Result<bool, String> {
-    if !stop_desktop_processes()? {
+    if !is_desktop_running() {
         return Ok(false);
     }
-    launch_desktop_app()?;
+    crate::coding::desktop_app::restart_desktop_app_blocking("antigravity")?;
     Ok(true)
 }
 

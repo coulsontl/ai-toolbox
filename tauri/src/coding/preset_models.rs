@@ -1368,6 +1368,21 @@ mod tests {
     }
 
     #[test]
+    fn retired_gemini_4_argon_is_not_published_while_carbon_stays() {
+        let presets: Value =
+            serde_json::from_str(DEFAULT_PRESET_MODELS_JSON).expect("bundled JSON should parse");
+        let google_models = presets["@ai-sdk/google"]
+            .as_array()
+            .expect("Google preset group");
+        let ids: Vec<&str> = google_models
+            .iter()
+            .filter_map(|model| model.get("id").and_then(Value::as_str))
+            .collect();
+        assert!(ids.contains(&"gemini-4-carbon"));
+        assert!(!ids.contains(&"gemini-4-argon"));
+    }
+
+    #[test]
     fn input_modalities_lookup_covers_bundled_declarations_and_rejects_unknown_ones() {
         // A text-only preset stays text-only (the Codex catalog generator uses
         // this as its confirmed-text-only registry).

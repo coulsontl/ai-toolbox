@@ -9,7 +9,9 @@ import {
   installUpdate,
   openExternalUrl,
   exitApp,
+  continueStartupWithoutPreMigrationBackup,
   LATEST_RELEASE_URL,
+  type StartupRecoveryKind,
 } from '@/services';
 import { restartApp } from '@/services/settingsApi';
 import { formatUpdateFailureReason } from '@/utils/updateFailureReason';
@@ -37,14 +39,19 @@ function detectSystemTheme(): 'light' | 'dark' {
 }
 
 /**
- * Minimal recovery shell rendered when the SQLite schema is too new to open.
+ * Minimal recovery shell rendered when the SQLite database cannot be opened.
  *
  * Mirrors the normal `Providers` ConfigProvider setup (locale + theme
  * algorithm + `data-theme`) but skips every database-dependent init effect.
- * The only thing it does is run the auto-updater and offer a manual-download
- * fallback. No DB access happens anywhere in this tree.
+ * Which screen is shown depends on the recovery kind: schema-too-new runs the
+ * auto-updater with a manual-download fallback; a failed pre-migration backup
+ * offers retry, continue-without-backup, or exit. No DB access happens anywhere
+ * in this tree.
  */
-const RecoveryApp: React.FC<{ errorMessage: string }> = ({ errorMessage }) => {
+const RecoveryApp: React.FC<{ errorMessage: string; kind?: StartupRecoveryKind }> = ({
+  errorMessage,
+  kind = 'schema_too_new',
+}) => {
   const language = React.useMemo(detectLanguageSync, []);
   const [resolvedTheme, setResolvedTheme] = React.useState(detectSystemTheme);
 
@@ -73,9 +80,149 @@ const RecoveryApp: React.FC<{ errorMessage: string }> = ({ errorMessage }) => {
   return (
     <ConfigProvider locale={antdLocale} theme={antdThemeConfig}>
       <App>
-        <RecoveryUpdateScreen errorMessage={errorMessage} />
+        {kind === 'pre_migration_backup_failed' ? (
+          <PreMigrationBackupFailedScreen errorMessage={errorMessage} />
+        ) : (
+          <RecoveryUpdateScreen errorMessage={errorMessage} />
+        )}
       </App>
     </ConfigProvider>
+  );
+};
+
+/** Compact recovery card shown when the mandatory pre-migration backup failed. */
+const PreMigrationBackupFailedScreen: React.FC<{ errorMessage: string }> = ({
+  errorMessage,
+}) => {
+  const { message: messageApi } = App.useApp();
+  const [continuing, setContinuing] = React.useState(false);
+  const [retrying, setRetrying] = React.useState(false);
+  const [actionError, setActionError] = React.useState('');
+  const busy = continuing || retrying;
+
+  const reportActionFailure = React.useCallback(
+    (error: unknown) => {
+      console.error('Pre-migration backup recovery action failed:', error);
+      const detail = error instanceof Error ? error.message : String(error);
+      const label = i18n.t('recovery.preMigrationBackupFailed.actionFailed');
+      setActionError(detail ? `${label}: ${detail}` : label);
+      messageApi.error(label);
+    },
+    [messageApi],
+  );
+
+  const handleContinueWithoutBackup = React.useCallback(async () => {
+    setContinuing(true);
+    setActionError('');
+    try {
+      await continueStartupWithoutPreMigrationBackup();
+      // On success the backend restarts the app and exits this process; keep
+      // the button in its loading state until that happens.
+    } catch (error) {
+      reportActionFailure(error);
+      setContinuing(false);
+    }
+  }, [reportActionFailure]);
+
+  const handleRetry = React.useCallback(async () => {
+    setRetrying(true);
+    setActionError('');
+    try {
+      await restartApp();
+    } catch (error) {
+      reportActionFailure(error);
+      setRetrying(false);
+    }
+  }, [reportActionFailure]);
+
+  return (
+    <div
+      style={{
+        minHeight: '100vh',
+        display: 'flex',
+        justifyContent: 'center',
+        alignItems: 'center',
+        padding: 24,
+        background: 'var(--color-bg-layout)',
+      }}
+    >
+      <div
+        style={{
+          width: '100%',
+          maxWidth: 560,
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 12,
+          padding: 24,
+          background: 'var(--color-bg-container)',
+          border: '1px solid var(--color-border-card)',
+          borderRadius: 12,
+          boxShadow: 'var(--color-shadow-secondary)',
+        }}
+      >
+        <Title level={4} style={{ margin: 0 }}>
+          {i18n.t('recovery.preMigrationBackupFailed.title')}
+        </Title>
+        <Paragraph type="secondary" style={{ marginBottom: 0 }}>
+          {i18n.t('recovery.preMigrationBackupFailed.description')}
+        </Paragraph>
+        <ul
+          style={{
+            margin: 0,
+            paddingLeft: 20,
+            color: 'var(--color-text-secondary)',
+            lineHeight: 1.7,
+          }}
+        >
+          <li>{i18n.t('recovery.preMigrationBackupFailed.checkDiskSpace')}</li>
+          <li>{i18n.t('recovery.preMigrationBackupFailed.checkPermissions')}</li>
+        </ul>
+        <div
+          style={{
+            padding: '8px 12px',
+            borderRadius: 8,
+            fontSize: 13,
+            lineHeight: 1.5,
+            color: 'var(--color-status-warning)',
+            background: 'var(--color-status-warning-bg)',
+            border: '1px solid var(--color-status-warning-border)',
+          }}
+        >
+          {i18n.t('recovery.preMigrationBackupFailed.continueWarning')}
+        </div>
+        <Paragraph
+          type="secondary"
+          style={{
+            marginBottom: 0,
+            padding: '8px 12px',
+            borderRadius: 8,
+            fontSize: 12,
+            wordBreak: 'break-word',
+            whiteSpace: 'pre-wrap',
+            background: 'var(--color-bg-layout)',
+            border: '1px solid var(--color-border-card-subtle)',
+          }}
+        >
+          {errorMessage}
+        </Paragraph>
+        {actionError && (
+          <Typography.Text type="danger" role="alert" style={{ fontSize: 12 }}>
+            {actionError}
+          </Typography.Text>
+        )}
+        <Space wrap style={{ marginTop: 4 }}>
+          <Button type="primary" loading={retrying} disabled={busy} onClick={() => void handleRetry()}>
+            {i18n.t('recovery.retry')}
+          </Button>
+          <Button loading={continuing} disabled={busy} onClick={() => void handleContinueWithoutBackup()}>
+            {i18n.t('recovery.preMigrationBackupFailed.continueWithoutBackup')}
+          </Button>
+          <Button danger disabled={busy} onClick={() => exitApp()}>
+            {i18n.t('recovery.exit')}
+          </Button>
+        </Space>
+      </div>
+    </div>
   );
 };
 

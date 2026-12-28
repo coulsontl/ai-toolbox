@@ -137,12 +137,43 @@ export const installUpdate = async (options?: {
 export const LATEST_RELEASE_URL = `${GITHUB_URL}/releases/latest`;
 
 /**
+ * Why the app booted into the DB-free recovery screen:
+ * - `schema_too_new`: database schema is newer than this build supports.
+ * - `pre_migration_backup_failed`: the mandatory pre-migration backup could
+ *   not be created, so the upgrade was blocked and the database left untouched.
+ */
+export type StartupRecoveryKind = 'schema_too_new' | 'pre_migration_backup_failed';
+
+export interface StartupRecoveryInfo {
+  kind: StartupRecoveryKind;
+  message: string;
+}
+
+/**
  * Startup recovery: returns the user-facing error message if the app booted
- * into recovery mode (SQLite schema too new), otherwise `null` (normal boot).
+ * into recovery mode, otherwise `null` (normal boot). Legacy shape kept for
+ * compatibility; prefer `getStartupRecoveryInfo` when the kind matters.
  * DB-free — safe to call before the database is initialized.
  */
 export const getStartupRecovery = async (): Promise<string | null> => {
   return await invoke<string | null>('get_startup_recovery');
+};
+
+/**
+ * Structured startup recovery state (kind + message), or `null` on a normal
+ * boot. DB-free — safe to call before the database is initialized.
+ */
+export const getStartupRecoveryInfo = async (): Promise<StartupRecoveryInfo | null> => {
+  return await invoke<StartupRecoveryInfo | null>('get_startup_recovery_info');
+};
+
+/**
+ * Continue the pending schema upgrade without creating a pre-migration backup.
+ * Only called after the user explicitly confirms on the recovery screen: the
+ * backend writes a one-shot marker and restarts the app. DB-free.
+ */
+export const continueStartupWithoutPreMigrationBackup = async (): Promise<void> => {
+  await invoke('continue_startup_without_pre_migration_backup');
 };
 
 /**

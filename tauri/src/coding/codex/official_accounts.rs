@@ -683,16 +683,30 @@ fn auth_email(auth: &Value) -> Option<String> {
         .filter(|email| !email.is_empty())
 }
 
-/// Two credentials belong to the same ChatGPT login.
+fn auth_workspace_id(auth: &Value) -> Option<String> {
+    usage_account_id_from_auth(auth)
+        .map(|workspace| workspace.trim().to_string())
+        .filter(|workspace| !workspace.is_empty())
+}
+
+/// Two credentials belong to the same ChatGPT login *and* workspace.
 ///
-/// Refresh tokens are compared last on purpose: rotation legitimately changes
-/// them, so an equal account id or email must win.
+/// The `chatgpt_account_id` / `tokens.account_id` workspace id wins whenever
+/// either side carries one: the same email can own several workspaces and
+/// Codex keeps the refresh token when switching between them, so neither email
+/// nor refresh token may override a workspace mismatch. Only legacy snapshots
+/// without any workspace id fall back to email/refresh token, and refresh
+/// tokens are compared last because rotation legitimately changes them.
 fn auth_identities_match(left: &Value, right: &Value) -> bool {
-    if let (Some(left_id), Some(right_id)) = (
+    match (
         usage_account_id_from_auth(left),
         usage_account_id_from_auth(right),
     ) {
-        return left_id == right_id;
+        (Some(left_id), Some(right_id)) => return left_id == right_id,
+        // One side has a workspace id and the other does not: we cannot prove
+        // they are the same workspace, so never treat them as the same login.
+        (Some(_), None) | (None, Some(_)) => return false,
+        (None, None) => {}
     }
     if let (Some(left_email), Some(right_email)) = (auth_email(left), auth_email(right)) {
         return left_email == right_email;
@@ -701,6 +715,50 @@ fn auth_identities_match(left: &Value, right: &Value) -> bool {
         (Some(left_token), Some(right_token)) => left_token == right_token,
         _ => false,
     }
+}
+
+/// Whether the live Codex `auth.json` is signed in with the same refresh token
+/// but has moved to another workspace. Codex's workspace switch replaces the
+/// access token and `account_id` while keeping the refresh token.
+async fn live_login_uses_other_workspace(
+    db: &SqliteDbState,
+    refresh_token: &str,
+    workspace: &str,
+) -> bool {
+    let refresh_token = refresh_token.trim();
+    let workspace = workspace.trim();
+    if refresh_token.is_empty() || workspace.is_empty() {
+        return false;
+    }
+    let Ok(live_auth) = read_auth_json_from_disk(Some(db)).await else {
+        return false;
+    };
+    if !auth_has_official_runtime(&live_auth) {
+        return false;
+    }
+    auth_refresh_token(&live_auth) == Some(refresh_token)
+        && auth_workspace_id(&live_auth).is_some_and(|live_workspace| live_workspace != workspace)
+}
+
+fn workspace_switched_error() -> String {
+    codex_reauth_error(
+        "the login was switched to another ChatGPT workspace; sign in again for the original workspace or add the other workspace as a new account",
+    )
+}
+
+fn refreshed_response_switched_workspace(
+    existing_auth: &Value,
+    response: &OAuthTokenResponse,
+) -> bool {
+    let Some(expected_workspace) = auth_workspace_id(existing_auth) else {
+        return false;
+    };
+    response
+        .id_token
+        .as_deref()
+        .map(parse_id_token)
+        .and_then(|parsed| parsed.account_id)
+        .is_some_and(|refreshed_workspace| refreshed_workspace != expected_workspace)
 }
 
 /// A runtime credential is adopted only when it provably outlives the stored
@@ -732,6 +790,11 @@ async fn exchange_official_auth_locked(
     }
     let refresh_token = auth_refresh_token(auth)
         .ok_or_else(|| codex_reauth_error("the account has no usable refresh token"))?;
+    if let Some(workspace) = auth_workspace_id(auth) {
+        if live_login_uses_other_workspace(db, refresh_token, &workspace).await {
+            return Err(workspace_switched_error());
+        }
+    }
     if !force {
         let cached_response = OAUTH_REFRESH_CACHE
             .lock()
@@ -740,10 +803,16 @@ async fn exchange_official_auth_locked(
             .filter(|(created_at, _)| created_at.elapsed() <= Duration::from_secs(30))
             .map(|(_, response)| response.clone());
         if let Some(response) = cached_response {
+            if refreshed_response_switched_workspace(auth, &response) {
+                return Err(workspace_switched_error());
+            }
             return build_auth_snapshot(&response, Some(auth));
         }
     }
     let response = refresh_oauth_token(db, refresh_token).await?;
+    if refreshed_response_switched_workspace(auth, &response) {
+        return Err(workspace_switched_error());
+    }
     OAUTH_REFRESH_CACHE.lock().await.insert(
         refresh_token.to_string(),
         (std::time::Instant::now(), response.clone()),
@@ -1239,57 +1308,47 @@ fn build_virtual_local_account(auth: &Value) -> CodexOfficialAccount {
     }
 }
 
-fn official_account_identity_matches_auth(account: &CodexOfficialAccount, auth: &Value) -> bool {
-    let local_refresh_token = auth
-        .pointer("/tokens/refresh_token")
-        .and_then(|value| value.as_str())
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
-    let local_account_id = auth
-        .pointer("/tokens/account_id")
-        .and_then(|value| value.as_str())
+fn account_workspace_id(account: &CodexOfficialAccount) -> Option<String> {
+    account
+        .account_id
+        .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_string)
         .or_else(|| {
-            auth.pointer("/tokens/id_token")
-                .and_then(|value| value.as_str())
-                .map(parse_id_token)
-                .and_then(|parsed| parsed.account_id)
-        });
-    let local_email = auth
-        .pointer("/tokens/id_token")
-        .and_then(|value| value.as_str())
-        .map(parse_id_token)
-        .and_then(|parsed| parsed.email)
-        .map(|value| value.trim().to_ascii_lowercase())
-        .filter(|value| !value.is_empty());
+            account
+                .auth_snapshot
+                .as_deref()
+                .and_then(|snapshot| serde_json::from_str::<Value>(snapshot).ok())
+                .and_then(|snapshot| auth_workspace_id(&snapshot))
+        })
+}
 
+fn official_account_identity_matches_auth(account: &CodexOfficialAccount, auth: &Value) -> bool {
+    let local_account_id = usage_account_id_from_auth(auth);
+    let account_account_id = account_workspace_id(account);
+    match (local_account_id.as_deref(), account_account_id.as_deref()) {
+        (Some(local), Some(account)) => return local == account,
+        // One side carries a workspace id and the other does not: we cannot
+        // prove they are the same ChatGPT workspace, so never merge them.
+        (Some(_), None) | (None, Some(_)) => return false,
+        (None, None) => {}
+    }
+
+    let local_refresh_token = auth_refresh_token(auth);
+    let local_email = auth_email(auth);
     let account_refresh_token = account
         .auth_snapshot
         .as_deref()
         .and_then(|snapshot| serde_json::from_str::<Value>(snapshot).ok())
-        .and_then(|snapshot| {
-            snapshot
-                .pointer("/tokens/refresh_token")
-                .and_then(|value| value.as_str())
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_string)
-        });
+        .and_then(|snapshot| auth_refresh_token(&snapshot).map(str::to_string));
 
+    // Legacy snapshots without any workspace id: fall back to the refresh
+    // token, then email.
     if let (Some(local_refresh_token), Some(account_refresh_token)) =
         (local_refresh_token, account_refresh_token.as_deref())
     {
         if local_refresh_token == account_refresh_token {
-            return true;
-        }
-    }
-
-    if let (Some(local_account_id), Some(account_account_id)) =
-        (local_account_id.as_deref(), account.account_id.as_deref())
-    {
-        if local_account_id == account_account_id {
             return true;
         }
     }
@@ -4602,6 +4661,61 @@ mod usage_credential_tests {
         )
     }
 
+    fn id_token_with_email(email: &str, account_id: &str) -> String {
+        let payload = serde_json::json!({
+            "email": email,
+            "https://api.openai.com/auth": { "chatgpt_account_id": account_id }
+        });
+        format!(
+            "e30.{}.sig",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(serde_json::to_vec(&payload).expect("serialize JWT payload"))
+        )
+    }
+
+    fn id_token_without_workspace(email: &str) -> String {
+        let payload = serde_json::json!({ "email": email });
+        format!(
+            "e30.{}.sig",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(serde_json::to_vec(&payload).expect("serialize JWT payload"))
+        )
+    }
+
+    fn auth_with_email(
+        access_token: &str,
+        refresh_token: &str,
+        email: &str,
+        account_id: &str,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "auth_mode": "chatgpt",
+            "last_refresh": "2026-01-01T00:00:00Z",
+            "tokens": {
+                "access_token": access_token,
+                "refresh_token": refresh_token,
+                "id_token": id_token_with_email(email, account_id),
+                "account_id": account_id,
+            }
+        })
+    }
+
+    fn legacy_auth_without_workspace(
+        access_token: &str,
+        refresh_token: &str,
+        email: &str,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "auth_mode": "chatgpt",
+            "last_refresh": "2026-01-01T00:00:00Z",
+            "tokens": {
+                "access_token": access_token,
+                "refresh_token": refresh_token,
+                "id_token": id_token_without_workspace(email),
+            }
+        })
+    }
+
     fn usage_body(used_percent: f64) -> String {
         serde_json::json!({
             "rate_limit": {"primary_window": {
@@ -6121,6 +6235,308 @@ mod usage_credential_tests {
                 .await
                 .unwrap()
                 .is_applied
+        );
+    }
+
+    #[test]
+    fn workspace_identity_never_falls_back_to_same_email_or_refresh_token() {
+        let team_a = auth_with_email(
+            &token("access-a", 30 * 24 * 60 * 60),
+            "shared-refresh",
+            "shared@example.com",
+            "team-a",
+        );
+        let team_b = auth_with_email(
+            &token("access-b", 30 * 24 * 60 * 60),
+            "shared-refresh",
+            "shared@example.com",
+            "team-b",
+        );
+
+        assert!(
+            !auth_identities_match(&team_a, &team_b),
+            "the same email and refresh token must not match two workspaces"
+        );
+        assert!(auth_identities_match(&team_a, &team_a));
+
+        let rotated_same_workspace = auth_with_email(
+            &token("access-a-new", 30 * 24 * 60 * 60),
+            "rotated-refresh",
+            "shared@example.com",
+            "team-a",
+        );
+        assert!(
+            auth_identities_match(&team_a, &rotated_same_workspace),
+            "workspace id wins over refresh token rotation"
+        );
+
+        let missing_workspace = legacy_auth_without_workspace(
+            &token("access-legacy", 30 * 24 * 60 * 60),
+            "shared-refresh",
+            "shared@example.com",
+        );
+        assert!(
+            !auth_identities_match(&team_a, &missing_workspace),
+            "one side with a workspace id cannot prove equality with a legacy login"
+        );
+        assert!(
+            auth_identities_match(&missing_workspace, &missing_workspace),
+            "legacy logins without workspace ids still compare by email"
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_rejects_token_response_from_another_workspace() {
+        let _guard = TEST_GUARD.lock().await;
+        let env = TestEnv::new();
+        let refreshed_access = token("access-refreshed", 20 * 24 * 60 * 60);
+        let switched_response = serde_json::json!({
+            "access_token": refreshed_access,
+            "refresh_token": "refresh-rotated",
+            "id_token": id_token_with_email("shared@example.com", "account-b")
+        })
+        .to_string();
+        let server = MockServer::start(Vec::new(), vec![reply(200, switched_response)]);
+        set_test_endpoints(&server.usage_url, &server.token_url);
+
+        let stored_access = token("access-stored", -3600);
+        let account = env
+            .save_account(
+                &auth_with_email(
+                    &stored_access,
+                    "refresh-a",
+                    "shared@example.com",
+                    "account-a",
+                ),
+                false,
+            )
+            .await;
+
+        let error = env
+            .refresh(&account.id)
+            .await
+            .expect_err("a refresh response for another workspace must be rejected");
+        assert!(error.contains(CODEX_REAUTH_REQUIRED_MARKER), "{error}");
+        assert!(error.contains("workspace"), "{error}");
+        assert_eq!(server.token_calls(), 1);
+        assert_eq!(server.usage_calls(), 0);
+
+        let snapshot = env.stored_snapshot(&account.id).await;
+        assert_eq!(snapshot["tokens"]["account_id"], "account-a");
+        assert_eq!(snapshot["tokens"]["refresh_token"], "refresh-a");
+        assert_eq!(snapshot["tokens"]["access_token"], stored_access);
+        let stored = load_official_account(&env.db, &account.id).await.unwrap();
+        assert_eq!(stored.account_id.as_deref(), Some("account-a"));
+        assert!(
+            !OAUTH_REFRESH_CACHE
+                .lock()
+                .await
+                .contains_key("refresh-a"),
+            "a rejected workspace response must not enter the refresh cache"
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_rejects_cached_token_response_from_another_workspace() {
+        let _guard = TEST_GUARD.lock().await;
+        let env = TestEnv::new();
+        let server = MockServer::start(Vec::new(), Vec::new());
+        set_test_endpoints(&server.usage_url, &server.token_url);
+        OAUTH_REFRESH_CACHE.lock().await.insert(
+            "refresh-cached".to_string(),
+            (
+                std::time::Instant::now(),
+                OAuthTokenResponse {
+                    access_token: token("access-switched", 30 * 24 * 60 * 60),
+                    refresh_token: Some("refresh-cached-rotated".to_string()),
+                    id_token: Some(id_token_with_email("shared@example.com", "account-b")),
+                },
+            ),
+        );
+
+        let stored_access = token("access-stored", -3600);
+        let account = env
+            .save_account(
+                &auth_with_email(
+                    &stored_access,
+                    "refresh-cached",
+                    "shared@example.com",
+                    "account-a",
+                ),
+                false,
+            )
+            .await;
+
+        let error = env
+            .refresh(&account.id)
+            .await
+            .expect_err("a cached response for another workspace must be rejected");
+        assert!(error.contains(CODEX_REAUTH_REQUIRED_MARKER), "{error}");
+        assert!(error.contains("workspace"), "{error}");
+        assert_eq!(server.token_calls(), 0);
+
+        let snapshot = env.stored_snapshot(&account.id).await;
+        assert_eq!(snapshot["tokens"]["account_id"], "account-a");
+        assert_eq!(snapshot["tokens"]["refresh_token"], "refresh-cached");
+        assert_eq!(snapshot["tokens"]["access_token"], stored_access);
+    }
+
+    #[tokio::test]
+    async fn refresh_does_not_consume_refresh_token_after_live_workspace_switch() {
+        let _guard = TEST_GUARD.lock().await;
+        let env = TestEnv::new();
+        env.set_provider_applied(true);
+        let stored_access = token("access-stored", -3600);
+        let account = env
+            .save_account(
+                &auth_with_email(
+                    &stored_access,
+                    "shared-refresh",
+                    "shared@example.com",
+                    "account-a",
+                ),
+                true,
+            )
+            .await;
+        let live_auth = auth_with_email(
+            &token("access-live", 30 * 24 * 60 * 60),
+            "shared-refresh",
+            "shared@example.com",
+            "account-b",
+        );
+        env.write_runtime_auth(&live_auth);
+        let server = MockServer::start(Vec::new(), Vec::new());
+        set_test_endpoints(&server.usage_url, &server.token_url);
+
+        let error = env
+            .refresh(&account.id)
+            .await
+            .expect_err("a live workspace switch must block the stored account refresh");
+        assert!(error.contains(CODEX_REAUTH_REQUIRED_MARKER), "{error}");
+        assert!(error.contains("workspace"), "{error}");
+        assert_eq!(server.token_calls(), 0);
+        assert_eq!(server.usage_calls(), 0);
+
+        let snapshot = env.stored_snapshot(&account.id).await;
+        assert_eq!(snapshot["tokens"]["account_id"], "account-a");
+        assert_eq!(snapshot["tokens"]["refresh_token"], "shared-refresh");
+        assert_eq!(snapshot["tokens"]["access_token"], stored_access);
+        assert_eq!(
+            env.read_runtime_auth(),
+            live_auth,
+            "the live auth.json must stay on the switched workspace"
+        );
+
+        let accounts = env.list_accounts().await;
+        let listed_a = accounts
+            .iter()
+            .find(|listed| listed.id == account.id)
+            .expect("account a");
+        assert!(!listed_a.is_applied);
+        let virtual_row = accounts.last().expect("virtual row");
+        assert_eq!(virtual_row.id, LOCAL_OFFICIAL_ACCOUNT_ID);
+        assert!(virtual_row.is_virtual);
+        assert_eq!(virtual_row.account_id.as_deref(), Some("account-b"));
+        assert_eq!(
+            env.stored_snapshot(&account.id).await["tokens"]["access_token"],
+            stored_access,
+            "listing must not absorb the other workspace's newer token"
+        );
+    }
+
+    #[tokio::test]
+    async fn matching_and_overwrite_protection_keep_same_email_workspaces_apart() {
+        let _guard = TEST_GUARD.lock().await;
+        let env = TestEnv::new();
+        let stored_access = token("access-a", -3600);
+        let account_a = env
+            .save_account(
+                &auth_with_email(
+                    &stored_access,
+                    "shared-refresh",
+                    "shared@example.com",
+                    "account-a",
+                ),
+                false,
+            )
+            .await;
+        let legacy_account = env
+            .save_account(
+                &legacy_auth_without_workspace(
+                    &token("access-legacy", 30 * 24 * 60 * 60),
+                    "legacy-refresh",
+                    "shared@example.com",
+                ),
+                false,
+            )
+            .await;
+        let other_workspace = auth_with_email(
+            &token("access-b", 30 * 24 * 60 * 60),
+            "shared-refresh",
+            "shared@example.com",
+            "account-b",
+        );
+
+        let matched = find_matching_official_account(&env.db, &env.provider_id, &other_workspace)
+            .await
+            .expect("find matching account");
+        assert!(
+            matched.is_none(),
+            "another workspace sharing the email and refresh token must not match"
+        );
+
+        let same_workspace = auth_with_email(
+            &token("access-a-new", 30 * 24 * 60 * 60),
+            "shared-refresh-rotated",
+            "shared@example.com",
+            "account-a",
+        );
+        let matched = find_matching_official_account(&env.db, &env.provider_id, &same_workspace)
+            .await
+            .expect("find matching account")
+            .expect("same workspace must match even after refresh token rotation");
+        assert_eq!(matched.id, account_a.id);
+
+        let legacy_login = legacy_auth_without_workspace(
+            &token("access-legacy-new", 30 * 24 * 60 * 60),
+            "legacy-refresh-rotated",
+            "shared@example.com",
+        );
+        let matched = find_matching_official_account(&env.db, &env.provider_id, &legacy_login)
+            .await
+            .expect("find matching account")
+            .expect("legacy logins without workspace ids still match by email");
+        assert_eq!(matched.id, legacy_account.id);
+
+        let stash_path = stash_path();
+        protect_live_official_auth_before_overwrite(
+            &env.db,
+            &stash_path,
+            &other_workspace,
+            false,
+        )
+        .await
+        .expect("protect live auth");
+        assert_eq!(
+            env.stored_snapshot(&account_a.id).await["tokens"]["access_token"],
+            stored_access
+        );
+        assert!(!stash_path.exists());
+
+        protect_live_official_auth_before_overwrite(&env.db, &stash_path, &other_workspace, true)
+            .await
+            .expect("protect live auth");
+        let stash = login_stash::read_stash(&stash_path).expect("read stash");
+        let key = login_stash::stash_identity_key(&other_workspace);
+        assert_eq!(stash.logins.get(&key), Some(&other_workspace));
+        assert_eq!(
+            env.stored_snapshot(&account_a.id).await["tokens"]["access_token"],
+            stored_access,
+            "the managed workspace row must stay untouched"
+        );
+        assert_eq!(
+            env.stored_snapshot(&legacy_account.id).await["tokens"]["refresh_token"],
+            "legacy-refresh"
         );
     }
 }

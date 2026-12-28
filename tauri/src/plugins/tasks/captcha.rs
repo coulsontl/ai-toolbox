@@ -1271,11 +1271,12 @@ fn build_rendered_request(
 
 fn normalize_proxy_url(proxy_url: &str) -> String {
     let trimmed = proxy_url.trim();
-    if trimmed.contains("://") {
+    let with_scheme = if trimmed.contains("://") {
         trimmed.to_string()
     } else {
         format!("http://{trimmed}")
-    }
+    };
+    crate::http_client::with_socks5_remote_dns(&with_scheme)
 }
 
 /// Build the HTTP client used for CF auto-solve service calls.
@@ -3444,6 +3445,30 @@ mod tests {
         assert!(!probe.ok);
         assert!(!probe.probe_skipped);
         assert_eq!(failing_health.requests.lock().unwrap()[0].path, "/health");
+    }
+
+    #[test]
+    fn captcha_proxy_urls_upgrade_socks5_to_remote_dns() {
+        assert_eq!(
+            normalize_proxy_url("socks5://127.0.0.1:1080"),
+            "socks5h://127.0.0.1:1080"
+        );
+        assert_eq!(
+            normalize_proxy_url("SOCKS5://user:pass@proxy.example.com:1080"),
+            "socks5h://user:pass@proxy.example.com:1080"
+        );
+        assert_eq!(
+            normalize_proxy_url("socks5h://127.0.0.1:1080"),
+            "socks5h://127.0.0.1:1080"
+        );
+        assert_eq!(
+            normalize_proxy_url("http://127.0.0.1:7890"),
+            "http://127.0.0.1:7890"
+        );
+        assert_eq!(
+            normalize_proxy_url("127.0.0.1:7890"),
+            "http://127.0.0.1:7890"
+        );
     }
 
 }

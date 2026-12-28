@@ -2,11 +2,22 @@
 //!
 //! Applied only when `source == target == OpenAiResponses` and the provider is
 //! NOT `CodexOfficial`:
+//! - Syncs the latest non-empty `input[]` `configuration_update.reasoning.effort`
+//!   into top-level `reasoning.effort` (preserving other `reasoning` fields)
+//!   before stripping `configuration_update` items, so mid-session Codex effort
+//!   changes survive on third-party Responses upstreams.
 //! - Strips Codex 0.163+/0.167+ OpenAI-only request fields (`include`
 //!   `output.encrypted_content`, `stream_options.reasoning_summary_delivery`,
 //!   top-level `access_programs`, `input[]` `configuration_update` items,
 //!   `internal_chat_message_metadata_passthrough`, non-reasoning/non-compaction
 //!   `encrypted_content`, and `function_call.encrypted_function_args`).
+//! - Drops `reasoning` items whose `id` was synthesized by this gateway's
+//!   cross-protocol response transformers (`rs_<response_id>_<index>`,
+//!   `rs_resp_*`, `reasoning_<index>`) when they carry no
+//!   `encrypted_content`; real upstream ids and encrypted reasoning items are
+//!   kept.
+//! - Drops `tool_choice: "auto"` / `parallel_tool_calls` when no usable tools
+//!   remain, avoiding strict-upstream rejections of default tool controls.
 //! - Rewrites orphan tool outputs (`function_call_output` /
 //!   `custom_tool_call_output` with a missing/empty `call_id`, or a non-empty
 //!   `call_id` that has no earlier matching call in a self-contained request)
@@ -61,6 +72,7 @@ pub(crate) fn apply_third_party_native_responses_request_compat(
 ) -> bool {
     let mut changed = false;
     changed |= strip_codex_openai_only_request_fields(body);
+    changed |= strip_converted_reasoning_ids(body);
     changed |= drop_auto_tool_choice_without_tools(body);
     changed |= rewrite_orphan_tool_outputs(body);
     changed |= normalize_tool_output_grouping(body);
@@ -96,13 +108,14 @@ fn should_repair_strict_tool_history(
 
 /// Strip Codex-private `stream_options.reasoning_summary_delivery` from a
 /// request object (shared by Chat and Responses outbound paths).
-pub(crate) fn strip_reasoning_summary_delivery_stream_option(
-    obj: &mut Map<String, Value>,
-) -> bool {
+pub(crate) fn strip_reasoning_summary_delivery_stream_option(obj: &mut Map<String, Value>) -> bool {
     let mut changed = false;
     let mut stream_options_empty = false;
     if let Some(stream_options) = obj.get_mut("stream_options").and_then(Value::as_object_mut) {
-        if stream_options.remove("reasoning_summary_delivery").is_some() {
+        if stream_options
+            .remove("reasoning_summary_delivery")
+            .is_some()
+        {
             changed = true;
             stream_options_empty = stream_options.is_empty();
         }
@@ -113,13 +126,127 @@ pub(crate) fn strip_reasoning_summary_delivery_stream_option(
     changed
 }
 
-/// Strip OpenAI-backend-only fields that Codex 0.163+/0.167+ emits when it
-/// thinks it is talking to official OpenAI Responses (cc-switch 08ec82aa).
-pub(crate) fn strip_codex_openai_only_request_fields(body: &mut Value) -> bool {
-    let Some(obj) = body.as_object_mut() else {
+/// Codex appends `configuration_update` items to `input[]` when the user
+/// changes reasoning effort mid-session (cc-switch #11005 / faaabf99e); the
+/// top-level `reasoning.effort` keeps the session's starting value. Return the
+/// last non-empty effort carried by such an item, or `None` when there is none.
+pub(in crate::coding::proxy_gateway::runtime) fn codex_configuration_update_effort(
+    body: &Value,
+) -> Option<&str> {
+    body.get("input")?
+        .as_array()?
+        .iter()
+        .rev()
+        .filter(|item| item.get("type").and_then(Value::as_str) == Some("configuration_update"))
+        .filter_map(|item| item.pointer("/reasoning/effort")?.as_str())
+        .find(|effort| !effort.trim().is_empty())
+}
+
+/// Copy the latest `configuration_update` effort into top-level
+/// `reasoning.effort` before the item is dropped or converted (cc-switch
+/// #11005, faaabf99e, 866a655f7). Other `reasoning` fields (`summary`,
+/// `context`, ...) are preserved. Returns whether the body changed.
+pub(in crate::coding::proxy_gateway::runtime) fn sync_codex_configuration_update_effort(
+    body: &mut Value,
+) -> bool {
+    let Some(effort) = codex_configuration_update_effort(body).map(str::to_owned) else {
         return false;
     };
-    let mut changed = strip_codex_private_include_markers(obj);
+    if body.pointer("/reasoning/effort").and_then(Value::as_str) == Some(effort.as_str()) {
+        return false;
+    }
+    let Some(object) = body.as_object_mut() else {
+        return false;
+    };
+    match object.get_mut("reasoning").and_then(Value::as_object_mut) {
+        Some(reasoning) => {
+            reasoning.insert("effort".to_string(), Value::String(effort));
+        }
+        None => {
+            object.insert("reasoning".to_string(), json!({ "effort": effort }));
+        }
+    }
+    true
+}
+
+/// Drop ids synthesized by gateway protocol conversion before forwarding a
+/// request to a native third-party Responses upstream (cc-switch d46474021,
+/// #10613). No third-party upstream ever stored those ids, so strict upstreams
+/// reject the whole request on replay. Reasoning items with encrypted content
+/// are left untouched (their ciphertext restores state without an id lookup),
+/// as are real upstream ids and every non-reasoning item.
+fn strip_converted_reasoning_ids(body: &mut Value) -> bool {
+    let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let mut changed = false;
+    for item in input.iter_mut() {
+        let Some(object) = item.as_object() else {
+            continue;
+        };
+        if object.get("type").and_then(Value::as_str) != Some("reasoning") {
+            continue;
+        }
+        let has_encrypted_content = object
+            .get("encrypted_content")
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.is_empty());
+        if has_encrypted_content {
+            continue;
+        }
+        let Some(id) = object.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        if !is_gateway_synthesized_reasoning_item_id(id) {
+            continue;
+        }
+        if let Some(item_object) = item.as_object_mut() {
+            if item_object.remove("id").is_some() {
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+/// Synthesized ids produced by this gateway's Response conversion:
+/// - Streaming Responses conversion writes `reasoning_{output_index}`
+///   (`transformer/stream.rs::responses_reasoning_item_id`).
+/// - Non-streaming conversion writes `rs_{response_id}_{reasoning_index}`
+///   (`transformer/openai/responses/response.rs::llm_response_to_responses`),
+///   with `response_id = "gateway"` when the source response id is empty.
+/// - Historical cc-switch conversion wrote `rs_resp_...`.
+///
+/// Real upstream ids (`rs_1`, `rs_<hash>`, `070fee_rs`) carry no trailing
+/// `_<reasoning_index>` segment, so only the generated shapes are matched.
+fn is_gateway_synthesized_reasoning_item_id(id: &str) -> bool {
+    if let Some(output_index) = id.strip_prefix("reasoning_") {
+        return !output_index.is_empty() && output_index.bytes().all(|byte| byte.is_ascii_digit());
+    }
+    if id.starts_with("rs_resp_") {
+        return true;
+    }
+    let Some(rest) = id.strip_prefix("rs_") else {
+        return false;
+    };
+    let Some((response_id, reasoning_index)) = rest.rsplit_once('_') else {
+        return false;
+    };
+    !response_id.is_empty()
+        && !reasoning_index.is_empty()
+        && reasoning_index.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// Strip OpenAI-backend-only fields that Codex 0.163+/0.167+ emits when it
+/// thinks it is talking to official OpenAI Responses (cc-switch 08ec82aa).
+/// Also copies the last `configuration_update` effort into top-level
+/// `reasoning.effort` before dropping those items (cc-switch faaabf99e).
+pub(crate) fn strip_codex_openai_only_request_fields(body: &mut Value) -> bool {
+    let mut changed = sync_codex_configuration_update_effort(body);
+    let Some(obj) = body.as_object_mut() else {
+        return changed;
+    };
+    changed |= strip_codex_private_include_markers(obj);
     changed |= strip_reasoning_summary_delivery_stream_option(obj);
     changed |= obj.remove("access_programs").is_some();
 
@@ -402,7 +529,11 @@ fn tool_output_positions(
 ) -> HashMap<String, usize> {
     turn.iter()
         .enumerate()
-        .filter(|(_, item)| item.get("type").and_then(Value::as_str).is_some_and(&is_output))
+        .filter(|(_, item)| {
+            item.get("type")
+                .and_then(Value::as_str)
+                .is_some_and(&is_output)
+        })
         .filter_map(|(index, item)| Some((call_id_of(item)?.to_owned(), index)))
         .collect()
 }
@@ -483,7 +614,8 @@ pub(crate) fn repair_strict_tool_history(body: &mut Value) -> bool {
     let mut original = std::mem::take(input);
 
     for turn in original.split_inclusive_mut(is_user_message) {
-        let output_positions = tool_output_positions(turn, |kind| STRICT_OUTPUT_TYPES.contains(&kind));
+        let output_positions =
+            tool_output_positions(turn, |kind| STRICT_OUTPUT_TYPES.contains(&kind));
         let mut pending = HashSet::new();
         let mut hoist_at = 0;
 
@@ -816,7 +948,10 @@ impl LateArgsBlock {
         let (primary_id, call_id, arguments) = match self.event_type()? {
             "response.function_call_arguments.done" => (
                 event.get("item_id").or_else(|| event.get("call_id"))?,
-                event.get("call_id").and_then(Value::as_str).map(str::to_string),
+                event
+                    .get("call_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
                 event.get("arguments"),
             ),
             "response.output_item.done" => {
@@ -828,7 +963,10 @@ impl LateArgsBlock {
                     .get("id")
                     .or_else(|| event.get("item_id"))
                     .or_else(|| item.get("call_id"))?;
-                let cid = item.get("call_id").and_then(Value::as_str).map(str::to_string);
+                let cid = item
+                    .get("call_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
                 (primary, cid, item.get("arguments"))
             }
             _ => return None,
@@ -1089,10 +1227,7 @@ impl LateArgumentsRepair {
 
         if let Some((item_id, delta)) = block.arguments_delta() {
             if self.tracked_arg_bytes.saturating_add(delta.len()) <= MAX_TRACKED_LATE_ARG_BYTES {
-                self.arguments
-                    .entry(item_id)
-                    .or_default()
-                    .push_str(delta);
+                self.arguments.entry(item_id).or_default().push_str(delta);
                 self.tracked_arg_bytes = self.tracked_arg_bytes.saturating_add(delta.len());
             }
             out.push(self.emit(block, None));
@@ -1183,11 +1318,7 @@ impl LateArgumentsRepair {
     }
 }
 
-fn completed_arguments(
-    completed: &Value,
-    item_id: &str,
-    call_id: Option<&str>,
-) -> Option<String> {
+fn completed_arguments(completed: &Value, item_id: &str, call_id: Option<&str>) -> Option<String> {
     completed
         .pointer("/response/output")?
         .as_array()?
@@ -1354,7 +1485,9 @@ mod tests {
         let input = body["input"].as_array().unwrap();
         assert_eq!(input.len(), 6);
         assert_eq!(input[0]["encrypted_content"], "keep-reasoning");
-        assert!(input[0].get("internal_chat_message_metadata_passthrough").is_none());
+        assert!(input[0]
+            .get("internal_chat_message_metadata_passthrough")
+            .is_none());
         assert_eq!(input[1]["encrypted_content"], "keep-compaction");
         assert_eq!(input[2]["encrypted_content"], "keep-compaction-summary");
         assert_eq!(input[3]["encrypted_content"], "keep-context-compaction");
@@ -1674,7 +1807,10 @@ mod tests {
         let mut none_choice = local_compaction.clone();
         none_choice["tool_choice"] = json!("none");
         let mut missing_choice = local_compaction.clone();
-        missing_choice.as_object_mut().unwrap().remove("tool_choice");
+        missing_choice
+            .as_object_mut()
+            .unwrap()
+            .remove("tool_choice");
         for request in [with_tools, with_input_tools, none_choice, missing_choice] {
             let mut body = request.clone();
             assert!(!drop_auto_tool_choice_without_tools(&mut body));
@@ -1765,7 +1901,10 @@ mod tests {
             serde_json::from_str(body["input"][0]["arguments"].as_str().unwrap()).unwrap();
         assert_eq!(parsed, json!({"path": "b.rs", "nested": {"k": 2}}));
         // Clean string without duplicate keys must stay byte-identical.
-        assert_eq!(body["input"][1]["arguments"], "{\"path\": \"keep_spacing.rs\"}");
+        assert_eq!(
+            body["input"][1]["arguments"],
+            "{\"path\": \"keep_spacing.rs\"}"
+        );
     }
 
     #[tokio::test]
@@ -1789,7 +1928,10 @@ mod tests {
         let text = String::from_utf8(out).unwrap();
         let done_pos = text.find("response.function_call_arguments.done").unwrap();
         let delta_pos = text.find("response.function_call_arguments.delta").unwrap();
-        assert!(delta_pos < done_pos, "delta must precede flushed done events");
+        assert!(
+            delta_pos < done_pos,
+            "delta must precede flushed done events"
+        );
         assert!(
             text.contains(r#"\"path\":\"README.md\""#),
             "flushed done events must contain backfilled arguments: {text}"
@@ -1839,8 +1981,14 @@ mod tests {
             text.contains(r#"\"path\":\"README.md\""#),
             "flushed done events must contain backfilled arguments: {text:?}"
         );
-        assert!(text.contains("\r\r"), "double-CR delimiter must be preserved: {text:?}");
-        assert!(!text.contains('\n'), "bare-CR framing must stay newline-free: {text:?}");
+        assert!(
+            text.contains("\r\r"),
+            "double-CR delimiter must be preserved: {text:?}"
+        );
+        assert!(
+            !text.contains('\n'),
+            "bare-CR framing must stay newline-free: {text:?}"
+        );
     }
 
     #[tokio::test]
@@ -2097,5 +2245,235 @@ data: {"type": "response.completed", "response": {"output": [{"type": "function_
             "{error}"
         );
         assert!(wrapped.next().await.is_none());
+    }
+
+    #[test]
+    fn codex_configuration_update_effort_reads_last_non_empty_update() {
+        let body = json!({
+            "input": [
+                {"type": "configuration_update", "reasoning": {"effort": "high"}},
+                {"type": "configuration_update", "reasoning": {"effort": "low"}},
+                {"type": "configuration_update", "reasoning": {"effort": "   "}},
+                {"type": "configuration_update"},
+                {"type": "configuration_update", "reasoning": {"effort": "medium"}},
+                {"type": "message", "role": "user", "content": "hi"}
+            ]
+        });
+        assert_eq!(codex_configuration_update_effort(&body), Some("medium"));
+        assert_eq!(
+            codex_configuration_update_effort(&json!({"input": "not-an-array"})),
+            None
+        );
+        assert_eq!(
+            codex_configuration_update_effort(&json!({
+                "input": [{"type": "configuration_update", "reasoning": {"effort": " "}}]
+            })),
+            None
+        );
+        assert_eq!(codex_configuration_update_effort(&json!({})), None);
+    }
+
+    #[test]
+    fn strip_codex_openai_only_fields_syncs_configuration_update_effort() {
+        let mut body = json!({
+            "model": "gpt-5.4",
+            "reasoning": {"effort": "medium", "summary": "auto"},
+            "input": [
+                {"type": "configuration_update", "reasoning": {"effort": "high"}},
+                {"type": "configuration_update", "reasoning": {"effort": "low"}},
+                {"type": "message", "role": "user", "content": "again"}
+            ]
+        });
+        assert!(strip_codex_openai_only_request_fields(&mut body));
+        assert_eq!(
+            body["reasoning"],
+            json!({"effort": "low", "summary": "auto"})
+        );
+        assert_eq!(
+            body["input"],
+            json!([{"type": "message", "role": "user", "content": "again"}])
+        );
+
+        // Missing top-level reasoning (or non-object) gets an effort object
+        // with the latest update; other fields stay intact when present.
+        let mut body = json!({
+            "input": [
+                {"type": "configuration_update", "reasoning": {"effort": "high"}}
+            ]
+        });
+        assert!(strip_codex_openai_only_request_fields(&mut body));
+        assert_eq!(body["reasoning"], json!({"effort": "high"}));
+        assert_eq!(body["input"], json!([]));
+
+        // No valid update leaves top-level reasoning untouched.
+        let mut body = json!({
+            "reasoning": {"effort": "medium", "summary": "auto"},
+            "input": [
+                {"type": "configuration_update", "reasoning": {"effort": "  "}},
+                {"role": "user", "content": "hi"}
+            ]
+        });
+        let before_reasoning = body["reasoning"].clone();
+        assert!(strip_codex_openai_only_request_fields(&mut body));
+        assert_eq!(body["reasoning"], before_reasoning);
+        assert_eq!(body["input"], json!([{"role": "user", "content": "hi"}]));
+
+        // Idempotent once configuration_update items are gone.
+        let snapshot = body.clone();
+        assert!(!strip_codex_openai_only_request_fields(&mut body));
+        assert_eq!(body, snapshot);
+    }
+
+    #[test]
+    fn sync_configuration_update_helper_preserves_other_reasoning_fields() {
+        let mut body = json!({
+            "reasoning": {"effort": "medium", "summary": "auto", "context": "full"},
+            "input": [
+                {"type": "configuration_update", "reasoning": {"effort": "high"}}
+            ]
+        });
+        assert!(sync_codex_configuration_update_effort(&mut body));
+        assert_eq!(
+            body["reasoning"],
+            json!({"effort": "high", "summary": "auto", "context": "full"})
+        );
+        assert!(!sync_codex_configuration_update_effort(&mut body));
+    }
+
+    #[test]
+    fn third_party_native_responses_compat_syncs_mid_session_effort() {
+        let mut body = json!({
+            "model": "gpt-5.4",
+            "reasoning": {"effort": "medium", "summary": "auto"},
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+                {"type": "configuration_update", "reasoning": {"effort": "high"}},
+                {"type": "configuration_update", "reasoning": {"effort": "low"}}
+            ]
+        });
+        assert!(apply_third_party_native_responses_request_compat(
+            &mut body,
+            Some(ProviderBodyCompat::DeepSeek),
+        ));
+        assert_eq!(
+            body["reasoning"],
+            json!({"effort": "low", "summary": "auto"})
+        );
+        assert_eq!(body["input"].as_array().unwrap().len(), 1);
+        assert_eq!(body["input"][0]["type"], "message");
+    }
+
+    #[test]
+    fn strip_converted_reasoning_ids_drops_gateway_ids_and_preserves_native_items() {
+        let mut body = json!({
+            "model": "deepseek-v4.1-flash",
+            "input": [
+                {
+                    "type": "reasoning",
+                    "id": "rs_resp_deepseek_0",
+                    "summary": [{"type": "summary_text", "text": "kept summary"}],
+                    "content": [{"type": "reasoning_text", "text": "kept reasoning"}],
+                    "encrypted_content": null
+                },
+                {
+                    "type": "reasoning",
+                    "id": "rs_gateway_0",
+                    "summary": []
+                },
+                {
+                    "type": "reasoning",
+                    "id": "rs_chatcmpl-1_0",
+                    "summary": []
+                },
+                {
+                    "type": "reasoning",
+                    "id": "rs_msg_abc_0",
+                    "summary": []
+                },
+                {
+                    "type": "reasoning",
+                    "id": "reasoning_1",
+                    "summary": [],
+                    "content": [{"type": "reasoning_text", "text": "streamed reasoning"}]
+                },
+                {
+                    "type": "reasoning",
+                    "id": "rs_resp_no_suffix",
+                    "summary": [],
+                    "encrypted_content": ""
+                },
+                {
+                    "type": "function_call",
+                    "id": "fc_call_1",
+                    "call_id": "call_1",
+                    "name": "exec_command",
+                    "arguments": "{}"
+                },
+                {
+                    "type": "function_call_output",
+                    "id": "fco_output_1",
+                    "call_id": "call_1",
+                    "output": "ok"
+                },
+                {
+                    "type": "reasoning",
+                    "id": "070fee_rs",
+                    "summary": [],
+                    "content": [{"type": "reasoning_text", "text": "native reasoning"}]
+                },
+                {
+                    "type": "reasoning",
+                    "id": "rs_1",
+                    "summary": []
+                },
+                {
+                    "type": "reasoning",
+                    "id": "rs_plain",
+                    "summary": []
+                },
+                {
+                    "type": "reasoning",
+                    "id": "rs_encrypted_1",
+                    "summary": [],
+                    "encrypted_content": "gAAAA-upstream-state"
+                },
+                {
+                    "type": "reasoning",
+                    "id": "rs_resp_1_0",
+                    "summary": [],
+                    "encrypted_content": "gAAAA-upstream-state"
+                },
+                {
+                    "type": "message",
+                    "id": "msg_gateway_0",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "done"}]
+                }
+            ]
+        });
+        let mut expected = body.clone();
+        for index in [0, 1, 2, 3, 4, 5] {
+            expected["input"][index]
+                .as_object_mut()
+                .unwrap()
+                .remove("id");
+        }
+        assert_eq!(expected["input"][0]["summary"], body["input"][0]["summary"]);
+        assert_eq!(expected["input"][0]["content"], body["input"][0]["content"]);
+        assert_eq!(expected["input"][4]["content"], body["input"][4]["content"]);
+
+        assert!(apply_third_party_native_responses_request_compat(
+            &mut body,
+            Some(ProviderBodyCompat::DeepSeek),
+        ));
+        assert_eq!(body, expected);
+
+        // Idempotent once only native/encrypted ids remain.
+        let snapshot = body.clone();
+        assert!(!apply_third_party_native_responses_request_compat(
+            &mut body,
+            Some(ProviderBodyCompat::DeepSeek),
+        ));
+        assert_eq!(body, snapshot);
     }
 }

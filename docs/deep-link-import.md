@@ -72,7 +72,7 @@ aitoolbox://v1/import?resource=provider&sourceApp=opencode&app=codex&name=Relay&
 | providerType / apiKeyField | 明确保存的兼容信息及认证方式，不复制 profile 派生快照 |
 | sourceProviderId | 来源标识，用于数据库型目标去重 |
 | homepage / notes / icon / iconColor | 描述信息；主页只接受 http(s) |
-| config / extra | 仅兼容旧链接的 Base64 配置覆盖，不由新分享生成，不能跨目标工具导入 |
+| config / extra | 仅兼容旧链接的 Base64 配置覆盖，不由新分享生成，不能跨目标工具导入；Codex 的 config 支持 TOML 文本或 JSON 对象（可带 `modelCatalog.models` 模型目录） |
 
 endpoints 仍被明确拒绝，没有未经实现的多地址持久化语义。
 
@@ -111,7 +111,9 @@ preview_deeplink_import 与 import_from_deeplink_unified 共用 prepare_import �
 
 DSH 先快照旧配置和凭据原字节，再写新凭据和供应商。失败恢复两份文件；凭据只新增独立 ref，保留 records 和已有 refs，成功后才通知配置变更。
 
-旧 config/extra 由 parser 容忍式 Base64 解码。Claude/Gemini 的 config 覆盖 settings JSON，Codex 的 config 覆盖 TOML；它们不是加密数据。携带这些字段时，前端锁定目标和连接字段，后端校验原目标，继续复用原保存验证。
+旧 config/extra 由 parser 容忍式 Base64 解码。Claude/Gemini 的 config 覆盖 settings JSON，Codex 的 config 覆盖 TOML（也接受 JSON 对象：`config` 字符串 + `modelCatalog`、仅 `modelCatalog`，或整份 config.toml 的 JSON 写法）；它们不是加密数据。携带这些字段时，前端锁定目标和连接字段，后端校验原目标，继续复用原保存验证。
+
+Codex JSON config 的 `modelCatalog.models` 会逐条校验并归一化：`model` 必填且单行，`displayName`、`contextWindow`（正整数）、`inputModalities`（text/image/audio，写入 `modalities.input`）、`reasoningLevels`、`defaultReasoningLevel` 按本仓 Codex 目录 schema 写入 `settingsConfig.modelCatalog.models`；`baseInstructions` 等未声明字段不会导入。默认模型优先级为 URL `model` > 内嵌 config.toml 顶层 `model` > 目录第一项；URL `model` 不在目录中时会作为第一行补入。未自带 config.toml 时，生成的 `model_reasoning_effort` 跟随默认模型自身的 `defaultReasoningLevel`（未声明则用 `high`，目录档位不含 `high` 时取最后一档），不硬覆盖模型声明。预览的 `models` 字段列出本次将保存的全部模型，供确认弹窗复用模型列表展示。
 
 ## 唤起与验证
 

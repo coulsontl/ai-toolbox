@@ -2099,7 +2099,9 @@
       "lightweightOnClose": "Enter lightweight mode on close",
       "keepComputerAwake": "Keep computer running",
       "keepComputerAwakeDesc": "Prevents the system from sleeping due to idle. Manual sleep / lid close still works.",
-      "keepComputerAwakeFailed": "Could not apply the keep-awake setting: {{error}}"
+      "keepComputerAwakeFailed": "Could not apply the keep-awake setting: {{error}}",
+      "confirmBeforeDesktopAppRestart": "Confirm before restarting desktop apps",
+      "confirmBeforeDesktopAppRestartDesc": "When off, restarting a running desktop app skips confirmation. You can turn it back on here at any time."
     },
     "tabVisibility": {
       "hint": "Choose which modules to display in the top tab bar. Drag to reorder modules, or collapse less-used right-side entries.",
@@ -6980,7 +6982,16 @@
     "tryBeta": "Try beta",
     "betaUpdateFailed": "Beta check failed. The stable build cannot open this database — the beta build is the only channel that can — so retry or install manually from the download page.",
     "updateMirrorLabel": "Download source",
-    "checkFailedReason": "Reason"
+    "checkFailedReason": "Reason",
+    "preMigrationBackupFailed": {
+      "title": "Pre-upgrade backup failed",
+      "description": "The database needs an upgrade, but the safety backup could not be created. To protect your data, the app stopped before writing and the database is unchanged.",
+      "checkDiskSpace": "Make sure the disk holding the database has enough free space and the backup folder (sqlite-migration-backups) is writable.",
+      "checkPermissions": "Make sure the app can read and write the database folder and its parent, and nothing else is locking or blocking them.",
+      "continueWarning": "Choosing \"Continue without backup\" upgrades the database directly; if the upgrade fails there may be no rollback. Only use it when the space or permission issue cannot be fixed right away.",
+      "continueWithoutBackup": "Continue without backup",
+      "actionFailed": "Action failed"
+    }
   },
   "providerModelRewrites": {
     "title": "Model rewrites",
@@ -11035,7 +11046,10 @@
       "restartCliStopped": "Old agy processes ended; new sessions use the latest state.",
       "restartDesktopRestarted": "Antigravity desktop app restarted; the latest state is active.",
       "restartCliStoppedDesktopRestarted": "Old agy processes ended and the Antigravity desktop app restarted; the latest state is active.",
-      "restartFailed": "Failed to handle old Antigravity processes: {{error}}"
+      "restartFailed": "Failed to handle old Antigravity processes: {{error}}",
+      "manualRestart": "Restart Antigravity",
+      "notRunning": "No running Antigravity processes detected.",
+      "probeFailed": "Failed to detect Antigravity process status: {{error}}"
     },
     "commonConfigTitle": "Common config",
     "commonConfigDescription": "Only fields not owned by the gateway are editable. Fields managed by AI Toolbox are hidden and are not overwritten by this save.",
@@ -11117,5 +11131,20 @@
       "success": "Callback URL submitted; authorization is completing.",
       "failed": "Failed to submit callback URL"
     }
+  },
+  "desktopApp": {
+    "dismiss": "Not now",
+    "restartAction": "Restart {{name}}",
+    "restartNoticeTitle": "{{name}} configuration updated",
+    "restartNoticeDescription": "Restart {{name}} to apply the new configuration.",
+    "restarted": "{{name}} restarted",
+    "restartFailed": "Failed to restart {{name}}: {{error}}",
+    "confirmRestartTitle": "Restart {{name}}?",
+    "confirmRestartDescription": "Restarting closes and reopens {{name}}, interrupting any ongoing conversation.",
+    "confirmRestartOk": "Restart {{name}}",
+    "dontAskAgain": "Don't ask again",
+    "notInstalled": "{{name}} is not installed",
+    "notSupported": "Controlling {{name}} is not supported on this platform",
+    "probeFailed": "Failed to detect {{name}} status: {{error}}"
   }
 }

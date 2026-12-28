@@ -83,6 +83,62 @@ fn git_fetch_timeout() -> Duration {
     Duration::from_secs(secs)
 }
 
+fn git_probe_timeout() -> Duration {
+    Duration::from_secs(30)
+}
+
+/// Ask the remote which commit `branch` (or the remote `HEAD` when no branch
+/// is configured) currently points at, without downloading any objects.
+///
+/// Used before a full fetch/pull during skill updates: when the remote commit
+/// matches the recorded revision there is nothing new to download and the
+/// cached checkout can be reused.
+pub fn probe_remote_head(repo_url: &str, branch: Option<&str>) -> Result<String> {
+    let mut cmd = git_cmd();
+    cmd.arg("ls-remote").arg(repo_url);
+    let expected_ref = match branch {
+        Some(branch) => {
+            let reference = format!("refs/heads/{}", branch);
+            cmd.arg(&reference);
+            Some(reference)
+        }
+        None => {
+            cmd.arg("HEAD");
+            None
+        }
+    };
+
+    let out = run_cmd_with_timeout(
+        cmd,
+        git_probe_timeout(),
+        format!("git ls-remote {}", repo_url),
+    )?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        anyhow::bail!("GIT_LS_REMOTE_FAILED|{}", stderr.trim());
+    }
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for line in stdout.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(sha) = parts.next() else { continue };
+        let reference = parts.next().unwrap_or_default();
+        if expected_ref
+            .as_deref()
+            .is_some_and(|expected| reference != expected)
+        {
+            continue;
+        }
+        if !sha.is_empty() && sha.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Ok(sha.to_string());
+        }
+    }
+    anyhow::bail!(
+        "GIT_LS_REMOTE_EMPTY|no commit found for {}",
+        branch.unwrap_or("HEAD")
+    )
+}
+
 static GIT_BIN: OnceLock<Option<String>> = OnceLock::new();
 
 fn resolve_git_bin() -> Option<String> {

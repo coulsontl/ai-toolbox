@@ -10,6 +10,11 @@ use super::{backup, health, migrations, model_pricing_seed};
 
 pub const SQLITE_MIGRATION_BACKUP_DIR: &str = "sqlite-migration-backups";
 
+/// Error prefix returned when an existing database needs a schema upgrade but
+/// its mandatory pre-migration backup cannot be created. The database is left
+/// untouched on this error.
+pub const PRE_MIGRATION_BACKUP_FAILED_PREFIX: &str = "AI_TOOLBOX_PRE_MIGRATION_BACKUP_FAILED";
+
 /// How many pre-migration snapshots to keep.
 ///
 /// Each one is a full copy of the database, so on a real install the directory
@@ -35,13 +40,26 @@ pub struct SqliteDbState {
 
 impl SqliteDbState {
     pub fn open(db_path: PathBuf) -> Result<Self, String> {
+        Self::open_inner(db_path, true)
+    }
+
+    /// Open the database like [`Self::open`], but let a schema upgrade proceed
+    /// when the mandatory pre-migration backup cannot be created.
+    ///
+    /// Only call this after the user explicitly chose to continue without a
+    /// backup; [`Self::open`] stays fail-closed.
+    pub fn open_without_pre_migration_backup(db_path: PathBuf) -> Result<Self, String> {
+        Self::open_inner(db_path, false)
+    }
+
+    fn open_inner(db_path: PathBuf, require_pre_migration_backup: bool) -> Result<Self, String> {
         let mut conn = Connection::open(&db_path).map_err(|error| {
             format!(
                 "Failed to open SQLite database {}: {error}",
                 db_path.display()
             )
         })?;
-        initialize_file_connection(&mut conn, &db_path)?;
+        initialize_file_connection(&mut conn, &db_path, require_pre_migration_backup)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             db_path,
@@ -80,6 +98,51 @@ impl SqliteDbState {
         operation(&mut conn)
     }
 
+    /// Reclaim SQLite free pages in bounded batches, releasing the connection
+    /// lock between batches so queued business queries can interleave.
+    pub fn incremental_vacuum_in_batches(
+        &self,
+        between_batches: impl FnMut(),
+    ) -> Result<(), String> {
+        backup::incremental_vacuum_in_batches(&self.conn, between_batches)
+    }
+
+    /// One background maintenance pass for the main database.
+    ///
+    /// - `INCREMENTAL` databases reclaim free pages in 512-page batches
+    ///   bounded by the initial freelist, then truncate the WAL best-effort so
+    ///   the file actually shrinks on disk.
+    /// - Legacy databases (`auto_vacuum = NONE`) are rebuilt once with
+    ///   `VACUUM` only after crossing the old bloat thresholds, switching them
+    ///   to `INCREMENTAL` so later passes can run in batches. This replaces the
+    ///   old blocking `VACUUM` on the startup path.
+    pub fn run_incremental_vacuum_maintenance(&self) -> Result<(), String> {
+        if self.with_conn(backup::auto_vacuum_mode)? == 2 {
+            self.incremental_vacuum_in_batches(|| {
+                // Give queued foreground reads/writes a chance to acquire the
+                // connection between batches.
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            })?;
+            if let Err(error) = self.with_conn(health::checkpoint_truncate) {
+                log::warn!("[SQLite] WAL checkpoint after incremental vacuum failed: {error}");
+            }
+            return Ok(());
+        }
+
+        let Some((before_bytes, after_bytes)) =
+            self.with_conn(backup::rebuild_if_bloated_with_incremental_auto_vacuum)?
+        else {
+            return Ok(());
+        };
+        log::info!(
+            "[SQLite] Rebuilt database to enable incremental auto-vacuum: {} -> {} bytes (reclaimed {} bytes)",
+            before_bytes,
+            after_bytes,
+            before_bytes.saturating_sub(after_bytes)
+        );
+        Ok(())
+    }
+
     pub fn db_path(&self) -> &Path {
         &self.db_path
     }
@@ -89,22 +152,59 @@ impl SqliteDbState {
     }
 }
 
-pub fn initialize_connection(conn: &mut Connection) -> Result<(), String> {
-    initialize_connection_inner(conn, None)
+/// Whether `error` is the fail-closed pre-migration backup failure.
+pub fn is_pre_migration_backup_failure(error: &str) -> bool {
+    error.contains(PRE_MIGRATION_BACKUP_FAILED_PREFIX)
 }
 
-fn initialize_file_connection(conn: &mut Connection, db_path: &Path) -> Result<(), String> {
-    initialize_connection_inner(conn, Some(db_path))
+/// User-facing recovery message for a failed pre-migration backup.
+pub fn pre_migration_backup_user_message(error: &str) -> String {
+    format!(
+        "升级前数据库备份失败，数据库尚未改动。\n\n请检查磁盘剩余空间以及数据库目录和备份目录的写入权限后重试，或选择不备份继续升级。\n\n技术信息：{error}"
+    )
+}
+
+pub fn initialize_connection(conn: &mut Connection) -> Result<(), String> {
+    initialize_connection_inner(conn, None, true)
+}
+
+fn initialize_file_connection(
+    conn: &mut Connection,
+    db_path: &Path,
+    require_pre_migration_backup: bool,
+) -> Result<(), String> {
+    initialize_connection_inner(conn, Some(db_path), require_pre_migration_backup)
 }
 
 fn initialize_connection_inner(
     conn: &mut Connection,
     db_path_for_migration_backup: Option<&Path>,
+    require_pre_migration_backup: bool,
 ) -> Result<(), String> {
     let current_version = migrations::ensure_supported_user_version(conn)?;
 
     conn.busy_timeout(std::time::Duration::from_millis(5000))
         .map_err(|error| format!("Failed to set SQLite busy timeout: {error}"))?;
+
+    // New/empty databases must enable INCREMENTAL auto-vacuum before WAL mode
+    // writes page 1 or any table is created; on a populated database this is
+    // a no-op until a VACUUM rebuild (handled by background maintenance).
+    if let Err(error) = backup::enable_incremental_auto_vacuum(conn) {
+        log::warn!("[SQLite] Failed to enable incremental auto-vacuum: {error}");
+    }
+
+    health::verify_jsonb_support(conn)?;
+    if let Some(db_path) = db_path_for_migration_backup {
+        create_pre_migration_backup_if_needed(
+            conn,
+            db_path,
+            current_version,
+            require_pre_migration_backup,
+        )?;
+    }
+
+    // Configuration and writes happen only after the mandatory backup gate:
+    // if the backup failed, the database file must stay untouched.
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
@@ -113,10 +213,6 @@ fn initialize_connection_inner(
     )
     .map_err(|error| format!("Failed to initialize SQLite PRAGMA settings: {error}"))?;
 
-    health::verify_jsonb_support(conn)?;
-    if let Some(db_path) = db_path_for_migration_backup {
-        create_pre_migration_backup_if_needed(conn, db_path, current_version)?;
-    }
     migrations::run_all(conn)?;
     let inserted_pricing_count = model_pricing_seed::ensure_seeded(conn)?;
     if inserted_pricing_count > 0 {
@@ -126,47 +222,55 @@ fn initialize_connection_inner(
         );
     }
     health::quick_check(conn)?;
-    if db_path_for_migration_backup.is_some() {
-        match backup::vacuum_if_bloated(conn) {
-            Ok(Some((before_bytes, after_bytes))) => {
-                log::info!(
-                    "[SQLite] Auto-vacuumed bloated database: {} -> {} bytes (reclaimed {} bytes)",
-                    before_bytes,
-                    after_bytes,
-                    before_bytes.saturating_sub(after_bytes)
-                );
-            }
-            Ok(None) => {}
-            Err(error) => {
-                log::warn!("[SQLite] Auto-vacuum check failed (continuing startup): {error}");
-            }
-        }
-    }
     Ok(())
+}
+
+fn handle_pre_migration_backup_failure(
+    error: String,
+    require_backup: bool,
+) -> Result<Option<PathBuf>, String> {
+    if require_backup {
+        Err(format!("{PRE_MIGRATION_BACKUP_FAILED_PREFIX}: {error}"))
+    } else {
+        log::warn!(
+            "Pre-migration backup failed; continuing without a backup at the user's request: {error}"
+        );
+        Ok(None)
+    }
 }
 
 fn create_pre_migration_backup_if_needed(
     conn: &Connection,
     db_path: &Path,
     current_version: i32,
+    require_backup: bool,
 ) -> Result<Option<PathBuf>, String> {
     if current_version <= 0 || current_version >= migrations::TARGET_SCHEMA_VERSION {
         return Ok(None);
     }
 
-    let db_parent = db_path.parent().ok_or_else(|| {
-        format!(
-            "Failed to resolve SQLite database parent directory for {}",
-            db_path.display()
-        )
-    })?;
+    let db_parent = match db_path.parent() {
+        Some(parent) => parent,
+        None => {
+            return handle_pre_migration_backup_failure(
+                format!(
+                    "Failed to resolve SQLite database parent directory for {}",
+                    db_path.display()
+                ),
+                require_backup,
+            );
+        }
+    };
     let backup_dir = db_parent.join(SQLITE_MIGRATION_BACKUP_DIR);
-    fs::create_dir_all(&backup_dir).map_err(|error| {
-        format!(
-            "Failed to create SQLite migration backup directory {}: {error}",
-            backup_dir.display()
-        )
-    })?;
+    if let Err(error) = fs::create_dir_all(&backup_dir) {
+        return handle_pre_migration_backup_failure(
+            format!(
+                "Failed to create SQLite migration backup directory {}: {error}",
+                backup_dir.display()
+            ),
+            require_backup,
+        );
+    }
 
     let timestamp = Utc::now().format("%Y%m%d-%H%M%S");
     let backup_path = backup_dir.join(format!(
@@ -177,14 +281,18 @@ fn create_pre_migration_backup_if_needed(
         Uuid::new_v4().simple()
     ));
 
-    backup::backup_to_path(conn, &backup_path).map_err(|error| {
-        format!(
-            "Failed to create pre-migration SQLite backup before upgrading schema v{} to v{}: {}",
-            current_version,
-            migrations::TARGET_SCHEMA_VERSION,
-            error
-        )
-    })?;
+    if let Err(error) = backup::backup_to_path(conn, &backup_path) {
+        let _ = fs::remove_file(&backup_path);
+        return handle_pre_migration_backup_failure(
+            format!(
+                "Failed to create pre-migration SQLite backup before upgrading schema v{} to v{}: {}",
+                current_version,
+                migrations::TARGET_SCHEMA_VERSION,
+                error
+            ),
+            require_backup,
+        );
+    }
     log::info!(
         "Created pre-migration SQLite backup before schema v{} -> v{}: {}",
         current_version,

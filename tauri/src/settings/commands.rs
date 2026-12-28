@@ -455,3 +455,27 @@ pub async fn get_proxy_profile_references(
 ) -> Result<Vec<String>, String> {
     proxy_pool::get_proxy_profile_references(&sqlite_state, &id)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_proxy_connection_surfaces_backend_error_message() {
+        let error = test_proxy_connection(String::new())
+            .await
+            .expect_err("empty proxy URL must fail");
+        assert_eq!(error, "Proxy URL is empty");
+    }
+
+    #[tokio::test]
+    async fn test_proxy_connection_invalid_url_error_redacts_credentials() {
+        let error = test_proxy_connection(
+            "http://user:secretpass@127.0.0.1:invalid".to_string(),
+        )
+        .await
+        .expect_err("invalid proxy URL must fail");
+        assert!(error.contains("Invalid proxy URL"), "{error}");
+        assert!(!error.contains("secretpass"), "{error}");
+    }
+}

@@ -32,6 +32,8 @@ interface GatewayFailoverButtonProps {
   primaryProviderNeedsGatewayProxy?: boolean;
   primaryProviderNeedsProxyReason?: GatewayProxyReason;
   onStatusChange?: (status: GatewayCliTakeoverStatus) => void;
+  /** Called after a successful takeover / failover / restore rewrote the CLI config. */
+  onConfigChanged?: () => void;
 }
 
 interface NoticeState {
@@ -72,6 +74,7 @@ const GatewayFailoverButton: React.FC<GatewayFailoverButtonProps> = ({
   primaryProviderNeedsGatewayProxy = false,
   primaryProviderNeedsProxyReason = null,
   onStatusChange,
+  onConfigChanged,
 }) => {
   const { t } = useTranslation();
   const [status, setStatus] = React.useState<GatewayCliTakeoverStatus | null>(null);
@@ -227,6 +230,7 @@ const GatewayFailoverButton: React.FC<GatewayFailoverButtonProps> = ({
           : t('gateway.failover.notice.enabled'),
       });
       setOpen(false);
+      onConfigChanged?.();
     } catch (error) {
       if (actionRequest !== actionRequestRef.current) {
         return;
@@ -273,6 +277,7 @@ const GatewayFailoverButton: React.FC<GatewayFailoverButtonProps> = ({
         text: t('gateway.proxy.notice.restored'),
       });
       setOpen(false);
+      onConfigChanged?.();
     } catch (error) {
       if (actionRequest !== actionRequestRef.current) {
         return;

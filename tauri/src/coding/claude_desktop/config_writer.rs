@@ -890,6 +890,11 @@ pub fn desktop_proxy_model_specs(
     let Some(routes) = effective_desktop_routes(meta, settings_config) else {
         return Vec::new();
     };
+    let reserved_route_ids: HashSet<String> = routes
+        .keys()
+        .map(|route_id| route_id.trim().to_string())
+        .filter(|route_id| !route_id.is_empty())
+        .collect();
 
     let mut result = Vec::new();
     for (route_id, route) in &routes {
@@ -902,8 +907,17 @@ pub fn desktop_proxy_model_specs(
         if route_id.is_empty() || !is_claude_safe_model_id(route_id) {
             continue;
         }
+        // 上游指向小版本（Opus / Sonnet 5.5、5.6，Fable 5.1、5.2）时发布对应的
+        // 客户端目录 id；用户自己已经配了同名路由时不改，免得两条撞名。
+        let upstream_model = route.get("model").and_then(Value::as_str).unwrap_or("");
+        let published_name = crate::coding::proxy_gateway::provider_protocol::point_release_client_id(
+            route_id,
+            upstream_model,
+        )
+        .filter(|catalog_id| !reserved_route_ids.contains(*catalog_id))
+        .unwrap_or(route_id);
         result.push(GatewayModelSpec {
-            name: route_id.to_string(),
+            name: published_name.to_string(),
             label_override: route
                 .get("label_override")
                 .or_else(|| route.get("labelOverride"))
@@ -1789,6 +1803,71 @@ mod tests {
         // opus has no supports1m and no labelOverride, but tier_alias forces the
         // object form (not a bare string).
         assert!(opus_obj.get("supports1m").is_none());
+    }
+
+    #[test]
+    fn proxy_specs_publish_point_release_catalog_ids() {
+        let settings = json!({
+            "env": {
+                "ANTHROPIC_BASE_URL": "https://gateway.example.com",
+                "ANTHROPIC_AUTH_TOKEN": "test-token"
+            }
+        });
+        let meta = json!({
+            "claudeDesktopModelRoutes": {
+                "claude-sonnet-5": { "model": "claude-sonnet-5.6", "supports1m": true },
+                "claude-opus-5": { "model": "anthropic/claude-opus-5-6", "supports1m": true },
+                "claude-fable-5": { "model": "claude-fable-5.2" }
+            }
+        });
+
+        let specs = desktop_proxy_model_specs(Some(&meta), Some(&settings));
+        let names: Vec<&str> = specs.iter().map(|spec| spec.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["claude-fable-5-2", "claude-opus-5-6", "claude-sonnet-5-6"]
+        );
+        let sonnet = specs
+            .iter()
+            .find(|spec| spec.name == "claude-sonnet-5-6")
+            .expect("sonnet spec");
+        assert!(sonnet.supports_1m);
+    }
+
+    #[test]
+    fn proxy_specs_do_not_publish_point_release_id_over_existing_route() {
+        let settings = json!({
+            "env": {
+                "ANTHROPIC_BASE_URL": "https://gateway.example.com",
+                "ANTHROPIC_AUTH_TOKEN": "test-token"
+            }
+        });
+        let meta = json!({
+            "claudeDesktopModelRoutes": {
+                "claude-sonnet-5": { "model": "claude-sonnet-5.6" },
+                "claude-sonnet-5-6": { "model": "provider-custom" }
+            }
+        });
+
+        let specs = desktop_proxy_model_specs(Some(&meta), Some(&settings));
+        let names: Vec<&str> = specs.iter().map(|spec| spec.name.as_str()).collect();
+        assert_eq!(names, ["claude-sonnet-5", "claude-sonnet-5-6"]);
+    }
+
+    #[test]
+    fn proxy_specs_publish_point_release_ids_from_env_routes() {
+        let settings = json!({
+            "env": {
+                "ANTHROPIC_BASE_URL": "https://gateway.example.com",
+                "ANTHROPIC_AUTH_TOKEN": "test-token",
+                "ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-sonnet-5-6-20261221",
+                "ANTHROPIC_DEFAULT_OPUS_MODEL": "claude-opus-5.6[1M]"
+            }
+        });
+
+        let specs = desktop_proxy_model_specs(None, Some(&settings));
+        let names: Vec<&str> = specs.iter().map(|spec| spec.name.as_str()).collect();
+        assert_eq!(names, ["claude-opus-5-6", "claude-sonnet-5-6"]);
     }
 
     #[test]

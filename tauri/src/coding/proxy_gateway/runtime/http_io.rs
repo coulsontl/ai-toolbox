@@ -963,11 +963,8 @@ async fn write_streaming_body(
         .max(1);
     // A wrapped stream can legitimately pause longer than the CLI's idle budget
     // (the Claude safeguards wrapper waits for the classifier at EOF).
-    let idle_timeout_secs = configured_idle_timeout_secs.max(
-        response
-            .stream_idle_timeout_override_secs
-            .unwrap_or(0),
-    );
+    let idle_timeout_secs =
+        configured_idle_timeout_secs.max(response.stream_idle_timeout_override_secs.unwrap_or(0));
     let idle_timeout = Duration::from_secs(idle_timeout_secs);
     let is_sse = response_is_sse(&response.headers);
     let is_binary_response = response_is_binary(&response.headers);
@@ -1014,6 +1011,9 @@ async fn write_streaming_body(
     // below so the already-forwarded bytes are not corrupted by a trailing error
     // envelope the client cannot parse.
     let mut demoted_body_decode_error = false;
+    // True only when the upstream body stream ended in a clean EOF (`None`),
+    // not on a timeout, transport error or client write failure.
+    let mut natural_upstream_eof = false;
     loop {
         let next_chunk = match time::timeout(idle_timeout, body_stream.next()).await {
             Ok(next_chunk) => next_chunk,
@@ -1032,6 +1032,7 @@ async fn write_streaming_body(
             }
         };
         let Some(chunk_result) = next_chunk else {
+            natural_upstream_eof = true;
             break;
         };
         let chunk = match chunk_result {
@@ -1130,10 +1131,71 @@ async fn write_streaming_body(
         }
     }
 
-    if !client_write_failed && !is_binary_response && terminal_kind_delivered.is_none() {
+    if !client_write_failed && !is_binary_response {
+        // Always inspect the residual block: even when a terminal event was
+        // already delivered, the unterminated final event can carry Gemini
+        // usageMetadata, an error envelope, or finishReason (cc-switch
+        // 6da6f679f / 7d5eaa6df).
         usage_collector.drain_terminal();
         terminal_kind_delivered = usage_collector.terminal_kind();
     }
+
+    // Read collector classification state before `finish` consumes it.
+    let gemini_thoughts_only = usage_collector.gemini_thoughts_only();
+    let gemini_sse_error_seen = usage_collector.gemini_sse_error_seen();
+    let gemini_sse_error_code = usage_collector.gemini_sse_error_code();
+    let dropped_oversized_event = usage_collector.dropped_oversized_event();
+    if let Some(cli_key) = response.cli_key {
+        if is_binary_response {
+            // Binary streams bypass text parsing; keep any pre-set usage.
+        } else {
+            // The collector is consumed by `finish`, so read the confirmed tier first.
+            // Keep a pre-read tier (a buffered reply re-rendered as SSE, e.g. a
+            // remote-compaction summary, whose upstream body was already parsed
+            // for the tier) when the stream itself carried no tier events.
+            let streamed_tier = usage_collector.service_tier().map(ToString::to_string);
+            if streamed_tier.is_some() || response.served_service_tier.is_none() {
+                response.served_service_tier = streamed_tier;
+            }
+            response.token_usage = usage_collector.finish(cli_key);
+        }
+    }
+    let gemini_protocol_stream = response.source_protocol == Some(AiProtocol::GeminiNative)
+        && is_sse
+        && !content_encoded
+        && !is_binary_response;
+    let has_billable_usage = {
+        let mut usage = response.token_usage.clone();
+        if let Some(privacy) = response.privacy.as_ref() {
+            usage.merge_max(privacy.usage());
+        }
+        usage.total_tokens().is_some()
+    };
+    // Gemini CLI session import deduplicates against successful rows by token
+    // counts, so a Gemini CLI stream that already reported billable usage must
+    // stay a success even when a post-200 SSE error or thought-only early EOF
+    // was observed (cc-switch 6da6f679f / 7d5eaa6df). Antigravity rows keep
+    // their own source and fail normally.
+    let gemini_billed_stream = gemini_protocol_stream
+        && response.cli_key == Some(GatewayCliKey::Gemini)
+        && has_billable_usage;
+    let gemini_sse_error_guarded_success =
+        gemini_protocol_stream && gemini_sse_error_seen && gemini_billed_stream;
+    let gemini_sse_error_failure =
+        gemini_protocol_stream && gemini_sse_error_seen && !gemini_billed_stream;
+    let gemini_thought_only_early_end = gemini_protocol_stream
+        && natural_upstream_eof
+        && !dropped_oversized_event
+        && gemini_thoughts_only
+        && terminal_kind_delivered.is_none()
+        && write_result.is_ok()
+        && !idle_timeout_hit
+        && !upstream_stream_error;
+    let gemini_thought_only_guarded_success = gemini_thought_only_early_end && gemini_billed_stream;
+    let gemini_thought_only_failure = gemini_thought_only_early_end && !gemini_billed_stream;
+    // The client bytes were already forwarded verbatim; do not append a
+    // synthetic error event for the Gemini early-EOF cases.
+    let suppress_synthetic_stream_error = gemini_sse_error_failure || gemini_thought_only_early_end;
 
     // A `Failed` terminal event (upstream `error` / `response.failed` /
     // `response.completed`+`status=failed` / non-null error envelope) ends the
@@ -1141,9 +1203,36 @@ async fn write_streaming_body(
     // carry a failed outcome with no category or message.
     if matches!(terminal_kind_delivered, Some(SseTerminalKind::Failed))
         && response.error_category.is_none()
+        && !gemini_sse_error_guarded_success
     {
         response.error_category = Some("upstream_stream_error".to_string());
         response.note = "upstream stream delivered a non-success terminal event".to_string();
+    }
+    // Gemini protocol stream error envelope received after HTTP 200
+    // (cc-switch 6da6f679f): log the SSE error code as the row status and
+    // keep the standard reason shape `HTTP 200 / SSE {code}`.
+    if gemini_sse_error_failure {
+        if let Some(code) = gemini_sse_error_code {
+            response.status_code = code;
+            response.status_text = super::upstream::status_text_for(code).to_string();
+            response.note = format!("HTTP 200 / SSE {code}");
+        } else {
+            response.status_code = 502;
+            response.status_text = super::upstream::status_text_for(502).to_string();
+            response.note = "HTTP 200 / SSE error".to_string();
+        }
+        response.upstream_status_code = response.upstream_status_code.or(Some(200));
+        response.error_category = Some("upstream_stream_error".to_string());
+    }
+    // Upstream closed naturally after sending only thought parts, with no
+    // answer, tool call, finishReason, blockReason or error (cc-switch
+    // 7d5eaa6df): log a 502 failure with a clear reason.
+    if gemini_thought_only_failure {
+        response.status_code = 502;
+        response.status_text = super::upstream::status_text_for(502).to_string();
+        response.upstream_status_code = response.upstream_status_code.or(Some(200));
+        response.error_category = Some("stream_incomplete".to_string());
+        response.note = "HTTP 200 / SSE ended without finishReason".to_string();
     }
 
     // A real client disconnect before the terminal event -> Canceled. Record the
@@ -1178,6 +1267,10 @@ async fn write_streaming_body(
         classify_non_sse_stream_outcome(&write_result, idle_timeout_hit, upstream_stream_error)
     } else if compressed_passthrough_completed {
         GatewayStreamOutcome::Completed
+    } else if gemini_sse_error_guarded_success || gemini_thought_only_guarded_success {
+        GatewayStreamOutcome::Completed
+    } else if gemini_sse_error_failure || gemini_thought_only_failure {
+        GatewayStreamOutcome::Failed
     } else {
         classify_stream_outcome(
             &write_result,
@@ -1203,6 +1296,7 @@ async fn write_streaming_body(
         && is_sse
         && !content_encoded
         && !demoted_body_decode_error
+        && !suppress_synthetic_stream_error
     {
         let (code, message) = match outcome {
             GatewayStreamOutcome::Failed => (
@@ -1235,21 +1329,6 @@ async fn write_streaming_body(
         let _ = stream.write_all(b"0\r\n\r\n").await;
     }
 
-    if let Some(cli_key) = response.cli_key {
-        if is_binary_response {
-            // Binary streams bypass text parsing; keep any pre-set usage.
-        } else {
-            // The collector is consumed by `finish`, so read the confirmed tier first.
-            // Keep a pre-read tier (a buffered reply re-rendered as SSE, e.g. a
-            // remote-compaction summary, whose upstream body was already parsed
-            // for the tier) when the stream itself carried no tier events.
-            let streamed_tier = usage_collector.service_tier().map(ToString::to_string);
-            if streamed_tier.is_some() || response.served_service_tier.is_none() {
-                response.served_service_tier = streamed_tier;
-            }
-            response.token_usage = usage_collector.finish(cli_key);
-        }
-    }
     response.stream_outcome = outcome;
     response.stream_terminal_delivered = terminal_kind_delivered.is_some();
     response
@@ -1588,13 +1667,8 @@ mod tests {
             log_max_body_size_kb: 64,
             ..ProxyGatewaySettings::default()
         };
-        let result = write_streaming_body(
-            &mut client,
-            &mut response,
-            Instant::now(),
-            &settings,
-        )
-        .await;
+        let result =
+            write_streaming_body(&mut client, &mut response, Instant::now(), &settings).await;
         drop(client);
         let received = reader.await.unwrap();
 
@@ -1602,10 +1676,16 @@ mod tests {
         assert_eq!(response.stream_outcome, GatewayStreamOutcome::Completed);
         assert_eq!(response.response_body_bytes, expected_total);
         assert!(response.first_token_ms.is_some());
-        assert!(response.body.is_empty(), "binary stream must not snapshot text");
+        assert!(
+            response.body.is_empty(),
+            "binary stream must not snapshot text"
+        );
         assert_eq!(response.token_usage.total_tokens(), None);
         let mut expected_wire = Vec::new();
-        for chunk in [vec![0x00_u8, 0xFF, 0xFE, b'A'], vec![0x89, 0x50, 0x00, b'Z']] {
+        for chunk in [
+            vec![0x00_u8, 0xFF, 0xFE, b'A'],
+            vec![0x89, 0x50, 0x00, b'Z'],
+        ] {
             expected_wire.extend_from_slice(format!("{:X}\r\n", chunk.len()).as_bytes());
             expected_wire.extend_from_slice(&chunk);
             expected_wire.extend_from_slice(b"\r\n");
@@ -1641,7 +1721,9 @@ mod tests {
             br#"{"object":"list","data":[]}"#.len() as u64
         );
         assert!(received.ends_with(b"0\r\n\r\n"));
-        assert!(!received.windows(17).any(|window| window == b"stream_incomplete"));
+        assert!(!received
+            .windows(17)
+            .any(|window| window == b"stream_incomplete"));
     }
 
     #[test]
@@ -1793,7 +1875,7 @@ mod tests {
             pricing_model_source: None,
             requested_model: None,
             upstream_model_id: None,
-        upstream_model_name: None,
+            upstream_model_name: None,
             aux_task: None,
             aux_route_source: None,
             auxiliary: None,
@@ -2137,5 +2219,255 @@ mod tests {
         // is still injected so the client sees an explicit failure.
         assert!(received.contains("event: response.failed"));
         assert!(received.ends_with("0\r\n\r\n"));
+    }
+
+    const GEMINI_THOUGHT_EVENT: &str = r#"data: {"candidates":[{"content":{"role":"model","parts":[{"text":"checking","thought":true}]}}]}"#;
+    const GEMINI_ANSWER_EVENT: &str =
+        r#"data: {"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]}}]}"#;
+    const GEMINI_USAGE_EVENT: &str = r#"data: {"candidates":[],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":2,"totalTokenCount":12}}"#;
+    const GEMINI_ERROR_EVENT: &str =
+        r#"data: {"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Mock exhausted"}}"#;
+    const GEMINI_THOUGHT_ONLY_EARLY_REASON: &str = "HTTP 200 / SSE ended without finishReason";
+
+    async fn run_gemini_stream_test(
+        cli_key: GatewayCliKey,
+        chunks: Vec<Vec<u8>>,
+    ) -> (DebugHttpResponse, std::io::Result<()>, Vec<u8>) {
+        let (mut client, reader) = connect_write_pair().await;
+        let mut response = test_streaming_response(chunks.iter().cloned().map(Ok).collect());
+        response.cli_key = Some(cli_key);
+        response.source_protocol = Some(AiProtocol::GeminiNative);
+        response.target_protocol = Some(AiProtocol::GeminiNative);
+        let result = write_streaming_body(
+            &mut client,
+            &mut response,
+            Instant::now(),
+            &ProxyGatewaySettings::default(),
+        )
+        .await;
+        drop(client);
+        let received = reader.await.unwrap();
+        (response, result, received)
+    }
+
+    fn expected_chunked_wire(chunks: &[Vec<u8>]) -> Vec<u8> {
+        let mut wire = Vec::new();
+        for chunk in chunks {
+            wire.extend_from_slice(format!("{:X}\r\n", chunk.len()).as_bytes());
+            wire.extend_from_slice(chunk);
+            wire.extend_from_slice(b"\r\n");
+        }
+        wire.extend_from_slice(b"0\r\n\r\n");
+        wire
+    }
+
+    #[tokio::test]
+    async fn gemini_sse_error_after_http_200_is_logged_as_failed_with_error_info() {
+        // Antigravity: SSE error envelope sets the row status to the error code.
+        let chunks =
+            vec![format!("{GEMINI_THOUGHT_EVENT}\n\n{GEMINI_ERROR_EVENT}\n\n").into_bytes()];
+        let (response, result, received) =
+            run_gemini_stream_test(GatewayCliKey::Antigravity, chunks.clone()).await;
+        assert!(result.is_ok());
+        assert_eq!(response.status_code, 429);
+        assert_eq!(response.status_text, "Too Many Requests");
+        assert_eq!(response.upstream_status_code, Some(200));
+        assert_eq!(response.stream_outcome, GatewayStreamOutcome::Failed);
+        assert_eq!(
+            response.error_category.as_deref(),
+            Some("upstream_stream_error")
+        );
+        assert_eq!(response.note, "HTTP 200 / SSE 429");
+        assert_eq!(received, expected_chunked_wire(&chunks));
+
+        // Gemini CLI without usage also fails with the same error info.
+        let (response, result, received) =
+            run_gemini_stream_test(GatewayCliKey::Gemini, chunks.clone()).await;
+        assert!(result.is_ok());
+        assert_eq!(response.status_code, 429);
+        assert_eq!(response.stream_outcome, GatewayStreamOutcome::Failed);
+        assert_eq!(response.note, "HTTP 200 / SSE 429");
+        assert_eq!(received, expected_chunked_wire(&chunks));
+
+        // Gemini CLI with billable usage stays a success so session-import
+        // token dedup keeps matching a completed row.
+        let billed_chunks = vec![format!(
+            "{GEMINI_THOUGHT_EVENT}\n\n{GEMINI_USAGE_EVENT}\n\n{GEMINI_ERROR_EVENT}\n\n"
+        )
+        .into_bytes()];
+        let (response, result, received) =
+            run_gemini_stream_test(GatewayCliKey::Gemini, billed_chunks.clone()).await;
+        assert!(result.is_ok());
+        assert_eq!(response.status_code, 200);
+        assert_eq!(response.stream_outcome, GatewayStreamOutcome::Completed);
+        assert_eq!(response.error_category, None);
+        assert_eq!(
+            response.note,
+            "streaming forwarded to provider id=provider-1 name=Provider One"
+        );
+        assert_eq!(response.token_usage.input_tokens, Some(10));
+        assert_eq!(response.token_usage.output_tokens, Some(2));
+        assert_eq!(received, expected_chunked_wire(&billed_chunks));
+
+        // Antigravity has its own usage source; a post-200 error still fails,
+        // and the usage already reported is kept.
+        let (response, result, received) =
+            run_gemini_stream_test(GatewayCliKey::Antigravity, billed_chunks.clone()).await;
+        assert!(result.is_ok());
+        assert_eq!(response.status_code, 429);
+        assert_eq!(response.stream_outcome, GatewayStreamOutcome::Failed);
+        assert_eq!(response.note, "HTTP 200 / SSE 429");
+        assert_eq!(response.token_usage.input_tokens, Some(10));
+        assert_eq!(response.token_usage.output_tokens, Some(2));
+        assert_eq!(received, expected_chunked_wire(&billed_chunks));
+    }
+
+    #[tokio::test]
+    async fn gemini_unterminated_last_sse_event_is_read_for_usage_error_and_finish() {
+        for end in ["\n", ""] {
+            // Unterminated usageMetadata in the last event is still recorded.
+            let usage_body = format!("{GEMINI_ANSWER_EVENT}\n\n{GEMINI_USAGE_EVENT}{end}");
+            let chunks = vec![usage_body.into_bytes()];
+            let (response, result, _) =
+                run_gemini_stream_test(GatewayCliKey::Antigravity, chunks).await;
+            assert!(result.is_ok());
+            assert_eq!(response.status_code, 200);
+            assert_eq!(response.token_usage.input_tokens, Some(10));
+            assert_eq!(response.token_usage.output_tokens, Some(2));
+            assert_ne!(response.note, GEMINI_THOUGHT_ONLY_EARLY_REASON);
+
+            // Unterminated error envelope is still classified and logged.
+            let error_body = format!("{GEMINI_THOUGHT_EVENT}\n\n{GEMINI_ERROR_EVENT}{end}");
+            let chunks = vec![error_body.into_bytes()];
+            let (response, result, received) =
+                run_gemini_stream_test(GatewayCliKey::Antigravity, chunks.clone()).await;
+            assert!(result.is_ok());
+            assert_eq!(response.status_code, 429);
+            assert_eq!(response.stream_outcome, GatewayStreamOutcome::Failed);
+            assert_eq!(response.note, "HTTP 200 / SSE 429");
+            assert_eq!(received, expected_chunked_wire(&chunks));
+
+            // Unterminated finishReason means the stream did not stop after
+            // thoughts alone.
+            let stop_event = r#"data: {"candidates":[{"finishReason":"STOP"}]}"#;
+            let stop_body = format!("{GEMINI_THOUGHT_EVENT}\n\n{stop_event}{end}");
+            let chunks = vec![stop_body.into_bytes()];
+            let (response, result, received) =
+                run_gemini_stream_test(GatewayCliKey::Antigravity, chunks.clone()).await;
+            assert!(result.is_ok());
+            assert_eq!(response.status_code, 200);
+            assert_eq!(response.stream_outcome, GatewayStreamOutcome::Completed);
+            assert_eq!(response.error_category, None);
+            assert_eq!(received, expected_chunked_wire(&chunks));
+        }
+    }
+
+    #[tokio::test]
+    async fn gemini_thought_only_early_close_logs_502_with_unchanged_client_bytes() {
+        for cli_key in [GatewayCliKey::Antigravity, GatewayCliKey::Gemini] {
+            let chunks = vec![format!("{GEMINI_THOUGHT_EVENT}\n\n").into_bytes()];
+            let (response, result, received) =
+                run_gemini_stream_test(cli_key, chunks.clone()).await;
+            assert!(result.is_ok());
+            assert_eq!(response.status_code, 502);
+            assert_eq!(response.status_text, "Bad Gateway");
+            assert_eq!(response.upstream_status_code, Some(200));
+            assert_eq!(response.stream_outcome, GatewayStreamOutcome::Failed);
+            assert_eq!(
+                response.error_category.as_deref(),
+                Some("stream_incomplete")
+            );
+            assert_eq!(response.note, GEMINI_THOUGHT_ONLY_EARLY_REASON);
+            assert_eq!(response.token_usage.total_tokens(), None);
+            // Client bytes are the upstream bytes verbatim; no synthetic error.
+            assert_eq!(received, expected_chunked_wire(&chunks));
+        }
+
+        // Null/empty/placeholder trailing fields do not make it a conclusion.
+        let placeholder = r#"data: {"error":null,"promptFeedback":{"blockReason":null},"candidates":[{"finishReason":""}]}"#;
+        let chunks = vec![format!("{GEMINI_THOUGHT_EVENT}\n\n{placeholder}").into_bytes()];
+        let (response, result, received) =
+            run_gemini_stream_test(GatewayCliKey::Antigravity, chunks.clone()).await;
+        assert!(result.is_ok());
+        assert_eq!(response.status_code, 502);
+        assert_eq!(response.note, GEMINI_THOUGHT_ONLY_EARLY_REASON);
+        assert_eq!(received, expected_chunked_wire(&chunks));
+
+        // Gemini CLI with usage keeps 200/completed for session dedup, while
+        // Antigravity still records the 502 failure (usage retained).
+        let billed_chunks =
+            vec![format!("{GEMINI_THOUGHT_EVENT}\n\n{GEMINI_USAGE_EVENT}\n\n").into_bytes()];
+        let (response, result, received) =
+            run_gemini_stream_test(GatewayCliKey::Gemini, billed_chunks.clone()).await;
+        assert!(result.is_ok());
+        assert_eq!(response.status_code, 200);
+        assert_eq!(response.stream_outcome, GatewayStreamOutcome::Completed);
+        assert_eq!(response.error_category, None);
+        assert_eq!(
+            response.note,
+            "streaming forwarded to provider id=provider-1 name=Provider One"
+        );
+        assert_eq!(response.token_usage.input_tokens, Some(10));
+        assert_eq!(response.token_usage.output_tokens, Some(2));
+        assert_eq!(received, expected_chunked_wire(&billed_chunks));
+
+        let (response, result, received) =
+            run_gemini_stream_test(GatewayCliKey::Antigravity, billed_chunks.clone()).await;
+        assert!(result.is_ok());
+        assert_eq!(response.status_code, 502);
+        assert_eq!(response.stream_outcome, GatewayStreamOutcome::Failed);
+        assert_eq!(response.note, GEMINI_THOUGHT_ONLY_EARLY_REASON);
+        assert_eq!(response.token_usage.input_tokens, Some(10));
+        assert_eq!(response.token_usage.output_tokens, Some(2));
+        assert_eq!(received, expected_chunked_wire(&billed_chunks));
+    }
+
+    #[tokio::test]
+    async fn gemini_other_streams_without_finish_reason_are_not_thought_only_failures() {
+        for last in [
+            GEMINI_ANSWER_EVENT,
+            r#"data: {"candidates":[{"content":{"parts":[{"functionCall":{"name":"f","args":{}}}]}}]}"#,
+            r#"data: {"candidates":[{"content":{"parts":[{"thought":true,"functionCall":{"name":"f","args":{}}}]}}]}"#,
+            r#"data: {"candidates":[{},{"index":1,"finishReason":"STOP"}]}"#,
+            r#"data: {"promptFeedback":{"blockReason":"SAFETY"}}"#,
+        ] {
+            let chunks = vec![format!("{GEMINI_THOUGHT_EVENT}\n\n{last}\n\n").into_bytes()];
+            let (response, result, _) =
+                run_gemini_stream_test(GatewayCliKey::Antigravity, chunks).await;
+            assert!(result.is_ok(), "{last}");
+            assert_eq!(response.status_code, 200, "{last}");
+            assert_ne!(
+                response.note, GEMINI_THOUGHT_ONLY_EARLY_REASON,
+                "{last} must not be logged as a thought-only early close"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn gemini_thought_only_client_disconnect_is_not_marked_502() {
+        let thought = format!("{GEMINI_THOUGHT_EVENT}\n\n").into_bytes();
+        let (mut client, reader) = connect_write_pair().await;
+        client.shutdown().await.unwrap();
+        let mut response = test_streaming_response(vec![Ok(thought)]);
+        response.cli_key = Some(GatewayCliKey::Antigravity);
+        response.source_protocol = Some(AiProtocol::GeminiNative);
+        response.target_protocol = Some(AiProtocol::GeminiNative);
+        let result = write_streaming_body(
+            &mut client,
+            &mut response,
+            Instant::now(),
+            &ProxyGatewaySettings::default(),
+        )
+        .await;
+        drop(client);
+        assert!(result.is_err());
+        assert_eq!(response.status_code, 200);
+        assert_ne!(response.note, GEMINI_THOUGHT_ONLY_EARLY_REASON);
+        assert_eq!(response.stream_outcome, GatewayStreamOutcome::Canceled);
+        assert_eq!(
+            response.error_category.as_deref(),
+            Some("client_disconnected")
+        );
+        assert!(reader.await.unwrap().is_empty());
     }
 }

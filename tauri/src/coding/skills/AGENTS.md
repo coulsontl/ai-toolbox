@@ -16,6 +16,8 @@
 - `skills_get_managed_skills` 会对中央仓库 source 做只读诊断，并通过 DTO `source_health/source_error` 暴露给前端。缺失、非目录、broken/self symlink 只标记为 warning 让用户手动恢复或重装，不自动删除、恢复或重同步，也不写回 `skill_entity(kind=skill)`。
 - WSL skills 同步和 SSH skills 同步都不是复用普通 file mappings；它们是独立链路，但源端仍然是中央仓库。
 - WSL/SSH 工具目标维护统一走 `remote_target`：强制复制策略与本机共用 `builtin_tool_forces_skill_copy`，其他工具仍用链接。复制副本的 `.ai-toolbox-skill-source` 标记记录远端中央源路径；只有匹配标记的副本或受管链接可更新/删除，用户真实目录和外部链接必须保留并警告。先准备同级临时副本再替换，复制失败保留旧目标；更新、取消同步、禁用及孤立清理必须走同一归属判断。
+- 本机工具目标清理统一走 `path_executor::remove_skill_target_checked`：删除前必须先验证归属——symlink/junction 必须解析到中央仓库内该 skill；copy 目录必须带有匹配该源的 `.ai-toolbox-skill-source` 标记或内容哈希与中央仓库一致；外部链接与用户自建的同名目录（内容不同）一律保留并 `log::warn!`，绝不误删。`sync_skill_to_target` / `sync_dir_*_with_overwrite(overwrite=true)` 属于用户显式确认覆盖的写入路径，不走清理归属检查；中央 source 不存在时保留历史清理语义（允许删除已记录目标）。
+- Git 来源更新在 `clone_to_cache_in_dir` 内先做轻量 `git ls-remote` 探测（`git_fetcher::probe_remote_head`，必须经 `git_cmd()` 以保留 `CREATE_NO_WINDOW` 与 Windows `core.longpaths=true`）：远端分支 tip 与缓存 HEAD（通常是 skill 行记录的 `source_revision`）一致时直接复用缓存并跳过 `git fetch`，探测失败再回退常规 clone/fetch。单条更新、一键更新全部与定时自动更新都走 `update_managed_skill_from_source` → `clone_to_cache`，共用此优化；本仓没有独立“检查更新/更新选中”命令与 UI，不要为此新增冗余入口。
 - 对已经 `is_wsl_direct` 的内置工具，处理 WSL skills 同步时要优先判断“目标目录是否已直接在 WSL 内”，而不是只看当前 Windows 侧是否存在 UNC 显示路径。
 
 ## 零之一、内置技能（builtin）
@@ -389,6 +391,8 @@ skills-git-cache/
 4. 如果小于 git_cache_ttl_secs × 1000，使用缓存
 5. 否则执行 git pull 更新
 
+**更新快速跳过：** 更新链路传入 `known_revision = Some(record.source_revision)` 时，TTL 过期后、`git fetch` 前先用 `git_fetcher::probe_remote_head`（`git ls-remote`）探测远端分支 tip；与缓存 HEAD 一致时直接复用缓存并刷新 `.skills-cache.json` 的 `last_fetched_ms`，不执行 fetch；远端有新提交才走 `clone_or_pull`；探测失败回退常规拉取，不因探测失败中断更新。
+
 **缓存清理：**
 - 定时任务：根据 git_cache_cleanup_days 清理过期缓存
 - 手动清理：调用 `skills_clear_git_cache` 立即清空
@@ -431,7 +435,7 @@ skills-git-cache/
 
    **Git 类型：**
    - 解析 source_ref URL
-   - 调用 clone_to_cache 更新缓存
+   - 调用 clone_to_cache 更新缓存（传入记录在 skill 行的 `source_revision`，远端 commit 未变时经 `git ls-remote` 探测后直接复用缓存，跳过 fetch）
    - 记录新的 revision
    - 复制到临时目录
 
@@ -626,6 +630,7 @@ skills-git-cache/
    - 如果不存在，直接返回成功
 
 3. **删除目标路径**
+   - 经 `remove_skill_target_checked` 先做归属校验：只删除指向中央仓库该 skill 的链接或内容/标记匹配的受管副本；外部链接、用户自建同名目录保留并 `log::warn!`
    - 根据 mode 选择删除方式：
      - symlink: 使用 remove_file（Unix）或 remove_dir（Windows junction）
      - junction: 使用 remove_dir
@@ -692,7 +697,7 @@ Inventory JSON 是完整管理清单，用于重排 AI Toolbox 元数据，不�
 
 2. **删除所有同步目标**
    - 遍历每个目标路径
-   - 调用 remove_path 删除
+   - 调用 `remove_skill_target_checked` 删除（同样做归属校验，用户同名外部目录保留并 warn）
    - 记录删除失败的路径（不中断流程）
 
 3. **删除中央仓库内容**

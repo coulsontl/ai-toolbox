@@ -199,24 +199,378 @@ pub(super) fn build_claude_settings(
     Ok((settings_config, extra_settings_config))
 }
 
-/// `{"auth": {"OPENAI_API_KEY"?}, "config": "<TOML string>"}`.
+const CODEX_REASONING_EFFORTS: &[&str] = &[
+    "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent",
+];
+const CODEX_INPUT_MODALITIES: &[&str] = &["text", "image", "audio"];
+
+/// Codex deep-link `config` payload after decoding JSON wrapper shape.
+struct CodexConfigPayload {
+    /// TOML text to store in `settings_config.config`; `None` means build the
+    /// standard template from the URL fields and catalog default.
+    toml: Option<String>,
+    /// Raw `modelCatalog` from a JSON config wrapper, validated separately.
+    raw_model_catalog: Option<Value>,
+    /// `auth.OPENAI_API_KEY` fallback for self-contained settings wrappers.
+    auth_api_key: Option<String>,
+}
+
+fn codex_single_line_str<'a>(value: &'a Value, what: &str) -> Result<&'a str, String> {
+    let Some(text) = value.as_str() else {
+        return Err(format!("Codex modelCatalog {what} must be a string"));
+    };
+    if text.chars().any(char::is_control) {
+        return Err(format!(
+            "Codex modelCatalog {what} must not contain control characters"
+        ));
+    }
+    Ok(text)
+}
+
+/// Parse the decoded Codex `config` string. Raw TOML stays verbatim (legacy
+/// links); a JSON object may be a settings wrapper (`config` string +
+/// `modelCatalog`), a catalog-only payload, or a JSON rendering of `config.toml`.
+fn parse_codex_config_payload(raw: Option<&str>) -> Result<CodexConfigPayload, String> {
+    let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(CodexConfigPayload {
+            toml: None,
+            raw_model_catalog: None,
+            auth_api_key: None,
+        });
+    };
+    if !raw.starts_with('{') {
+        return Ok(CodexConfigPayload {
+            toml: Some(raw.to_string()),
+            raw_model_catalog: None,
+            auth_api_key: None,
+        });
+    }
+    let parsed: Value = serde_json::from_str(raw)
+        .map_err(|_| "Legacy Codex config must be valid JSON or TOML".to_string())?;
+    let Some(object) = parsed.as_object() else {
+        return Err("Legacy Codex config must be a JSON object or TOML".to_string());
+    };
+    let raw_model_catalog = object.get("modelCatalog").cloned();
+    let auth_api_key = object
+        .get("auth")
+        .and_then(|auth| auth.get("OPENAI_API_KEY"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    if let Some(text) = object.get("config").and_then(Value::as_str) {
+        return Ok(CodexConfigPayload {
+            toml: Some(text.to_string()),
+            raw_model_catalog,
+            auth_api_key,
+        });
+    }
+    if object.is_empty()
+        || object.contains_key("auth")
+        || object.contains_key("config")
+        || object.contains_key("modelCatalog")
+    {
+        return Ok(CodexConfigPayload {
+            toml: None,
+            raw_model_catalog,
+            auth_api_key,
+        });
+    }
+    let value: toml::Value = serde_json::from_value(Value::Object(object.clone()))
+        .map_err(|error| format!("Invalid Codex config: {error}"))?;
+    let toml_text =
+        toml::to_string(&value).map_err(|error| format!("Invalid Codex config: {error}"))?;
+    Ok(CodexConfigPayload {
+        toml: Some(toml_text),
+        raw_model_catalog: None,
+        auth_api_key,
+    })
+}
+
+/// Validate and normalize `config.modelCatalog` into this app's Codex provider
+/// `settings_config.modelCatalog` shape, returning the default (first) model
+/// id plus the normalized catalog. Only display/capability declarations are
+/// imported; `baseInstructions` and other unsupported fields are dropped.
+fn codex_model_catalog(
+    raw: Option<&Value>,
+    explicit_default: Option<&str>,
+) -> Result<Option<(String, Value)>, String> {
+    let Some(raw) = raw.filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let Some(catalog) = raw.as_object() else {
+        return Err("Codex config/modelCatalog must be an object".to_string());
+    };
+    let Some(models) = catalog.get("models").and_then(Value::as_array) else {
+        return Err("Codex modelCatalog.models must be an array".to_string());
+    };
+    let explicit_default = match explicit_default.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(model) if model.chars().any(char::is_control) => {
+            return Err("Codex model must not contain control characters".to_string());
+        }
+        other => other,
+    };
+
+    let mut seen_models = std::collections::HashSet::new();
+    let mut entries: Vec<Value> = Vec::new();
+    for item in models {
+        let Some(object) = item.as_object() else {
+            return Err("Codex modelCatalog.models entries must be objects".to_string());
+        };
+        let Some(model_value) = object.get("model") else {
+            return Err("Codex modelCatalog entry is missing 'model'".to_string());
+        };
+        let model = codex_single_line_str(model_value, "model")?.trim();
+        if model.is_empty() {
+            return Err("Codex modelCatalog 'model' must not be empty".to_string());
+        }
+        if model.starts_with("ccs-") {
+            return Err(format!(
+                "Codex modelCatalog model '{model}' uses reserved 'ccs-' prefix"
+            ));
+        }
+        if !seen_models.insert(model.to_string()) {
+            continue;
+        }
+
+        let mut row = Map::new();
+        row.insert("model".to_string(), Value::String(model.to_string()));
+
+        if let Some(value) = object
+            .get("displayName")
+            .or_else(|| object.get("display_name"))
+            .filter(|value| !value.is_null())
+        {
+            let name = codex_single_line_str(value, "displayName")?.trim();
+            if !name.is_empty() {
+                row.insert("displayName".to_string(), Value::String(name.to_string()));
+            }
+        }
+
+        if let Some(value) = object
+            .get("contextWindow")
+            .or_else(|| object.get("context_window"))
+            .filter(|value| !value.is_null())
+        {
+            let Some(window) = value.as_u64().filter(|window| *window > 0) else {
+                return Err(format!(
+                    "Codex modelCatalog model '{model}': contextWindow must be a positive integer"
+                ));
+            };
+            row.insert("contextWindow".to_string(), json!(window));
+        }
+
+        if let Some(value) = object
+            .get("supportsParallelToolCalls")
+            .or_else(|| object.get("supports_parallel_tool_calls"))
+            .filter(|value| !value.is_null())
+        {
+            if value.as_bool().is_none() {
+                return Err(format!(
+                    "Codex modelCatalog model '{model}': supportsParallelToolCalls must be a boolean"
+                ));
+            }
+            // This repo's Codex catalog storage does not carry this flag yet;
+            // validate it for link compatibility but do not persist an unknown key.
+        }
+
+        if let Some(value) = object
+            .get("inputModalities")
+            .or_else(|| object.get("input_modalities"))
+            .or_else(|| {
+                object
+                    .get("modalities")
+                    .and_then(|modalities| modalities.get("input"))
+            })
+            .filter(|value| !value.is_null())
+        {
+            let Some(items) = value.as_array() else {
+                return Err(format!(
+                    "Codex modelCatalog model '{model}': inputModalities must be an array"
+                ));
+            };
+            let mut parsed: Vec<String> = Vec::new();
+            for item in items {
+                let modality = codex_single_line_str(item, "inputModalities")?.trim();
+                if !CODEX_INPUT_MODALITIES.contains(&modality) {
+                    return Err(format!(
+                        "Codex modelCatalog model '{model}': unsupported input modality '{modality}'"
+                    ));
+                }
+                if !parsed.iter().any(|existing| existing.as_str() == modality) {
+                    parsed.push(modality.to_string());
+                }
+            }
+            if parsed.is_empty() {
+                return Err(format!(
+                    "Codex modelCatalog model '{model}': inputModalities must not be empty"
+                ));
+            }
+            row.insert("modalities".to_string(), json!({ "input": parsed }));
+        }
+
+        let mut canonical_levels: Option<Vec<String>> = None;
+        if let Some(value) = object
+            .get("reasoningLevels")
+            .or_else(|| object.get("reasoning_levels"))
+            .filter(|value| !value.is_null())
+        {
+            let Some(items) = value.as_array() else {
+                return Err(format!(
+                    "Codex modelCatalog model '{model}': reasoningLevels must be an array"
+                ));
+            };
+            let mut declared = Vec::new();
+            for item in items {
+                let level = codex_single_line_str(item, "reasoningLevels")?.trim();
+                if !CODEX_REASONING_EFFORTS.contains(&level) {
+                    return Err(format!(
+                        "Codex modelCatalog model '{model}': unsupported reasoning level '{level}'"
+                    ));
+                }
+                declared.push(level);
+            }
+            let ordered: Vec<String> = CODEX_REASONING_EFFORTS
+                .iter()
+                .filter(|effort| declared.contains(effort))
+                .map(|effort| (*effort).to_string())
+                .collect();
+            if ordered.is_empty() {
+                return Err(format!(
+                    "Codex modelCatalog model '{model}': reasoningLevels must not be empty"
+                ));
+            }
+            row.insert("reasoningLevels".to_string(), json!(ordered));
+            canonical_levels = Some(ordered);
+        }
+
+        if let Some(value) = object
+            .get("defaultReasoningLevel")
+            .or_else(|| object.get("default_reasoning_level"))
+            .filter(|value| !value.is_null())
+        {
+            let level = codex_single_line_str(value, "defaultReasoningLevel")?.trim();
+            if !level.is_empty() {
+                if !CODEX_REASONING_EFFORTS.contains(&level) {
+                    return Err(format!(
+                        "Codex modelCatalog model '{model}': unsupported defaultReasoningLevel '{level}'"
+                    ));
+                }
+                if let Some(levels) = &canonical_levels {
+                    if !levels.iter().any(|item| item == level) {
+                        return Err(format!(
+                            "Codex modelCatalog model '{model}': defaultReasoningLevel '{level}' is not in reasoningLevels"
+                        ));
+                    }
+                }
+                row.insert(
+                    "defaultReasoningLevel".to_string(),
+                    Value::String(level.to_string()),
+                );
+            }
+        }
+
+        entries.push(Value::Object(row));
+    }
+
+    if let Some(default_id) = explicit_default {
+        if default_id.starts_with("ccs-") {
+            return Err(format!(
+                "Codex model '{default_id}' uses reserved 'ccs-' prefix"
+            ));
+        }
+        match entries.iter().position(|entry| {
+            entry.get("model").and_then(Value::as_str) == Some(default_id)
+        }) {
+            Some(0) => {}
+            Some(index) => {
+                let first = entries.remove(index);
+                entries.insert(0, first);
+            }
+            None if !entries.is_empty() => {
+                entries.insert(0, json!({ "model": default_id }));
+            }
+            None => {}
+        }
+    }
+
+    let Some(first) = entries
+        .first()
+        .and_then(|entry| entry.get("model"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    else {
+        return Ok(None);
+    };
+    Ok(Some((first, json!({ "models": entries }))))
+}
+
+/// Top-level `model_reasoning_effort` for a generated config.toml follows the
+/// default model's own declared effort instead of overriding it with `high`.
+fn default_reasoning_effort(catalog: Option<&Value>) -> &str {
+    let row = catalog.and_then(|catalog| catalog.pointer("/models/0"));
+    if let Some(level) = row
+        .and_then(|row| row.get("defaultReasoningLevel"))
+        .and_then(Value::as_str)
+    {
+        return level;
+    }
+    let levels = row
+        .and_then(|row| row.get("reasoningLevels"))
+        .and_then(Value::as_array);
+    match levels {
+        Some(levels) if !levels.iter().any(|level| level.as_str() == Some("high")) => levels
+            .last()
+            .and_then(Value::as_str)
+            .unwrap_or("high"),
+        _ => "high",
+    }
+}
+
+/// `{"auth": {"OPENAI_API_KEY"?}, "config": "<TOML string>", "modelCatalog"?: {...}}`.
 /// The TOML contains `model_provider = "custom"`, optional `model`, and a
 /// `[model_providers.custom]` table whose `name` is the provider display name.
 /// Reusing the shared `custom` id keeps imported records on the same provider
 /// bucket as every other AI Toolbox-managed Codex channel, so resuming one of
-/// their sessions never trips Codex's provider lookup. If `config` is provided,
-/// it is used as the TOML `config` string verbatim.
+/// their sessions never trips Codex's provider lookup. Raw TOML configs are
+/// kept verbatim; JSON configs may carry `modelCatalog.models`, which is
+/// validated and written back as the provider's catalog.
 pub(super) fn build_codex_settings(request: &DeepLinkImportRequest) -> Result<String, String> {
-    let config_toml = match request.config.as_deref() {
-        Some(cfg) if !cfg.trim().is_empty() => cfg.to_string(),
-        _ => {
+    let payload = parse_codex_config_payload(request.config.as_deref())?;
+    let explicit_default = request
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            payload.toml.as_deref().and_then(
+                crate::coding::proxy_gateway::provider_protocol::codex_model_from_config,
+            )
+        });
+    let catalog = codex_model_catalog(
+        payload.raw_model_catalog.as_ref(),
+        explicit_default.as_deref(),
+    )?;
+    let config_toml = match payload.toml {
+        Some(config) => config,
+        None => {
             let mut root = toml::map::Map::new();
             root.insert(
                 "model_provider".to_string(),
                 toml::Value::String("custom".to_string()),
             );
-            if let Some(model) = &request.model {
-                root.insert("model".to_string(), toml::Value::String(model.clone()));
+            let model = explicit_default
+                .clone()
+                .or_else(|| catalog.as_ref().map(|(first, _)| first.clone()));
+            if let Some(model) = model {
+                root.insert("model".to_string(), toml::Value::String(model));
+            }
+            if let Some((_, catalog_value)) = catalog.as_ref() {
+                root.insert(
+                    "model_reasoning_effort".to_string(),
+                    toml::Value::String(default_reasoning_effort(Some(catalog_value)).to_string()),
+                );
             }
 
             let mut provider_table = toml::map::Map::new();
@@ -247,15 +601,17 @@ pub(super) fn build_codex_settings(request: &DeepLinkImportRequest) -> Result<St
     };
 
     let mut auth = Map::new();
-    if let Some(api_key) = &request.api_key {
-        auth.insert("OPENAI_API_KEY".to_string(), Value::String(api_key.clone()));
+    if let Some(api_key) = request.api_key.as_deref().or(payload.auth_api_key.as_deref()) {
+        auth.insert("OPENAI_API_KEY".to_string(), Value::String(api_key.to_string()));
     }
 
     let mut settings = json!({
         "auth": Value::Object(auth),
         "config": config_toml,
     });
-    if !request.connection.models.is_empty() {
+    if let Some((_, catalog_value)) = catalog {
+        settings["modelCatalog"] = catalog_value;
+    } else if !request.connection.models.is_empty() {
         let api_format = request.connection.api_format.as_deref();
         let enriched_models: Vec<SharedModel> = request
             .connection
@@ -1202,5 +1558,276 @@ base_url = "https://override.example.com"
         assert_eq!(models[2]["displayName"], "Mine");
         assert_eq!(models[2]["contextWindow"], 500);
         assert_eq!(models[2]["modalities"], json!({ "input": ["image"] }));
+    }
+
+    fn codex_request_with_json_config(config: &Value) -> DeepLinkImportRequest {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine as _;
+        let encoded = URL_SAFE_NO_PAD.encode(config.to_string());
+        parse_deeplink_url(&format!(
+            "aitoolbox://v1/import?resource=provider&app=codex&name=Relay&apiKey=sk-x&baseUrl=https%3A%2F%2Fapi.example.com&config={encoded}"
+        ))
+        .unwrap()
+    }
+
+    fn codex_config_toml(settings: &Value) -> toml::Value {
+        toml::from_str(settings["config"].as_str().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn codex_json_config_model_catalog_is_validated_and_normalized() {
+        let config = json!({
+            "modelCatalog": {
+                "models": [
+                    {
+                        "model": "glm-5.3",
+                        "displayName": "GLM-5.3",
+                        "contextWindow": 128000,
+                        "inputModalities": ["text", "image", "text"],
+                        "reasoningLevels": ["high", "low"],
+                        "defaultReasoningLevel": "high",
+                        "supportsParallelToolCalls": true,
+                        "baseInstructions": "must-not-be-imported-from-link"
+                    },
+                    {
+                        "model": "deepseek-v4-pro",
+                        "display_name": "DeepSeek V4 Pro",
+                        "context_window": 1000000,
+                        "reasoning_levels": ["medium", "max"],
+                        "modalities": { "input": ["text"] }
+                    },
+                    {
+                        "model": "glm-5.3",
+                        "displayName": "Duplicate Ignored"
+                    }
+                ]
+            }
+        });
+        let request = codex_request_with_json_config(&config);
+        let settings: Value =
+            serde_json::from_str(&build_codex_settings(&request).unwrap()).unwrap();
+
+        let config_toml = codex_config_toml(&settings);
+        assert_eq!(config_toml["model"].as_str(), Some("glm-5.3"));
+        assert_eq!(config_toml["model_reasoning_effort"].as_str(), Some("high"));
+        assert_eq!(
+            config_toml["model_providers"]["custom"]["base_url"].as_str(),
+            Some("https://api.example.com")
+        );
+        assert_eq!(settings["auth"]["OPENAI_API_KEY"], "sk-x");
+        assert_eq!(
+            settings["modelCatalog"],
+            json!({
+                "models": [
+                    {
+                        "model": "glm-5.3",
+                        "displayName": "GLM-5.3",
+                        "contextWindow": 128000,
+                        "modalities": { "input": ["text", "image"] },
+                        "reasoningLevels": ["low", "high"],
+                        "defaultReasoningLevel": "high"
+                    },
+                    {
+                        "model": "deepseek-v4-pro",
+                        "displayName": "DeepSeek V4 Pro",
+                        "contextWindow": 1000000,
+                        "modalities": { "input": ["text"] },
+                        "reasoningLevels": ["medium", "max"]
+                    }
+                ]
+            })
+        );
+        assert!(!settings.to_string().contains("must-not-be-imported"));
+    }
+
+    #[test]
+    fn codex_json_config_default_model_precedence_and_reordering() {
+        let catalog = json!({
+            "modelCatalog": {
+                "models": [
+                    {
+                        "model": "a",
+                        "reasoningLevels": ["low", "medium"]
+                    },
+                    {
+                        "model": "b",
+                        "displayName": "Model B",
+                        "contextWindow": 64000,
+                        "reasoningLevels": ["low", "high", "max"],
+                        "defaultReasoningLevel": "max"
+                    }
+                ]
+            }
+        });
+
+        let mut pick_second = codex_request_with_json_config(&catalog);
+        pick_second.model = Some("b".to_string());
+        let settings: Value =
+            serde_json::from_str(&build_codex_settings(&pick_second).unwrap()).unwrap();
+        let config_toml = codex_config_toml(&settings);
+        assert_eq!(config_toml["model"].as_str(), Some("b"));
+        assert_eq!(config_toml["model_reasoning_effort"].as_str(), Some("max"));
+        let models = settings["modelCatalog"]["models"].as_array().unwrap();
+        assert_eq!(models[0]["model"], "b");
+        assert_eq!(models[0]["displayName"], "Model B");
+        assert_eq!(models[0]["contextWindow"], 64000);
+        assert_eq!(models[1]["model"], "a");
+
+        let mut extra_default = codex_request_with_json_config(&catalog);
+        extra_default.model = Some("kimi-k3.1-pro".to_string());
+        let settings: Value =
+            serde_json::from_str(&build_codex_settings(&extra_default).unwrap()).unwrap();
+        let config_toml = codex_config_toml(&settings);
+        assert_eq!(config_toml["model"].as_str(), Some("kimi-k3.1-pro"));
+        assert_eq!(config_toml["model_reasoning_effort"].as_str(), Some("high"));
+        let models = settings["modelCatalog"]["models"].as_array().unwrap();
+        assert_eq!(models.len(), 3);
+        assert_eq!(models[0], json!({ "model": "kimi-k3.1-pro" }));
+
+        let mut empty_catalog = codex_request_with_json_config(&json!({
+            "modelCatalog": { "models": [] }
+        }));
+        empty_catalog.model = Some("m".to_string());
+        let settings: Value =
+            serde_json::from_str(&build_codex_settings(&empty_catalog).unwrap()).unwrap();
+        assert!(settings.get("modelCatalog").is_none());
+        let config_toml = codex_config_toml(&settings);
+        assert_eq!(config_toml["model"].as_str(), Some("m"));
+        assert!(config_toml.get("model_reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn codex_json_config_wrapper_keeps_embedded_toml_and_auth_fallback() {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine as _;
+        let embedded_toml = "model_provider = \"custom\"\nmodel = \"embedded-model\"\nmodel_reasoning_effort = \"low\"\n[model_providers.custom]\nbase_url = \"https://embedded.example.com\"\n";
+        let config = json!({
+            "auth": { "OPENAI_API_KEY": "sk-wrapper" },
+            "config": embedded_toml,
+            "modelCatalog": {
+                "models": [
+                    { "model": "other", "defaultReasoningLevel": "max" },
+                    { "model": "embedded-model", "contextWindow": 32000 }
+                ]
+            }
+        });
+        let encoded = URL_SAFE_NO_PAD.encode(config.to_string());
+        let request = parse_deeplink_url(&format!(
+            "aitoolbox://v1/import?resource=provider&app=codex&name=Relay&config={encoded}"
+        ))
+        .unwrap();
+        let settings: Value =
+            serde_json::from_str(&build_codex_settings(&request).unwrap()).unwrap();
+        assert_eq!(settings["auth"]["OPENAI_API_KEY"], "sk-wrapper");
+        assert_eq!(settings["config"].as_str(), Some(embedded_toml));
+        let models = settings["modelCatalog"]["models"].as_array().unwrap();
+        assert_eq!(models[0]["model"], "embedded-model");
+        assert_eq!(models[1]["model"], "other");
+    }
+
+    #[test]
+    fn codex_plain_json_config_toml_is_converted() {
+        let config = json!({
+            "model_provider": "custom",
+            "model": "json-model",
+            "model_providers": {
+                "custom": {
+                    "base_url": "https://json.example.com",
+                    "wire_api": "responses"
+                }
+            }
+        });
+        let request = codex_request_with_json_config(&config);
+        let settings: Value =
+            serde_json::from_str(&build_codex_settings(&request).unwrap()).unwrap();
+        let config_toml = codex_config_toml(&settings);
+        assert_eq!(config_toml["model"].as_str(), Some("json-model"));
+        assert_eq!(
+            config_toml["model_providers"]["custom"]["base_url"].as_str(),
+            Some("https://json.example.com")
+        );
+    }
+
+    #[test]
+    fn codex_json_config_rejects_invalid_model_catalog() {
+        for bad in [
+            json!({ "modelCatalog": "invalid" }),
+            json!({ "modelCatalog": {} }),
+            json!({ "modelCatalog": { "models": ["glm-5.3"] } }),
+            json!({ "modelCatalog": { "models": [{}] } }),
+            json!({ "modelCatalog": { "models": [{ "model": "   " }] } }),
+            json!({ "modelCatalog": { "models": [{ "model": "bad\nmodel" }] } }),
+            json!({ "modelCatalog": { "models": [{ "model": "ccs-reserved/m" }] } }),
+            json!({ "modelCatalog": { "models": [{ "model": "m", "displayName": 123 }] } }),
+            json!({ "modelCatalog": { "models": [{ "model": "m", "displayName": "bad\nname" }] } }),
+            json!({ "modelCatalog": { "models": [{ "model": "m", "contextWindow": 0 }] } }),
+            json!({ "modelCatalog": { "models": [{ "model": "m", "contextWindow": -1 }] } }),
+            json!({ "modelCatalog": { "models": [{ "model": "m", "contextWindow": "128k" }] } }),
+            json!({ "modelCatalog": { "models": [{ "model": "m", "supportsParallelToolCalls": "yes" }] } }),
+            json!({ "modelCatalog": { "models": [{ "model": "m", "inputModalities": "text" }] } }),
+            json!({ "modelCatalog": { "models": [{ "model": "m", "inputModalities": [] }] } }),
+            json!({ "modelCatalog": { "models": [{ "model": "m", "inputModalities": ["video"] }] } }),
+            json!({ "modelCatalog": { "models": [{ "model": "m", "reasoningLevels": "low" }] } }),
+            json!({ "modelCatalog": { "models": [{ "model": "m", "reasoningLevels": [] }] } }),
+            json!({ "modelCatalog": { "models": [{ "model": "m", "reasoningLevels": ["turbo"] }] } }),
+            json!({ "modelCatalog": { "models": [{ "model": "m", "reasoningLevels": ["low"], "defaultReasoningLevel": "high" }] } }),
+            json!({ "modelCatalog": { "models": [{ "model": "m", "defaultReasoningLevel": "turbo" }] } }),
+        ] {
+            let request = codex_request_with_json_config(&bad);
+            assert!(
+                build_codex_settings(&request).is_err(),
+                "expected rejection for {bad}"
+            );
+        }
+
+        let mut bad_default = codex_request_with_json_config(&json!({
+            "modelCatalog": { "models": [{ "model": "m" }] }
+        }));
+        bad_default.model = Some("ccs-default".to_string());
+        assert!(build_codex_settings(&bad_default).is_err());
+    }
+
+    #[test]
+    fn codex_generated_reasoning_effort_follows_default_model() {
+        let effort = |models: Value, model: Option<&str>| {
+            let mut request = codex_request_with_json_config(&json!({
+                "modelCatalog": { "models": models }
+            }));
+            request.model = model.map(str::to_string);
+            let settings: Value =
+                serde_json::from_str(&build_codex_settings(&request).unwrap()).unwrap();
+            codex_config_toml(&settings)["model_reasoning_effort"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        let low_medium = json!({ "model": "a", "reasoningLevels": ["low", "medium"] });
+        let max_by_default = json!({
+            "model": "b",
+            "reasoningLevels": ["low", "high", "max"],
+            "defaultReasoningLevel": "max"
+        });
+
+        assert_eq!(effort(json!([max_by_default.clone()]), None), "max");
+        assert_eq!(
+            effort(
+                json!([{ "model": "a", "defaultReasoningLevel": "low" }]),
+                None
+            ),
+            "low"
+        );
+        assert_eq!(effort(json!([low_medium.clone()]), None), "medium");
+        assert_eq!(
+            effort(
+                json!([{ "model": "a", "reasoningLevels": ["low", "high", "max"] }]),
+                None
+            ),
+            "high"
+        );
+        assert_eq!(effort(json!([{ "model": "a" }]), None), "high");
+        assert_eq!(
+            effort(json!([low_medium, max_by_default]), Some("b")),
+            "max"
+        );
     }
 }

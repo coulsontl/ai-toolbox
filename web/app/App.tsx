@@ -4,14 +4,14 @@ import { RouterProvider } from 'react-router-dom';
 import { emit } from '@tauri-apps/api/event';
 import { router } from './routes';
 import { Providers } from './providers';
-import { getStartupRecovery } from '@/services';
+import { getStartupRecoveryInfo, type StartupRecoveryKind } from '@/services';
 import { PanelAuthGate } from '@/features/auth';
 import { isWebRuntime } from '@/platform/runtimeCapabilities';
 import RecoveryApp from './RecoveryApp';
 
 type RecoveryState =
   | { status: 'loading' }
-  | { status: 'recovery'; message: string }
+  | { status: 'recovery'; kind: StartupRecoveryKind; message: string }
   | { status: 'normal' };
 
 function App() {
@@ -32,10 +32,14 @@ function App() {
   React.useEffect(() => {
     if (webRuntime) return;
     let cancelled = false;
-    getStartupRecovery()
-      .then((message) => {
+    getStartupRecoveryInfo()
+      .then((info) => {
         if (cancelled) return;
-        setState(message ? { status: 'recovery', message } : { status: 'normal' });
+        setState(
+          info
+            ? { status: 'recovery', kind: info.kind, message: info.message }
+            : { status: 'normal' },
+        );
       })
       .catch((error) => {
         // If the recovery command itself is unavailable, fall back to the
@@ -64,7 +68,7 @@ function App() {
   }
 
   if (state.status === 'recovery') {
-    return <RecoveryApp errorMessage={state.message} />;
+    return <RecoveryApp kind={state.kind} errorMessage={state.message} />;
   }
 
   return (

@@ -249,6 +249,7 @@ pub(super) fn sync_runs(
         records: old_state.records.clone(),
         codex_snapshots: Vec::new(),
         scanned_runs: existing_runs,
+        auxiliary_fingerprint: None,
     };
 
     if records.is_empty() {

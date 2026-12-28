@@ -1,6 +1,6 @@
 import React from 'react';
-import { Alert, App, Spin, Typography } from '@/ui';
-import { DatabaseOutlined, FileTextOutlined, MessageOutlined } from '@ant-design/icons';
+import { Alert, App, Button, Space, Spin, Typography } from '@/ui';
+import { DatabaseOutlined, FileTextOutlined, MessageOutlined, ReloadOutlined } from '@ant-design/icons';
 import { useLocation } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import AgentConfigPreviewModal from '@/features/coding/agent_cli/components/AgentConfigPreviewModal';
@@ -384,9 +384,23 @@ const PluginCliPageBody: React.FC<PluginCliPageBodyProps> = ({ agentId }) => {
         onRefresh={() => void loadAll()}
         onMoreOptions={() => setSettingsModalOpen(true)}
         extraActions={
-          <Text type="secondary" style={{ fontSize: 12 }}>
-            v{agent.version} · {agent.source === 'builtin' ? t('agentCli.sourceBuiltin') : t('agentCli.sourcePlugin')}
-          </Text>
+          <Space size="small">
+            <Text type="secondary" style={{ fontSize: 12 }}>
+              v{agent.version} · {agent.source === 'builtin' ? t('agentCli.sourceBuiltin') : t('agentCli.sourcePlugin')}
+            </Text>
+            {antigravityProcessControlAvailable && antigravityProcess.desktopInstalled && (
+              <Button
+                type="text"
+                size="small"
+                icon={<ReloadOutlined />}
+                onClick={() => void antigravityProcess.triggerManualRestart()}
+                loading={antigravityProcess.manualRestarting}
+                style={{ padding: 0, fontSize: 12 }}
+              >
+                {t('agentCli.antigravityProcess.manualRestart')}
+              </Button>
+            )}
+          </Space>
         }
       />
 

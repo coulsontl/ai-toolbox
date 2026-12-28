@@ -926,6 +926,37 @@ mod tests {
     }
 
     #[test]
+    fn bundled_model_pricing_includes_mistral_5_muse_hy4_and_doubao_seed_2_2() {
+        let pricing_items =
+            parse_pricing_items(BUNDLED_MODEL_PRICING_JSON, "bundled model pricing")
+                .expect("bundled pricing");
+
+        for (model_id, input, output, cache_read, cache_creation) in [
+            ("mistral-5-flash", "0.21", "0.60", "0.025", "0"),
+            ("mistral-5-0-flash", "0.21", "0.60", "0.025", "0"),
+            ("mistral-5-nano", "0.105", "0.30", "0.0125", "0"),
+            ("mistral-5-0-nano", "0.105", "0.30", "0.0125", "0"),
+            ("muse-wonder-1.0", "4", "20", "0.20", "0"),
+            ("muse-spark-1.3", "1.25", "4.25", "0.15", "0"),
+            ("hy4", "0.834", "2.501", "0.042", "0"),
+            ("hy4-flash", "0.07", "0.281", "0.003", "0"),
+            ("hy4.1-flash", "0.07", "0.281", "0.003", "0"),
+            ("doubao-seed-2.2-turbo", "0.42", "2.1", "0.021", "0"),
+            ("doubao-seed-2-2-turbo", "0.42", "2.1", "0.021", "0"),
+        ] {
+            let pricing = pricing_items
+                .iter()
+                .find(|pricing| pricing.model_id == model_id)
+                .unwrap_or_else(|| panic!("bundled pricing should include {model_id}"));
+
+            assert_eq!(pricing.input_cost_per_million, input);
+            assert_eq!(pricing.output_cost_per_million, output);
+            assert_eq!(pricing.cache_read_cost_per_million, cache_read);
+            assert_eq!(pricing.cache_creation_cost_per_million, cache_creation);
+        }
+    }
+
+    #[test]
     fn seed_inserts_missing_rows_and_preserves_existing_rows() {
         let conn = Connection::open_in_memory().expect("sqlite");
         create_test_table(&conn);

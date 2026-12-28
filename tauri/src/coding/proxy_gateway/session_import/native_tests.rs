@@ -728,6 +728,1105 @@ fn grok_unified_log_recovers_models_per_session_and_clears_on_custom() {
     );
 }
 
+fn grok_host_epoch_rfc3339(epoch_secs: i64) -> String {
+    chrono::DateTime::<chrono::Utc>::from_timestamp(epoch_secs, 0)
+        .expect("valid epoch timestamp")
+        .to_rfc3339()
+}
+
+fn grok_host_turn(
+    turn_number: u64,
+    turn_id: &str,
+    ended_at: i64,
+    model: &str,
+    input: u64,
+    output: u64,
+    cached: u64,
+) -> Value {
+    let counters = json!({
+        "inputTokens": input,
+        "outputTokens": output,
+        "cachedReadTokens": cached,
+        "totalTokens": input + output,
+        "modelCalls": 1,
+    });
+    let mut model_usage = serde_json::Map::new();
+    model_usage.insert(model.to_string(), counters);
+    json!({
+        "turnNumber": turn_number,
+        "turnId": turn_id,
+        "endedAt": grok_host_epoch_rfc3339(ended_at),
+        "inputTokens": input,
+        "outputTokens": output,
+        "cachedReadTokens": cached,
+        "totalTokens": input + output,
+        "modelCalls": 1,
+        "modelUsage": Value::Object(model_usage),
+    })
+}
+
+fn grok_host_usage_json(session_id: &str, turns: Vec<Value>) -> String {
+    json!({ "sessionId": session_id, "turns": turns }).to_string()
+}
+
+fn write_grok_host_usage(
+    grok_home: &Path,
+    storage_root: &str,
+    session_id: &str,
+    content: &str,
+) -> PathBuf {
+    let session_dir = grok_home
+        .join(storage_root)
+        .join("sessions")
+        .join(session_id);
+    fs::create_dir_all(&session_dir).unwrap();
+    let path = session_dir.join("usage.json");
+    fs::write(&path, content).unwrap();
+    path
+}
+
+fn grok_request_ids(db: &SqliteDbState) -> Vec<String> {
+    db.with_conn(|conn| {
+        let mut statement = conn
+            .prepare(
+                "SELECT request_id FROM proxy_request_logs
+                 WHERE app_type = 'grok' AND data_source = 'session'
+                 ORDER BY request_id",
+            )
+            .map_err(|error| error.to_string())?;
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|error| error.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())
+    })
+    .unwrap()
+}
+
+fn grok_request_logs(
+    db: &SqliteDbState,
+) -> Vec<crate::coding::proxy_gateway::types::GatewayRequestLogItem> {
+    usage_stats::request_logs(
+        db,
+        &GatewayRequestLogFilters {
+            cli_key: Some(GatewayUsageToolFilter::from(GatewayUsageTool::Grok)),
+            ..Default::default()
+        },
+        0,
+        100,
+        true,
+    )
+    .unwrap()
+    .data
+}
+
+#[test]
+fn grok_host_usage_json_imports_turns_with_total_input_semantics() {
+    let root = tempfile::tempdir().unwrap();
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    let session_id = "sess-host-basic";
+    let content = json!({
+        "sessionId": session_id,
+        "turns": [
+            {
+                "turnNumber": 1,
+                "turnId": "turn-1",
+                "endedAt": grok_host_epoch_rfc3339(THEN),
+                "inputTokens": 100,
+                "outputTokens": 20,
+                "cachedReadTokens": 30,
+                "cacheCreationTokens": 10,
+                "totalTokens": 120,
+                "modelCalls": 2,
+                "modelUsage": {
+                    "grok-build": {
+                        "inputTokens": 100,
+                        "outputTokens": 20,
+                        "cachedReadTokens": 30,
+                        "cacheCreationTokens": 10,
+                        "totalTokens": 120,
+                        "modelCalls": 2,
+                        "apiDurationMs": 1500,
+                        "provider": "xai",
+                        "costUsdTicks": 2_500_000_000u64
+                    },
+                    "grok-mini": {
+                        "inputTokens": 40,
+                        "outputTokens": 5,
+                        "cachedReadTokens": 0,
+                        "totalTokens": 45,
+                        "modelCalls": 1
+                    }
+                }
+            },
+            {
+                "turnNumber": 2,
+                "turnId": "turn-2",
+                "endedAt": grok_host_epoch_rfc3339(THEN - 10),
+                "inputTokens": 200,
+                "outputTokens": 30,
+                "cachedReadTokens": 50,
+                "totalTokens": 230,
+                "modelCalls": 1
+            },
+            {
+                "turnNumber": 3,
+                "turnId": "turn-zero",
+                "endedAt": grok_host_epoch_rfc3339(THEN - 20),
+                "inputTokens": 0,
+                "outputTokens": 0,
+                "cachedReadTokens": 0,
+                "modelCalls": 1
+            }
+        ]
+    })
+    .to_string();
+    let path = write_grok_host_usage(root.path(), "agent-host", session_id, &content);
+    fs::write(
+        path.parent().unwrap().join("grok-session-effort"),
+        "grok-build\nHigh\n",
+    )
+    .unwrap();
+
+    let first = run_sync(&db, GatewayUsageTool::Grok, root.path());
+    assert_eq!(first.inserted_records, 3);
+    let rows = grok_request_logs(&db);
+    assert_eq!(rows.len(), 3);
+
+    let build = rows
+        .iter()
+        .find(|row| row.upstream_model_id == "grok-build")
+        .unwrap();
+    assert_eq!(build.input_tokens, 60);
+    assert_eq!(build.cache_read_tokens, 30);
+    assert_eq!(build.cache_creation_tokens, 10);
+    assert_eq!(build.output_tokens, 20);
+    assert_eq!(build.duration_ms, 1_500);
+    assert_eq!(build.reasoning_effort.as_deref(), Some("high"));
+    assert_eq!(
+        build.total_cost_usd.parse::<rust_decimal::Decimal>().unwrap(),
+        rust_decimal::Decimal::new(25, 2)
+    );
+    let metadata = build.usage_metadata.as_ref().unwrap();
+    assert_eq!(metadata.granularity, SessionUsageGranularity::Turn);
+    assert_eq!(metadata.call_count, Some(2));
+    assert_eq!(metadata.reported_total_tokens, Some(120));
+    assert_eq!(metadata.native_provider.as_deref(), Some("xai"));
+    assert_eq!(metadata.cost_source.as_deref(), Some("reported"));
+
+    let mini = rows
+        .iter()
+        .find(|row| row.upstream_model_id == "grok-mini")
+        .unwrap();
+    assert_eq!(mini.input_tokens, 40);
+    assert_eq!(mini.output_tokens, 5);
+
+    let fallback = rows
+        .iter()
+        .find(|row| row.upstream_model_id == "unknown")
+        .unwrap();
+    assert_eq!(fallback.input_tokens, 150);
+    assert_eq!(fallback.cache_read_tokens, 50);
+    assert_eq!(fallback.output_tokens, 30);
+
+    let second = run_sync(&db, GatewayUsageTool::Grok, root.path());
+    assert_eq!(second.inserted_records, 0);
+    assert_eq!(second.parsed_records, 0);
+    assert_eq!(grok_request_logs(&db).len(), 3);
+}
+
+#[test]
+fn grok_host_usage_json_suppresses_partial_or_incomplete_reported_cost() {
+    let root = tempfile::tempdir().unwrap();
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO model_pricing (model_id, display_name, input_cost_per_million,
+             output_cost_per_million, cache_read_cost_per_million, cache_creation_cost_per_million)
+             VALUES ('grok-priced','Test','2','4','0.2','2')",
+            [],
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(())
+    })
+    .unwrap();
+    let content = json!({
+        "sessionId": "sess-cost",
+        "turns": [
+            {
+                "turnNumber": 1,
+                "turnId": "turn-cost-partial",
+                "endedAt": grok_host_epoch_rfc3339(THEN),
+                "costIsPartial": true,
+                "costUsdTicks": 10_000_000_000u64,
+                "modelUsage": {
+                    "grok-priced": {
+                        "inputTokens": 100,
+                        "outputTokens": 10,
+                        "cachedReadTokens": 0,
+                        "modelCalls": 1,
+                        "costUsdTicks": 10_000_000_000u64
+                    }
+                }
+            },
+            {
+                "turnNumber": 2,
+                "turnId": "turn-counter-partial",
+                "endedAt": grok_host_epoch_rfc3339(THEN - 10),
+                "modelUsage": {
+                    "grok-priced": {
+                        "inputTokens": 100,
+                        "outputTokens": 10,
+                        "cachedReadTokens": 0,
+                        "modelCalls": 1,
+                        "costIsPartial": true,
+                        "costUSD": "5"
+                    }
+                }
+            },
+            {
+                "turnNumber": 3,
+                "turnId": "turn-incomplete-counter",
+                "endedAt": grok_host_epoch_rfc3339(THEN - 20),
+                "modelUsage": {
+                    "grok-priced": {
+                        "inputTokens": 100,
+                        "outputTokens": 10,
+                        "cachedReadTokens": 0,
+                        "modelCalls": 1,
+                        "usageIsIncomplete": true,
+                        "costUsdTicks": 10_000_000_000u64
+                    }
+                }
+            },
+            {
+                "turnNumber": 4,
+                "turnId": "turn-incomplete-event",
+                "endedAt": grok_host_epoch_rfc3339(THEN - 30),
+                "usageIsIncomplete": true,
+                "modelUsage": {
+                    "grok-priced": {
+                        "inputTokens": 100,
+                        "outputTokens": 10,
+                        "cachedReadTokens": 0,
+                        "modelCalls": 1,
+                        "costUsdTicks": 10_000_000_000u64
+                    }
+                }
+            }
+        ]
+    })
+    .to_string();
+    write_grok_host_usage(root.path(), "agent-host", "sess-cost", &content);
+
+    assert_eq!(
+        run_sync(&db, GatewayUsageTool::Grok, root.path()).inserted_records,
+        4
+    );
+    let rows = grok_request_logs(&db);
+    assert_eq!(rows.len(), 4);
+    for row in &rows {
+        let total = row.total_cost_usd.parse::<rust_decimal::Decimal>().unwrap();
+        assert!(
+            total > rust_decimal::Decimal::ZERO && total < rust_decimal::Decimal::ONE,
+            "partial/incomplete reported cost must not be used: {}",
+            row.total_cost_usd
+        );
+        assert_eq!(
+            row.usage_metadata.as_ref().unwrap().cost_source.as_deref(),
+            Some("model_pricing")
+        );
+    }
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row.usage_metadata.as_ref().unwrap().incomplete)
+            .count(),
+        2,
+        "both the per-model and turn-level incomplete flags count"
+    );
+}
+
+#[test]
+fn grok_host_usage_json_unpriced_model_records_zero_cost() {
+    let root = tempfile::tempdir().unwrap();
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    let content = grok_host_usage_json(
+        "sess-unpriced",
+        vec![grok_host_turn(
+            1,
+            "t1",
+            THEN,
+            "unpriced-local-alias",
+            100,
+            10,
+            0,
+        )],
+    );
+    write_grok_host_usage(root.path(), "agent-host", "sess-unpriced", &content);
+
+    assert_eq!(
+        run_sync(&db, GatewayUsageTool::Grok, root.path()).inserted_records,
+        1
+    );
+    let rows = grok_request_logs(&db);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].input_tokens, 100);
+    assert_eq!(rows[0].output_tokens, 10);
+    assert_eq!(
+        rows[0].total_cost_usd.parse::<rust_decimal::Decimal>().unwrap(),
+        rust_decimal::Decimal::ZERO
+    );
+    assert_eq!(
+        rows[0].usage_metadata.as_ref().unwrap().cost_source.as_deref(),
+        Some("unavailable")
+    );
+}
+
+#[test]
+fn grok_host_usage_json_tolerates_malformed_fields_and_disambiguates_fallback_keys() {
+    let root = tempfile::tempdir().unwrap();
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    let session_id = "sess-tolerant";
+    let old_ms = THEN * 1000;
+    let content = format!(
+        r#"{{"sessionId":"{session_id}","turns":[
+            {{"turnNumber":1,"turnId":"good","endedAt":"{good_time}","inputTokens":100,"outputTokens":10,"cachedReadTokens":0,"modelUsage":{{"grok-4.5-build":{{"inputTokens":100,"outputTokens":10,"cachedReadTokens":0,"modelCalls":1}}}}}},
+            "not-an-object",
+            {{"turnNumber":7,"endedAt":{old_ms},"inputTokens":"200","outputTokens":2.9,"cachedReadTokens":null,"modelCalls":1.0,"costIsPartial":"true","costUsdTicks":1000000000}},
+            {{"turnNumber":7,"endedAt":{old_secs},"inputTokens":300,"outputTokens":30,"cachedReadTokens":0,"modelUsage":{{"grok-4.5-build":{{"inputTokens":300,"outputTokens":30,"cachedReadTokens":0,"modelCalls":1}},"bad":"x"}}}},
+            {{"turnNumber":9,"turnId":"","endedAt":"not-a-date","inputTokens":999,"outputTokens":99,"cachedReadTokens":0}}
+        ]}}"#,
+        good_time = grok_host_epoch_rfc3339(THEN),
+        old_ms = old_ms,
+        old_secs = THEN - 30,
+    );
+    write_grok_host_usage(root.path(), "agent-host", session_id, &content);
+
+    assert_eq!(
+        run_sync(&db, GatewayUsageTool::Grok, root.path()).inserted_records,
+        3
+    );
+    assert_eq!(
+        grok_request_ids(&db),
+        vec![
+            format!("SESSION:grok:{session_id}:prompt:good:grok-4.5-build"),
+            format!("SESSION:grok:{session_id}:prompt:turn7#3:grok-4.5-build"),
+            format!("SESSION:grok:{session_id}:prompt:turn7:unknown"),
+        ]
+    );
+    let rows = grok_request_logs(&db);
+    let unknown = rows
+        .iter()
+        .find(|row| row.upstream_model_id == "unknown")
+        .unwrap();
+    assert_eq!(unknown.input_tokens, 200);
+    assert_eq!(unknown.output_tokens, 2);
+    assert_eq!(
+        unknown.total_cost_usd.parse::<rust_decimal::Decimal>().unwrap(),
+        rust_decimal::Decimal::ZERO,
+        "string costIsPartial must suppress the reported cost"
+    );
+    assert_eq!(
+        unknown.usage_metadata.as_ref().unwrap().cost_source.as_deref(),
+        Some("unavailable")
+    );
+}
+
+#[test]
+fn grok_host_usage_json_defers_recent_turns_until_settled() {
+    let root = tempfile::tempdir().unwrap();
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    let content = grok_host_usage_json(
+        "sess-settle",
+        vec![
+            grok_host_turn(1, "old", THEN, "grok-build", 100, 10, 0),
+            grok_host_turn(2, "recent", NOW - 30, "grok-build", 200, 20, 0),
+        ],
+    );
+    write_grok_host_usage(root.path(), "agent-host", "sess-settle", &content);
+
+    let first = run_sync(&db, GatewayUsageTool::Grok, root.path());
+    assert_eq!(first.inserted_records, 1);
+    assert_eq!(grok_request_logs(&db).len(), 1);
+
+    let second = run_sync(&db, GatewayUsageTool::Grok, root.path());
+    assert_eq!(second.inserted_records, 0);
+    assert_eq!(grok_request_logs(&db).len(), 1);
+
+    let settled = sync_sources(
+        &db,
+        &[(GatewayUsageTool::Grok, root.path().to_path_buf())],
+        NOW + 40,
+        false,
+    )
+    .unwrap();
+    assert_eq!(settled.inserted_records, 1);
+    assert_eq!(grok_request_logs(&db).len(), 2);
+}
+
+#[test]
+fn grok_host_usage_json_rewrites_and_gate_sibling_changes_trigger_rescan() {
+    let root = tempfile::tempdir().unwrap();
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    let session_id = "sess-rewrite";
+    let first = grok_host_usage_json(
+        session_id,
+        vec![grok_host_turn(1, "t1", THEN, "grok-build", 100, 10, 0)],
+    );
+    let path = write_grok_host_usage(root.path(), "agent-host", session_id, &first);
+    assert_eq!(
+        run_sync(&db, GatewayUsageTool::Grok, root.path()).inserted_records,
+        1
+    );
+    assert_eq!(
+        run_sync(&db, GatewayUsageTool::Grok, root.path()).inserted_records,
+        0
+    );
+
+    fs::write(&path, format!("{first}\n")).unwrap();
+    let rewritten = run_sync(&db, GatewayUsageTool::Grok, root.path());
+    assert_eq!(rewritten.inserted_records, 0);
+    assert_eq!(rewritten.parsed_records, 1);
+    assert_eq!(rewritten.skipped_records, 1);
+
+    let with_second = grok_host_usage_json(
+        session_id,
+        vec![
+            grok_host_turn(1, "t1", THEN, "grok-build", 100, 10, 0),
+            grok_host_turn(2, "t2", THEN - 10, "grok-build", 200, 20, 0),
+        ],
+    );
+    fs::write(&path, with_second).unwrap();
+    let appended = run_sync(&db, GatewayUsageTool::Grok, root.path());
+    assert_eq!(appended.inserted_records, 1);
+    assert_eq!(appended.skipped_records, 1);
+    assert_eq!(grok_request_logs(&db).len(), 2);
+
+    fs::write(
+        path.parent().unwrap().join("meta.json"),
+        r#"{"origin":"host-native","createdAtMs":1700000000000}"#,
+    )
+    .unwrap();
+    let rescan = run_sync(&db, GatewayUsageTool::Grok, root.path());
+    assert_eq!(rescan.inserted_records, 0);
+    assert_eq!(rescan.parsed_records, 2);
+    assert_eq!(rescan.skipped_records, 2);
+}
+
+#[test]
+fn grok_host_usage_json_imported_sessions_count_only_turns_after_import() {
+    let root = tempfile::tempdir().unwrap();
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    let cutoff = NOW - 200;
+
+    let marker_session = "sess-imported-marker";
+    let marker_path = write_grok_host_usage(
+        root.path(),
+        "agent-host",
+        marker_session,
+        &grok_host_usage_json(
+            marker_session,
+            vec![
+                grok_host_turn(1, "old", NOW - 300, "grok-build", 100, 10, 0),
+                grok_host_turn(2, "new", NOW - 100, "grok-build", 200, 20, 0),
+            ],
+        ),
+    );
+    let marker_dir = marker_path.parent().unwrap();
+    fs::write(
+        marker_dir.join("grok-imported-created-at"),
+        "2020-01-01T00:00:00Z",
+    )
+    .unwrap();
+    fs::write(
+        marker_dir.join("meta.json"),
+        json!({"origin": "host-native", "createdAtMs": cutoff * 1000}).to_string(),
+    )
+    .unwrap();
+
+    let origin_session = "sess-imported-origin";
+    let origin_path = write_grok_host_usage(
+        root.path(),
+        "agent-host-daemon",
+        origin_session,
+        &grok_host_usage_json(
+            origin_session,
+            vec![
+                grok_host_turn(1, "old", NOW - 300, "grok-build", 100, 10, 0),
+                grok_host_turn(2, "new", NOW - 100, "grok-build", 200, 20, 0),
+            ],
+        ),
+    );
+    fs::write(
+        origin_path.parent().unwrap().join("meta.json"),
+        json!({"origin": "cursor-cli", "createdAtMs": cutoff * 1000}).to_string(),
+    )
+    .unwrap();
+
+    let result = run_sync(&db, GatewayUsageTool::Grok, root.path());
+    assert_eq!(result.inserted_records, 2);
+    let mut expected = vec![
+        format!("SESSION:grok:{marker_session}:prompt:new:grok-build"),
+        format!("SESSION:grok:{origin_session}:prompt:new:grok-build"),
+    ];
+    expected.sort();
+    assert_eq!(grok_request_ids(&db), expected);
+}
+
+#[test]
+fn grok_host_usage_json_skips_imported_and_forked_sessions_without_a_valid_cutoff() {
+    let root = tempfile::tempdir().unwrap();
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    let cases = [
+        ("sess-import-no-time", "grok-imported-model", None),
+        (
+            "sess-import-placeholder",
+            "grok-imported-updated-at",
+            Some(json!({"origin": "host-native", "createdAtMs": 12345})),
+        ),
+        (
+            "sess-fork-no-time",
+            "grok-fork",
+            Some(json!({"origin": "migrated-from-renderer-cas"})),
+        ),
+        (
+            "sess-fork-seconds-placeholder",
+            "grok-side-question",
+            Some(json!({"createdAtMs": 100})),
+        ),
+    ];
+    for (session_id, marker, meta) in cases {
+        let path = write_grok_host_usage(
+            root.path(),
+            "agent-host",
+            session_id,
+            &grok_host_usage_json(
+                session_id,
+                vec![grok_host_turn(
+                    1,
+                    "t1",
+                    NOW - 100,
+                    "grok-build",
+                    100,
+                    10,
+                    0,
+                )],
+            ),
+        );
+        let dir = path.parent().unwrap();
+        fs::write(dir.join(marker), "marker").unwrap();
+        if let Some(meta) = meta {
+            fs::write(dir.join("meta.json"), meta.to_string()).unwrap();
+        }
+    }
+
+    let result = run_sync(&db, GatewayUsageTool::Grok, root.path());
+    assert_eq!(result.inserted_records, 0);
+    assert_eq!(result.scanned_files, 4);
+    assert_eq!(grok_request_logs(&db).len(), 0);
+
+    let second = run_sync(&db, GatewayUsageTool::Grok, root.path());
+    assert_eq!(second.inserted_records, 0);
+    assert_eq!(second.parsed_records, 0);
+    assert_eq!(second.scanned_files, 4);
+}
+
+#[test]
+fn grok_host_usage_json_fork_counts_only_turns_after_fork_time() {
+    let root = tempfile::tempdir().unwrap();
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+
+    let fork_session = "sess-fork";
+    let fork_path = write_grok_host_usage(
+        root.path(),
+        "agent-host",
+        fork_session,
+        &grok_host_usage_json(
+            fork_session,
+            vec![
+                grok_host_turn(1, "before-fork", NOW - 500, "grok-build", 100, 10, 0),
+                grok_host_turn(2, "after-fork", NOW - 100, "grok-build", 200, 20, 0),
+            ],
+        ),
+    );
+    let fork_dir = fork_path.parent().unwrap();
+    fs::write(fork_dir.join("grok-fork"), "source-session").unwrap();
+    fs::write(
+        fork_dir.join("grok-fork-created-at"),
+        grok_host_epoch_rfc3339(NOW - 200),
+    )
+    .unwrap();
+    fs::write(
+        fork_dir.join("meta.json"),
+        json!({"origin": "migrated-from-renderer-cas", "createdAtMs": (NOW - 1000) * 1000})
+            .to_string(),
+    )
+    .unwrap();
+
+    let inherited_session = "sess-fork-imported";
+    let inherited_path = write_grok_host_usage(
+        root.path(),
+        "agent-host-daemon",
+        inherited_session,
+        &grok_host_usage_json(
+            inherited_session,
+            vec![
+                grok_host_turn(1, "before-fork", NOW - 500, "grok-build", 100, 10, 0),
+                grok_host_turn(2, "after-fork", NOW - 100, "grok-build", 200, 20, 0),
+            ],
+        ),
+    );
+    let inherited_dir = inherited_path.parent().unwrap();
+    fs::write(inherited_dir.join("grok-imported-model"), "grok-build").unwrap();
+    fs::write(inherited_dir.join("grok-fork"), "source-session").unwrap();
+    fs::write(
+        inherited_dir.join("grok-fork-created-at"),
+        grok_host_epoch_rfc3339(NOW - 200),
+    )
+    .unwrap();
+
+    let side_session = "sess-side";
+    let side_path = write_grok_host_usage(
+        root.path(),
+        "agent-host",
+        side_session,
+        &grok_host_usage_json(
+            side_session,
+            vec![
+                grok_host_turn(1, "before", NOW - 500, "grok-build", 100, 10, 0),
+                grok_host_turn(2, "after", NOW - 100, "grok-build", 200, 20, 0),
+            ],
+        ),
+    );
+    let side_dir = side_path.parent().unwrap();
+    fs::write(side_dir.join("grok-side-question"), "parent").unwrap();
+    fs::write(
+        side_dir.join("meta.json"),
+        json!({"createdAtMs": (NOW - 200) * 1000}).to_string(),
+    )
+    .unwrap();
+
+    let result = run_sync(&db, GatewayUsageTool::Grok, root.path());
+    assert_eq!(result.inserted_records, 3);
+    let ids = grok_request_ids(&db);
+    for expected in [
+        format!("SESSION:grok:{fork_session}:prompt:after-fork:grok-build"),
+        format!("SESSION:grok:{inherited_session}:prompt:after-fork:grok-build"),
+        format!("SESSION:grok:{side_session}:prompt:after:grok-build"),
+    ] {
+        assert!(ids.contains(&expected), "missing {expected}: {ids:?}");
+    }
+}
+
+#[test]
+fn grok_host_usage_json_late_gate_marker_triggers_rescan() {
+    let root = tempfile::tempdir().unwrap();
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    let session_id = "sess-late-meta";
+    let path = write_grok_host_usage(
+        root.path(),
+        "agent-host",
+        session_id,
+        &grok_host_usage_json(
+            session_id,
+            vec![
+                grok_host_turn(1, "shared", NOW - 500, "grok-build", 100, 10, 0),
+                grok_host_turn(2, "own", NOW - 100, "grok-build", 200, 20, 0),
+            ],
+        ),
+    );
+    let dir = path.parent().unwrap();
+    fs::write(dir.join("grok-fork"), "parent").unwrap();
+
+    let first = run_sync(&db, GatewayUsageTool::Grok, root.path());
+    assert_eq!(first.inserted_records, 0);
+    assert_eq!(grok_request_logs(&db).len(), 0);
+
+    fs::write(
+        dir.join("meta.json"),
+        json!({"origin": "migrated-from-renderer-cas", "createdAtMs": (NOW - 200) * 1000})
+            .to_string(),
+    )
+    .unwrap();
+    let second = run_sync(&db, GatewayUsageTool::Grok, root.path());
+    assert_eq!(second.inserted_records, 1);
+    assert_eq!(
+        grok_request_ids(&db),
+        vec![format!("SESSION:grok:{session_id}:prompt:own:grok-build")]
+    );
+}
+
+#[test]
+fn grok_host_usage_json_unreadable_meta_defers_without_advancing_cursor() {
+    let root = tempfile::tempdir().unwrap();
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    let session_id = "sess-bad-meta";
+    let path = write_grok_host_usage(
+        root.path(),
+        "agent-host",
+        session_id,
+        &grok_host_usage_json(
+            session_id,
+            vec![grok_host_turn(
+                1,
+                "t1",
+                NOW - 100,
+                "grok-build",
+                100,
+                10,
+                0,
+            )],
+        ),
+    );
+    let dir = path.parent().unwrap();
+    fs::write(dir.join("meta.json"), b"{not json").unwrap();
+
+    let first = run_sync(&db, GatewayUsageTool::Grok, root.path());
+    assert_eq!(first.inserted_records, 0);
+    assert_eq!(grok_request_logs(&db).len(), 0);
+    let source_id = format!(
+        "grok:{}",
+        super::super::source_identity(GatewayUsageTool::Grok, &path)
+    );
+    assert!(
+        !load_states(&db).unwrap().contains_key(&source_id),
+        "unreadable meta.json must not advance the cursor"
+    );
+
+    fs::write(
+        dir.join("meta.json"),
+        r#"{"origin":"host-native","createdAtMs":1700000000000}"#,
+    )
+    .unwrap();
+    let second = run_sync(&db, GatewayUsageTool::Grok, root.path());
+    assert_eq!(second.inserted_records, 1);
+}
+
+#[test]
+fn grok_host_usage_json_skips_sessions_already_imported_from_unified_log() {
+    let root = tempfile::tempdir().unwrap();
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    let logs = root.path().join("logs");
+    fs::create_dir_all(&logs).unwrap();
+    write_jsonl(
+        &logs.join("unified.jsonl"),
+        &[
+            json!({"ts": THEN, "sid": "sess-unified", "msg": "session created",
+                "ctx": {"cwd": "/repo/unified", "model": "grok-build"}}),
+            json!({"ts": THEN, "sid": "sess-unified", "msg": "shell.turn.inference_done",
+                "ctx": {"loop_index": 1, "attempts": 1, "prompt_tokens": 1000,
+                    "cached_prompt_tokens": 200, "completion_tokens": 100}}),
+        ],
+    );
+    let unified_session = "sess-unified";
+    write_grok_host_usage(
+        root.path(),
+        "agent-host",
+        unified_session,
+        &grok_host_usage_json(
+            unified_session,
+            vec![grok_host_turn(1, "t1", THEN, "grok-build", 100, 10, 0)],
+        ),
+    );
+    let host_only_session = "sess-host-only";
+    write_grok_host_usage(
+        root.path(),
+        "agent-host",
+        host_only_session,
+        &grok_host_usage_json(
+            host_only_session,
+            vec![grok_host_turn(1, "t1", THEN, "grok-build", 200, 20, 0)],
+        ),
+    );
+
+    let result = run_sync(&db, GatewayUsageTool::Grok, root.path());
+    assert_eq!(result.inserted_records, 2);
+    let rows = grok_request_logs(&db);
+    assert_eq!(rows.len(), 2);
+    let mut inputs: Vec<u64> = rows.iter().map(|row| row.input_tokens).collect();
+    inputs.sort_unstable();
+    assert_eq!(inputs, vec![200, 800]);
+
+    let second = run_sync(&db, GatewayUsageTool::Grok, root.path());
+    assert_eq!(second.inserted_records, 0);
+    assert_eq!(second.parsed_records, 0);
+    assert_eq!(grok_request_logs(&db).len(), 2);
+}
+
+#[test]
+fn grok_host_usage_json_dedups_against_updates_jsonl_turn_identity() {
+    let root = tempfile::tempdir().unwrap();
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    let session_id = "sess-both";
+    let updates_path = root
+        .path()
+        .join("sessions")
+        .join(session_id)
+        .join("updates.jsonl");
+    fs::create_dir_all(updates_path.parent().unwrap()).unwrap();
+    write_jsonl(
+        &updates_path,
+        &[json!({
+            "method": "_x.ai/session/update",
+            "timestamp": THEN,
+            "params": {
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": "turn_completed",
+                    "prompt_id": "turn-1",
+                    "usage": {
+                        "modelUsage": {
+                            "grok-build": {
+                                "inputTokens": 100,
+                                "outputTokens": 10,
+                                "cachedReadTokens": 0,
+                                "totalTokens": 110,
+                                "modelCalls": 1
+                            }
+                        }
+                    }
+                }
+            }
+        })],
+    );
+    write_grok_host_usage(
+        root.path(),
+        "agent-host",
+        session_id,
+        &grok_host_usage_json(
+            session_id,
+            vec![
+                grok_host_turn(1, "turn-1", THEN, "grok-build", 100, 10, 0),
+                grok_host_turn(2, "turn-2", THEN - 10, "grok-build", 200, 20, 0),
+            ],
+        ),
+    );
+
+    let result = run_sync(&db, GatewayUsageTool::Grok, root.path());
+    assert_eq!(result.inserted_records, 2);
+    assert_eq!(result.skipped_records, 1);
+    assert_eq!(
+        grok_request_ids(&db),
+        vec![
+            format!("SESSION:grok:{session_id}:prompt:turn-1:grok-build"),
+            format!("SESSION:grok:{session_id}:prompt:turn-2:grok-build"),
+        ]
+    );
+}
+
+#[test]
+fn grok_host_usage_json_proxy_takeover_skips_turn_and_survives_prune_rescan() {
+    let root = tempfile::tempdir().unwrap();
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    let session_id = "sess-proxy";
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO proxy_request_logs (request_id, provider_id, app_type, model,
+                input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                created_at, status_code, data_source)
+             VALUES ('proxy-grok-turn', 'provider', 'grok', 'grok-build', 999, 99, 0, 0, ?1, 200, 'proxy')",
+            params![NOW - 280],
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(())
+    })
+    .unwrap();
+    let path = write_grok_host_usage(
+        root.path(),
+        "agent-host",
+        session_id,
+        &grok_host_usage_json(
+            session_id,
+            vec![grok_host_turn(
+                1,
+                "guarded",
+                NOW - 300,
+                "grok-build",
+                100,
+                10,
+                0,
+            )],
+        ),
+    );
+
+    let first = run_sync(&db, GatewayUsageTool::Grok, root.path());
+    assert_eq!(first.inserted_records, 0);
+    assert_eq!(first.skipped_records, 1);
+    assert_eq!(grok_request_logs(&db).len(), 1, "only the proxy row exists");
+
+    let source_id = format!(
+        "grok:{}",
+        super::super::source_identity(GatewayUsageTool::Grok, &path)
+    );
+    let guarded_id = format!("SESSION:grok:{session_id}:prompt:guarded:grok-build");
+    assert!(
+        load_states(&db)
+            .unwrap()
+            .get(&source_id)
+            .unwrap()
+            .records
+            .contains_key(&guarded_id),
+        "takeover guard must leave a ledger tombstone"
+    );
+
+    let old = (Utc::now() - chrono::Duration::days(400)).timestamp();
+    db.with_conn(|conn| {
+        conn.execute("UPDATE proxy_request_logs SET created_at = ?1", [old])
+            .map_err(|error| error.to_string())?;
+        usage_stats::rollup_and_prune(conn, 7)
+    })
+    .unwrap();
+    assert_eq!(grok_request_logs(&db).len(), 0);
+
+    fs::write(
+        &path,
+        grok_host_usage_json(
+            session_id,
+            vec![
+                grok_host_turn(1, "guarded", NOW - 300, "grok-build", 100, 10, 0),
+                grok_host_turn(2, "new", NOW - 100, "grok-build", 200, 20, 0),
+            ],
+        ),
+    )
+    .unwrap();
+    let second = run_sync(&db, GatewayUsageTool::Grok, root.path());
+    assert_eq!(second.inserted_records, 1);
+    assert_eq!(
+        grok_request_ids(&db),
+        vec![format!("SESSION:grok:{session_id}:prompt:new:grok-build")]
+    );
+}
+
+#[test]
+fn grok_host_usage_json_resume_after_prune_imports_only_new_turns() {
+    let root = tempfile::tempdir().unwrap();
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    let session_id = "sess-resume";
+    let old_turn_at = NOW - 7200;
+    let new_turn_at = NOW - 3600;
+    let path = write_grok_host_usage(
+        root.path(),
+        "agent-host",
+        session_id,
+        &grok_host_usage_json(
+            session_id,
+            vec![grok_host_turn(
+                1,
+                "t-old",
+                old_turn_at,
+                "grok-build",
+                100,
+                20,
+                0,
+            )],
+        ),
+    );
+    assert_eq!(
+        run_sync(&db, GatewayUsageTool::Grok, root.path()).inserted_records,
+        1
+    );
+    let old = (Utc::now() - chrono::Duration::days(400)).timestamp();
+    db.with_conn(|conn| {
+        conn.execute("UPDATE proxy_request_logs SET created_at = ?1", [old])
+            .map_err(|error| error.to_string())?;
+        usage_stats::rollup_and_prune(conn, 7)
+    })
+    .unwrap();
+    assert_eq!(grok_request_logs(&db).len(), 0);
+
+    fs::write(
+        &path,
+        grok_host_usage_json(
+            session_id,
+            vec![
+                grok_host_turn(1, "t-old", old_turn_at, "grok-build", 100, 20, 0),
+                grok_host_turn(2, "t-new", new_turn_at, "grok-build", 200, 40, 0),
+            ],
+        ),
+    )
+    .unwrap();
+    let resumed = run_sync(&db, GatewayUsageTool::Grok, root.path());
+    assert_eq!(resumed.inserted_records, 1);
+    assert_eq!(resumed.skipped_records, 1);
+    assert_eq!(
+        grok_request_ids(&db),
+        vec![format!("SESSION:grok:{session_id}:prompt:t-new:grok-build")]
+    );
+
+    db.with_conn(|conn| {
+        conn.execute("UPDATE proxy_request_logs SET created_at = ?1", [old])
+            .map_err(|error| error.to_string())?;
+        usage_stats::rollup_and_prune(conn, 7)
+    })
+    .unwrap();
+    let summary = usage_stats::usage_summary(
+        &db,
+        None,
+        None,
+        Some(&GatewayUsageToolFilter::from(GatewayUsageTool::Grok)),
+        true,
+    )
+    .unwrap();
+    assert_eq!(summary.total_requests, 2);
+}
+
+#[test]
+fn grok_host_usage_files_discovers_both_storage_roots_and_rebuild_counts_them() {
+    let root = tempfile::tempdir().unwrap();
+    let host_path = write_grok_host_usage(
+        root.path(),
+        "agent-host",
+        "sess-cli",
+        &grok_host_usage_json(
+            "sess-cli",
+            vec![grok_host_turn(1, "t1", THEN, "grok-build", 100, 10, 0)],
+        ),
+    );
+    let daemon_path = write_grok_host_usage(
+        root.path(),
+        "agent-host-daemon",
+        "sess-desktop",
+        &grok_host_usage_json(
+            "sess-desktop",
+            vec![grok_host_turn(1, "t1", THEN, "grok-build", 100, 10, 0)],
+        ),
+    );
+    let nested = root.path().join("agent-host/sessions/sess-nested/extra");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(
+        nested.join("usage.json"),
+        grok_host_usage_json("sess-nested", vec![]),
+    )
+    .unwrap();
+
+    let mut expected = vec![host_path.clone(), daemon_path.clone()];
+    expected.sort();
+    let mut files = super::super::grok::host_usage_files(&[root.path().to_path_buf()]);
+    files.sort();
+    assert_eq!(files, expected);
+
+    let direct = super::super::grok::host_usage_files(&[root
+        .path()
+        .join("agent-host")
+        .join("sessions")]);
+    assert_eq!(direct, vec![host_path]);
+
+    let mut legacy = super::super::grok::host_usage_files(&[root.path().join("sessions")]);
+    legacy.sort();
+    assert_eq!(legacy, expected);
+
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    let scanned = scan_rebuild_sources(
+        &db,
+        &[(GatewayUsageTool::Grok, root.path().to_path_buf())],
+        None,
+        NOW,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(scanned, 2);
+}
+
 fn desktop_fixture(root: &Path, include_transcript: bool, timestamp: i64) -> (PathBuf, Value) {
     let audit = root.join("local-session/audit.jsonl");
     fs::create_dir_all(audit.parent().unwrap()).unwrap();

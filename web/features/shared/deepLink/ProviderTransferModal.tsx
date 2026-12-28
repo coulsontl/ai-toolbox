@@ -68,6 +68,8 @@ const ProviderTransferModal: React.FC<Props> = ({ request, mode, credentialUnava
 
   const updateDraft = (fields: Partial<DeepLinkImportRequest>) => setDraft((current) => current ? { ...current, ...fields } : current);
   const legacyConfig = Boolean(draft?.config || draft?.extra);
+  const displayModels = draft?.models?.length ? draft.models : preview?.models ?? [];
+  const displayDefaultModel = draft?.model ?? (legacyConfig ? displayModels[0]?.id : undefined);
   const missingCredential = credentialUnavailable && !draft?.apiKey?.trim();
   const missingFormat = mode === 'share' && !draft?.apiFormat && !draft?.gatewayProfile;
   const disabled = importing || checking || !preview || missingCredential || missingFormat;
@@ -148,14 +150,14 @@ const ProviderTransferModal: React.FC<Props> = ({ request, mode, credentialUnava
           </div>
           <div className={styles.field}>
             <label htmlFor={`${fieldId}-models`}>{t('common.deepLink.fieldModels')}</label>
-            <Select id={`${fieldId}-models`} mode="tags" value={(draft.models ?? []).map((model) => model.id)} disabled={importing || legacyConfig}
-              options={(draft.models ?? []).map((model) => ({ value: model.id, label: model.name ? `${model.name} (${model.id})` : model.id }))}
+            <Select id={`${fieldId}-models`} mode="tags" value={displayModels.map((model) => model.id)} disabled={importing || legacyConfig}
+              options={displayModels.map((model) => ({ value: model.id, label: model.name ? `${model.name} (${model.id})` : model.id }))}
               onChange={updateModels} tokenSeparators={[',']} maxTagCount="responsive" />
           </div>
           <div className={styles.field}>
             <label htmlFor={`${fieldId}-model`}>{t('common.deepLink.fieldDefaultModel')}</label>
-            <Select id={`${fieldId}-model`} allowClear showSearch value={draft.model} disabled={importing || legacyConfig}
-              options={(draft.models ?? []).map((model) => ({ value: model.id, label: model.id }))}
+            <Select id={`${fieldId}-model`} allowClear showSearch value={displayDefaultModel} disabled={importing || legacyConfig}
+              options={displayModels.map((model) => ({ value: model.id, label: model.id }))}
               onChange={(model) => updateDraft({ model })} />
           </div>
           <div className={styles.field}>

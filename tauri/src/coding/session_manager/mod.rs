@@ -1964,7 +1964,7 @@ fn delete_session_from_meta(
             gemini_cli::delete_session(Path::new(&session.source_path))?;
         }
         ToolSessionContext::OpenClaw { .. } => {
-            open_claw::delete_session(Path::new(&session.source_path))?;
+            open_claw::delete_session(&session.source_path)?;
         }
         ToolSessionContext::OpenCode { config_path, .. } => {
             open_code::delete_session(&session.source_path, opencode_reads_v2(config_path))?;
@@ -2647,7 +2647,7 @@ fn build_native_snapshot(
         }),
         ToolSessionContext::OpenClaw { agents_root } => Ok(NativeSnapshot {
             format: SNAPSHOT_FORMAT_OPENCLAW.to_string(),
-            payload: open_claw::export_native_snapshot(agents_root, Path::new(source_path))?,
+            payload: open_claw::export_native_snapshot(agents_root, source_path)?,
         }),
         ToolSessionContext::OpenCode {
             runtime_location,
@@ -2930,7 +2930,7 @@ fn load_messages(
         ToolSessionContext::Codex { .. } => codex::load_messages(Path::new(source_path)),
         ToolSessionContext::ClaudeCode { .. } => claude_code::load_messages(Path::new(source_path)),
         ToolSessionContext::GeminiCli { .. } => gemini_cli::load_messages(Path::new(source_path)),
-        ToolSessionContext::OpenClaw { .. } => open_claw::load_messages(Path::new(source_path)),
+        ToolSessionContext::OpenClaw { .. } => open_claw::load_messages(source_path),
         ToolSessionContext::OpenCode { config_path, .. } => {
             open_code::load_messages(source_path, opencode_reads_v2(config_path))
         }
@@ -3098,7 +3098,7 @@ fn scan_session_content_for_query(
             gemini_cli::scan_messages_for_query(Path::new(source_path), query_lower)
         }
         ToolSessionContext::OpenClaw { .. } => {
-            open_claw::scan_messages_for_query(Path::new(source_path), query_lower)
+            open_claw::scan_messages_for_query(source_path, query_lower)
         }
         ToolSessionContext::OpenCode { config_path, .. } => open_code::scan_messages_for_query(
             source_path,

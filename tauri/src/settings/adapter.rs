@@ -110,6 +110,11 @@ pub fn from_db_value(value: Value) -> AppSettings {
         antigravity_process_restart_mode: get_antigravity_process_restart_mode(&value),
         codex_daemon_restart_mode: get_codex_daemon_restart_mode(&value),
         opencode_runtime_restart_mode: get_opencode_runtime_restart_mode(&value),
+        confirm_before_desktop_app_restart: get_bool(
+            &value,
+            "confirm_before_desktop_app_restart",
+            true,
+        ),
         codex_unified_session_history_enabled: get_bool(
             &value,
             "codex_unified_session_history_enabled",
@@ -1732,6 +1737,22 @@ mod tests {
             settings.opencode_runtime_restart_mode,
             DEFAULT_OPENCODE_RUNTIME_RESTART_MODE
         );
+    }
+
+    #[test]
+    fn confirm_before_desktop_app_restart_defaults_to_true() {
+        assert!(from_db_value(json!({})).confirm_before_desktop_app_restart);
+    }
+
+    #[test]
+    fn confirm_before_desktop_app_restart_round_trips_explicit_false() {
+        let settings = from_db_value(json!({
+            "confirm_before_desktop_app_restart": false,
+        }));
+        assert!(!settings.confirm_before_desktop_app_restart);
+
+        let round_tripped = from_db_value(to_db_value(&settings));
+        assert!(!round_tripped.confirm_before_desktop_app_restart);
     }
 
     #[test]

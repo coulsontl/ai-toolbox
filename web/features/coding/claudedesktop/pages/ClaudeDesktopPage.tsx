@@ -8,6 +8,7 @@ import {
   ImportOutlined,
   FileTextOutlined,
   MessageOutlined,
+  ReloadOutlined,
 } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
@@ -55,6 +56,7 @@ import {
 import { claudeDesktopPromptApi } from '@/services/claudeDesktopPromptApi';
 import { GlobalPromptSettings } from '@/features/coding/shared/prompt';
 import { SessionManagerPanel } from '@/features/coding/shared/sessionManager';
+import { useDesktopAppRestart } from '@/features/coding/shared/desktopAppRestart';
 import {
   PROVIDER_SORT_MODES,
   backupProvidersBeforeDelete,
@@ -361,6 +363,16 @@ const ClaudeDesktopPage: React.FC = () => {
   const { shareProvider, shareModal } = useProviderSharing('claudedesktop', () => loadConfig());
   const { claudeProviderRefreshKey } = useRefreshStore();
   const { sidebarHiddenByPage, setSidebarHidden } = useSettingsStore();
+  const {
+    installed: claudeDesktopInstalled,
+    restarting: claudeDesktopRestarting,
+    triggerRestart: triggerClaudeDesktopRestart,
+    notifyRestartAvailable: notifyClaudeDesktopRestartAvailable,
+    showSuccessWithRestartNotice: showClaudeDesktopSuccessWithRestartNotice,
+  } = useDesktopAppRestart({
+    appId: 'claude_desktop',
+    displayName: 'Claude Desktop',
+  });
   const [loading, setLoading] = React.useState(false);
   const [pathInfo, setPathInfo] = React.useState<ClaudeDesktopPathInfo | null>(null);
   const [providers, setProviders] = React.useState<ClaudeDesktopProvider[]>([]);
@@ -666,13 +678,14 @@ const ClaudeDesktopPage: React.FC = () => {
         setGatewayCliStatus(status);
         await loadConfig();
       }}
+      onConfigApplied={showClaudeDesktopSuccessWithRestartNotice}
     />
   );
 
   const handleSelectProvider = async (provider: ClaudeDesktopProvider) => {
     try {
       await applyClaudeDesktopProvider(provider.id);
-      message.success(t('claudecode.apply.success'));
+      showClaudeDesktopSuccessWithRestartNotice(t('claudecode.apply.success'));
       noteProviderUsed(provider.id);
       await loadConfig();
       await refreshTrayMenu();
@@ -786,6 +799,9 @@ const ClaudeDesktopPage: React.FC = () => {
   const handleProviderSubmit = async (values: ClaudeDesktopFormValues) => {
     try {
       let savedProvider: ClaudeDesktopProvider | null = null;
+      const rewritesAppliedConfig = Boolean(
+        editingProvider && !isCopyMode && editingProvider.isApplied,
+      );
       const gatewayModeBeforeSave = resolveGatewayReengageMode(gatewayCliStatus);
       const gatewayAggregateBeforeSave = toGatewayAggregateReengageConfig(gatewayCliStatus);
       const shouldReengageGatewayProxy =
@@ -827,7 +843,11 @@ const ClaudeDesktopPage: React.FC = () => {
         },
       });
 
-      message.success(t('common.success'));
+      if (rewritesAppliedConfig) {
+        showClaudeDesktopSuccessWithRestartNotice(t('common.success'));
+      } else {
+        message.success(t('common.success'));
+      }
       setProviderModalOpen(false);
       setEditingProvider(null);
       setIsCopyMode(false);
@@ -1049,6 +1069,18 @@ const ClaudeDesktopPage: React.FC = () => {
           onOpenFolder={handleOpenFolder}
           onRefresh={handleRefreshPage}
           onMoreOptions={() => setSettingsModalOpen(true)}
+          extraActions={claudeDesktopInstalled ? (
+            <Button
+              type="text"
+              size="small"
+              icon={<ReloadOutlined />}
+              onClick={() => void triggerClaudeDesktopRestart()}
+              loading={claudeDesktopRestarting}
+              style={{ padding: 0, fontSize: 12 }}
+            >
+              {t('desktopApp.restartAction', { name: 'Claude Desktop' })}
+            </Button>
+          ) : undefined}
         />
         {pathInfo && !pathInfo.supported && (
           <div style={{ marginTop: -8, marginBottom: 12 }}>
@@ -1083,6 +1115,9 @@ const ClaudeDesktopPage: React.FC = () => {
               cliKey="claude_desktop"
               status={gatewayCliStatus}
               onStatusChange={setGatewayCliStatus}
+              onConfigChanged={() => {
+                void notifyClaudeDesktopRestartAvailable();
+              }}
             />
           }
           viewMode={viewMode}
@@ -1201,7 +1236,13 @@ const ClaudeDesktopPage: React.FC = () => {
       <ClaudeDesktopCommonConfigModal
         open={commonConfigModalOpen}
         onCancel={() => setCommonConfigModalOpen(false)}
-        onSuccess={() => message.success(t('common.success'))}
+        onSuccess={() => {
+          if (appliedProviderId) {
+            showClaudeDesktopSuccessWithRestartNotice(t('common.success'));
+          } else {
+            message.success(t('common.success'));
+          }
+        }}
       />
 
       {ccSwitchAvailable && (

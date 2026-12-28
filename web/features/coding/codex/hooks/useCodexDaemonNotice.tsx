@@ -16,6 +16,10 @@ import { useTranslation } from 'react-i18next';
 import { getCodexDaemonStatus, restartCodexDaemon } from '@/services/codexApi';
 import { useSettingsStore } from '@/stores';
 import {
+  openDesktopAppRestartConfirm,
+  resolveDesktopAppRestartConfirmation,
+} from '@/features/coding/shared/desktopAppRestart';
+import {
   describeCodexDaemonHolders,
   resolveCodexDaemonRestartAction,
 } from '../utils/codexDaemonNotice';
@@ -30,6 +34,30 @@ export const useCodexDaemonNotice = () => {
   );
   const [manualRestarting, setManualRestarting] = useState(false);
   const manualRestartInFlightRef = useRef(false);
+
+  const describeRestartCopy = useCallback(
+    (hasDaemon: boolean, hasDesktopApp: boolean) => ({
+      title:
+        hasDaemon && hasDesktopApp
+          ? t('codex.daemon.restartConfirmTitleBoth')
+          : hasDesktopApp
+            ? t('codex.daemon.restartConfirmTitleDesktop')
+            : t('codex.daemon.restartConfirmTitle'),
+      description:
+        hasDaemon && hasDesktopApp
+          ? t('codex.daemon.restartConfirmDescriptionBoth')
+          : hasDesktopApp
+            ? t('codex.daemon.restartConfirmDescriptionDesktop')
+            : t('codex.daemon.restartConfirmDescription'),
+      okText:
+        hasDaemon && hasDesktopApp
+          ? t('codex.daemon.restartBoth')
+          : hasDesktopApp
+            ? t('codex.daemon.restartDesktopApp')
+            : t('codex.daemon.restart'),
+    }),
+    [t],
+  );
 
   /**
    * Run the restart and report the outcome. Shared by the confirmed (manual)
@@ -148,24 +176,27 @@ export const useCodexDaemonNotice = () => {
             type="primary"
             size="small"
             onClick={() => {
-              modal.confirm({
-                title: hasDaemon && hasDesktopApp
-                  ? t('codex.daemon.restartConfirmTitleBoth')
-                  : hasDesktopApp
-                    ? t('codex.daemon.restartConfirmTitleDesktop')
-                    : t('codex.daemon.restartConfirmTitle'),
-                content: hasDaemon && hasDesktopApp
-                  ? t('codex.daemon.restartConfirmDescriptionBoth')
-                  : hasDesktopApp
-                    ? t('codex.daemon.restartConfirmDescriptionDesktop')
-                    : t('codex.daemon.restartConfirmDescription'),
-                okText: hasDaemon && hasDesktopApp
-                  ? t('codex.daemon.restartBoth')
-                  : hasDesktopApp
-                    ? t('codex.daemon.restartDesktopApp')
-                    : t('codex.daemon.restart'),
+              const confirmBefore =
+                useSettingsStore.getState().confirmBeforeDesktopAppRestart;
+              const confirmationMode = resolveDesktopAppRestartConfirmation(
+                { hasBackgroundHolder: hasDaemon, hasDesktopApp },
+                confirmBefore,
+              );
+              if (confirmationMode === 'direct') {
+                notification.destroy(notificationKey);
+                void runRestart({ hasDaemon, hasDesktopApp });
+                return;
+              }
+              const copy = describeRestartCopy(hasDaemon, hasDesktopApp);
+              openDesktopAppRestartConfirm({
+                modal,
+                title: copy.title,
+                description: copy.description,
+                okText: copy.okText,
                 cancelText: t('common.cancel'),
-                onOk: async () => {
+                includeDontAskAgain: confirmationMode === 'confirm-with-dont-ask',
+                dontAskAgainLabel: t('desktopApp.dontAskAgain'),
+                onConfirm: async () => {
                   // Drop the prompt either way; the outcome arrives as a
                   // message, so leaving it up would contradict the toast.
                   notification.destroy(notificationKey);
@@ -183,7 +214,14 @@ export const useCodexDaemonNotice = () => {
         </Space>
       ),
     });
-  }, [codexDaemonRestartMode, modal, notification, runRestart, t]);
+  }, [
+    codexDaemonRestartMode,
+    describeRestartCopy,
+    modal,
+    notification,
+    runRestart,
+    t,
+  ]);
 
   /**
    * Probe and ask the user to confirm a manual restart of Codex, regardless of
@@ -216,37 +254,43 @@ export const useCodexDaemonNotice = () => {
     const { hasDaemon, hasDesktopApp } = describeCodexDaemonHolders(
       status.holders ?? [],
     );
-    modal.confirm({
-      title: hasDaemon && hasDesktopApp
-        ? t('codex.daemon.restartConfirmTitleBoth')
-        : hasDesktopApp
-          ? t('codex.daemon.restartConfirmTitleDesktop')
-          : t('codex.daemon.restartConfirmTitle'),
-      content: hasDaemon && hasDesktopApp
-        ? t('codex.daemon.restartConfirmDescriptionBoth')
-        : hasDesktopApp
-          ? t('codex.daemon.restartConfirmDescriptionDesktop')
-          : t('codex.daemon.restartConfirmDescription'),
-      okText: hasDaemon && hasDesktopApp
-        ? t('codex.daemon.restartBoth')
-        : hasDesktopApp
-          ? t('codex.daemon.restartDesktopApp')
-          : t('codex.daemon.restart'),
+    const releaseManualRestart = () => {
+      manualRestartInFlightRef.current = false;
+      setManualRestarting(false);
+    };
+    const confirmBefore =
+      useSettingsStore.getState().confirmBeforeDesktopAppRestart;
+    const confirmationMode = resolveDesktopAppRestartConfirmation(
+      { hasBackgroundHolder: hasDaemon, hasDesktopApp },
+      confirmBefore,
+    );
+    if (confirmationMode === 'direct') {
+      try {
+        await runRestart({ hasDaemon, hasDesktopApp });
+      } finally {
+        releaseManualRestart();
+      }
+      return;
+    }
+    const copy = describeRestartCopy(hasDaemon, hasDesktopApp);
+    openDesktopAppRestartConfirm({
+      modal,
+      title: copy.title,
+      description: copy.description,
+      okText: copy.okText,
       cancelText: t('common.cancel'),
-      onOk: async () => {
+      includeDontAskAgain: confirmationMode === 'confirm-with-dont-ask',
+      dontAskAgainLabel: t('desktopApp.dontAskAgain'),
+      onConfirm: async () => {
         try {
           await runRestart({ hasDaemon, hasDesktopApp });
         } finally {
-          manualRestartInFlightRef.current = false;
-          setManualRestarting(false);
+          releaseManualRestart();
         }
       },
-      onCancel: () => {
-        manualRestartInFlightRef.current = false;
-        setManualRestarting(false);
-      },
+      onCancel: releaseManualRestart,
     });
-  }, [message, modal, runRestart, t]);
+  }, [describeRestartCopy, message, modal, runRestart, t]);
 
   return {
     notifyIfDaemonHoldsStaleConfig,

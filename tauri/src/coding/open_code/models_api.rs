@@ -10,8 +10,8 @@ use crate::http_client;
 use crate::settings::proxy_pool::ProxySelection;
 use futures_util::StreamExt;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
-use std::time::Instant;
+use std::collections::{BTreeMap, HashSet};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 /// API type for fetching models
@@ -786,7 +786,7 @@ pub(crate) async fn fetch_provider_models_with_db_and_header_transform_and_proxy
     // Send request
     let response = client
         .get(&url)
-        .headers(header_map)
+        .headers(header_map.clone())
         .send()
         .await
         .map_err(|e| format!("Request failed: {}", e))?;
@@ -798,57 +798,32 @@ pub(crate) async fn fetch_provider_models_with_db_and_header_transform_and_proxy
         return Err(format!("API error: {} - {}", status, body));
     }
 
-    // Parse response based on SDK type and API type
-    let models: Vec<FetchedModel> = match (request.api_type, request.sdk_type.as_deref()) {
-        (ApiType::Native, Some("@ai-sdk/google")) => {
-            // Parse Google AI response format
-            let google_response: GoogleModelsResponse = response
-                .json()
-                .await
-                .map_err(|e| format!("Failed to parse Google response: {}", e))?;
+    // Read the first page as text so the model list and any pagination cursor
+    // come from the same body. The first request itself stays untouched, so
+    // providers that never paginate behave exactly as before.
+    let response_text = response
+        .text()
+        .await
+        .map_err(|e| format!("Failed to read response: {}", e))?;
+    let first_page = parse_models_page(
+        &response_text,
+        &request.api_type,
+        request.sdk_type.as_deref(),
+    )?;
+    let mut models = first_page.models;
 
-            google_response
-                .models
-                .into_iter()
-                .map(|m| {
-                    // Google model name format: "models/gemini-1.5-pro"
-                    // Extract the model ID part after "models/"
-                    let id = m
-                        .name
-                        .strip_prefix("models/")
-                        .unwrap_or(&m.name)
-                        .to_string();
-                    FetchedModel {
-                        id: id.clone(),
-                        name: m.display_name.or(Some(id)),
-                        owned_by: Some("google".to_string()),
-                        created: None,
-                    }
-                })
-                .collect()
-        }
-        (ApiType::Native, Some("@ai-sdk/anthropic")) => {
-            // Anthropic-compatible gateways may expose either the Anthropic model
-            // list schema or the OpenAI-compatible schema. Read the body once and
-            // accept both so authentication and schema quirks do not make discovery
-            // fail when inference itself is compatible.
-            let response_text = response
-                .text()
-                .await
-                .map_err(|e| format!("Failed to read Anthropic response: {}", e))?;
-
-            parse_anthropic_models_response(&response_text)?
-        }
-        _ => {
-            // Parse OpenAI compatible response format
-            let response_text = response
-                .text()
-                .await
-                .map_err(|e| format!("Failed to read response: {}", e))?;
-
-            parse_generic_models_response(&response_text)?
-        }
-    };
+    if let Some(cursor) = first_page.next_cursor {
+        append_remaining_model_pages(
+            &client,
+            &url,
+            &header_map,
+            cursor,
+            &mut models,
+            &request.api_type,
+            request.sdk_type.as_deref(),
+        )
+        .await;
+    }
 
     let total = models.len();
 
@@ -923,6 +898,253 @@ fn parse_generic_models_response(response_text: &str) -> Result<Vec<FetchedModel
         "Failed to parse models response. Response was: {}",
         response_text
     ))
+}
+
+// ============================================================================
+// Model list pagination
+// ============================================================================
+
+/// Time budget for every request after the first page, combined.
+const MODELS_PAGING_TIMEOUT_SECS: u64 = 15;
+/// Hard cap on extra pages so an upstream that always reports `has_more`
+/// cannot keep discovery running forever.
+const MODELS_PAGING_MAX_EXTRA_PAGES: usize = 20;
+/// Per-page limits tried in order on later pages: Anthropic accepts up to
+/// 1000, some providers reject anything above 100 with 400/422, and the last
+/// step omits `limit` so the provider falls back to its own default.
+const MODELS_PAGE_LIMITS: &[Option<u32>] = &[Some(1000), Some(100), None];
+
+/// One parsed model-list page plus the cursor for the next page.
+struct ModelsPage {
+    models: Vec<FetchedModel>,
+    next_cursor: Option<String>,
+}
+
+/// Parse a model-list response body and extract an optional next-page cursor.
+fn parse_models_page(
+    response_text: &str,
+    api_type: &ApiType,
+    sdk_type: Option<&str>,
+) -> Result<ModelsPage, String> {
+    let models: Vec<FetchedModel> = match (api_type, sdk_type) {
+        (ApiType::Native, Some("@ai-sdk/google")) => {
+            // Parse Google AI response format
+            let google_response: GoogleModelsResponse = serde_json::from_str(response_text)
+                .map_err(|e| format!("Failed to parse Google response: {}", e))?;
+
+            google_response
+                .models
+                .into_iter()
+                .map(|m| {
+                    // Google model name format: "models/gemini-1.5-pro"
+                    // Extract the model ID part after "models/"
+                    let id = m
+                        .name
+                        .strip_prefix("models/")
+                        .unwrap_or(&m.name)
+                        .to_string();
+                    FetchedModel {
+                        id: id.clone(),
+                        name: m.display_name.or(Some(id)),
+                        owned_by: Some("google".to_string()),
+                        created: None,
+                    }
+                })
+                .collect()
+        }
+        (ApiType::Native, Some("@ai-sdk/anthropic")) => {
+            // Anthropic-compatible gateways may expose either the Anthropic model
+            // list schema or the OpenAI-compatible schema. Accept both so
+            // authentication and schema quirks do not make discovery fail when
+            // inference itself is compatible.
+            parse_anthropic_models_response(response_text)?
+        }
+        _ => parse_generic_models_response(response_text)?,
+    };
+
+    let next_cursor = serde_json::from_str::<Value>(response_text)
+        .ok()
+        .and_then(|value| next_page_cursor_from_value(&value));
+    Ok(ModelsPage {
+        models,
+        next_cursor,
+    })
+}
+
+/// Extract the next-page cursor from a raw model-list response.
+///
+/// Anthropic-style endpoints return `{"has_more": true, "last_id": "..."}` and
+/// expect `after_id=<last_id>` on the next request. OpenAI-compatible/generic
+/// responses use the same pair, or return `next_page_token` instead; both are
+/// fed through the same `after_id` query parameter. `has_more: false` always
+/// ends pagination.
+fn next_page_cursor_from_value(value: &Value) -> Option<String> {
+    let object = value.as_object()?;
+    let has_more = object.get("has_more").and_then(Value::as_bool);
+    if has_more == Some(false) {
+        return None;
+    }
+    if has_more == Some(true) {
+        if let Some(last_id) = object
+            .get("last_id")
+            .and_then(Value::as_str)
+            .filter(|last_id| !last_id.is_empty())
+        {
+            return Some(last_id.to_string());
+        }
+    }
+    object
+        .get("next_page_token")
+        .and_then(Value::as_str)
+        .filter(|token| !token.is_empty())
+        .map(str::to_string)
+}
+
+/// Add `after_id` / `limit` to the model-list URL while keeping any existing
+/// query parameters (for example `?type=chat` or a Google `key=`).
+fn build_models_page_url(
+    url: &str,
+    after_id: &str,
+    limit: Option<u32>,
+) -> Result<url::Url, url::ParseError> {
+    let mut page_url = url::Url::parse(url)?;
+    let kept: Vec<(String, String)> = page_url
+        .query_pairs()
+        .into_owned()
+        .filter(|(key, _)| key != "after_id" && key != "limit")
+        .collect();
+    {
+        let mut query = page_url.query_pairs_mut();
+        query.clear().extend_pairs(kept);
+        query.append_pair("after_id", after_id);
+        if let Some(limit) = limit {
+            query.append_pair("limit", &limit.to_string());
+        }
+    }
+    Ok(page_url)
+}
+
+enum ModelPageFetchError {
+    /// 400 / 422: most likely the provider rejects this `limit`, so a smaller
+    /// limit is worth trying.
+    RejectedLimit(reqwest::StatusCode),
+    Failed(String),
+}
+
+async fn fetch_model_page(
+    client: &reqwest::Client,
+    url: &str,
+    header_map: &HeaderMap,
+    after_id: &str,
+    limit: Option<u32>,
+    timeout: Duration,
+    api_type: &ApiType,
+    sdk_type: Option<&str>,
+) -> Result<ModelsPage, ModelPageFetchError> {
+    let page_url = build_models_page_url(url, after_id, limit)
+        .map_err(|e| ModelPageFetchError::Failed(format!("invalid models URL: {}", e)))?;
+    let response = client
+        .get(page_url)
+        .headers(header_map.clone())
+        .timeout(timeout)
+        .send()
+        .await
+        .map_err(|e| ModelPageFetchError::Failed(format!("request failed: {}", e)))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(match status {
+            reqwest::StatusCode::BAD_REQUEST | reqwest::StatusCode::UNPROCESSABLE_ENTITY => {
+                ModelPageFetchError::RejectedLimit(status)
+            }
+            _ => ModelPageFetchError::Failed(format!("HTTP {}", status)),
+        });
+    }
+    let response_text = response
+        .text()
+        .await
+        .map_err(|e| ModelPageFetchError::Failed(format!("failed to read response: {}", e)))?;
+    parse_models_page(&response_text, api_type, sdk_type)
+        .map_err(ModelPageFetchError::Failed)
+}
+
+/// Fetch and merge the pages after the first one.
+///
+/// Later-page failures keep everything already collected: a partial model list
+/// is more useful than failing the whole discovery. Paging stops when the
+/// provider reports no next page, a page adds no new model id, the extra-page
+/// cap is reached, or the time budget runs out.
+async fn append_remaining_model_pages(
+    client: &reqwest::Client,
+    url: &str,
+    header_map: &HeaderMap,
+    mut cursor: String,
+    models: &mut Vec<FetchedModel>,
+    api_type: &ApiType,
+    sdk_type: Option<&str>,
+) {
+    let deadline = Instant::now() + Duration::from_secs(MODELS_PAGING_TIMEOUT_SECS);
+    let mut seen: HashSet<String> = models.iter().map(|model| model.id.clone()).collect();
+    let mut limits = MODELS_PAGE_LIMITS.iter().copied();
+    let mut limit = limits.next().flatten();
+
+    for _ in 0..MODELS_PAGING_MAX_EXTRA_PAGES {
+        let page = loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                warn_incomplete_models(url, "paging timed out");
+                return;
+            }
+            match fetch_model_page(
+                client, url, header_map, &cursor, limit, remaining, api_type, sdk_type,
+            )
+            .await
+            {
+                Ok(page) => break page,
+                Err(ModelPageFetchError::RejectedLimit(status)) => {
+                    if let Some(smaller_limit) = limits.next() {
+                        limit = smaller_limit;
+                        continue;
+                    }
+                    warn_incomplete_models(url, &format!("HTTP {}", status));
+                    return;
+                }
+                Err(ModelPageFetchError::Failed(reason)) => {
+                    warn_incomplete_models(url, &reason);
+                    return;
+                }
+            }
+        };
+
+        let next_cursor = page.next_cursor;
+        let before = models.len();
+        models.extend(
+            page.models
+                .into_iter()
+                .filter(|model| seen.insert(model.id.clone())),
+        );
+        match next_cursor {
+            None => return,
+            // An upstream that ignores `after_id` keeps returning the same
+            // page; without new model ids there is nothing left to collect.
+            Some(_) if models.len() == before => {
+                warn_incomplete_models(url, "page returned no new models");
+                return;
+            }
+            Some(next) => cursor = next,
+        }
+    }
+    warn_incomplete_models(url, "too many pages");
+}
+
+fn warn_incomplete_models(url: &str, reason: &str) {
+    // Drop the query string before logging: a custom model-list URL may carry
+    // credentials (Google native appends `?key=...`).
+    let log_url = url.split('?').next().unwrap_or(url);
+    log::warn!(
+        "[ModelFetch] Model list from {} may be incomplete: {}",
+        log_url,
+        reason.chars().take(200).collect::<String>()
+    );
 }
 
 // ============================================================================
@@ -2673,5 +2895,434 @@ mod tests {
         ] {
             assert_eq!(join_connectivity_url(base, path), expected, "{base}");
         }
+    }
+
+    // ========================================================================
+    // Model list pagination tests
+    // ========================================================================
+
+    /// Minimal HTTP server for paginated model-list tests. Responds with
+    /// `Connection: close` so every request arrives on its own connection.
+    struct MockModelsServer {
+        base_url: String,
+        queries: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl MockModelsServer {
+        fn start(handler: impl Fn(&str) -> (u16, String) + Send + Sync + 'static) -> Self {
+            use std::io::{Read, Write};
+            use std::net::TcpListener;
+            use std::sync::atomic::{AtomicBool, Ordering};
+            use std::sync::{Arc, Mutex};
+            use std::time::Duration;
+
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock models server");
+            let address = listener.local_addr().expect("mock server address");
+            let queries = Arc::new(Mutex::new(Vec::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let handler = Arc::new(handler);
+            let thread_queries = Arc::clone(&queries);
+            let thread_stop = Arc::clone(&stop);
+            let handle = std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    if thread_stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let Ok(mut stream) = stream else { break };
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let mut bytes = Vec::new();
+                    let mut buffer = [0u8; 4096];
+                    while !bytes.windows(4).any(|window| window == b"\r\n\r\n") {
+                        match stream.read(&mut buffer) {
+                            Ok(0) => break,
+                            Ok(count) => bytes.extend_from_slice(&buffer[..count]),
+                            Err(_) => break,
+                        }
+                    }
+                    let request_text = String::from_utf8_lossy(&bytes);
+                    let target = request_text
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let query = target.split_once('?').map(|(_, query)| query).unwrap_or("");
+                    thread_queries.lock().unwrap().push(query.to_string());
+                    let (status, body) = handler(query);
+                    let reason = match status {
+                        200 => "OK",
+                        400 => "Bad Request",
+                        422 => "Unprocessable Entity",
+                        502 => "Bad Gateway",
+                        _ => "Error",
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        status,
+                        reason,
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                }
+            });
+            Self {
+                base_url: format!("http://{}", address),
+                queries,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn queries(&self) -> Vec<String> {
+            self.queries.lock().unwrap().clone()
+        }
+    }
+
+    impl Drop for MockModelsServer {
+        fn drop(&mut self) {
+            use std::sync::atomic::Ordering;
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(address) = self.base_url.strip_prefix("http://") {
+                let _ = std::net::TcpStream::connect(address);
+            }
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn parse_query_pairs(query: &str) -> std::collections::HashMap<String, String> {
+        query
+            .split('&')
+            .filter(|pair| !pair.is_empty())
+            .filter_map(|pair| pair.split_once('='))
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect()
+    }
+
+    fn paged_models_handler(
+        total: usize,
+        max_limit: usize,
+        fail_after_first: bool,
+    ) -> impl Fn(&str) -> (u16, String) + Send + Sync + 'static {
+        move |query| {
+            let params = parse_query_pairs(query);
+            let after = params.get("after_id");
+            if after.is_some() && fail_after_first {
+                return (502, r#"{"error":"upstream failed"}"#.to_string());
+            }
+            let limit = params
+                .get("limit")
+                .map(|value| value.parse::<usize>().unwrap())
+                .unwrap_or(20);
+            if limit > max_limit {
+                return (400, "{}".to_string());
+            }
+            let start = match after {
+                Some(id) => id.trim_start_matches("model-").parse::<usize>().unwrap() + 1,
+                None => 0,
+            };
+            let end = start.saturating_add(limit).min(total);
+            let data: Vec<Value> = (start..end)
+                .map(|index| json!({"id": format!("model-{index:03}"), "type": "model"}))
+                .collect();
+            let body = json!({
+                "data": data,
+                "has_more": end < total,
+                "last_id": format!("model-{:03}", end.saturating_sub(1)),
+            });
+            (200, body.to_string())
+        }
+    }
+
+    async fn fetch_models_from_mock(
+        server: &MockModelsServer,
+        sdk_type: Option<&str>,
+        api_type: ApiType,
+        custom_url: Option<String>,
+    ) -> Result<Vec<FetchedModel>, String> {
+        let temp = tempfile::tempdir().expect("temp db dir");
+        let state = SqliteDbState::open(temp.path().join("ai-toolbox.db")).expect("open test db");
+        let request = FetchModelsRequest {
+            provider_id: None,
+            base_url: format!("{}/v1", server.base_url),
+            api_key: Some("test-key".to_string()),
+            headers: None,
+            api_type,
+            sdk_type: sdk_type.map(str::to_string),
+            custom_url,
+            config_value_mode: None,
+        };
+        let direct_proxy = ProxySelection {
+            mode: "direct".to_string(),
+            proxy_id: None,
+        };
+        fetch_provider_models_with_db_and_header_transform_and_proxy(
+            &state,
+            request,
+            None,
+            Some(&direct_proxy),
+        )
+        .await
+        .map(|response| response.models)
+    }
+
+    #[test]
+    fn next_page_cursor_tolerates_odd_shapes() {
+        let cursor = |extra: &str| {
+            let value: Value =
+                serde_json::from_str(&format!(r#"{{"data":[{{"id":"a"}}]{extra}}}"#)).unwrap();
+            next_page_cursor_from_value(&value)
+        };
+        assert_eq!(
+            cursor(r#","has_more":true,"last_id":"a""#).as_deref(),
+            Some("a")
+        );
+        assert_eq!(
+            cursor(r#","has_more":true,"next_page_token":"tok""#).as_deref(),
+            Some("tok")
+        );
+        assert_eq!(
+            cursor(r#","next_page_token":"tok""#).as_deref(),
+            Some("tok")
+        );
+        for extra in [
+            "",
+            r#","has_more":false,"last_id":"a""#,
+            r#","has_more":false,"last_id":"a","next_page_token":"tok""#,
+            r#","has_more":true"#,
+            r#","has_more":true,"last_id":null"#,
+            r#","has_more":true,"last_id":"""#,
+            r#","has_more":true,"last_id":7"#,
+            r#","has_more":"yes","last_id":"a""#,
+            r#","next_page_token":"""#,
+            r#","next_page_token":null"#,
+        ] {
+            assert_eq!(cursor(extra), None, "{extra}");
+        }
+    }
+
+    #[test]
+    fn build_models_page_url_preserves_query_and_replaces_paging_params() {
+        assert_eq!(
+            build_models_page_url(
+                "https://api.example.com/v1/models?type=chat&after_id=old&limit=20",
+                "cursor-1",
+                Some(1000),
+            )
+            .unwrap()
+            .as_str(),
+            "https://api.example.com/v1/models?type=chat&after_id=cursor-1&limit=1000"
+        );
+        assert_eq!(
+            build_models_page_url("https://api.example.com/v1/models", "cursor-1", None)
+                .unwrap()
+                .as_str(),
+            "https://api.example.com/v1/models?after_id=cursor-1"
+        );
+        assert!(build_models_page_url("not a url", "cursor", None).is_err());
+    }
+
+    #[tokio::test]
+    async fn paged_model_list_is_read_to_the_end() {
+        let server = MockModelsServer::start(paged_models_handler(91, 1000, false));
+        let models =
+            fetch_models_from_mock(&server, Some("@ai-sdk/anthropic"), ApiType::Native, None)
+                .await
+                .expect("fetch paged models");
+        let ids: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
+        assert_eq!(ids.len(), 91);
+        assert_eq!(ids.last().copied(), Some("model-090"));
+        // The first request carries no paging parameters.
+        assert_eq!(
+            server.queries(),
+            vec!["", "after_id=model-019&limit=1000"]
+        );
+    }
+
+    #[tokio::test]
+    async fn paged_model_list_steps_down_to_an_accepted_limit() {
+        let server = MockModelsServer::start(paged_models_handler(250, 100, false));
+        let models =
+            fetch_models_from_mock(&server, Some("@ai-sdk/anthropic"), ApiType::Native, None)
+                .await
+                .expect("fetch stepped-down models");
+        assert_eq!(models.len(), 250);
+        // Once a limit is rejected the accepted one is reused on later pages.
+        assert_eq!(
+            server.queries(),
+            vec![
+                "",
+                "after_id=model-019&limit=1000",
+                "after_id=model-019&limit=100",
+                "after_id=model-119&limit=100",
+                "after_id=model-219&limit=100",
+            ]
+        );
+
+        // When even `limit=100` is rejected the provider's default is used.
+        let server = MockModelsServer::start(paged_models_handler(70, 20, false));
+        let models =
+            fetch_models_from_mock(&server, Some("@ai-sdk/anthropic"), ApiType::Native, None)
+                .await
+                .expect("fetch default-limit models");
+        assert_eq!(models.len(), 70);
+        assert_eq!(
+            server.queries(),
+            vec![
+                "",
+                "after_id=model-019&limit=1000",
+                "after_id=model-019&limit=100",
+                "after_id=model-019",
+                "after_id=model-039",
+                "after_id=model-059",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn paged_model_list_keeps_first_page_when_later_pages_fail() {
+        let server = MockModelsServer::start(paged_models_handler(91, 1000, true));
+        let models =
+            fetch_models_from_mock(&server, Some("@ai-sdk/anthropic"), ApiType::Native, None)
+                .await
+                .expect("keep first page when a later page fails");
+        assert_eq!(models.len(), 20);
+
+        // Exhausting the 400/422 limit ladder also keeps the first page.
+        let inner = paged_models_handler(91, 1000, false);
+        let server = MockModelsServer::start(move |query| {
+            if parse_query_pairs(query).contains_key("after_id") {
+                (422, "{}".to_string())
+            } else {
+                inner(query)
+            }
+        });
+        let models =
+            fetch_models_from_mock(&server, Some("@ai-sdk/anthropic"), ApiType::Native, None)
+                .await
+                .expect("keep first page when every limit is rejected");
+        assert_eq!(models.len(), 20);
+        assert_eq!(
+            server.queries(),
+            vec![
+                "",
+                "after_id=model-019&limit=1000",
+                "after_id=model-019&limit=100",
+                "after_id=model-019",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn paged_model_list_stops_when_cursor_is_ignored() {
+        // Every page restarts from the beginning and always claims `has_more`.
+        let server = MockModelsServer::start(|_query| {
+            let data: Vec<Value> = (0..20)
+                .map(|index| json!({"id": format!("model-{index:03}"), "type": "model"}))
+                .collect();
+            (
+                200,
+                json!({
+                    "data": data,
+                    "has_more": true,
+                    "last_id": "model-019",
+                })
+                .to_string(),
+            )
+        });
+        let models =
+            fetch_models_from_mock(&server, Some("@ai-sdk/anthropic"), ApiType::Native, None)
+                .await
+                .expect("stop when cursor is ignored");
+        // Stop once a page adds no new model ids, without duplicating entries.
+        assert_eq!(models.len(), 20);
+        assert_eq!(
+            server.queries(),
+            vec!["", "after_id=model-019&limit=1000"]
+        );
+    }
+
+    #[tokio::test]
+    async fn paged_model_list_stops_after_max_extra_pages() {
+        let server = MockModelsServer::start(|query| {
+            let params = parse_query_pairs(query);
+            let start = params
+                .get("after_id")
+                .map(|id| id.trim_start_matches("model-").parse::<usize>().unwrap() + 1)
+                .unwrap_or(0);
+            let end = start + 20;
+            let data: Vec<Value> = (start..end)
+                .map(|index| json!({"id": format!("model-{index:04}")}))
+                .collect();
+            let body = json!({
+                "data": data,
+                "has_more": true,
+                "last_id": format!("model-{:04}", end - 1),
+            });
+            (200, body.to_string())
+        });
+        let models =
+            fetch_models_from_mock(&server, Some("@ai-sdk/anthropic"), ApiType::Native, None)
+                .await
+                .expect("stop at the extra-page cap");
+        // First page + 20 extra pages, 20 models each.
+        assert_eq!(models.len(), 420);
+        assert_eq!(server.queries().len(), 21);
+    }
+
+    #[tokio::test]
+    async fn paged_model_list_keeps_existing_query() {
+        let server = MockModelsServer::start(paged_models_handler(30, 1000, false));
+        let models = fetch_models_from_mock(
+            &server,
+            Some("@ai-sdk/anthropic"),
+            ApiType::Native,
+            Some(format!("{}/v1/models?type=chat", server.base_url)),
+        )
+        .await
+        .expect("fetch models with existing query");
+        assert_eq!(models.len(), 30);
+        assert_eq!(
+            server.queries(),
+            vec!["type=chat", "type=chat&after_id=model-019&limit=1000"]
+        );
+    }
+
+    #[tokio::test]
+    async fn openai_compatible_next_page_token_is_followed() {
+        let server = MockModelsServer::start(|query| {
+            let params = parse_query_pairs(query);
+            match params.get("after_id").map(String::as_str) {
+                None => (
+                    200,
+                    json!({
+                        "object": "list",
+                        "data": [{"id": "gpt-a", "owned_by": "openai"}],
+                        "has_more": true,
+                        "next_page_token": "token-2"
+                    })
+                    .to_string(),
+                ),
+                Some("token-2") => (
+                    200,
+                    json!({
+                        "object": "list",
+                        "data": [{"id": "gpt-b", "owned_by": "openai"}],
+                        "next_page_token": null
+                    })
+                    .to_string(),
+                ),
+                other => panic!("unexpected cursor: {other:?}"),
+            }
+        });
+        let models = fetch_models_from_mock(&server, None, ApiType::OpenaiCompat, None)
+            .await
+            .expect("fetch next_page_token models");
+        let ids: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
+        assert_eq!(ids, vec!["gpt-a", "gpt-b"]);
+        assert_eq!(server.queries(), vec!["", "after_id=token-2&limit=1000"]);
     }
 }

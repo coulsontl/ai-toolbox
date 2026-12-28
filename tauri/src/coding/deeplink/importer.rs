@@ -46,6 +46,9 @@ pub struct DeepLinkImportPreview {
     /// Roles this build does not understand. They are dropped instead of
     /// failing the import, so the caller can tell the user what was lost.
     pub ignored_roles: Vec<String>,
+    /// Models the import will save, including a Codex `config.modelCatalog`
+    /// list carried by a legacy JSON config link.
+    pub models: Vec<SharedModel>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -381,6 +384,7 @@ pub(super) fn prepare_import(
         writes_runtime_files: !database_app,
         profile_preserved: target_profile.is_some(),
         ignored_roles,
+        models: request.connection.models.clone(),
     };
     Ok((request, database_app.then_some(meta), preview))
 }
@@ -438,6 +442,11 @@ fn prepare_legacy_import(
             settings["env"][key].as_str().map(str::to_string),
         )
     };
+    let preview_models = if request.app == "codex" {
+        codex_preview_models(&settings)
+    } else {
+        Vec::new()
+    };
     let preview = DeepLinkImportPreview {
         requires_gateway: format != native_format(&request.app),
         api_format: format,
@@ -445,8 +454,55 @@ fn prepare_legacy_import(
         writes_runtime_files: false,
         profile_preserved: false,
         ignored_roles: Vec::new(),
+        models: preview_models,
     };
     Ok((request, None, preview))
+}
+
+/// Normalized Codex `modelCatalog.models` → shared preview model rows.
+fn codex_preview_models(settings: &Value) -> Vec<SharedModel> {
+    settings
+        .get("modelCatalog")
+        .and_then(|catalog| catalog.get("models"))
+        .and_then(Value::as_array)
+        .map(|models| {
+            models
+                .iter()
+                .filter_map(|entry| {
+                    let id = entry.get("model").and_then(Value::as_str)?.trim();
+                    if id.is_empty() {
+                        return None;
+                    }
+                    let input = entry
+                        .get("modalities")
+                        .and_then(|modalities| modalities.get("input"))
+                        .and_then(Value::as_array)
+                        .map(|items| {
+                            items
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_string)
+                                .collect::<Vec<_>>()
+                        })
+                        .filter(|items| !items.is_empty());
+                    Some(SharedModel {
+                        id: id.to_string(),
+                        name: entry
+                            .get("displayName")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        context_window: entry
+                            .get("contextWindow")
+                            .and_then(Value::as_u64)
+                            .and_then(|window| u32::try_from(window).ok()),
+                        max_tokens: None,
+                        reasoning: None,
+                        input,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 #[tauri::command]
@@ -1084,6 +1140,112 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("actual-model"));
+    }
+
+    fn codex_config_request(config: Value) -> DeepLinkImportRequest {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine as _;
+        let encoded = URL_SAFE_NO_PAD.encode(config.to_string());
+        parse_deeplink_url(&format!(
+            "aitoolbox://v1/import?resource=provider&app=codex&name=Relay&apiKey=test-key&baseUrl=https%3A%2F%2Frelay.test&config={encoded}"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn codex_legacy_json_config_catalog_is_listed_in_preview_and_saved() {
+        let input = codex_config_request(json!({
+            "modelCatalog": {
+                "models": [
+                    {
+                        "model": "glm-5.3",
+                        "displayName": "GLM-5.3",
+                        "contextWindow": 128000,
+                        "inputModalities": ["text", "image"]
+                    },
+                    {
+                        "model": "deepseek-v4-pro",
+                        "displayName": "DeepSeek V4 Pro",
+                        "contextWindow": 1000000,
+                        "reasoningLevels": ["low", "high"]
+                    }
+                ]
+            }
+        }));
+        let (prepared, meta, preview) = prepare_import(&input, &Value::Null).unwrap();
+        assert!(meta.is_none());
+        assert_eq!(preview.api_format, "openai_responses");
+        assert_eq!(preview.base_url.as_deref(), Some("https://relay.test"));
+        assert!(!preview.requires_gateway);
+        assert_eq!(preview.models.len(), 2);
+        assert_eq!(preview.models[0].id, "glm-5.3");
+        assert_eq!(preview.models[0].name.as_deref(), Some("GLM-5.3"));
+        assert_eq!(preview.models[0].context_window, Some(128000));
+        assert_eq!(
+            preview.models[0].input,
+            Some(vec!["text".to_string(), "image".to_string()])
+        );
+        assert_eq!(preview.models[1].id, "deepseek-v4-pro");
+        assert_eq!(preview.models[1].context_window, Some(1000000));
+
+        let settings: Value =
+            serde_json::from_str(&build_codex_settings(&prepared).unwrap()).unwrap();
+        let models = settings["modelCatalog"]["models"].as_array().unwrap();
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0]["model"], "glm-5.3");
+        assert_eq!(
+            models[0]["modalities"],
+            json!({ "input": ["text", "image"] })
+        );
+        assert_eq!(models[1]["model"], "deepseek-v4-pro");
+        assert_eq!(models[1]["reasoningLevels"], json!(["low", "high"]));
+        assert!(settings["config"]
+            .as_str()
+            .unwrap()
+            .contains("model = \"glm-5.3\""));
+    }
+
+    #[test]
+    fn codex_legacy_invalid_model_catalog_is_rejected_during_preview() {
+        for bad in [
+            json!({ "modelCatalog": "invalid" }),
+            json!({
+                "modelCatalog": {
+                    "models": [{ "model": "m", "inputModalities": ["video"] }]
+                }
+            }),
+            json!({
+                "modelCatalog": {
+                    "models": [{
+                        "model": "m",
+                        "reasoningLevels": ["low"],
+                        "defaultReasoningLevel": "high"
+                    }]
+                }
+            }),
+        ] {
+            let input = codex_config_request(bad);
+            assert!(prepare_import(&input, &Value::Null).is_err());
+        }
+    }
+
+    #[test]
+    fn shared_models_are_listed_in_preview() {
+        let mut input = request("codex");
+        input.connection.models = serde_json::from_value(json!([
+            { "id": "model-a", "name": "Model A" },
+            { "id": "model-b", "contextWindow": 64000 }
+        ]))
+        .unwrap();
+        input.model = Some("model-a".to_string());
+        let (_, _, preview) = prepare_import(&input, &Value::Null).unwrap();
+        let ids: Vec<&str> = preview
+            .models
+            .iter()
+            .map(|model| model.id.as_str())
+            .collect();
+        assert_eq!(ids, ["model-a", "model-b"]);
+        assert_eq!(preview.models[0].name.as_deref(), Some("Model A"));
     }
 
     #[test]

@@ -116,8 +116,10 @@ impl TokenUsage {
         self.cache_read_tokens = max_option(self.cache_read_tokens, other.cache_read_tokens);
         self.cache_creation_tokens =
             max_option(self.cache_creation_tokens, other.cache_creation_tokens);
-        self.cache_creation_1h_tokens =
-            max_option(self.cache_creation_1h_tokens, other.cache_creation_1h_tokens);
+        self.cache_creation_1h_tokens = max_option(
+            self.cache_creation_1h_tokens,
+            other.cache_creation_1h_tokens,
+        );
         if self.envelope_id.is_none() {
             self.envelope_id = other.envelope_id;
         }
@@ -254,6 +256,26 @@ pub struct SseUsageCollector {
     /// (absent or zero). A placeholder start accepts any later positive delta,
     /// including a larger one — a real start only accepts a smaller correction.
     anthropic_start_input_placeholder: bool,
+    /// Gemini-protocol stream tracking (cc-switch 7d5eaa6df): whether only
+    /// thought parts have been seen so far, to spot an upstream that closes
+    /// naturally after thoughts without a finish/block/error reason.
+    gemini_thought_state: GeminiThoughtStreamState,
+    /// A non-null Gemini SSE `error` envelope was observed after HTTP 200
+    /// (cc-switch 6da6f679f); its status code is logged as the row status.
+    gemini_sse_error_seen: bool,
+    /// Last valid Gemini SSE `error.code` in 400..=599, if any.
+    gemini_sse_error_code: Option<u16>,
+    /// An oversized SSE event was discarded, so Gemini stream classification
+    /// (thought-only / error envelope) may be incomplete.
+    dropped_oversized_event: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum GeminiThoughtStreamState {
+    #[default]
+    Nothing,
+    OnlyThoughts,
+    Other,
 }
 
 /// The protocol-level terminal event kind carried by an SSE block. Required so
@@ -312,6 +334,10 @@ impl SseUsageCollector {
             // A stream that never sends `message_start` has no authoritative
             // start either, so the first delta fills it.
             anthropic_start_input_placeholder: true,
+            gemini_thought_state: GeminiThoughtStreamState::Nothing,
+            gemini_sse_error_seen: false,
+            gemini_sse_error_code: None,
+            dropped_oversized_event: false,
         }
     }
 
@@ -361,6 +387,29 @@ impl SseUsageCollector {
         self.service_tier
     }
 
+    /// Whether every non-empty Gemini candidate part observed so far was a
+    /// thought part (`thought: true` with no `functionCall`) and no finish,
+    /// block or error reason concluded the stream.
+    pub fn gemini_thoughts_only(&self) -> bool {
+        self.gemini_thought_state == GeminiThoughtStreamState::OnlyThoughts
+    }
+
+    /// Whether a Gemini SSE `error` envelope was observed in the stream.
+    pub fn gemini_sse_error_seen(&self) -> bool {
+        self.gemini_sse_error_seen
+    }
+
+    /// Last valid Gemini SSE `error.code` (400..=599) observed in the stream.
+    pub fn gemini_sse_error_code(&self) -> Option<u16> {
+        self.gemini_sse_error_code
+    }
+
+    /// Whether an oversized SSE event was discarded before it could be
+    /// classified.
+    pub fn dropped_oversized_event(&self) -> bool {
+        self.dropped_oversized_event
+    }
+
     /// Ingest a chunk for terminal-event tracking only, without a cli identity
     /// to merge usage for. Same block splitting as [`push_chunk`].
     pub fn observe_chunk(&mut self, chunk: &[u8]) {
@@ -408,6 +457,7 @@ impl SseUsageCollector {
                     let keep_from = self.buffer.len().saturating_sub(3);
                     self.buffer.drain(..keep_from);
                     self.discarding_oversized_block = true;
+                    self.dropped_oversized_event = true;
                 }
                 self.next_flattened_scan_at = self
                     .buffer
@@ -456,6 +506,7 @@ impl SseUsageCollector {
         if self.terminal_kind.is_none() {
             self.terminal_kind = sse_block_classify_terminal(rest);
         }
+        self.observe_gemini_metadata(rest);
     }
 
     fn merge_block_usage(&mut self, cli_key: GatewayCliKey, bytes: &[u8]) {
@@ -477,30 +528,112 @@ impl SseUsageCollector {
         });
     }
 
-    /// Update the terminal kind from a complete SSE block (first-wins).
+    /// Update the terminal kind from a complete SSE block (first-wins), and
+    /// collect Gemini stream metadata (error envelope / thought-only shape)
+    /// regardless of whether a terminal was already seen.
     fn observe_block(&mut self, block: &[u8]) {
         if self.terminal_kind.is_none() {
             if let Some(kind) = sse_block_classify_terminal(block) {
                 self.terminal_kind = Some(kind);
             }
         }
+        self.observe_gemini_metadata(block);
     }
 
-    /// Drain any terminal marker still sitting in the residual buffer (a final
-    /// SSE event that arrived without a trailing blank-line separator, so
-    /// `push_chunk` could not extract it). Called after the stream loop ends so
-    /// the verdict reflects a terminal event whose bytes were already written to
-    /// the client inside an earlier chunk, even though the collector only parsed
-    /// it on EOF. Does not consume the buffer — `finish` still merges any usage
-    /// carried by that trailing block.
-    pub fn drain_terminal(&mut self) {
-        if self.buffer.is_empty() || self.terminal_kind.is_some() || self.discarding_oversized_block
-        {
+    /// Inspect a complete or residual SSE block for Gemini stream metadata.
+    fn observe_gemini_metadata(&mut self, block: &[u8]) {
+        if let Some(value) = parse_sse_data_block(block) {
+            self.observe_gemini_value(&value);
             return;
         }
-        if let Some(kind) = sse_block_classify_terminal(&self.buffer) {
-            self.terminal_kind = Some(kind);
+        let text = String::from_utf8_lossy(block);
+        let mut values = Vec::new();
+        for_each_flattened_sse_field(&text, |_event_name, data| {
+            if let Ok(value) = serde_json::from_str::<Value>(data) {
+                values.push(value);
+            }
+            false
+        });
+        for value in &values {
+            self.observe_gemini_value(value);
         }
+    }
+
+    /// Track Gemini thought-only streams and SSE error envelopes from one
+    /// JSON event. Mirrors cc-switch 7d5eaa6df (`ThoughtOnlyStream.observe`)
+    /// and 6da6f679f (`/error/code`). Non-Gemini events leave the tracker in
+    /// `Other` only if they lack the expected candidates shape without being
+    /// empty; callers gate the verdict on `source_protocol == GeminiNative`.
+    fn observe_gemini_value(&mut self, value: &Value) {
+        if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
+            self.gemini_sse_error_seen = true;
+            if let Some(code) = error
+                .get("code")
+                .and_then(Value::as_u64)
+                .filter(|code| (400..=599).contains(code))
+            {
+                self.gemini_sse_error_code = Some(code as u16);
+            }
+        } else if let Some(code) = value
+            .pointer("/error/code")
+            .and_then(Value::as_u64)
+            .filter(|code| (400..=599).contains(code))
+        {
+            // Defensive: an envelope may carry a null top-level error with a
+            // nested object; keep the same valid-code extraction.
+            self.gemini_sse_error_code = Some(code as u16);
+        }
+        if self.gemini_thought_state == GeminiThoughtStreamState::Other {
+            return;
+        }
+        let candidates = value
+            .get("candidates")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let mut parts = candidates
+            .iter()
+            .filter_map(|candidate| candidate.pointer("/content/parts")?.as_array())
+            .flatten()
+            .peekable();
+        // Some gateways send null or "" placeholders for these fields.
+        let given = |field: Option<&Value>| {
+            field
+                .and_then(Value::as_str)
+                .is_some_and(|text| !text.is_empty() && text != "FINISH_REASON_UNSPECIFIED")
+        };
+        let concluded = json_value_non_empty(value.get("error"))
+            || given(value.pointer("/promptFeedback/blockReason"))
+            || candidates
+                .iter()
+                .any(|candidate| given(candidate.get("finishReason")));
+        let has_parts = parts.peek().is_some();
+        let only_thoughts = parts.all(|part| {
+            part.get("thought").and_then(Value::as_bool) == Some(true)
+                && part.get("functionCall").is_none_or(Value::is_null)
+        });
+        if concluded || !only_thoughts {
+            self.gemini_thought_state = GeminiThoughtStreamState::Other;
+        } else if has_parts {
+            self.gemini_thought_state = GeminiThoughtStreamState::OnlyThoughts;
+        }
+    }
+
+    /// Drain any terminal marker, Gemini metadata or error envelope still
+    /// sitting in the residual buffer (a final SSE event that arrived without a
+    /// trailing blank-line separator, so `push_chunk` could not extract it).
+    /// Called after the stream loop ends so the verdict reflects a terminal
+    /// event whose bytes were already written to the client inside an earlier
+    /// chunk, even though the collector only parsed it on EOF. Does not consume
+    /// the buffer — `finish` still merges any usage carried by that trailing
+    /// block.
+    pub fn drain_terminal(&mut self) {
+        if self.buffer.is_empty() || self.discarding_oversized_block {
+            return;
+        }
+        let block = std::mem::take(&mut self.buffer);
+        self.observe_block(&block);
+        self.buffer = block;
     }
 
     fn merge_event(&mut self, cli_key: GatewayCliKey, value: &Value) {
@@ -653,6 +786,18 @@ fn classify_response_status(status: &str) -> Option<SseTerminalKind> {
     }
 }
 
+/// Whether a JSON value is present and non-empty (mirrors cc-switch
+/// `json_value_non_empty` used to ignore null/"" placeholders).
+fn json_value_non_empty(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => false,
+        Some(Value::String(text)) => !text.is_empty(),
+        Some(Value::Array(items)) => !items.is_empty(),
+        Some(Value::Object(map)) => !map.is_empty(),
+        Some(_) => true,
+    }
+}
+
 /// Whether a JSON value carries a non-null `error` field (top-level or nested
 /// under `response`). Mirrors the `value.error` / `response.error` arms of
 /// `upstream.rs` `gateway_json_reports_error`.
@@ -778,12 +923,15 @@ pub(crate) fn classify_sse_event_fields(
     }
 
     // Gemini generateContent: candidates[].finishReason non-empty.
+    // `FINISH_REASON_UNSPECIFIED` is the proto enum zero value (not set);
+    // treat it like an empty placeholder so a thought-only stream ending
+    // with only that field is not classified as a completed turn.
     if let Some(candidates) = value.get("candidates").and_then(Value::as_array) {
         if candidates.iter().any(|candidate| {
             candidate
                 .get("finishReason")
                 .and_then(Value::as_str)
-                .is_some_and(|reason| !reason.is_empty())
+                .is_some_and(|reason| !reason.is_empty() && reason != "FINISH_REASON_UNSPECIFIED")
         }) {
             return Some(SseTerminalKind::Success);
         }
@@ -1498,8 +1646,8 @@ fn openai_usage_with_extra_cache_read_paths(
 
 fn gemini_usage(value: &Value) -> TokenUsage {
     let usage = value.pointer("/usageMetadata").unwrap_or(value);
-    let base_prompt_tokens =
-        first_u64_at_paths(usage, &["/promptTokenCount", "/prompt_tokens"]).or_else(|| {
+    let base_prompt_tokens = first_u64_at_paths(usage, &["/promptTokenCount", "/prompt_tokens"])
+        .or_else(|| {
             first_u64_at_paths(
                 value,
                 &[
@@ -1510,8 +1658,8 @@ fn gemini_usage(value: &Value) -> TokenUsage {
         });
     // Gemini reports server-side tool retrieval tokens (Google Search, URL Context)
     // in `toolUsePromptTokenCount` separately from `promptTokenCount` (AxonHub 84533aba).
-    let tool_use_prompt_tokens = first_u64_at_paths(usage, &["/toolUsePromptTokenCount"])
-        .or_else(|| {
+    let tool_use_prompt_tokens =
+        first_u64_at_paths(usage, &["/toolUsePromptTokenCount"]).or_else(|| {
             first_u64_at_paths(
                 value,
                 &[
@@ -1655,10 +1803,7 @@ fn find_sse_block_delimiter(bytes: &[u8]) -> Option<(usize, usize)> {
     find_sse_block_delimiter_with_complete(bytes, false)
 }
 
-fn find_sse_block_delimiter_with_complete(
-    bytes: &[u8],
-    complete: bool,
-) -> Option<(usize, usize)> {
+fn find_sse_block_delimiter_with_complete(bytes: &[u8], complete: bool) -> Option<(usize, usize)> {
     let (block_end, next_start) = shared_find_sse_block_delimiter(bytes, complete)?;
     Some((block_end, next_start - block_end))
 }
@@ -2169,12 +2314,7 @@ data: [DONE]
             "SESSION:agent:my-cli:provider-a:msg_123"
         );
         assert_eq!(
-            stable_usage_request_id_for_app_type(
-                "plugin",
-                None,
-                Some("resp_123"),
-                "gw-fallback"
-            ),
+            stable_usage_request_id_for_app_type("plugin", None, Some("resp_123"), "gw-fallback"),
             "SESSION:plugin:unknown:resp_123"
         );
         // Only native Claude keeps the bare spelling for session convergence.
@@ -3166,10 +3306,7 @@ data: [DONE]
                 "prompt_cache_miss_tokens": 200
             }
         });
-        let parsed = from_response_body(
-            GatewayCliKey::Codex,
-            &serde_json::to_vec(&body).unwrap(),
-        );
+        let parsed = from_response_body(GatewayCliKey::Codex, &serde_json::to_vec(&body).unwrap());
         assert_eq!(parsed.cache_read_tokens, Some(800));
         assert_eq!(parsed.input_tokens, Some(200));
         assert_eq!(parsed.output_tokens, Some(50));
@@ -3202,10 +3339,7 @@ data: [DONE]
                 "cachedContentTokenCount": "400"
             }
         });
-        let parsed = from_response_body(
-            GatewayCliKey::Gemini,
-            &serde_json::to_vec(&body).unwrap(),
-        );
+        let parsed = from_response_body(GatewayCliKey::Gemini, &serde_json::to_vec(&body).unwrap());
         // (1000 + 250) - 400 = 850 fresh input
         assert_eq!(parsed.input_tokens, Some(850));
         assert_eq!(parsed.output_tokens, Some(120));
@@ -3227,10 +3361,7 @@ data: [DONE]
                 }
             }
         });
-        let parsed = from_response_body(
-            GatewayCliKey::Claude,
-            &serde_json::to_vec(&body).unwrap(),
-        );
+        let parsed = from_response_body(GatewayCliKey::Claude, &serde_json::to_vec(&body).unwrap());
         assert_eq!(parsed.cache_creation_tokens, Some(1000));
         assert_eq!(parsed.cache_creation_1h_tokens, Some(600));
     }
@@ -3341,5 +3472,109 @@ event: image_generation.completed\ndata: {\"type\":\"image_generation.completed\
             b"event: image_generation.failed\ndata: {\"type\":\"image_generation.failed\",\"error\":{\"message\":\"boom\"}}\n\n",
         );
         assert_eq!(failed.terminal_kind(), Some(SseTerminalKind::Failed));
+    }
+
+    #[test]
+    fn sse_usage_collector_tracks_gemini_thought_only_and_error_envelopes() {
+        const THOUGHT: &str = r#"data: {"candidates":[{"content":{"role":"model","parts":[{"text":"checking","thought":true}]}}]}"#;
+        const ANSWER: &str =
+            r#"data: {"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]}}]}"#;
+        const USAGE: &str = r#"data: {"candidates":[],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":2,"totalTokenCount":12}}"#;
+        const ERROR: &str = r#"data: {"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Mock exhausted"}}"#;
+
+        let mut collector = SseUsageCollector::default();
+        collector.push_chunk(GatewayCliKey::Gemini, format!("{THOUGHT}\n\n").as_bytes());
+        assert!(collector.gemini_thoughts_only());
+        assert!(!collector.gemini_sse_error_seen());
+        assert_eq!(collector.terminal_kind(), None);
+
+        // Placeholder fields (null / empty / UNSPECIFIED) do not conclude the stream.
+        let placeholder = r#"data: {"error":null,"promptFeedback":{"blockReason":null},"candidates":[{"finishReason":""}]}"#;
+        collector.push_chunk(
+            GatewayCliKey::Gemini,
+            format!("{placeholder}\n\n").as_bytes(),
+        );
+        collector.push_chunk(
+            GatewayCliKey::Gemini,
+            b"data: {\"candidates\":[{\"finishReason\":\"FINISH_REASON_UNSPECIFIED\"}]}\n\n",
+        );
+        assert!(collector.gemini_thoughts_only());
+        assert_eq!(collector.terminal_kind(), None);
+
+        // An unterminated final usage event is still observed/merged after drain.
+        collector.push_chunk(GatewayCliKey::Gemini, USAGE.as_bytes());
+        assert_eq!(collector.terminal_kind(), None);
+        collector.drain_terminal();
+        assert!(collector.gemini_thoughts_only());
+        assert_eq!(collector.terminal_kind(), None);
+        let usage = collector.finish(GatewayCliKey::Gemini);
+        assert_eq!(usage.input_tokens, Some(10));
+        assert_eq!(usage.output_tokens, Some(2));
+
+        // Any answer, tool call, finish, block reason or error concludes it.
+        for last in [
+            ANSWER,
+            r#"data: {"candidates":[{"content":{"parts":[{"functionCall":{"name":"f","args":{}}}]}}]}"#,
+            r#"data: {"candidates":[{"content":{"parts":[{"thought":true,"functionCall":{"name":"f","args":{}}}]}}]}"#,
+            r#"data: {"candidates":[{},{"index":1,"finishReason":"STOP"}]}"#,
+            r#"data: {"promptFeedback":{"blockReason":"SAFETY"}}"#,
+            ERROR,
+        ] {
+            let mut collector = SseUsageCollector::default();
+            collector.push_chunk(
+                GatewayCliKey::Gemini,
+                format!("{THOUGHT}\n\n{last}\n\n").as_bytes(),
+            );
+            assert!(!collector.gemini_thoughts_only(), "{last}");
+        }
+
+        // Unterminated final error / STOP events are parsed by drain_terminal.
+        let mut error = SseUsageCollector::default();
+        error.push_chunk(
+            GatewayCliKey::Gemini,
+            format!("{THOUGHT}\n\n{ERROR}").as_bytes(),
+        );
+        error.drain_terminal();
+        assert_eq!(error.terminal_kind(), Some(SseTerminalKind::Failed));
+        assert!(error.gemini_sse_error_seen());
+        assert_eq!(error.gemini_sse_error_code(), Some(429));
+        assert!(!error.gemini_thoughts_only());
+
+        let mut stop = SseUsageCollector::default();
+        stop.push_chunk(
+            GatewayCliKey::Gemini,
+            format!("{THOUGHT}\n\ndata: {{\"candidates\":[{{\"finishReason\":\"STOP\"}}]}}")
+                .as_bytes(),
+        );
+        stop.drain_terminal();
+        assert_eq!(stop.terminal_kind(), Some(SseTerminalKind::Success));
+        assert!(!stop.gemini_thoughts_only());
+        assert!(!stop.gemini_sse_error_seen());
+
+        // A later valid error code wins over an earlier one; error without a
+        // valid 4xx/5xx code still counts as seen but leaves code unset.
+        let mut errors = SseUsageCollector::default();
+        errors.push_chunk(
+            GatewayCliKey::Gemini,
+            b"data: {\"error\":{\"code\":500,\"message\":\"one\"}}\n\ndata: {\"error\":{\"code\":503,\"message\":\"two\"}}\n\n",
+        );
+        assert!(errors.gemini_sse_error_seen());
+        assert_eq!(errors.gemini_sse_error_code(), Some(503));
+        let mut code_missing = SseUsageCollector::default();
+        code_missing.push_chunk(
+            GatewayCliKey::Gemini,
+            b"data: {\"error\":{\"message\":\"no code\"}}\n\n",
+        );
+        assert!(code_missing.gemini_sse_error_seen());
+        assert_eq!(code_missing.gemini_sse_error_code(), None);
+    }
+
+    #[test]
+    fn sse_usage_collector_drains_unterminated_gemini_terminal_for_existing_callers() {
+        let mut collector = SseUsageCollector::default();
+        collector.observe_chunk(b"data: {\"candidates\":[{\"finishReason\":\"STOP\"}]}");
+        assert_eq!(collector.terminal_kind(), None);
+        collector.drain_terminal();
+        assert_eq!(collector.terminal_kind(), Some(SseTerminalKind::Success));
     }
 }

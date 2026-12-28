@@ -15,6 +15,8 @@ pub mod config_cleanup;
 pub mod config_patch;
 // Shared host (local vs WSL Direct) for provider config value resolution.
 pub mod config_value_host;
+// Shared desktop app detection and graceful restart (Claude Desktop / Antigravity).
+pub mod desktop_app;
 #[cfg(feature = "desktop")]
 pub mod deeplink;
 pub mod dsh;

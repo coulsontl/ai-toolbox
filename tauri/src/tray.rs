@@ -969,6 +969,20 @@ pub fn create_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Remove the tray icon before a forced process exit (Windows session end).
+///
+/// `remove_tray_by_id` closes the inner tray icon even though the managed
+/// `TrayIcon` state keeps a clone, so the icon disappears from the
+/// notification area instead of lingering as a ghost icon.
+#[cfg(target_os = "windows")]
+pub(crate) fn remove_tray_icon_before_exit(app: &AppHandle) {
+    let Some(tray) = app.try_state::<tauri::tray::TrayIcon>() else {
+        return;
+    };
+    let id = tray.id().clone();
+    let _ = app.remove_tray_by_id(&id);
+}
+
 /// Refresh the tray menu only when the usage line actually changed.
 ///
 /// This is the periodic path: it exists solely to keep the usage number

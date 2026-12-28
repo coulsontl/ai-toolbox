@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
+use super::content_hash::hash_dir;
 use super::sync_engine::{
     ensure_source_dir, ensure_source_target_not_overlapping, sync_dir_for_tool_with_overwrite,
     validate_sync_target_preflight,
@@ -9,6 +10,10 @@ use super::sync_engine::{
 use super::types::{SyncMode, SyncOutcome};
 use crate::coding::runtime_location;
 use crate::coding::wsl;
+
+/// Marker written into managed copy targets by the remote/WSL sync paths.
+/// Local copy targets are recognized by matching the central skill content.
+const MANAGED_COPY_MARKER: &str = ".ai-toolbox-skill-source";
 
 fn parse_wsl_target_path(target: &Path) -> Option<runtime_location::WslLocationInfo> {
     target
@@ -80,9 +85,142 @@ pub fn remove_skill_target_checked(source: &Path, target_path: &str) -> Result<(
                 }
             }
         }
+
+        match local_target_ownership(source, &target)? {
+            LocalTargetOwnership::Missing => return Ok(()),
+            LocalTargetOwnership::Managed => {}
+            LocalTargetOwnership::Foreign => {
+                // Never delete a same-named directory that belongs to the user
+                // or links somewhere else: only targets we synced may be removed.
+                log::warn!(
+                    "Preserved unmanaged skill target '{}' because it does not point to or match central skill '{}'",
+                    target.display(),
+                    source.display()
+                );
+                return Ok(());
+            }
+        }
     }
 
     remove_skill_target(target_path)
+}
+
+enum LocalTargetOwnership {
+    Missing,
+    Managed,
+    Foreign,
+}
+
+/// Decide whether a local tool target belongs to the managed skill at `source`.
+///
+/// - A symlink/junction is owned only when it resolves to the central skill.
+/// - A copied directory is owned when it carries a matching
+///   `.ai-toolbox-skill-source` marker or its content matches the central skill.
+/// - Anything else (for example a user's own same-named skill) is foreign and
+///   must be preserved.
+fn local_target_ownership(source: &Path, target: &Path) -> Result<LocalTargetOwnership> {
+    let metadata = match std::fs::symlink_metadata(target) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(LocalTargetOwnership::Missing);
+        }
+        Err(err) => return Err(err).with_context(|| format!("stat {:?}", target)),
+    };
+
+    if is_direct_link_target(target) {
+        return Ok(if link_points_to_source(target, source) {
+            LocalTargetOwnership::Managed
+        } else {
+            LocalTargetOwnership::Foreign
+        });
+    }
+
+    if !metadata.is_dir() {
+        return Ok(LocalTargetOwnership::Foreign);
+    }
+    if has_managed_copy_marker(target, source) {
+        return Ok(LocalTargetOwnership::Managed);
+    }
+    if !source.is_dir() {
+        // The central source is gone, so there is no content to compare with.
+        // Keep the historical behavior of cleaning up the recorded target.
+        return Ok(LocalTargetOwnership::Managed);
+    }
+    if directory_contents_match(source, target) {
+        Ok(LocalTargetOwnership::Managed)
+    } else {
+        Ok(LocalTargetOwnership::Foreign)
+    }
+}
+
+fn link_points_to_source(target: &Path, source: &Path) -> bool {
+    if let (Ok(target_real), Ok(source_real)) =
+        (std::fs::canonicalize(target), std::fs::canonicalize(source))
+    {
+        if target_real == source_real {
+            return true;
+        }
+    }
+    let Ok(link_target) = std::fs::read_link(target) else {
+        return false;
+    };
+    if link_target == source {
+        return true;
+    }
+    // Junctions created by the `junction` crate may read back with a `\\?\`
+    // verbatim prefix; compare normalized forms as well.
+    paths_equal_ignoring_verbatim_prefix(&link_target, source)
+}
+
+fn has_managed_copy_marker(target: &Path, source: &Path) -> bool {
+    let marker = target.join(MANAGED_COPY_MARKER);
+    if std::fs::symlink_metadata(&marker)
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    let Ok(recorded_source) = std::fs::read_to_string(&marker) else {
+        return false;
+    };
+    let recorded_source = recorded_source.trim();
+    if recorded_source.is_empty() {
+        return false;
+    }
+    let recorded = Path::new(recorded_source);
+    if recorded == source || paths_equal_ignoring_verbatim_prefix(recorded, source) {
+        return true;
+    }
+    if let (Ok(recorded_real), Ok(source_real)) = (
+        std::fs::canonicalize(recorded),
+        std::fs::canonicalize(source),
+    ) {
+        return recorded_real == source_real;
+    }
+    false
+}
+
+fn directory_contents_match(source: &Path, target: &Path) -> bool {
+    match (hash_dir(source), hash_dir(target)) {
+        (Ok(source_hash), Ok(target_hash)) => source_hash == target_hash,
+        _ => false,
+    }
+}
+
+fn paths_equal_ignoring_verbatim_prefix(left: &Path, right: &Path) -> bool {
+    let strip = |path: &Path| {
+        let text = path.to_string_lossy();
+        text.strip_prefix(r"\\?\")
+            .map(str::to_string)
+            .unwrap_or_else(|| text.to_string())
+    };
+    let left = strip(left);
+    let right = strip(right);
+    if cfg!(windows) {
+        left.eq_ignore_ascii_case(&right)
+    } else {
+        left == right
+    }
 }
 
 fn is_direct_link_target(target: &Path) -> bool {
@@ -185,5 +323,109 @@ mod tests {
             .expect("remove stale target without source");
 
         assert!(!target.exists());
+    }
+
+    fn write_skill(dir: &Path, content: &str) {
+        std::fs::create_dir_all(dir).expect("create skill dir");
+        std::fs::write(dir.join("SKILL.md"), content).expect("write SKILL.md");
+    }
+
+    #[test]
+    fn checked_remove_preserves_user_directory_with_different_content() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let source = temp.path().join("central").join("foo");
+        let target = temp.path().join("tool").join("foo");
+        write_skill(&source, "---\nname: foo\n---\nmanaged\n");
+        write_skill(&target, "---\nname: foo\n---\nuser copy\n");
+        std::fs::write(target.join("notes.txt"), "only here").expect("write notes");
+
+        remove_skill_target_checked(&source, &target.to_string_lossy())
+            .expect("preserving a user directory is not an error");
+
+        assert_eq!(
+            std::fs::read_to_string(target.join("notes.txt")).expect("user notes kept"),
+            "only here"
+        );
+        assert!(source.join("SKILL.md").is_file());
+    }
+
+    #[test]
+    fn checked_remove_deletes_managed_copy_directory() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let source = temp.path().join("central").join("foo");
+        let target = temp.path().join("tool").join("foo");
+        write_skill(&source, "---\nname: foo\n---\nmanaged\n");
+        std::fs::create_dir_all(source.join("references")).expect("create references");
+        std::fs::write(source.join("references").join("guide.md"), "guide").expect("write guide");
+        crate::coding::skills::sync_engine::copy_dir_recursive(&source, &target)
+            .expect("copy managed skill");
+
+        remove_skill_target_checked(&source, &target.to_string_lossy())
+            .expect("managed copy should be removable");
+
+        assert!(!target.exists());
+        assert!(source.join("SKILL.md").is_file());
+    }
+
+    #[test]
+    fn checked_remove_deletes_copy_with_matching_marker() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let source = temp.path().join("central").join("foo");
+        let target = temp.path().join("tool").join("foo");
+        write_skill(&source, "---\nname: foo\n---\nmanaged\n");
+        write_skill(&target, "---\nname: foo\n---\nstale copy\n");
+        std::fs::write(
+            target.join(".ai-toolbox-skill-source"),
+            source.to_string_lossy().as_bytes(),
+        )
+        .expect("write marker");
+
+        remove_skill_target_checked(&source, &target.to_string_lossy())
+            .expect("marked copy should be removable");
+
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn checked_remove_preserves_copy_marked_for_another_source() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let source = temp.path().join("central").join("foo");
+        let other_source = temp.path().join("central").join("bar");
+        let target = temp.path().join("tool").join("foo");
+        write_skill(&source, "---\nname: foo\n---\nmanaged\n");
+        write_skill(&target, "---\nname: foo\n---\nuser copy\n");
+        std::fs::write(
+            target.join(".ai-toolbox-skill-source"),
+            other_source.to_string_lossy().as_bytes(),
+        )
+        .expect("write marker");
+
+        remove_skill_target_checked(&source, &target.to_string_lossy())
+            .expect("foreign marker is preserved");
+
+        assert!(target.join("SKILL.md").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checked_remove_preserves_foreign_symlink() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let source = temp.path().join("central").join("foo");
+        let other = temp.path().join("elsewhere").join("foo");
+        let target = temp.path().join("tool").join("foo");
+        write_skill(&source, "---\nname: foo\n---\nmanaged\n");
+        write_skill(&other, "---\nname: foo\n---\nexternal\n");
+        std::fs::create_dir_all(target.parent().unwrap()).expect("create tool dir");
+        std::os::unix::fs::symlink(&other, &target).expect("create foreign symlink");
+
+        remove_skill_target_checked(&source, &target.to_string_lossy())
+            .expect("foreign link is preserved");
+
+        assert!(std::fs::symlink_metadata(&target).is_ok());
+        assert_eq!(
+            std::fs::read_to_string(target.join("SKILL.md")).unwrap(),
+            "---\nname: foo\n---\nexternal\n"
+        );
+        assert!(other.join("SKILL.md").is_file());
     }
 }

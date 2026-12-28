@@ -6,6 +6,7 @@
  */
 
 export * from './settingsApi';
+export * from './desktopAppApi';
 export * from './proxyPoolApi';
 export * from './paseoApi';
 export * from './proxyGatewayApi';

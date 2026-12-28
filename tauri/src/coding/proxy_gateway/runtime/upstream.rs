@@ -9,7 +9,8 @@ use super::compat::codex_remote_compaction::{
 };
 use super::compat::codex_responses::{
     apply_third_party_native_responses_request_compat,
-    strip_reasoning_summary_delivery_stream_option, wrap_late_arguments_repair_sse_stream,
+    strip_reasoning_summary_delivery_stream_option, sync_codex_configuration_update_effort,
+    wrap_late_arguments_repair_sse_stream,
 };
 use super::compat::codex_responses_compact::{
     CodexResponsesCompactCompat, CODEX_RESPONSES_COMPACT_COMPAT_HEADER,
@@ -80,8 +81,8 @@ use crate::coding::proxy_gateway::usage_parser::{
     served_service_tier, TokenUsage,
 };
 use crate::db::SqliteDbState;
+use crate::host::Emitter;
 use crate::http_client::{self, ProxyMode};
-use crate::settings::proxy_pool::ProxySelection;
 use crate::plugins::api_keys::types::ApiKeyAccessScope;
 use crate::plugins::api_keys::AuthenticatedApiKey;
 use crate::plugins::custom_channels::{
@@ -98,6 +99,7 @@ use crate::plugins::model_router::{
     self as model_router, is_model_router_provider, matches_target_when, ModelRouteEvalContext,
     ModelRouteTarget, ModelRouterPolicy,
 };
+use crate::settings::proxy_pool::ProxySelection;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
@@ -114,7 +116,6 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use crate::host::Emitter;
 use uuid::Uuid;
 
 const ONE_M_CONTEXT_MARKER: &str = "[1m]";
@@ -545,17 +546,16 @@ impl UpstreamResponse {
                         upstream_response_body_bytes: 0,
                     })
             }
-            Self::HeaderPreserving(response) => response
-                .bytes_with_timeout(timeout)
-                .await
-                .map_err(|error| {
+            Self::HeaderPreserving(response) => {
+                response.bytes_with_timeout(timeout).await.map_err(|error| {
                     let kind = if error.starts_with("Timed out reading upstream response body") {
                         GatewayFailureKind::Timeout
                     } else {
                         GatewayFailureKind::Connection
                     };
                     GatewayForwardError::new(error, kind)
-                }),
+                })
+            }
             Self::Hyper(response) => {
                 let timeout = timeout.unwrap_or_else(|| Duration::from_secs(60));
                 let mut body = response.into_body();
@@ -873,9 +873,7 @@ fn decide_responses_opaque_state_stream_retry(
         .upstream_response_body
         .as_deref()
         .and_then(detect_responses_opaque_state_error_in_sse)
-        .filter(|opaque_error| {
-            opaque_state_retry_allows_request(opaque_error, Some(sent_body))
-        })
+        .filter(|opaque_error| opaque_state_retry_allows_request(opaque_error, Some(sent_body)))
     else {
         return ResponsesOpaqueStateStreamDecision::NotOpaqueState;
     };
@@ -1516,8 +1514,9 @@ async fn route_agent_models_request(
     let route_reasoning_efforts = catalog.route_reasoning_efforts;
     // The app starts on this model, so the package must protect it from the
     // 32-entry menu cap even when the applied provider has no explicit default.
-    let default_model =
-        catalog.default_model.or_else(|| models.first().map(|model| model.id.clone()));
+    let default_model = catalog
+        .default_model
+        .or_else(|| models.first().map(|model| model.id.clone()));
     let model_values: Vec<Value> = models
         .iter()
         .map(|model| {
@@ -1627,7 +1626,8 @@ fn agent_model_catalog(
     let mut seen = std::collections::BTreeSet::new();
     let mut models = Vec::new();
     for provider in &effective {
-        if crate::plugins::agent_rt::store::agent_provider_is_model_router(provider, gateway_addrs) {
+        if crate::plugins::agent_rt::store::agent_provider_is_model_router(provider, gateway_addrs)
+        {
             let live = match live_router_models.as_ref() {
                 Some(live) => live,
                 None => {
@@ -1873,14 +1873,10 @@ fn is_unauthenticated_probe_request(request: &DebugHttpRequest) -> bool {
     if !matches!(request.method.as_str(), "GET" | "HEAD") {
         return false;
     }
-    if match_plugin_route(&request.path)
-        .is_some_and(|route| route.kind == PluginRouteKind::Probe)
-    {
+    if match_plugin_route(&request.path).is_some_and(|route| route.kind == PluginRouteKind::Probe) {
         return true;
     }
-    if match_agent_route(&request.path)
-        .is_some_and(|route| route.kind == AgentRouteKind::Probe)
-    {
+    if match_agent_route(&request.path).is_some_and(|route| route.kind == AgentRouteKind::Probe) {
         return true;
     }
     match_gateway_route(&request.path).is_some_and(|route| {
@@ -2541,9 +2537,8 @@ async fn route_to_candidates_are_safe(
     // rows live among the non-router candidates (their CLI ids may be
     // `plugin-<channel id>`); an unknown route (or one without enabled
     // targets) cannot be proven safe.
-    let router_is_safe =
-        router_providers.is_empty()
-            || model_router_targets_are_safe(db, target, &providers, gateway_addrs).await;
+    let router_is_safe = router_providers.is_empty()
+        || model_router_targets_are_safe(db, target, &providers, gateway_addrs).await;
     if !router_is_safe {
         return false;
     }
@@ -2728,14 +2723,11 @@ async fn route_plugin_tools_mcp(
             "plugin tools MCP server rejected a non-loopback connection",
         );
     }
-    let auth_key = match authorize_plugin_tools_mcp_key_scope(
-        request,
-        context,
-        super::server_fail_closed(),
-    ) {
-        Ok(key) => key,
-        Err(response) => return response,
-    };
+    let auth_key =
+        match authorize_plugin_tools_mcp_key_scope(request, context, super::server_fail_closed()) {
+            Ok(key) => key,
+            Err(response) => return response,
+        };
     let Some(manager) = context.plugin_manager.as_ref() else {
         return json_response(
             503,
@@ -2749,15 +2741,14 @@ async fn route_plugin_tools_mcp(
             "plugin tools MCP server requested without a plugin runtime",
         );
     };
-    let (status, headers, body) =
-        crate::plugins::tools_mcp::handle_mcp_http_request_with_key(
-            manager,
-            &request.method,
-            &request.headers,
-            &request.body,
-            auth_key.as_ref(),
-        )
-        .await;
+    let (status, headers, body) = crate::plugins::tools_mcp::handle_mcp_http_request_with_key(
+        manager,
+        &request.method,
+        &request.headers,
+        &request.body,
+        auth_key.as_ref(),
+    )
+    .await;
     let mut response = empty_response(
         status,
         status_text_for(status),
@@ -2878,10 +2869,11 @@ fn authenticate_plugin_api_key(
         return Ok(None);
     }
     let api_keys = manager.api_keys();
-    let require_configured_key = api_keys.auth_enabled()
-        || (!options.is_loopback_peer && super::server_fail_closed());
+    let require_configured_key =
+        api_keys.auth_enabled() || (!options.is_loopback_peer && super::server_fail_closed());
     let auth_key = if require_configured_key {
-        match api_keys.authenticate_configured_key(&request.headers, plugin_route.query.as_deref()) {
+        match api_keys.authenticate_configured_key(&request.headers, plugin_route.query.as_deref())
+        {
             Ok(key) => Some(key),
             Err(_) => {
                 return Err(json_response(
@@ -3177,8 +3169,7 @@ pub(super) async fn route_plugin_request(
                     );
                 }
             };
-            match gateway_bridge::find_plugin_provider_row(&rows, None, &plugin_route.provider_id)
-            {
+            match gateway_bridge::find_plugin_provider_row(&rows, None, &plugin_route.provider_id) {
                 Ok(row) if gemini => plugin_gemini_models_response_for(&row.models),
                 Ok(row) => plugin_models_response_for(&row.id, &row.models),
                 Err(message) => {
@@ -3186,7 +3177,9 @@ pub(super) async fn route_plugin_request(
                 }
             }
         }
-        PluginRouteKind::Inference { source_protocol, .. } => {
+        PluginRouteKind::Inference {
+            source_protocol, ..
+        } => {
             let Some(db) = context.db.as_ref() else {
                 return plugin_failure_response(
                     &route,
@@ -3386,8 +3379,8 @@ pub(super) fn authorize_magpie_compat_request(
         return Ok(None);
     }
     let api_keys = manager.api_keys();
-    let require_configured_key = api_keys.auth_enabled()
-        || (!options.is_loopback_peer && super::server_fail_closed());
+    let require_configured_key =
+        api_keys.auth_enabled() || (!options.is_loopback_peer && super::server_fail_closed());
     let (_, query) = split_request_target(&request.path);
     let auth_key = if require_configured_key {
         Some(
@@ -3839,7 +3832,9 @@ async fn route_magpie_notify_request(
     };
     let task_id = match object.get("taskId") {
         None | Some(Value::Null) => None,
-        Some(Value::String(value)) => Some(value.trim().to_string()).filter(|value| !value.is_empty()),
+        Some(Value::String(value)) => {
+            Some(value.trim().to_string()).filter(|value| !value.is_empty())
+        }
         Some(_) => {
             return magpie_notify_error_response(
                 400,
@@ -4087,7 +4082,11 @@ pub(super) fn resolve_magpie_account(
     }
 }
 
-pub(super) fn attach_magpie_route_headers(response: &mut DebugHttpResponse, provider_id: &str, model: &str) {
+pub(super) fn attach_magpie_route_headers(
+    response: &mut DebugHttpResponse,
+    provider_id: &str,
+    model: &str,
+) {
     for (name, value) in [
         ("X-Magpie-Provider", provider_id),
         ("X-Magpie-Model", model),
@@ -4469,10 +4468,13 @@ fn plugin_endpoint_model_display_name(
     upstream_model_id: &str,
 ) -> Option<String> {
     channel_model_display_name(
-        endpoint
-            .models
-            .iter()
-            .map(|model| (model.id.as_str(), model.api_id.as_str(), model.name.as_str())),
+        endpoint.models.iter().map(|model| {
+            (
+                model.id.as_str(),
+                model.api_id.as_str(),
+                model.name.as_str(),
+            )
+        }),
         target,
         upstream_model_id,
     )
@@ -4484,10 +4486,13 @@ fn custom_endpoint_model_display_name(
     upstream_model_id: &str,
 ) -> Option<String> {
     channel_model_display_name(
-        endpoint
-            .models
-            .iter()
-            .map(|model| (model.id.as_str(), model.api_id.as_str(), model.name.as_str())),
+        endpoint.models.iter().map(|model| {
+            (
+                model.id.as_str(),
+                model.api_id.as_str(),
+                model.name.as_str(),
+            )
+        }),
         target,
         upstream_model_id,
     )
@@ -4523,9 +4528,13 @@ fn takeover_provider_model_display_name(
     let rows = manager.gateway().cached_provider_rows();
     let row = rows.iter().find(|row| row.id == reference.provider_id)?;
     channel_model_display_name(
-        row.models
-            .iter()
-            .map(|model| (model.id.as_str(), model.api_id.as_str(), model.name.as_str())),
+        row.models.iter().map(|model| {
+            (
+                model.id.as_str(),
+                model.api_id.as_str(),
+                model.name.as_str(),
+            )
+        }),
         upstream_model_id,
         upstream_model_id,
     )
@@ -4587,9 +4596,11 @@ fn apply_custom_channel_override(
         .is_empty())
     .then_some(true);
     provider.meta.proxy = endpoint.proxy.clone();
-    let wire_model = endpoint.upstream_model_id.as_deref().unwrap_or(lookup_model);
-    let upstream_model_name =
-        custom_endpoint_model_display_name(&endpoint, wire_model, wire_model);
+    let wire_model = endpoint
+        .upstream_model_id
+        .as_deref()
+        .unwrap_or(lookup_model);
+    let upstream_model_name = custom_endpoint_model_display_name(&endpoint, wire_model, wire_model);
     Ok(Some(CustomChannelOverride {
         upstream_model_id: endpoint.upstream_model_id.clone(),
         upstream_model_name,
@@ -4833,8 +4844,7 @@ async fn send_resolved_endpoint_request(
                     let original_status_code = response.status_code;
                     let is_rate_limit = failure_kind == GatewayFailureKind::RateLimit
                         && response.status_code == 429;
-                    let hard_quota =
-                        is_rate_limit && is_hard_quota_rate_limit_response(&response);
+                    let hard_quota = is_rate_limit && is_hard_quota_rate_limit_response(&response);
                     let retry_after = if is_rate_limit {
                         retry_after_from_headers(&response.headers)
                     } else {
@@ -5498,10 +5508,7 @@ fn is_model_router_upstream_provider(
     }) {
         return true;
     }
-    super::super::self_loop::is_local_gateway_model_router_url(
-        &provider.base_url,
-        gateway_addrs,
-    )
+    super::super::self_loop::is_local_gateway_model_router_url(&provider.base_url, gateway_addrs)
 }
 
 pub(super) fn model_router_health_key(
@@ -5985,10 +5992,9 @@ async fn forward_model_router_targets(
             ChannelEndpoint::PluginHost(endpoint) => {
                 model_router::plugin_models_contain_target(&endpoint.models, &target.target_model)
             }
-            ChannelEndpoint::DirectHttp(endpoint) => model_router::custom_models_contain_target(
-                &endpoint.models,
-                &target.target_model,
-            ),
+            ChannelEndpoint::DirectHttp(endpoint) => {
+                model_router::custom_models_contain_target(&endpoint.models, &target.target_model)
+            }
         };
         if !target_model_available {
             continue;
@@ -6191,12 +6197,11 @@ async fn forward_model_router_targets(
                                     }
                                     ResponsesOpaqueStateStreamDecision::NotOpaqueState => {}
                                 }
-                                let is_2xx_sse_protocol_error =
-                                    is_2xx_sse_protocol_error_response(
-                                        failure_kind,
-                                        &error,
-                                        &response,
-                                    );
+                                let is_2xx_sse_protocol_error = is_2xx_sse_protocol_error_response(
+                                    failure_kind,
+                                    &error,
+                                    &response,
+                                );
                                 if !is_2xx_sse_protocol_error && !disable_health_mutation {
                                     manager.model_router().record_failure(&target.id);
                                     retry_state.health_changed |=
@@ -6252,8 +6257,7 @@ async fn forward_model_router_targets(
                                     if let Some(live) = live {
                                         live.note_retrying();
                                     }
-                                    provider_retry_count =
-                                        provider_retry_count.saturating_add(1);
+                                    provider_retry_count = provider_retry_count.saturating_add(1);
                                     next_attempt_retry_wait =
                                         wait_before_retry(app_config.retry_interval_secs).await;
                                     continue;
@@ -6342,8 +6346,7 @@ async fn forward_model_router_targets(
                             failure_kind,
                             &retryable_status_codes,
                         ) {
-                            let error_message =
-                                extract_attempt_error_summary(&response, context);
+                            let error_message = extract_attempt_error_summary(&response, context);
                             retry_state.provider_attempts.push(model_router_attempt_log(
                                 &response,
                                 AttemptTiming::finish(
@@ -6405,10 +6408,9 @@ async fn forward_model_router_targets(
                                                 live.note_retrying();
                                             }
                                             tokio::time::sleep(wait).await;
-                                            retry_state.rate_limit_budget_remaining =
-                                                retry_state
-                                                    .rate_limit_budget_remaining
-                                                    .saturating_sub(wait);
+                                            retry_state.rate_limit_budget_remaining = retry_state
+                                                .rate_limit_budget_remaining
+                                                .saturating_sub(wait);
                                             next_attempt_retry_wait = Some(wait);
                                             continue;
                                         }
@@ -6419,8 +6421,7 @@ async fn forward_model_router_targets(
                                     if let Some(live) = live {
                                         live.note_retrying();
                                     }
-                                    provider_retry_count =
-                                        provider_retry_count.saturating_add(1);
+                                    provider_retry_count = provider_retry_count.saturating_add(1);
                                     next_attempt_retry_wait =
                                         wait_before_retry(app_config.retry_interval_secs).await;
                                     continue;
@@ -6440,16 +6441,14 @@ async fn forward_model_router_targets(
                                 ) {
                                     rate_limit_retry_count =
                                         rate_limit_retry_count.saturating_add(1);
-                                    provider_retry_count =
-                                        provider_retry_count.saturating_add(1);
+                                    provider_retry_count = provider_retry_count.saturating_add(1);
                                     if let Some(live) = live {
                                         live.note_retrying();
                                     }
                                     tokio::time::sleep(wait).await;
-                                    retry_state.rate_limit_budget_remaining =
-                                        retry_state
-                                            .rate_limit_budget_remaining
-                                            .saturating_sub(wait);
+                                    retry_state.rate_limit_budget_remaining = retry_state
+                                        .rate_limit_budget_remaining
+                                        .saturating_sub(wait);
                                     next_attempt_retry_wait = Some(wait);
                                     continue;
                                 }
@@ -7322,10 +7321,7 @@ async fn begin_gateway_hooks(
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())?
         .to_string();
-    let quiet = reply
-        .get("quiet")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let quiet = reply.get("quiet").and_then(Value::as_bool).unwrap_or(false);
     let run = GatewayHookRun {
         manager: manager.clone(),
         run_id: run_id.clone(),
@@ -8991,7 +8987,8 @@ pub(super) async fn forward_to_upstream(
             continue;
         }
 
-        retry_state.attempted_provider_count = retry_state.attempted_provider_count.saturating_add(1);
+        retry_state.attempted_provider_count =
+            retry_state.attempted_provider_count.saturating_add(1);
         let mut provider_retry_count = 0_u32;
         let mut rate_limit_retry_count = 0_u32;
         let mut next_attempt_retry_wait: Option<Duration> = None;
@@ -9024,12 +9021,8 @@ pub(super) async fn forward_to_upstream(
                     .into_owned();
             let mut provider =
                 effective_upstream_provider_for_request(&provider, &upstream_model_id);
-            let upstream_model_name = takeover_provider_model_display_name(
-                context,
-                db,
-                &provider,
-                &upstream_model_id,
-            );
+            let upstream_model_name =
+                takeover_provider_model_display_name(context, db, &provider, &upstream_model_id);
             // `skip_privacy` is per attempt: the provider that actually serves
             // this attempt decides whether masking/restoration applies. Block
             // rules already ran in `privacy.begin` before provider selection.
@@ -9149,7 +9142,10 @@ pub(super) async fn forward_to_upstream(
                                     ResponsesOpaqueStateStreamDecision::NotOpaqueState => {}
                                 }
                                 if unreadable_agent_task {
-                                    save_health_registry_if_needed(context, retry_state.health_changed);
+                                    save_health_registry_if_needed(
+                                        context,
+                                        retry_state.health_changed,
+                                    );
                                     let terminal = unreadable_agent_task_terminal_from_stream(
                                         route,
                                         &provider,
@@ -9322,7 +9318,9 @@ pub(super) async fn forward_to_upstream(
                                     app_config.max_retry_count,
                                 );
                             if explicit_retry_allowed {
-                                if is_rate_limit && retry_state.rate_limit_budget_remaining > Duration::ZERO {
+                                if is_rate_limit
+                                    && retry_state.rate_limit_budget_remaining > Duration::ZERO
+                                {
                                     // Budget enabled: failover candidates move
                                     // on immediately; only the final candidate
                                     // may wait. A wait that does not fit the
@@ -9343,8 +9341,9 @@ pub(super) async fn forward_to_upstream(
                                                 live.note_retrying();
                                             }
                                             tokio::time::sleep(wait).await;
-                                            retry_state.rate_limit_budget_remaining =
-                                                retry_state.rate_limit_budget_remaining.saturating_sub(wait);
+                                            retry_state.rate_limit_budget_remaining = retry_state
+                                                .rate_limit_budget_remaining
+                                                .saturating_sub(wait);
                                             next_attempt_retry_wait = Some(wait);
                                             continue;
                                         }
@@ -9386,8 +9385,9 @@ pub(super) async fn forward_to_upstream(
                                         live.note_retrying();
                                     }
                                     tokio::time::sleep(wait).await;
-                                    retry_state.rate_limit_budget_remaining =
-                                        retry_state.rate_limit_budget_remaining.saturating_sub(wait);
+                                    retry_state.rate_limit_budget_remaining = retry_state
+                                        .rate_limit_budget_remaining
+                                        .saturating_sub(wait);
                                     next_attempt_retry_wait = Some(wait);
                                     continue;
                                 }
@@ -9399,7 +9399,8 @@ pub(super) async fn forward_to_upstream(
                         }
                     } else {
                         if !options.disable_health_mutation {
-                            retry_state.health_changed |= record_health_success(context, &health_key);
+                            retry_state.health_changed |=
+                                record_health_success(context, &health_key);
                         }
                     }
 
@@ -9446,7 +9447,8 @@ pub(super) async fn forward_to_upstream(
                     }
                     let category = model_health::classify_failure(error.kind).category;
                     if !options.disable_health_mutation {
-                        retry_state.health_changed |= record_health_failure(context, &health_key, error.kind);
+                        retry_state.health_changed |=
+                            record_health_failure(context, &health_key, error.kind);
                     }
                     let mut response = json_response(
                         502,
@@ -10265,8 +10267,8 @@ async fn send_upstream_request(
         ));
     }
 
-    let header_preserving_proxy =
-        header_preserving_proxy(db, provider.meta.proxy.as_ref()).await;
+    let header_preserving_proxy = header_preserving_proxy(db, provider.meta.proxy.as_ref()).await;
+    let compression_session_key = compression_session_key(request);
 
     // Request-side capture is driven entirely by the log settings: both
     // switches off means the host is not asked for a wire request at all.
@@ -10340,7 +10342,7 @@ async fn send_upstream_request(
         }
         loop {
             captured_request = captured_gateway_request(&headers.map, &capture_settings);
-            let response = send_request_once(
+            let response = send_request_with_chatgpt_compression(
                 &client,
                 method.clone(),
                 &upstream_url,
@@ -10349,6 +10351,7 @@ async fn send_upstream_request(
                 non_streaming_timeout_secs.max(1),
                 streaming_idle_timeout_secs.max(1),
                 header_preserving_proxy.clone(),
+                compression_session_key.as_deref(),
             )
             .await
             .map_err(|mut error| {
@@ -10439,6 +10442,7 @@ async fn send_upstream_request(
         upstream_model_name: resolved_upstream_model_name.as_deref(),
         upstream_url: &upstream_url,
         header_preserving_proxy: &header_preserving_proxy,
+        compression_session_key: compression_session_key.as_deref(),
         conversion_route,
         compact_compat,
         remote_compaction,
@@ -10502,7 +10506,9 @@ async fn send_upstream_request(
             let encoding = get_content_encoding_from_header_map(response.headers());
             let (raw_body, error_body_read_timed_out) = if status.is_success() {
                 let raw_body = response
-                    .bytes_with_timeout(Some(Duration::from_secs(non_streaming_timeout_secs.max(1))))
+                    .bytes_with_timeout(Some(Duration::from_secs(
+                        non_streaming_timeout_secs.max(1),
+                    )))
                     .await
                     .map_err(|mut error| {
                         error.upstream_request_body = Some(upstream_body_snapshot.clone());
@@ -10532,7 +10538,9 @@ async fn send_upstream_request(
                     Ok((body, _)) => body,
                     Err(error) => {
                         return Err(GatewayForwardError {
-                            message: format!("Failed to decompress upstream response body: {error}"),
+                            message: format!(
+                                "Failed to decompress upstream response body: {error}"
+                            ),
                             kind: GatewayFailureKind::GatewayParse,
                             upstream_request_body: Some(upstream_body_snapshot.clone()),
                             upstream_response_body: None,
@@ -10660,6 +10668,7 @@ async fn send_upstream_request(
             non_streaming_timeout_secs,
             streaming_idle_timeout_secs,
             &header_preserving_proxy,
+            compression_session_key.as_deref(),
         )
         .await
         .map_err(|mut error| {
@@ -10695,6 +10704,7 @@ async fn send_upstream_request(
                     non_streaming_timeout_secs,
                     streaming_idle_timeout_secs,
                     &header_preserving_proxy,
+                    compression_session_key.as_deref(),
                 )
                 .await
                 .map_err(|mut error| {
@@ -10765,9 +10775,9 @@ async fn send_upstream_request(
             provider,
             status.as_u16(),
         );
-    let should_attempt_optional_sampling_param_rectifier =
-        provider.target_protocol == AiProtocol::OpenAiResponses
-            && matches!(status.as_u16(), 400 | 422);
+    let should_attempt_optional_sampling_param_rectifier = provider.target_protocol
+        == AiProtocol::OpenAiResponses
+        && matches!(status.as_u16(), 400 | 422);
     if should_attempt_thinking_signature_rectifier
         || should_attempt_responses_encrypted_content_rectifier
         || should_attempt_thinking_budget_rectifier
@@ -11619,6 +11629,7 @@ struct RectifiedRetryTransport<'a> {
     upstream_model_name: Option<&'a str>,
     upstream_url: &'a reqwest::Url,
     header_preserving_proxy: &'a Option<Option<String>>,
+    compression_session_key: Option<&'a str>,
     conversion_route: Option<ConversionRoute>,
     compact_compat: CodexResponsesCompactCompat,
     remote_compaction: RemoteCompactionCompat,
@@ -11666,6 +11677,7 @@ async fn execute_rectified_retry(
         attempt.non_streaming_timeout_secs,
         attempt.streaming_idle_timeout_secs,
         transport.header_preserving_proxy,
+        transport.compression_session_key,
     )
     .await
     .map_err(|mut error| {
@@ -11768,6 +11780,7 @@ async fn send_retry_attempt(
     non_streaming_timeout_secs: u64,
     streaming_idle_timeout_secs: u64,
     header_preserving_proxy: &Option<Option<String>>,
+    compression_session_key: Option<&str>,
 ) -> Result<(UpstreamResponse, CapturedUpstreamRequest), GatewayForwardError> {
     let capture_settings = context.settings_snapshot();
     if let (Some(endpoint), Some(manager), Some(reference)) = (
@@ -11818,7 +11831,7 @@ async fn send_retry_attempt(
             captured,
         ));
     }
-    let response = send_request_once(
+    let response = send_request_with_chatgpt_compression(
         client,
         method.clone(),
         upstream_url,
@@ -11827,12 +11840,203 @@ async fn send_retry_attempt(
         non_streaming_timeout_secs.max(1),
         streaming_idle_timeout_secs.max(1),
         header_preserving_proxy.clone(),
+        compression_session_key,
     )
     .await?;
     Ok((
         response,
         captured_gateway_request(&headers.map, &capture_settings),
     ))
+}
+
+fn headers_contain_content_encoding(headers: &UpstreamHeaders) -> bool {
+    headers.map.contains_key(CONTENT_ENCODING)
+        || headers
+            .preserved
+            .iter()
+            .any(|header| header.name.eq_ignore_ascii_case(CONTENT_ENCODING.as_str()))
+}
+
+fn headers_with_zstd_content_encoding(headers: &UpstreamHeaders) -> UpstreamHeaders {
+    let mut compressed = headers.clone();
+    remove_header_ci(
+        &mut compressed.map,
+        &mut compressed.preserved,
+        CONTENT_ENCODING.as_str(),
+    );
+    compressed
+        .map
+        .insert(CONTENT_ENCODING, HeaderValue::from_static("zstd"));
+    compressed.preserved.push(PreservedHeader {
+        name: "Content-Encoding".to_string(),
+        value: HeaderValue::from_static("zstd"),
+    });
+    compressed.map.remove(CONTENT_LENGTH);
+    compressed
+        .preserved
+        .retain(|header| !header.name.eq_ignore_ascii_case(CONTENT_LENGTH.as_str()));
+    compressed
+}
+
+/// Send one upstream request, compressing large bodies for the official
+/// ChatGPT Responses backend and retrying once plaintext when the backend
+/// rejects compressed bodies (cc-switch 6aa60364a).
+#[allow(clippy::too_many_arguments)]
+async fn send_request_with_chatgpt_compression(
+    client: &reqwest::Client,
+    method: reqwest::Method,
+    upstream_url: &reqwest::Url,
+    headers: UpstreamHeaders,
+    upstream_body: Vec<u8>,
+    timeout_secs: u64,
+    stream_idle_timeout_secs: u64,
+    header_preserving_proxy: Option<Option<String>>,
+    compression_session_key: Option<&str>,
+) -> Result<UpstreamResponse, GatewayForwardError> {
+    let compress = method == reqwest::Method::POST
+        && super::request_compression::accepts_zstd_request(upstream_url);
+    send_request_maybe_compressed(
+        client,
+        &method,
+        upstream_url,
+        headers,
+        upstream_body,
+        timeout_secs,
+        stream_idle_timeout_secs,
+        header_preserving_proxy,
+        compress,
+        compression_session_key,
+    )
+    .await
+}
+
+/// Send the body compressed when `compress` is true; if the upstream rejects
+/// compression (HTTP 415 or a bare 400), resend once uncompressed and remember
+/// the session if the plain retry succeeds.
+#[allow(clippy::too_many_arguments)]
+async fn send_request_maybe_compressed(
+    client: &reqwest::Client,
+    method: &reqwest::Method,
+    upstream_url: &reqwest::Url,
+    headers: UpstreamHeaders,
+    upstream_body: Vec<u8>,
+    timeout_secs: u64,
+    stream_idle_timeout_secs: u64,
+    header_preserving_proxy: Option<Option<String>>,
+    compress: bool,
+    compression_session_key: Option<&str>,
+) -> Result<UpstreamResponse, GatewayForwardError> {
+    let timeout_secs = timeout_secs.max(1);
+    let stream_idle_timeout_secs = stream_idle_timeout_secs.max(1);
+    if !compress
+        || upstream_body.len() < super::request_compression::MIN_BODY_BYTES
+        || headers_contain_content_encoding(&headers)
+        || super::request_compression::plain_session_remembered(compression_session_key)
+    {
+        return send_request_once(
+            client,
+            method.clone(),
+            upstream_url,
+            headers,
+            upstream_body,
+            timeout_secs,
+            stream_idle_timeout_secs,
+            header_preserving_proxy,
+        )
+        .await;
+    }
+    let Some(compressed_body) = super::request_compression::zstd_body(&upstream_body).await else {
+        return send_request_once(
+            client,
+            method.clone(),
+            upstream_url,
+            headers,
+            upstream_body,
+            timeout_secs,
+            stream_idle_timeout_secs,
+            header_preserving_proxy,
+        )
+        .await;
+    };
+    log::info!(
+        "zstd-compressed upstream request body for ChatGPT backend: {} -> {} bytes",
+        upstream_body.len(),
+        compressed_body.len()
+    );
+    let compressed_headers = headers_with_zstd_content_encoding(&headers);
+    let response = send_request_once(
+        client,
+        method.clone(),
+        upstream_url,
+        compressed_headers,
+        compressed_body,
+        timeout_secs,
+        stream_idle_timeout_secs,
+        header_preserving_proxy.clone(),
+    )
+    .await?;
+    let status = response.status();
+    if status.as_u16() == 415 {
+        log::warn!(
+            "Upstream rejected zstd-compressed request body (HTTP 415); retrying once uncompressed"
+        );
+        drop(response);
+    } else if status.as_u16() == 400 {
+        let response_headers = response.headers().clone();
+        let encoding = get_content_encoding_from_header_map(&response_headers);
+        let (raw_body, error_body_read_timed_out) = read_upstream_response_body_bounded(
+            response,
+            super::request_compression::REJECTION_BODY_TIMEOUT,
+            status,
+        )
+        .await?;
+        if error_body_read_timed_out {
+            return Ok(UpstreamResponse::Buffered {
+                status,
+                headers: response_headers,
+                body: raw_body,
+            });
+        }
+        let decoded = maybe_decompress_encoded_body(
+            encoding.as_deref(),
+            raw_body.clone(),
+            MAX_DECOMPRESSED_BODY_BYTES,
+        )
+        .ok()
+        .map(|(body, _)| body);
+        let rejected = super::request_compression::is_compression_rejection(
+            decoded.as_deref().unwrap_or(&raw_body),
+        );
+        if !rejected {
+            return Ok(UpstreamResponse::Buffered {
+                status,
+                headers: response_headers,
+                body: raw_body,
+            });
+        }
+        log::warn!(
+            "Upstream rejected zstd-compressed request body (HTTP 400); retrying once uncompressed"
+        );
+    } else {
+        return Ok(response);
+    }
+    let retried = send_request_once(
+        client,
+        method.clone(),
+        upstream_url,
+        headers,
+        upstream_body,
+        timeout_secs,
+        stream_idle_timeout_secs,
+        header_preserving_proxy,
+    )
+    .await?;
+    // If the plain retry also fails, compression is not the culprit: keep
+    // compressing next time. If it succeeds, remember the session.
+    if retried.status().is_success() {
+        super::request_compression::remember_plain_session(compression_session_key);
+    }
+    Ok(retried)
 }
 
 async fn send_request_once(
@@ -12425,13 +12629,12 @@ async fn build_gateway_response(
             Some(snapshot) => snapshot_response_stream(raw_body_stream, snapshot),
             None => raw_body_stream,
         };
-        let raw_body_stream = if should_stabilize_copilot_responses_item_ids
-            && !stream_is_content_encoded
-        {
-            copilot_responses::wrap_copilot_responses_stable_item_id_sse_stream(raw_body_stream)
-        } else {
-            raw_body_stream
-        };
+        let raw_body_stream =
+            if should_stabilize_copilot_responses_item_ids && !stream_is_content_encoded {
+                copilot_responses::wrap_copilot_responses_stable_item_id_sse_stream(raw_body_stream)
+            } else {
+                raw_body_stream
+            };
         // Repair late tool-call arguments on third-party native Responses SSE streams.
         let raw_body_stream = if should_repair_late_responses_args && !stream_is_content_encoded {
             wrap_late_arguments_repair_sse_stream(raw_body_stream)
@@ -12500,13 +12703,12 @@ async fn build_gateway_response(
                 pipeline_context.clone(),
             )
         };
-        let body_stream = if should_fill_grok_responses_required_fields
-            && !stream_is_content_encoded
-        {
-            grok_responses::wrap_grok_responses_sse_stream(body_stream)
-        } else {
-            body_stream
-        };
+        let body_stream =
+            if should_fill_grok_responses_required_fields && !stream_is_content_encoded {
+                grok_responses::wrap_grok_responses_sse_stream(body_stream)
+            } else {
+                body_stream
+            };
         let gateway_response = DebugHttpResponse {
             privacy: None,
             privacy_skip: None,
@@ -13092,13 +13294,8 @@ async fn aggregate_sse_stream_for_non_streaming_client_with_sniff_limit(
             .find(|byte| !byte.is_ascii_whitespace())
             .is_some_and(|byte| *byte != b'{');
         if starts_with_non_json || !candidate_complete {
-            return replay_prefix_into_sse_aggregator(
-                kind,
-                prefix_chunks,
-                stream,
-                raw_body_limit,
-            )
-            .await;
+            return replay_prefix_into_sse_aggregator(kind, prefix_chunks, stream, raw_body_limit)
+                .await;
         }
     }
 
@@ -15210,10 +15407,7 @@ fn find_sse_block_delimiter(buffer: &[u8]) -> Option<(usize, usize)> {
     find_sse_block_delimiter_with_complete(buffer, false)
 }
 
-fn find_sse_block_delimiter_with_complete(
-    buffer: &[u8],
-    complete: bool,
-) -> Option<(usize, usize)> {
+fn find_sse_block_delimiter_with_complete(buffer: &[u8], complete: bool) -> Option<(usize, usize)> {
     let (block_end, next_start) = shared_find_sse_block_delimiter(buffer, complete)?;
     Some((block_end, next_start - block_end))
 }
@@ -15326,10 +15520,7 @@ fn extract_classic_error_detail_from_value(value: &Value) -> Option<(String, Str
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let raw_message = error
-        .get("message")
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let raw_message = error.get("message").and_then(Value::as_str).unwrap_or("");
     if let Ok(inner) = serde_json::from_str::<Value>(raw_message) {
         let inner_type = inner
             .get("type")
@@ -15359,7 +15550,9 @@ fn extract_classic_error_detail_from_value(value: &Value) -> Option<(String, Str
 /// error type is derived in `type` → `code` → `status` order, and a missing
 /// message falls back to a generic generation-failure description.
 fn extract_error_detail_from_value(value: &Value) -> Option<(String, String)> {
-    let response_envelope = value.get("response").filter(|response| response.is_object());
+    let response_envelope = value
+        .get("response")
+        .filter(|response| response.is_object());
     let error_value = value
         .get("error")
         .filter(|error| !error.is_null())
@@ -15394,16 +15587,14 @@ fn extract_error_detail_from_value(value: &Value) -> Option<(String, String)> {
     }
 
     let type_from_object = |object: &serde_json::Map<String, Value>| {
-        ["type", "code", "status"]
-            .into_iter()
-            .find_map(|key| {
-                object
-                    .get(key)
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|text| !text.is_empty())
-                    .map(ToString::to_string)
-            })
+        ["type", "code", "status"].into_iter().find_map(|key| {
+            object
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(ToString::to_string)
+        })
     };
     let raw_type = error_object
         .and_then(type_from_object)
@@ -16716,8 +16907,7 @@ pub(super) fn can_retry_current_provider(
     !matches!(
         failure_kind,
         GatewayFailureKind::Auth | GatewayFailureKind::ModelQuota
-    )
-        && should_retry_failure(failure_kind)
+    ) && should_retry_failure(failure_kind)
         && provider_retry_count < per_provider_retry_count
         && retry_count < max_retry_count
 }
@@ -17825,6 +18015,13 @@ fn build_upstream_body_for_provider_with_reasoning_effort(
             observations.push_rewrite(super::observations::REWRITE_COMPACTION_SUMMARIZED, None);
         }
     }
+    // Codex mid-session effort changes live only in appended
+    // `configuration_update` items; converters read top-level
+    // `reasoning.effort`, so merge the latest effort before conversion
+    // (cc-switch faaabf99e / 866a655f7).
+    if source_protocol == Some(AiProtocol::OpenAiResponses) && conversion_route.is_some() {
+        sync_codex_configuration_update_effort(&mut value);
+    }
     let rewritten_body = serde_json::to_vec(&value).map_err(|error| GatewayForwardError {
         message: format!("Failed to rewrite upstream request model: {error}"),
         kind: GatewayFailureKind::GatewayParse,
@@ -17873,7 +18070,7 @@ fn build_upstream_body_for_provider_with_reasoning_effort(
             provider_meta,
             &upstream_body,
         )
-            .inspect(|body| {
+        .inspect(|body| {
             if body.len() != upstream_body.len() || body.as_slice() != upstream_body.as_slice() {
                 observations.push_rewrite(
                     super::observations::REWRITE_PROMPT_CACHE_KEY,
@@ -18127,11 +18324,11 @@ fn apply_xai_responses_passthrough_if_needed(
         target_protocol,
         provider_meta,
     );
-    let native_responses = source_protocol == Some(AiProtocol::OpenAiResponses)
-        && conversion_route.is_none();
+    let native_responses =
+        source_protocol == Some(AiProtocol::OpenAiResponses) && conversion_route.is_none();
     let may_be_copilot_grok = provider_kind == Some(ProviderBodyCompat::Copilot);
-    let may_be_opencode_muse = provider_kind == Some(ProviderBodyCompat::OpenCodeGo)
-        && native_responses;
+    let may_be_opencode_muse =
+        provider_kind == Some(ProviderBodyCompat::OpenCodeGo) && native_responses;
     if !native_xai && !may_be_copilot_grok && !may_be_opencode_muse {
         return Ok(HashMap::new());
     }
@@ -18770,10 +18967,7 @@ fn has_non_empty_previous_response_id(value: &Value) -> bool {
         .is_some_and(|id| !id.trim().is_empty())
 }
 
-fn promote_gpt_62_instructions_to_developer(
-    value: &mut Value,
-    is_codex_official: bool,
-) -> bool {
+fn promote_gpt_62_instructions_to_developer(value: &mut Value, is_codex_official: bool) -> bool {
     let Some(model) = value.get("model").and_then(Value::as_str) else {
         return false;
     };
@@ -18910,7 +19104,10 @@ fn derive_stable_gpt_62_responses_prompt_cache_key(
     value: &Value,
     bare_model: &str,
 ) -> Option<String> {
-    if !matches!(bare_model, "gpt-6.2-sol" | "gpt-6.2-astra" | "gpt-6.3-astra") {
+    if !matches!(
+        bare_model,
+        "gpt-6.2-sol" | "gpt-6.2-astra" | "gpt-6.3-astra"
+    ) {
         return None;
     }
     if has_non_empty_previous_response_id(value) {
@@ -18974,10 +19171,13 @@ fn apply_openai_responses_prompt_cache_key_fallback(
         ) {
             None
         } else {
-            value.get("model").and_then(Value::as_str).and_then(|model| {
-                let bare_model = model_tail_lowercase(model);
-                derive_stable_gpt_62_responses_prompt_cache_key(&value, &bare_model)
-            })
+            value
+                .get("model")
+                .and_then(Value::as_str)
+                .and_then(|model| {
+                    let bare_model = model_tail_lowercase(model);
+                    derive_stable_gpt_62_responses_prompt_cache_key(&value, &bare_model)
+                })
         };
         let key = stable_key.or_else(|| gateway_session_id_hint(request, &value));
         if let Some(key) = key {
@@ -19184,10 +19384,7 @@ fn is_known_non_reasoning_effort_model(bare_model: &str) -> bool {
     false
 }
 
-fn clamp_outbound_reasoning_effort_for_bare_model(
-    bare_model: &str,
-    effort: &str,
-) -> String {
+fn clamp_outbound_reasoning_effort_for_bare_model(bare_model: &str, effort: &str) -> String {
     let lower = effort.trim().to_ascii_lowercase();
     if matches!(lower.as_str(), "none" | "off" | "disabled") {
         return effort.to_string();
@@ -19272,9 +19469,8 @@ fn strip_codex_hosted_web_search(body: &mut Value) -> bool {
     let Some(object) = body.as_object_mut() else {
         return false;
     };
-    let is_web_search = |tool: &Value| {
-        tool.get("type").and_then(Value::as_str) == Some("web_search")
-    };
+    let is_web_search =
+        |tool: &Value| tool.get("type").and_then(Value::as_str) == Some("web_search");
     let mut changed = false;
     let mut tools_gone = false;
     if let Some(Value::Array(tools)) = object.get_mut("tools") {
@@ -19375,10 +19571,7 @@ fn normalize_anthropic_persistent_reasoning_effort(value: &mut Value) {
         .get_mut("output_config")
         .and_then(Value::as_object_mut)
     {
-        output_config.insert(
-            "effort".to_string(),
-            Value::String(strongest.to_string()),
-        );
+        output_config.insert("effort".to_string(), Value::String(strongest.to_string()));
     }
 }
 
@@ -20049,9 +20242,7 @@ fn extract_responses_summary_reasoning_text(summary: Option<&Value>) -> Option<S
 
 /// Removes `input[]` reasoning items carrying this Gateway's internal
 /// `ai-toolbox.sig.*` `encrypted_content` marker. Returns the removed count.
-fn strip_ai_toolbox_signed_reasoning_items(
-    object: &mut serde_json::Map<String, Value>,
-) -> usize {
+fn strip_ai_toolbox_signed_reasoning_items(object: &mut serde_json::Map<String, Value>) -> usize {
     let Some(input) = object.get_mut("input").and_then(Value::as_array_mut) else {
         return 0;
     };
@@ -20310,14 +20501,19 @@ fn merge_copilot_tool_results_in_value(value: &mut Value) -> bool {
     let mut pending = std::mem::take(messages).into_iter().peekable();
     while let Some(mut message) = pending.next() {
         if is_copilot_tool_result_only_message(&message)
-            && pending.peek().is_some_and(is_copilot_tool_result_only_message)
+            && pending
+                .peek()
+                .is_some_and(is_copilot_tool_result_only_message)
         {
             let mut combined_content = std::mem::take(
                 message["content"]
                     .as_array_mut()
                     .expect("tool_result-only message has an array content"),
             );
-            while pending.peek().is_some_and(is_copilot_tool_result_only_message) {
+            while pending
+                .peek()
+                .is_some_and(is_copilot_tool_result_only_message)
+            {
                 let mut next = pending.next().expect("peeked message exists");
                 combined_content.append(
                     next["content"]
@@ -22071,15 +22267,13 @@ fn apply_responses_provider_reasoning_effort_compat(
     {
         let mut remove_reasoning = false;
         if let Some(reasoning) = object.get_mut("reasoning").and_then(Value::as_object_mut) {
-            let should_remove = reasoning
-                .get("effort")
-                .and_then(Value::as_str)
-                .is_some_and(|effort| {
-                    matches!(
-                        effort.trim().to_ascii_lowercase().as_str(),
-                        "none" | "off"
-                    )
-                });
+            let should_remove =
+                reasoning
+                    .get("effort")
+                    .and_then(Value::as_str)
+                    .is_some_and(|effort| {
+                        matches!(effort.trim().to_ascii_lowercase().as_str(), "none" | "off")
+                    });
             if should_remove {
                 reasoning.remove("effort");
                 remove_reasoning = reasoning.is_empty();
@@ -23548,8 +23742,7 @@ fn split_antigravity_effort_variant(model: &str) -> Option<(String, String)> {
     let base = base.trim();
     let level = raw_level.trim().to_ascii_lowercase();
     if base.is_empty()
-        || !crate::plugins::agent_rt::store::AGENT_REASONING_EFFORT_LEVELS
-            .contains(&level.as_str())
+        || !crate::plugins::agent_rt::store::AGENT_REASONING_EFFORT_LEVELS.contains(&level.as_str())
     {
         return None;
     }
@@ -23991,6 +24184,38 @@ fn decode_jwt_payload_segment(segment: &str) -> Option<Vec<u8>> {
     base64::engine::general_purpose::STANDARD
         .decode(padded.as_bytes())
         .ok()
+}
+
+/// Session/thread key supplied by the client, used only to remember that a
+/// conversation needs uncompressed requests after a zstd fallback. Never reads
+/// the gateway-injected `prompt_cache_key` fallback from the converted body.
+fn compression_session_key(request: &DebugHttpRequest) -> Option<String> {
+    for header_name in [
+        "session_id",
+        "x-codex-thread-id",
+        "thread-id",
+        "x-session-id",
+        "session-id",
+        "x-conversation-id",
+        "chatgpt-conversation-id",
+        "x-claude-code-session-id",
+        "claude-code-session-id",
+        "x-ai-toolbox-session-id",
+    ] {
+        if let Some(value) = header_value_ci(&request.headers, header_name)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            return Some(value.to_string());
+        }
+    }
+    if let Some(value) = header_value_ci(&request.headers, "x-codex-turn-metadata")
+        .and_then(extract_codex_session_id_from_turn_metadata)
+    {
+        return Some(value);
+    }
+    let raw_body = serde_json::from_slice::<Value>(&request.body).ok()?;
+    session_id_hint_from_body_value(&raw_body)
 }
 
 fn codex_session_id_from_request_headers(request: &DebugHttpRequest) -> Option<String> {
@@ -26583,14 +26808,10 @@ data: {data}\r\n\r\n"
             ("\n", "\n\r"),
             ("\n", "\n\r\n"),
         ] {
-            let block =
-                format!("event: content_block_delta{line_ending}data: {data}{delimiter}");
-            let rewritten = rewrite_sse_block_with_outbound_stream(
-                &block,
-                &pipeline,
-                &mut pipeline_context,
-            )
-            .unwrap();
+            let block = format!("event: content_block_delta{line_ending}data: {data}{delimiter}");
+            let rewritten =
+                rewrite_sse_block_with_outbound_stream(&block, &pipeline, &mut pipeline_context)
+                    .unwrap();
             let out = String::from_utf8(rewritten).unwrap();
             assert!(
                 out.ends_with(delimiter),
@@ -30744,9 +30965,15 @@ data: {data}\r\n\r\n"
             }),
             ..provider_for_cli(GatewayCliKey::Codex)
         };
-        let url =
-            build_provider_target_url(&provider, "/v1/chat/completions", None, None, false, "model")
-                .unwrap();
+        let url = build_provider_target_url(
+            &provider,
+            "/v1/chat/completions",
+            None,
+            None,
+            false,
+            "model",
+        )
+        .unwrap();
         assert_eq!(url.as_str(), bohr);
 
         for (suffix, base) in [
@@ -32476,9 +32703,10 @@ data: {data}\r\n\r\n"
         let stream = Box::pin(futures_util::stream::iter(vec![Ok(sse
             .as_bytes()
             .to_vec())]));
-        let (raw, body) =
-            crate::host::async_runtime::block_on(aggregate_openai_responses_sse_stream(stream, None))
-                .expect("aggregate responses sse");
+        let (raw, body) = crate::host::async_runtime::block_on(
+            aggregate_openai_responses_sse_stream(stream, None),
+        )
+        .expect("aggregate responses sse");
         let value: Value = serde_json::from_slice(&body).unwrap();
 
         assert_eq!(raw, sse.as_bytes());
@@ -32500,9 +32728,10 @@ data: {data}\r\n\r\n"
         let stream = Box::pin(futures_util::stream::iter(vec![Ok(sse
             .as_bytes()
             .to_vec())]));
-        let error =
-            crate::host::async_runtime::block_on(aggregate_openai_responses_sse_stream(stream, None))
-                .expect_err("missing Responses terminal event must fail closed");
+        let error = crate::host::async_runtime::block_on(aggregate_openai_responses_sse_stream(
+            stream, None,
+        ))
+        .expect_err("missing Responses terminal event must fail closed");
 
         assert_eq!(error.kind, GatewayFailureKind::Connection);
         assert!(error.message.contains("without a terminal event"));
@@ -32519,9 +32748,10 @@ data: {data}\r\n\r\n"
         let stream = Box::pin(futures_util::stream::iter(vec![Ok(sse
             .as_bytes()
             .to_vec())]));
-        let (_, body) =
-            crate::host::async_runtime::block_on(aggregate_openai_responses_sse_stream(stream, None))
-                .expect("aggregate responses sse");
+        let (_, body) = crate::host::async_runtime::block_on(
+            aggregate_openai_responses_sse_stream(stream, None),
+        )
+        .expect("aggregate responses sse");
         let value: Value = serde_json::from_slice(&body).unwrap();
 
         assert_eq!(value["id"], "resp_cancelled");
@@ -32554,9 +32784,10 @@ data: {data}\r\n\r\n"
             let stream = Box::pin(futures_util::stream::iter(vec![Ok(sse
                 .as_bytes()
                 .to_vec())]));
-            let (_, body) =
-                crate::host::async_runtime::block_on(aggregate_openai_responses_sse_stream(stream, None))
-                    .expect("aggregate incomplete Responses SSE");
+            let (_, body) = crate::host::async_runtime::block_on(
+                aggregate_openai_responses_sse_stream(stream, None),
+            )
+            .expect("aggregate incomplete Responses SSE");
             let value: Value = serde_json::from_slice(&body).unwrap();
 
             assert_eq!(value["id"], "resp_incomplete");
@@ -33082,7 +33313,10 @@ data: {data}\r\n\r\n"
             map_codex_chat_reasoning_effort("ultra", Some("low_high")),
             Some("high")
         );
-        assert_eq!(map_codex_chat_reasoning_effort("ultra", None), Some("ultra"));
+        assert_eq!(
+            map_codex_chat_reasoning_effort("ultra", None),
+            Some("ultra")
+        );
     }
 
     #[test]
@@ -34599,9 +34833,11 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
             // Generic 500/502 and narrow 4xx-only shapes must not trigger.
             for body in [
                 br#"{"error":{"message":"upstream overloaded"}}"#.as_slice(),
-                br#"{"code":"invalid-argument","error":"Invalid value for temperature"}"#.as_slice(),
+                br#"{"code":"invalid-argument","error":"Invalid value for temperature"}"#
+                    .as_slice(),
                 br#"{"error":{"code":"invalid_id_prefix","message":"bad id prefix"}}"#.as_slice(),
-                br#"{"error":{"code":"array_above_max_length","message":"array too long"}}"#.as_slice(),
+                br#"{"error":{"code":"array_above_max_length","message":"array too long"}}"#
+                    .as_slice(),
                 br#"{"error":{"message":"Expected an ID that begins with 'msg_'"}}"#.as_slice(),
             ] {
                 assert!(
@@ -37376,17 +37612,20 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
             vec![listener, public_proxy]
         );
 
-        let self_listener =
-            reqwest::Url::parse("http://127.0.0.1:37123/v1/messages").unwrap();
-        assert!(ensure_not_self_loopback(&self_listener, &context.self_loopback_listen_addrs())
-            .await
-            .is_err());
+        let self_listener = reqwest::Url::parse("http://127.0.0.1:37123/v1/messages").unwrap();
+        assert!(
+            ensure_not_self_loopback(&self_listener, &context.self_loopback_listen_addrs())
+                .await
+                .is_err()
+        );
 
         let self_public_v4 =
             reqwest::Url::parse("http://127.0.0.1:19876/plugin/demo/v1/messages").unwrap();
-        assert!(ensure_not_self_loopback(&self_public_v4, &context.self_loopback_listen_addrs())
-            .await
-            .is_err());
+        assert!(
+            ensure_not_self_loopback(&self_public_v4, &context.self_loopback_listen_addrs())
+                .await
+                .is_err()
+        );
         let self_public_localhost =
             reqwest::Url::parse("http://localhost:19876/v1/embeddings").unwrap();
         assert!(ensure_not_self_loopback(
@@ -37397,13 +37636,17 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
         .is_err());
 
         let other_port = reqwest::Url::parse("http://127.0.0.1:38000/v1/messages").unwrap();
-        assert!(ensure_not_self_loopback(&other_port, &context.self_loopback_listen_addrs())
-            .await
-            .is_ok());
+        assert!(
+            ensure_not_self_loopback(&other_port, &context.self_loopback_listen_addrs())
+                .await
+                .is_ok()
+        );
         let external = reqwest::Url::parse("https://api.openai.com/v1/responses").unwrap();
-        assert!(ensure_not_self_loopback(&external, &context.self_loopback_listen_addrs())
-            .await
-            .is_ok());
+        assert!(
+            ensure_not_self_loopback(&external, &context.self_loopback_listen_addrs())
+                .await
+                .is_ok()
+        );
     }
 
     #[test]
@@ -38663,9 +38906,8 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
         let root = tempfile::tempdir().unwrap();
         let db = SqliteDbState::in_memory_for_test().unwrap();
         let manager = crate::plugins::PluginManager::new(db.clone(), root.path().join("app-data"));
-        manager
-            .gateway()
-            .seed_provider_rows_for_test(vec![crate::plugins::gateway_bridge::PluginProviderRow {
+        manager.gateway().seed_provider_rows_for_test(vec![
+            crate::plugins::gateway_bridge::PluginProviderRow {
                 id: "demo".to_string(),
                 spec: "@demo/provider-plugin".to_string(),
                 name: "Demo".to_string(),
@@ -38678,21 +38920,27 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
                     ..PluginModelInfo::default()
                 }],
                 ..crate::plugins::gateway_bridge::PluginProviderRow::default()
-            }]);
+            },
+        ]);
         let context = GatewayRuntimeContext::new(gateway_test_settings(), Some(db), None)
             .with_plugin_manager(manager.clone());
 
-        let openai =
-            route_request(&request_with_method("GET", "/plugin/demo/v1/models"), &context).await;
+        let openai = route_request(
+            &request_with_method("GET", "/plugin/demo/v1/models"),
+            &context,
+        )
+        .await;
         assert_eq!(openai.status_code, 200);
         let body: Value = serde_json::from_slice(&openai.body).unwrap();
         assert_eq!(body["object"], "list");
         assert_eq!(body["data"][0]["id"], "demo-model");
         assert_eq!(body["data"][0]["owned_by"], "demo");
 
-        let gemini =
-            route_request(&request_with_method("GET", "/plugin/demo/v1beta/models"), &context)
-                .await;
+        let gemini = route_request(
+            &request_with_method("GET", "/plugin/demo/v1beta/models"),
+            &context,
+        )
+        .await;
         assert_eq!(gemini.status_code, 200);
         let body: Value = serde_json::from_slice(&gemini.body).unwrap();
         assert_eq!(body["models"][0]["name"], "models/demo-model");
@@ -38862,8 +39110,8 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
         let session = gateway_event_session(&manager);
         // OpenAI Chat / Gemini frames carry no `event:` line.
         let frame = b"data: {\"a\":1}\n\n";
-        let output =
-            crate::host::async_runtime::block_on(rewrite_sse_frame(&session, frame)).expect("frame");
+        let output = crate::host::async_runtime::block_on(rewrite_sse_frame(&session, frame))
+            .expect("frame");
         assert_eq!(
             String::from_utf8(output).unwrap(),
             "data: {\"replaced\":true}\n\n"
@@ -38879,8 +39127,8 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
         );
         let session = gateway_event_session(&manager);
         let frame = b"event: content_block_delta\r\nid: 7\r\ndata: {\"a\":1}\r\n\r\n";
-        let output =
-            crate::host::async_runtime::block_on(rewrite_sse_frame(&session, frame)).expect("frame");
+        let output = crate::host::async_runtime::block_on(rewrite_sse_frame(&session, frame))
+            .expect("frame");
         assert_eq!(
             String::from_utf8(output).unwrap(),
             "event: content_block_delta\r\nid: 7\r\ndata: {\"replaced\":true}\r\n\r\n"
@@ -38912,7 +39160,8 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
         ];
         let stream: DebugBodyStream = Box::pin(futures_util::stream::iter(chunks));
         let wrapped = sse_middleware_stream(stream, session);
-        let output = crate::host::async_runtime::block_on(async { wrapped.collect::<Vec<_>>().await });
+        let output =
+            crate::host::async_runtime::block_on(async { wrapped.collect::<Vec<_>>().await });
         let mut chunks = Vec::new();
         for chunk in output {
             chunks.push(chunk.expect("chunk"));
@@ -38980,18 +39229,14 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
             },
         )
         .unwrap();
-        let manager =
-            crate::plugins::PluginManager::new(db.clone(), root.path().join("app-data"));
+        let manager = crate::plugins::PluginManager::new(db.clone(), root.path().join("app-data"));
         manager.api_keys().refresh(manager.db()).unwrap();
         let route = match_gateway_route("/anthropic/v1/messages").unwrap();
 
         let authorized_header = format!("Bearer {secret}");
-        let request = debug_request_with_headers(
-            b"{}",
-            vec![("authorization", authorized_header.as_str())],
-        );
-        let context =
-            gateway_hook_context_with_identity(Some(&manager), &request, &route, true);
+        let request =
+            debug_request_with_headers(b"{}", vec![("authorization", authorized_header.as_str())]);
+        let context = gateway_hook_context_with_identity(Some(&manager), &request, &route, true);
         assert_eq!(context["origin"], "gateway-key");
         assert_eq!(context["key"]["id"], record.id);
         assert_eq!(context["key"]["name"], "Owner key");
@@ -39000,8 +39245,7 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
 
         // A named key that did not authenticate is still not the local surface.
         let unknown = debug_request_with_headers(b"{}", vec![("x-api-key", "sk-atb-unknown")]);
-        let context =
-            gateway_hook_context_with_identity(Some(&manager), &unknown, &route, true);
+        let context = gateway_hook_context_with_identity(Some(&manager), &unknown, &route, true);
         assert_eq!(context["origin"], "gateway-key");
         assert!(context["key"].is_null());
 
@@ -39013,12 +39257,8 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
         assert!(context["key"].is_null());
         let context = gateway_hook_context_with_identity(Some(&manager), &plain, &route, false);
         assert_eq!(context["origin"], "remote");
-        let forwarded = debug_request_with_headers(
-            b"{}",
-            vec![("x-forwarded-for", "10.0.0.1")],
-        );
-        let context =
-            gateway_hook_context_with_identity(Some(&manager), &forwarded, &route, true);
+        let forwarded = debug_request_with_headers(b"{}", vec![("x-forwarded-for", "10.0.0.1")]);
+        let context = gateway_hook_context_with_identity(Some(&manager), &forwarded, &route, true);
         assert_eq!(context["origin"], "remote");
     }
 
@@ -39665,8 +39905,8 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
         insert_agent_test_route(&db, "shared");
         insert_agent_test_route(&db, "live");
 
-        let catalog = agent_model_catalog(&db, "agent:demo", true, None, &[])
-            .expect("agent catalog");
+        let catalog =
+            agent_model_catalog(&db, "agent:demo", true, None, &[]).expect("agent catalog");
         let ids: Vec<&str> = catalog
             .models
             .iter()
@@ -39697,8 +39937,8 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
         );
         insert_agent_test_route(&db, "live");
 
-        let catalog = agent_model_catalog(&db, "agent:demo", false, None, &[])
-            .expect("agent catalog");
+        let catalog =
+            agent_model_catalog(&db, "agent:demo", false, None, &[]).expect("agent catalog");
         let ids: Vec<&str> = catalog
             .models
             .iter()
@@ -39873,7 +40113,11 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
 
         // Remote host on the same port: treated as a normal upstream.
         let db = SqliteDbState::in_memory_for_test().unwrap();
-        insert_codex_provider(&db, "remote-router", "http://192.0.2.10:37123/plugin/model-router");
+        insert_codex_provider(
+            &db,
+            "remote-router",
+            "http://192.0.2.10:37123/plugin/model-router",
+        );
         let context = GatewayRuntimeContext::new(settings.clone(), Some(db.clone()), None);
         let candidates = context
             .load_candidate_providers(&db, GatewayCliKey::Codex)
@@ -39891,7 +40135,11 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
 
         // Same host on a different port: also a normal upstream.
         let db = SqliteDbState::in_memory_for_test().unwrap();
-        insert_codex_provider(&db, "other-port", "http://127.0.0.1:47123/plugin/model-router");
+        insert_codex_provider(
+            &db,
+            "other-port",
+            "http://127.0.0.1:47123/plugin/model-router",
+        );
         let context = GatewayRuntimeContext::new(settings.clone(), Some(db.clone()), None);
         assert!(route_local_openai_models(
             &request,
@@ -39906,7 +40154,11 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
         // catalog instead of forwarding.
         let db = SqliteDbState::in_memory_for_test().unwrap();
         insert_agent_test_route(&db, "routed-model");
-        insert_codex_provider(&db, "local-router", "http://127.0.0.1:37123/plugin/model-router");
+        insert_codex_provider(
+            &db,
+            "local-router",
+            "http://127.0.0.1:37123/plugin/model-router",
+        );
         let context = GatewayRuntimeContext::new(settings, Some(db.clone()), None);
         let response = route_local_openai_models(
             &request,
@@ -39968,8 +40220,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
     #[tokio::test]
     async fn route_agent_models_request_derives_new_live_model_router_route_thinking() {
         use crate::plugins::agent_rt::store::{
-            set_applied_agent_provider_in_scope, upsert_plugin_provider_in_scope,
-            AgentModelRecord,
+            set_applied_agent_provider_in_scope, upsert_plugin_provider_in_scope, AgentModelRecord,
         };
 
         let root = tempfile::tempdir().unwrap();
@@ -40076,7 +40327,8 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
             "gemini-4-neon@effort-xhigh",
         ] {
             assert_eq!(
-                find_model(id)["supportsThinking"], true,
+                find_model(id)["supportsThinking"],
+                true,
                 "expected thinking on for {id}"
             );
         }
@@ -40084,10 +40336,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
             find_model("router-card-thinking-off")["supportsThinking"],
             false
         );
-        assert_eq!(
-            find_model("router-snapshot-off")["supportsThinking"],
-            false
-        );
+        assert_eq!(find_model("router-snapshot-off")["supportsThinking"], false);
     }
 
     #[tokio::test]
@@ -40153,8 +40402,8 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
         meta: Option<Value>,
     ) -> String {
         use crate::plugins::agent_rt::store::{
-            create_agent_provider_in_scope, set_applied_agent_provider_in_scope,
-            AgentModelDto, AgentProviderInput,
+            create_agent_provider_in_scope, set_applied_agent_provider_in_scope, AgentModelDto,
+            AgentProviderInput,
         };
         let record = create_agent_provider_in_scope(
             db,
@@ -40270,12 +40519,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
         const GEMINI_OK_BODY: &str = r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1,"totalTokenCount":2}}"#;
         let (base_url, captured) = spawn_mock_json_server("200 OK", GEMINI_OK_BODY);
         let db = SqliteDbState::in_memory_for_test().unwrap();
-        insert_antigravity_test_provider(
-            &db,
-            "gemini",
-            &format!("{base_url}/v1beta"),
-            None,
-        );
+        insert_antigravity_test_provider(&db, "gemini", &format!("{base_url}/v1beta"), None);
         let temp = tempfile::tempdir().unwrap();
         let context = antigravity_test_context(&db, temp.path());
 
@@ -40293,8 +40537,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
 
         let forwarded = captured_request_json_body(&captured);
         assert_eq!(
-            forwarded["generationConfig"]["thinkingConfig"]["thinkingLevel"],
-            "xhigh",
+            forwarded["generationConfig"]["thinkingConfig"]["thinkingLevel"], "xhigh",
             "{forwarded}"
         );
     }
@@ -40337,10 +40580,9 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
         let log = seen.clone();
         set_model_router_test_sender(Some(Arc::new(
             move |provider_id, upstream_model_id, _protocol, _base_url| {
-                log.lock().unwrap().push((
-                    provider_id.clone(),
-                    upstream_model_id.clone(),
-                ));
+                log.lock()
+                    .unwrap()
+                    .push((provider_id.clone(), upstream_model_id.clone()));
                 Box::pin(async move {
                     Ok(json_response(
                         200,
@@ -40378,10 +40620,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
 
         assert_eq!(response.status_code, 200, "{:?}", response.body);
         assert_eq!(response.provider_id.as_deref(), Some(channel_id.as_str()));
-        assert_eq!(
-            response.upstream_model_id.as_deref(),
-            Some("vendor-model")
-        );
+        assert_eq!(response.upstream_model_id.as_deref(), Some("vendor-model"));
         assert_eq!(
             seen.lock().unwrap().clone(),
             vec![(channel_id, "vendor-model".to_string())],
@@ -40408,11 +40647,10 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
             "/agent/antigravity_app/v1/chat/completions",
             br#"{"model":"gemini-4-neon","messages":[]}"#,
         );
-        assert!(rewrite_antigravity_effort_variant_request(
-            &plain_request,
-            &mut antigravity_route
-        )
-        .is_none());
+        assert!(
+            rewrite_antigravity_effort_variant_request(&plain_request, &mut antigravity_route)
+                .is_none()
+        );
         assert!(!antigravity_route.preserve_explicit_reasoning_effort);
 
         // Unknown levels and empty base ids are not variants.
@@ -40435,11 +40673,9 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
             "/agent/antigravity_app/v1/chat/completions",
             br#"{"model":"gemini-4-neon@effort-XHIGH","messages":[]}"#,
         );
-        let rewritten = rewrite_antigravity_effort_variant_request(
-            &upper_request,
-            &mut antigravity_route,
-        )
-        .expect("variant must rewrite");
+        let rewritten =
+            rewrite_antigravity_effort_variant_request(&upper_request, &mut antigravity_route)
+                .expect("variant must rewrite");
         assert!(antigravity_route.preserve_explicit_reasoning_effort);
         let rewritten_body: Value = serde_json::from_slice(&rewritten.body).unwrap();
         assert_eq!(rewritten_body["model"], "gemini-4-neon");
@@ -42620,15 +42856,14 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
             .with_plugin_manager(manager.clone());
         let route = match_magpie_compat_route("/v1/magpie/notify").expect("notify route");
 
-        let notify_request = |method: &str, body: &str, headers: Vec<(String, String)>| {
-            DebugHttpRequest {
+        let notify_request =
+            |method: &str, body: &str, headers: Vec<(String, String)>| DebugHttpRequest {
                 id: 1,
                 method: method.to_string(),
                 path: "/v1/magpie/notify".to_string(),
                 headers,
                 body: body.as_bytes().to_vec(),
-            }
-        };
+            };
         let valid_body = r#"{"pluginSpec":"notify-demo","title":"Hello","body":"World"}"#;
 
         // Method and loopback/host-token gates come before any plugin lookup.
@@ -42642,8 +42877,10 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
         assert_eq!(get.status_code, 405);
         assert_eq!(get.error_category.as_deref(), Some("method_not_allowed"));
 
-        for headers in [Vec::new(), vec![("x-ai-toolbox-host-token".to_string(), "wrong".to_string())]]
-        {
+        for headers in [
+            Vec::new(),
+            vec![("x-ai-toolbox-host-token".to_string(), "wrong".to_string())],
+        ] {
             let forbidden = route_magpie_compat_request(
                 &notify_request("POST", valid_body, headers),
                 &context,
@@ -42789,7 +43026,10 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
         )
         .await;
         assert_eq!(foreign_task.status_code, 400);
-        assert_eq!(foreign_task.error_category.as_deref(), Some("invalid_payload"));
+        assert_eq!(
+            foreign_task.error_category.as_deref(),
+            Some("invalid_payload")
+        );
     }
 
     #[tokio::test]
@@ -43031,10 +43271,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
 
     #[test]
     fn responses_lifecycle_events_are_not_meaningful_until_reasoning_summary_has_text() {
-        for event_type in [
-            "response.queued",
-            "response.reasoning_summary_part.added",
-        ] {
+        for event_type in ["response.queued", "response.reasoning_summary_part.added"] {
             let value = json!({
                 "type": event_type,
                 "response": {"id": "resp_1", "status": "queued", "output": []},
@@ -43044,7 +43281,9 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
                 !sse_value_has_meaningful_content(Some(event_type), &value),
                 "{event_type} must not commit the first chunk"
             );
-            assert!(!responses_sse_event_has_meaningful_content(event_type, &value));
+            assert!(!responses_sse_event_has_meaningful_content(
+                event_type, &value
+            ));
         }
         for part in [
             Value::Null,
@@ -43119,8 +43358,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
         )
         .as_bytes()
         .to_vec();
-        let stream: DebugBodyStream =
-            Box::pin(futures_util::stream::iter(vec![Ok(lifecycle)]));
+        let stream: DebugBodyStream = Box::pin(futures_util::stream::iter(vec![Ok(lifecycle)]));
         let mut response = streaming_debug_response(stream);
 
         let error = validate_streaming_first_chunk(&mut response, 1)
@@ -43217,12 +43455,8 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
                     provider_type,
                 )
                 .unwrap(),
-                None => apply_outbound_adapter_compat(
-                    encoded,
-                    None,
-                    AiProtocol::OpenAiResponses,
-                )
-                .unwrap(),
+                None => apply_outbound_adapter_compat(encoded, None, AiProtocol::OpenAiResponses)
+                    .unwrap(),
             };
             serde_json::from_slice(&after).unwrap()
         };
@@ -43302,7 +43536,10 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
         for provider_type in [None, Some("custom"), Some("moonshot")] {
             let other = run(&body, provider_type);
             assert_eq!(other["input"], body["input"], "{provider_type:?}");
-            assert!(other["input"][0].get("content").is_none(), "{provider_type:?}");
+            assert!(
+                other["input"][0].get("content").is_none(),
+                "{provider_type:?}"
+            );
         }
     }
 
@@ -43336,11 +43573,13 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
             None,
             None,
         );
-        enabled_context.side_stores.remember_rejected_responses_ciphers(
-            provider_config_identity(&provider),
-            &rejected_body,
-            "The encrypted content for item rs_1 could not be verified.",
-        );
+        enabled_context
+            .side_stores
+            .remember_rejected_responses_ciphers(
+                provider_config_identity(&provider),
+                &rejected_body,
+                "The encrypted content for item rs_1 could not be verified.",
+            );
         let prepared = prepare_websocket_request(
             &request,
             &provider,
@@ -43407,13 +43646,8 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
             ("200 OK", success),
         ]);
         let db = SqliteDbState::in_memory_for_test().unwrap();
-        let channel_id = create_custom_channel_for_gateway(
-            &db,
-            "openai-responses",
-            &base_url,
-            "model-a",
-            "",
-        );
+        let channel_id =
+            create_custom_channel_for_gateway(&db, "openai-responses", &base_url, "model-a", "");
         let context = GatewayRuntimeContext::new(gateway_test_settings(), Some(db), None);
         let request_body = br#"{"model":"model-a","stream":true,"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]},{"type":"reasoning","id":"rs_1","encrypted_content":"cipher-old"},{"type":"reasoning","id":"rs_2","encrypted_content":"cipher-fresh"}]}"#;
         let path = format!("/plugin/{channel_id}/v1/responses");
@@ -43496,13 +43730,8 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
         let (base_url, captured) =
             spawn_scripted_sse_mock_server(vec![("200 OK", failed), ("200 OK", failed)]);
         let db = SqliteDbState::in_memory_for_test().unwrap();
-        let channel_id = create_custom_channel_for_gateway(
-            &db,
-            "openai-responses",
-            &base_url,
-            "model-a",
-            "",
-        );
+        let channel_id =
+            create_custom_channel_for_gateway(&db, "openai-responses", &base_url, "model-a", "");
         let context = GatewayRuntimeContext::new(gateway_test_settings(), Some(db), None);
         let request_body = br#"{"model":"model-a","stream":true,"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]},{"type":"reasoning","id":"rs_1","encrypted_content":"cipher-old"},{"type":"agent_message","author":"/root","recipient":"/root/worker","content":[{"type":"encrypted_content","encrypted_content":"gAAAA-task"}]}]}"#;
         let path = format!("/plugin/{channel_id}/v1/responses");
@@ -43521,11 +43750,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
         assert_eq!(body["error"]["code"], "unreadable_encrypted_agent_task");
 
         let requests = captured.lock().unwrap().clone();
-        assert_eq!(
-            requests.len(),
-            2,
-            "RECT-023 must not send a third attempt"
-        );
+        assert_eq!(requests.len(), 2, "RECT-023 must not send a third attempt");
         let retry_body: Value =
             serde_json::from_str(requests[1].split("\r\n\r\n").nth(1).expect("retry body"))
                 .expect("retry body json");
@@ -43565,12 +43790,8 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
     async fn header_preserving_body_read_honors_caller_timeout_and_degrade_preserves_status() {
         use super::super::header_preserving_client::stalled_response_for_test;
 
-        let ok_response = stalled_response_for_test(
-            reqwest::StatusCode::OK,
-            Duration::from_secs(60),
-            b"{",
-        )
-        .await;
+        let ok_response =
+            stalled_response_for_test(reqwest::StatusCode::OK, Duration::from_secs(60), b"{").await;
         let started = Instant::now();
         let timeout_error = UpstreamResponse::HeaderPreserving(ok_response)
             .bytes_with_timeout(Some(Duration::from_millis(100)))
@@ -43742,9 +43963,15 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
                 "https://relay.example/custom/v1beta/models",
             ),
         ] {
-            let url =
-                build_provider_target_url(&provider, forwarded, query, None, false, "gemini-2.5-flash")
-                    .unwrap();
+            let url = build_provider_target_url(
+                &provider,
+                forwarded,
+                query,
+                None,
+                false,
+                "gemini-2.5-flash",
+            )
+            .unwrap();
             assert_eq!(url.as_str(), expected, "{forwarded}");
         }
 
@@ -43878,17 +44105,19 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
 
         // Invalid JSON starting with `{` is not returned verbatim; it goes to
         // the SSE aggregator, which fails closed without a terminal event.
-        let invalid: DebugBodyStream = Box::pin(futures_util::stream::iter(vec![
-            Ok(b"{\"broken\":".to_vec()),
-        ]));
-        assert!(aggregate_sse_stream_for_non_streaming_client_with_sniff_limit(
-            SseAggregateKind::OpenAiChat,
-            invalid,
-            None,
-            64,
-        )
-        .await
-        .is_err());
+        let invalid: DebugBodyStream = Box::pin(futures_util::stream::iter(vec![Ok(
+            b"{\"broken\":".to_vec(),
+        )]));
+        assert!(
+            aggregate_sse_stream_for_non_streaming_client_with_sniff_limit(
+                SseAggregateKind::OpenAiChat,
+                invalid,
+                None,
+                64,
+            )
+            .await
+            .is_err()
+        );
     }
 
     #[test]
@@ -43910,7 +44139,9 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
 
         assert!(should_downgrade_copilot_warmup_request(
             &provider,
-            &probe(r#"{"model":"claude-sonnet-4-6","max_tokens":1,"messages":[{"role":"user","content":"."}]}"#)
+            &probe(
+                r#"{"model":"claude-sonnet-4-6","max_tokens":1,"messages":[{"role":"user","content":"."}]}"#
+            )
         ));
 
         for body in [
@@ -44279,8 +44510,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
         let output = json!({"type": "function_call_output", "call_id": "c1", "output": "ok"});
         let custom_output =
             json!({"type": "custom_tool_call_output", "call_id": "c1", "output": "ok"});
-        let search_output =
-            json!({"type": "tool_search_output", "call_id": "s1", "output": "ok"});
+        let search_output = json!({"type": "tool_search_output", "call_id": "s1", "output": "ok"});
         let reasoning = json!({"type": "reasoning", "summary": []});
         let call = json!({"type": "function_call", "id": "fc", "call_id": "c1",
             "name": "read", "arguments": "{}"});
@@ -44557,7 +44787,12 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
         }));
         assert_eq!(value["reasoning_effort"], "disabled");
 
-        for model in ["gpt-4o", "chatgpt-4o-latest", "llama-3.1-70b", "openai/gpt-3.5-turbo"] {
+        for model in [
+            "gpt-4o",
+            "chatgpt-4o-latest",
+            "llama-3.1-70b",
+            "openai/gpt-3.5-turbo",
+        ] {
             let value = run_responses(json!({
                 "model": model,
                 "reasoning_effort": "high",
@@ -44745,7 +44980,8 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
     fn responses_anthropic_disabled_thinking_removes_none_and_off_effort() {
         use crate::coding::proxy_gateway::transformer::convert_request_value;
 
-        let route = ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::OpenAiResponses);
+        let route =
+            ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::OpenAiResponses);
         let converted = convert_request_value(
             route,
             json!({
@@ -45106,7 +45342,6 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
         }
     }
 
-
     #[test]
     fn gpt_62_promote_preserves_string_object_null_and_missing_inputs() {
         let mut string_input = json!({
@@ -45114,7 +45349,10 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
             "instructions": "Be terse.",
             "input": "hello"
         });
-        assert!(promote_gpt_62_instructions_to_developer(&mut string_input, false));
+        assert!(promote_gpt_62_instructions_to_developer(
+            &mut string_input,
+            false
+        ));
         assert!(string_input.get("instructions").is_none());
         assert_eq!(string_input["input"][0]["role"], "developer");
         assert_eq!(
@@ -45152,7 +45390,10 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
             "instructions": "Be terse.",
             "input": {"type": "message", "role": "user", "content": "object input"}
         });
-        assert!(promote_gpt_62_instructions_to_developer(&mut object_input, false));
+        assert!(promote_gpt_62_instructions_to_developer(
+            &mut object_input,
+            false
+        ));
         assert!(object_input.get("instructions").is_none());
         assert_eq!(object_input["input"][0]["role"], "developer");
         assert_eq!(
@@ -45164,7 +45405,10 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
             "model": "gpt-6.2-sol",
             "instructions": "Be terse."
         });
-        assert!(promote_gpt_62_instructions_to_developer(&mut missing_input, false));
+        assert!(promote_gpt_62_instructions_to_developer(
+            &mut missing_input,
+            false
+        ));
         assert!(missing_input.get("instructions").is_none());
         assert_eq!(
             missing_input["input"],
@@ -45180,7 +45424,10 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
             "instructions": "Be terse.",
             "input": null
         });
-        assert!(promote_gpt_62_instructions_to_developer(&mut null_input, false));
+        assert!(promote_gpt_62_instructions_to_developer(
+            &mut null_input,
+            false
+        ));
         assert!(null_input.get("instructions").is_none());
         assert_eq!(null_input["input"].as_array().unwrap().len(), 1);
 
@@ -45215,11 +45462,10 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
                 .collect::<String>();
             format!("aitb-pck-{suffix}")
         };
-        let run_fallback = |request: &DebugHttpRequest,
-                            meta: Option<&ProviderGatewayMeta>,
-                            body: &[u8]| {
-            apply_openai_responses_prompt_cache_key_fallback(request, meta, body).unwrap()
-        };
+        let run_fallback =
+            |request: &DebugHttpRequest, meta: Option<&ProviderGatewayMeta>, body: &[u8]| {
+                apply_openai_responses_prompt_cache_key_fallback(request, meta, body).unwrap()
+            };
 
         let body = json!({
             "model": "gpt-6.2-sol",
@@ -45319,7 +45565,9 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
         .unwrap();
         assert_eq!(previous_value["instructions"], "sys");
         assert_eq!(previous_value["input"][0]["role"], "user");
-        let previous_key = previous_value["prompt_cache_key"].as_str().unwrap_or_default();
+        let previous_key = previous_value["prompt_cache_key"]
+            .as_str()
+            .unwrap_or_default();
         assert!(!previous_key.starts_with("aitb-pck-"), "{previous_key}");
 
         for model in ["gpt-6.1-sol", "gpt-5.6-sol"] {
@@ -45330,12 +45578,9 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
                 "input": [{"type": "message", "role": "user", "content": "hi"}]
             });
             let bytes = serde_json::to_vec(&body).unwrap();
-            let value: Value = serde_json::from_slice(&run_fallback(
-                &debug_request(&bytes),
-                None,
-                &bytes,
-            ))
-            .unwrap();
+            let value: Value =
+                serde_json::from_slice(&run_fallback(&debug_request(&bytes), None, &bytes))
+                    .unwrap();
             assert_eq!(value["instructions"], "sys", "{model}");
             assert_eq!(value["input"][0]["role"], "user", "{model}");
             assert!(value.get("prompt_cache_key").is_none(), "{model}: {value}");
@@ -45368,11 +45613,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
             "input": [{"type": "message", "role": "user", "content": "hi"}]
         });
         let no_tools_bytes = serde_json::to_vec(&no_tools_or_developer).unwrap();
-        let no_tools_out = run_fallback(
-            &debug_request(&no_tools_bytes),
-            None,
-            &no_tools_bytes,
-        );
+        let no_tools_out = run_fallback(&debug_request(&no_tools_bytes), None, &no_tools_bytes);
         assert_eq!(no_tools_out, no_tools_bytes);
 
         let long_developer = format!("a{}", "é".repeat(3000));
@@ -45469,7 +45710,10 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
         )
         .unwrap();
         let value: Value = serde_json::from_slice(&out).unwrap();
-        assert_eq!(value["tools"], json!([{"type": "function", "name": "read"}]));
+        assert_eq!(
+            value["tools"],
+            json!([{"type": "function", "name": "read"}])
+        );
         assert!(value.get("tool_choice").is_none());
 
         let only_search = json!({
@@ -45500,7 +45744,10 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
 
         let mut direct = body_with_search.clone();
         assert!(strip_codex_hosted_web_search(&mut direct));
-        assert_eq!(direct["tools"], json!([{"type": "function", "name": "read"}]));
+        assert_eq!(
+            direct["tools"],
+            json!([{"type": "function", "name": "read"}])
+        );
         assert!(direct.get("tool_choice").is_none());
         assert!(!strip_codex_hosted_web_search(&mut direct));
     }
@@ -45548,7 +45795,10 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
             converted_text.contains(codex_remote_compaction::OPAQUE_COMPACTION_NOTE),
             "{converted_text}"
         );
-        assert!(!converted_text.contains("gAAAA-foreign-cipher"), "{converted_text}");
+        assert!(
+            !converted_text.contains("gAAAA-foreign-cipher"),
+            "{converted_text}"
+        );
 
         let native = build_upstream_body_for_provider(
             &request,
@@ -45631,7 +45881,8 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
             Some("cached-session")
         );
 
-        let request = debug_request_with_headers(b"{}", vec![("chatgpt-account-id", "account-123")]);
+        let request =
+            debug_request_with_headers(b"{}", vec![("chatgpt-account-id", "account-123")]);
         assert_eq!(gateway_session_id_hint(&request, &empty_body), None);
 
         let metadata_json = json!({
@@ -45979,7 +46230,10 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
         );
         let body: Value = serde_json::from_slice(&response.body).unwrap();
         assert_eq!(body["error"]["type"], "server_error", "{body}");
-        assert_eq!(body["error"]["message"], "Upstream responses failed", "{body}");
+        assert_eq!(
+            body["error"]["message"], "Upstream responses failed",
+            "{body}"
+        );
         assert_eq!(response.upstream_status_code, Some(200));
         assert_eq!(
             response.error_category.as_deref(),
@@ -46061,11 +46315,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
         let context = GatewayRuntimeContext::new(gateway_test_settings(), Some(db.clone()), None);
         let body = br#"{"model":"public-model","stream":false,"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}]}"#;
         let response = crate::host::async_runtime::block_on(route_request(
-            &debug_request_with_path(
-                "POST",
-                &format!("/plugin/{channel_id}/v1/responses"),
-                body,
-            ),
+            &debug_request_with_path("POST", &format!("/plugin/{channel_id}/v1/responses"), body),
             &context,
         ));
 
@@ -46423,11 +46673,9 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
                 }]
             })
         };
-        let chat_route =
-            ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::OpenAiChat);
+        let chat_route = ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::OpenAiChat);
         for (model, expected) in [("gpt-6.3-astra", "max"), ("gpt-5.5", "xhigh")] {
-            let converted =
-                convert_request_value(chat_route, responses_request(model)).unwrap();
+            let converted = convert_request_value(chat_route, responses_request(model)).unwrap();
             assert_eq!(converted["reasoning_effort"], "persistent", "{model}");
             let out = apply_outbound_adapter_compat(
                 serde_json::to_vec(&converted).unwrap(),
@@ -46439,10 +46687,8 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
             assert_eq!(value["reasoning_effort"], expected, "{model}: {value}");
         }
 
-        let anthropic_route = ConversionRoute::new(
-            AiProtocol::OpenAiResponses,
-            AiProtocol::AnthropicMessages,
-        );
+        let anthropic_route =
+            ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::AnthropicMessages);
         for (model, expected) in [("claude-opus-5-5", "max"), ("claude-sonnet-4-6", "high")] {
             let converted =
                 convert_request_value(anthropic_route, responses_request(model)).unwrap();
@@ -46470,6 +46716,629 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
             value["thinking"],
             json!({"type": "enabled", "budget_tokens": 32_000})
         );
+    }
+
+    #[test]
+    fn mid_session_effort_updates_reach_every_converted_upstream() {
+        let make_body = |top_effort: &str, update_effort: &str| {
+            json!({
+                "model": "same-model",
+                "max_output_tokens": 60000,
+                "reasoning": {"effort": top_effort},
+                "input": [
+                    {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+                    {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "hello"}]},
+                    {"type": "configuration_update", "reasoning": {"effort": update_effort}},
+                    {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "again"}]}
+                ]
+            })
+        };
+        let convert =
+            |target: AiProtocol, route: ConversionRoute, upstream_model: &str, body: Value| {
+                let bytes = serde_json::to_vec(&body).unwrap();
+                let request = DebugHttpRequest {
+                    id: 1,
+                    method: "POST".to_string(),
+                    path: "/v1/responses".to_string(),
+                    headers: Vec::new(),
+                    body: bytes,
+                };
+                let prepared = build_upstream_body_for_provider_with_reasoning_effort(
+                    &request,
+                    upstream_model,
+                    upstream_model,
+                    false,
+                    false,
+                    GatewayCliKey::Codex,
+                    Some(AiProtocol::OpenAiResponses),
+                    target,
+                    Some(route),
+                    None,
+                    None,
+                    None,
+                    false,
+                    CodexResponsesCompactCompat::none(),
+                    RemoteCompactionCompat::none(),
+                    true,
+                )
+                .unwrap();
+                serde_json::from_slice::<Value>(&prepared.body).unwrap()
+            };
+        let routes = [
+            (
+                AiProtocol::OpenAiChat,
+                ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::OpenAiChat),
+                "gpt-5.4",
+            ),
+            (
+                AiProtocol::AnthropicMessages,
+                ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::AnthropicMessages),
+                "claude-opus-4-8",
+            ),
+            (
+                AiProtocol::GeminiNative,
+                ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::GeminiNative),
+                "gemini-2.5-flash",
+            ),
+        ];
+        for (target, route, model) in routes {
+            for effort in ["high", "persistent", "disabled"] {
+                let synced = convert(target, route, model, make_body("medium", effort));
+                let direct = convert(target, route, model, make_body(effort, effort));
+                assert_eq!(
+                    synced, direct,
+                    "target={target:?} effort={effort}: latest configuration_update effort must match a top-level effort"
+                );
+                let stale = convert(target, route, model, make_body("medium", "medium"));
+                assert_ne!(
+                    synced, stale,
+                    "target={target:?} effort={effort}: configuration_update must override the stale top-level effort"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn third_party_native_responses_pipeline_syncs_and_strips_configuration_update() {
+        let body = json!({
+            "model": "gpt-5.4",
+            "reasoning": {"effort": "medium", "summary": "auto"},
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+                {"type": "configuration_update", "reasoning": {"effort": "persistent"}}
+            ]
+        });
+        let request = DebugHttpRequest {
+            id: 1,
+            method: "POST".to_string(),
+            path: "/v1/responses".to_string(),
+            headers: Vec::new(),
+            body: serde_json::to_vec(&body).unwrap(),
+        };
+        let prepared = build_upstream_body_for_provider(
+            &request,
+            "gpt-5.4",
+            "gpt-5.4",
+            false,
+            false,
+            GatewayCliKey::Codex,
+            Some(AiProtocol::OpenAiResponses),
+            AiProtocol::OpenAiResponses,
+            None,
+            None,
+            None,
+            None,
+            false,
+            CodexResponsesCompactCompat::none(),
+            RemoteCompactionCompat::none(),
+        )
+        .unwrap();
+        let value: Value = serde_json::from_slice(&prepared.body).unwrap();
+        // Outbound normalization rewrites persistent to the Responses wire
+        // spelling `disabled`, then passthrough compat syncs it to the top
+        // level before removing the configuration_update item.
+        assert_eq!(
+            value["reasoning"],
+            json!({"effort": "disabled", "summary": "auto"})
+        );
+        let input = value["input"].as_array().unwrap();
+        assert_eq!(input.len(), 1);
+        assert_eq!(input[0]["type"], "message");
+
+        // Official Codex accounts keep configuration_update items untouched
+        // (in place normalization only rewrites persistent -> disabled).
+        let official_meta = ProviderGatewayMeta {
+            provider_type: Some("openai-codex".to_string()),
+            ..ProviderGatewayMeta::default()
+        };
+        let official = build_upstream_body_for_provider(
+            &request,
+            "gpt-5.4",
+            "gpt-5.4",
+            false,
+            false,
+            GatewayCliKey::Codex,
+            Some(AiProtocol::OpenAiResponses),
+            AiProtocol::OpenAiResponses,
+            None,
+            Some(&official_meta),
+            None,
+            None,
+            false,
+            CodexResponsesCompactCompat::none(),
+            RemoteCompactionCompat::none(),
+        )
+        .unwrap();
+        let official_value: Value = serde_json::from_slice(&official.body).unwrap();
+        assert_eq!(official_value["reasoning"]["effort"], "medium");
+        let official_input = official_value["input"].as_array().unwrap();
+        assert_eq!(official_input.len(), 2);
+        assert_eq!(official_input[1]["type"], "configuration_update");
+        assert_eq!(official_input[1]["reasoning"]["effort"], "disabled");
+    }
+
+    #[test]
+    fn compression_headers_add_zstd_to_map_and_preserved_headers() {
+        let mut map = HeaderMap::new();
+        map.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        map.insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        map.insert(CONTENT_LENGTH, HeaderValue::from_static("123"));
+        let headers = UpstreamHeaders {
+            map,
+            preserved: vec![
+                PreservedHeader {
+                    name: "Content-Type".to_string(),
+                    value: HeaderValue::from_static("application/json"),
+                },
+                PreservedHeader {
+                    name: "Content-Encoding".to_string(),
+                    value: HeaderValue::from_static("gzip"),
+                },
+            ],
+        };
+        assert!(headers_contain_content_encoding(&headers));
+        let compressed = headers_with_zstd_content_encoding(&headers);
+        assert_eq!(
+            compressed
+                .map
+                .get(CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some("zstd")
+        );
+        assert!(compressed.map.get(CONTENT_LENGTH).is_none());
+        assert_eq!(
+            compressed
+                .map
+                .get(CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("application/json")
+        );
+        let content_encodings = compressed
+            .preserved
+            .iter()
+            .filter(|header| header.name.eq_ignore_ascii_case("content-encoding"))
+            .collect::<Vec<_>>();
+        assert_eq!(content_encodings.len(), 1);
+        assert_eq!(content_encodings[0].value.to_str().ok(), Some("zstd"));
+        assert!(compressed
+            .preserved
+            .iter()
+            .any(|header| header.name.eq_ignore_ascii_case("content-type")));
+    }
+
+    #[test]
+    fn compression_session_key_reads_client_headers_and_metadata_only() {
+        let header_request =
+            debug_request_with_headers(b"{}", vec![("session_id", "header-session")]);
+        assert_eq!(
+            compression_session_key(&header_request).as_deref(),
+            Some("header-session")
+        );
+        let metadata_request = DebugHttpRequest {
+            id: 1,
+            method: "POST".to_string(),
+            path: "/v1/responses".to_string(),
+            headers: Vec::new(),
+            body: br#"{"metadata":{"session_id":"metadata-session"}}"#.to_vec(),
+        };
+        assert_eq!(
+            compression_session_key(&metadata_request).as_deref(),
+            Some("metadata-session")
+        );
+        let prompt_cache_key_only = DebugHttpRequest {
+            id: 1,
+            method: "POST".to_string(),
+            path: "/v1/responses".to_string(),
+            headers: Vec::new(),
+            body: br#"{"prompt_cache_key":"gateway-injected-or-body-key"}"#.to_vec(),
+        };
+        assert_eq!(compression_session_key(&prompt_cache_key_only), None);
+    }
+
+    #[derive(Debug, Clone)]
+    struct CompressionSeenRequest {
+        encoding: Option<String>,
+        body: Vec<u8>,
+    }
+
+    async fn spawn_compression_mock_server(
+        scripted_responses: Vec<(u16, String)>,
+    ) -> (String, Arc<Mutex<Vec<CompressionSeenRequest>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        let scripted = Arc::new(Mutex::new(VecDeque::from(scripted_responses)));
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut raw = Vec::new();
+                let mut buffer = [0u8; 8192];
+                let header_end = loop {
+                    let read = match stream.read(&mut buffer).await {
+                        Ok(0) | Err(_) => break None,
+                        Ok(read) => read,
+                    };
+                    raw.extend_from_slice(&buffer[..read]);
+                    if let Some(end) = raw
+                        .windows(4)
+                        .position(|window| window == b"\r\n\r\n")
+                        .map(|index| index + 4)
+                    {
+                        break Some(end);
+                    }
+                };
+                let Some(header_end) = header_end else {
+                    continue;
+                };
+                let header_text = String::from_utf8_lossy(&raw[..header_end]).to_ascii_lowercase();
+                let content_length = header_text
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        if name.trim() == "content-length" {
+                            value.trim().parse::<usize>().ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0);
+                while raw.len() < header_end + content_length {
+                    let read = match stream.read(&mut buffer).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => read,
+                    };
+                    raw.extend_from_slice(&buffer[..read]);
+                }
+                let encoding = header_text.lines().find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    (name.trim() == "content-encoding").then(|| value.trim().to_string())
+                });
+                let body = raw[header_end..raw.len().min(header_end + content_length)].to_vec();
+                sink.lock()
+                    .unwrap()
+                    .push(CompressionSeenRequest { encoding, body });
+                let (status, reply) = scripted
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or((200, "{\"id\":\"ok\"}".to_string()));
+                let reason = match status {
+                    200 => "OK",
+                    400 => "Bad Request",
+                    401 => "Unauthorized",
+                    413 => "Payload Too Large",
+                    415 => "Unsupported Media Type",
+                    429 => "Too Many Requests",
+                    500 => "Internal Server Error",
+                    _ => "Error",
+                };
+                let response = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        (format!("http://{addr}"), seen)
+    }
+
+    fn compression_test_headers() -> UpstreamHeaders {
+        let mut map = HeaderMap::new();
+        map.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        map.insert("x-compression-test", HeaderValue::from_static("yes"));
+        UpstreamHeaders {
+            map,
+            preserved: vec![
+                PreservedHeader {
+                    name: "Content-Type".to_string(),
+                    value: HeaderValue::from_static("application/json"),
+                },
+                PreservedHeader {
+                    name: "x-compression-test".to_string(),
+                    value: HeaderValue::from_static("yes"),
+                },
+            ],
+        }
+    }
+
+    fn compression_test_body(min_len: usize) -> Vec<u8> {
+        let mut text = String::new();
+        let mut line = 0u32;
+        while text.len() < min_len {
+            text.push_str(&format!(
+                "line {line} of compressible conversation history\n"
+            ));
+            line += 1;
+        }
+        serde_json::to_vec(&json!({"model": "gpt-5.4", "input": text})).unwrap()
+    }
+
+    async fn send_compression_test_request(
+        upstream_base: &str,
+        compress: bool,
+        session: Option<&str>,
+        headers: UpstreamHeaders,
+        body: Vec<u8>,
+    ) -> UpstreamResponse {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url =
+            reqwest::Url::parse(&format!("{upstream_base}/backend-api/codex/responses")).unwrap();
+        send_request_maybe_compressed(
+            &client,
+            &reqwest::Method::POST,
+            &url,
+            headers,
+            body,
+            5,
+            5,
+            None,
+            compress,
+            session,
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn send_via_chatgpt_compression_gate(
+        upstream_base: &str,
+        headers: UpstreamHeaders,
+        body: Vec<u8>,
+    ) -> UpstreamResponse {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url =
+            reqwest::Url::parse(&format!("{upstream_base}/backend-api/codex/responses")).unwrap();
+        send_request_with_chatgpt_compression(
+            &client,
+            reqwest::Method::POST,
+            &url,
+            headers,
+            body,
+            5,
+            5,
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn chatgpt_compression_compresses_large_body_and_roundtrips() {
+        let (base, seen) =
+            spawn_compression_mock_server(vec![(200, "{\"id\":\"r1\"}".to_string())]).await;
+        let plain = compression_test_body(100 * 1024);
+        let response = send_compression_test_request(
+            &base,
+            true,
+            None,
+            compression_test_headers(),
+            plain.clone(),
+        )
+        .await;
+        assert_eq!(response.status(), 200);
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].encoding.as_deref(), Some("zstd"));
+        assert!(requests[0].body.len() < plain.len() / 2);
+        let decoded = zstd::stream::decode_all(std::io::Cursor::new(&requests[0].body)).unwrap();
+        assert_eq!(decoded, plain);
+    }
+
+    #[tokio::test]
+    async fn chatgpt_compression_skips_small_already_encoded_and_unlisted_requests() {
+        let (base, seen) = spawn_compression_mock_server(vec![]).await;
+        let plain = compression_test_body(100 * 1024);
+
+        // Below the 64 KiB threshold: plain.
+        let small = serde_json::to_vec(&json!({"model": "gpt-5.4", "input": "hi"})).unwrap();
+        let response = send_compression_test_request(
+            &base,
+            true,
+            None,
+            compression_test_headers(),
+            small.clone(),
+        )
+        .await;
+        assert_eq!(response.status(), 200);
+
+        // Already carries a content-encoding header: leave untouched.
+        let mut encoded_headers = compression_test_headers();
+        encoded_headers
+            .map
+            .insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        encoded_headers.preserved.push(PreservedHeader {
+            name: "Content-Encoding".to_string(),
+            value: HeaderValue::from_static("gzip"),
+        });
+        let response =
+            send_compression_test_request(&base, true, None, encoded_headers, plain.clone()).await;
+        assert_eq!(response.status(), 200);
+
+        // Compression disabled (non-ChatGPT endpoint): plain.
+        let response = send_compression_test_request(
+            &base,
+            false,
+            None,
+            compression_test_headers(),
+            plain.clone(),
+        )
+        .await;
+        assert_eq!(response.status(), 200);
+
+        // The URL gate inside the wrapper rejects loopback even when the path
+        // matches; only https://chatgpt.com/backend-api/codex/responses is
+        // eligible.
+        let response =
+            send_via_chatgpt_compression_gate(&base, compression_test_headers(), plain.clone())
+                .await;
+        assert_eq!(response.status(), 200);
+
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests.len(), 4);
+        assert_eq!(requests[0].encoding, None);
+        assert_eq!(requests[0].body, small);
+        assert_eq!(requests[1].encoding.as_deref(), Some("gzip"));
+        assert_eq!(requests[1].body, plain);
+        assert_eq!(requests[2].encoding, None);
+        assert_eq!(requests[2].body, plain);
+        assert_eq!(requests[3].encoding, None);
+        assert_eq!(requests[3].body, plain);
+    }
+
+    #[tokio::test]
+    async fn chatgpt_compression_rejection_resends_plain_and_remembers_session() {
+        for (session, rejection_status, rejection_body) in [
+            (
+                "compression-reject-400-session",
+                400,
+                "{\"detail\":\"Bad Request\"}",
+            ),
+            ("compression-reject-415-session", 415, "{\"detail\":\"x\"}"),
+        ] {
+            let (base, seen) =
+                spawn_compression_mock_server(vec![(rejection_status, rejection_body.to_string())])
+                    .await;
+            let plain = compression_test_body(100 * 1024);
+            let response = send_compression_test_request(
+                &base,
+                true,
+                Some(session),
+                compression_test_headers(),
+                plain.clone(),
+            )
+            .await;
+            assert_eq!(response.status(), 200, "{session}");
+            {
+                let requests = seen.lock().unwrap();
+                assert_eq!(requests.len(), 2, "{session}");
+                assert_eq!(requests[0].encoding.as_deref(), Some("zstd"), "{session}");
+                assert_eq!(requests[1].encoding, None, "{session}");
+                assert_eq!(requests[1].body, plain, "{session}");
+            }
+
+            // Same session sends plain directly next turn; another session
+            // still compresses.
+            let response = send_compression_test_request(
+                &base,
+                true,
+                Some(session),
+                compression_test_headers(),
+                plain.clone(),
+            )
+            .await;
+            assert_eq!(response.status(), 200, "{session}");
+            let other = format!("{session}-other");
+            let response = send_compression_test_request(
+                &base,
+                true,
+                Some(&other),
+                compression_test_headers(),
+                plain,
+            )
+            .await;
+            assert_eq!(response.status(), 200, "{session}");
+            let requests = seen.lock().unwrap();
+            assert_eq!(requests.len(), 4, "{session}");
+            assert_eq!(requests[2].encoding, None, "{session}");
+            assert_eq!(requests[3].encoding.as_deref(), Some("zstd"), "{session}");
+        }
+    }
+
+    #[tokio::test]
+    async fn chatgpt_compression_plain_retry_failure_keeps_compressing() {
+        let bad_request = "{\"detail\":\"Bad Request\"}".to_string();
+        let (base, seen) = spawn_compression_mock_server(vec![
+            (400, bad_request.clone()),
+            (400, bad_request.clone()),
+        ])
+        .await;
+        let session = "compression-both-rejected-session";
+        let plain = compression_test_body(100 * 1024);
+        let response = send_compression_test_request(
+            &base,
+            true,
+            Some(session),
+            compression_test_headers(),
+            plain.clone(),
+        )
+        .await;
+        assert_eq!(response.status(), 400);
+        let body = response
+            .bytes_with_timeout(Some(Duration::from_secs(5)))
+            .await
+            .unwrap();
+        assert_eq!(body, bad_request.as_bytes());
+
+        // Plain retry also failed, so compression is not the cause: next turn
+        // tries compressed again.
+        let response = send_compression_test_request(
+            &base,
+            true,
+            Some(session),
+            compression_test_headers(),
+            plain,
+        )
+        .await;
+        assert_eq!(response.status(), 200);
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].encoding.as_deref(), Some("zstd"));
+        assert_eq!(requests[1].encoding, None);
+        assert_eq!(requests[2].encoding.as_deref(), Some("zstd"));
+    }
+
+    #[tokio::test]
+    async fn chatgpt_compression_ordinary_errors_are_returned_untouched() {
+        let error_body = json!({
+            "error": {"code": "nope", "message": "try again"}
+        })
+        .to_string();
+        for status in [400u16, 401, 413, 429, 500] {
+            let (base, seen) =
+                spawn_compression_mock_server(vec![(status, error_body.clone())]).await;
+            let response = send_compression_test_request(
+                &base,
+                true,
+                None,
+                compression_test_headers(),
+                compression_test_body(100 * 1024),
+            )
+            .await;
+            assert_eq!(response.status().as_u16(), status);
+            let received = response
+                .bytes_with_timeout(Some(Duration::from_secs(5)))
+                .await
+                .unwrap();
+            assert_eq!(received, error_body.as_bytes(), "{status}");
+            let requests = seen.lock().unwrap();
+            assert_eq!(requests.len(), 1, "{status}");
+            assert_eq!(requests[0].encoding.as_deref(), Some("zstd"), "{status}");
+        }
     }
 }
 

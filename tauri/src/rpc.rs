@@ -43,7 +43,7 @@ pub fn is_desktop_only_command(command: &str) -> bool {
         "mini_browser_set_visible" | "mini_browser_bounds" | "check_for_updates" | "install_update" |
         "get_linux_webview_rendering" | "set_linux_webview_rendering" | "mark_deeplink_frontend_ready" | "import_from_deeplink_unified" |
         "preview_deeplink_import" | "get_provider_share_defaults" | "refresh_tray_menu" | "take_pending_tray_navigation" |
-        "open_app_data_dir"
+        "open_app_data_dir" | "continue_startup_without_pre_migration_backup"
     )
 }
 
@@ -107,7 +107,7 @@ fn classify_command(command: &str) -> Option<RpcDomain> {
     }
     if matches!(
         command,
-        "get_runtime_capabilities" | "get_startup_recovery" | "exit_app" | "get_settings" |
+        "get_runtime_capabilities" | "get_startup_recovery" | "get_startup_recovery_info" | "exit_app" | "get_settings" |
         "save_settings" | "get_session_detail_filters" | "save_session_detail_filters" | "get_gateway_usage_range" |
         "save_gateway_usage_range" | "get_gateway_dashboard_layout" | "save_gateway_dashboard_layout" |
         "reset_gateway_dashboard_layout" | "get_provider_list_state" | "save_provider_sort_mode" | "save_provider_view_mode" |
@@ -151,7 +151,8 @@ fn classify_command(command: &str) -> Option<RpcDomain> {
         "delete_dsh_prompt_config" | "disable_dsh_prompt_config" | "apply_dsh_prompt_config" | "reorder_dsh_prompt_configs" |
         "save_dsh_local_prompt_config" | "list_dsh_all_api_hub_providers" | "resolve_dsh_all_api_hub_providers" | "open_dsh_web_ui" |
         "launch_dsh_dashboard" | "check_dsh_agent_instructions" | "enable_dsh_agent_instructions" | "get_codex_config_dir_path" |
-        "launch_codex_provider_cli" | "get_codex_daemon_status" | "restart_codex_daemon" | "get_codex_root_path_info" |
+        "launch_codex_provider_cli" | "get_codex_daemon_status" | "restart_codex_daemon" | "get_desktop_app_status" |
+        "restart_desktop_app" | "get_codex_root_path_info" |
         "get_codex_history_sync_status" | "get_codex_history_legacy_hint" | "backup_codex_history" | "sync_codex_history" |
         "restore_latest_codex_history_backup" | "set_codex_unified_session_history" | "set_codex_preserve_official_auth_on_switch" | "set_codex_daemon_restart_mode" |
         "set_codex_paseo_model_sync_enabled" | "has_codex_unified_history_backup" | "restore_codex_unified_session_history" | "get_codex_config_file_path" |
@@ -337,6 +338,7 @@ async fn host_settings(
     match command {
         "get_runtime_capabilities" => invoke_rpc!(crate::host::__rpc_get_runtime_capabilities, app, args),
         "get_startup_recovery" => invoke_rpc!(crate::startup_recovery::__rpc_get_startup_recovery, app, args),
+        "get_startup_recovery_info" => invoke_rpc!(crate::startup_recovery::__rpc_get_startup_recovery_info, app, args),
         "exit_app" => invoke_rpc!(crate::startup_recovery::__rpc_exit_app, app, args),
         "get_settings" => invoke_rpc!(crate::settings::__rpc_get_settings, app, args),
         "save_settings" => invoke_rpc!(crate::settings::__rpc_save_settings, app, args),
@@ -1022,6 +1024,8 @@ async fn coding_db_clis(
         "launch_codex_provider_cli" => invoke_rpc!(crate::coding::codex::__rpc_launch_codex_provider_cli, app, args),
         "get_codex_daemon_status" => invoke_rpc!(crate::coding::codex::__rpc_get_codex_daemon_status, app, args),
         "restart_codex_daemon" => invoke_rpc!(crate::coding::codex::__rpc_restart_codex_daemon, app, args),
+        "get_desktop_app_status" => invoke_rpc!(crate::coding::desktop_app::__rpc_get_desktop_app_status, app, args),
+        "restart_desktop_app" => invoke_rpc!(crate::coding::desktop_app::__rpc_restart_desktop_app, app, args),
         "get_codex_root_path_info" => invoke_rpc!(crate::coding::codex::__rpc_get_codex_root_path_info, app, args),
         "get_codex_history_sync_status" => invoke_rpc!(crate::coding::codex::__rpc_get_codex_history_sync_status, app, args),
         "get_codex_history_legacy_hint" => invoke_rpc!(crate::coding::codex::__rpc_get_codex_history_legacy_hint, app, args),
@@ -1636,6 +1640,8 @@ mod tests {
             ("ssh_get_config", RpcDomain::ImageSsh),
             ("list_claude_providers", RpcDomain::CodingDbClis),
             ("get_codex_config_dir_path", RpcDomain::CodingDbClis),
+            ("get_desktop_app_status", RpcDomain::CodingDbClis),
+            ("restart_desktop_app", RpcDomain::CodingDbClis),
             ("complete_pending_restore", RpcDomain::HostSettings),
         ];
         for (command, domain) in cases {

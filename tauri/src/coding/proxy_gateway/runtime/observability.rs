@@ -15,12 +15,12 @@ use crate::coding::proxy_gateway::usage_parser::{
     stable_usage_request_id_for_app_type, TokenUsage,
 };
 use crate::coding::proxy_gateway::usage_stats::{self, RecordRequestSummaryOutcome};
+use crate::host::Emitter;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
-use crate::host::Emitter;
 
 static TRACE_RUN_ID: OnceLock<String> = OnceLock::new();
 
@@ -72,6 +72,22 @@ fn final_upstream_reasoning_effort(response: &DebugHttpResponse) -> Option<Strin
     }
     let body: Value = serde_json::from_slice(response.upstream_request_body.as_deref()?).ok()?;
     let target_protocol = response.target_protocol?;
+    // Codex only appends a mid-session effort change as a
+    // `configuration_update` input item; prefer its latest effort over the
+    // starting top-level value (cc-switch 866a655f7).
+    if target_protocol == AiProtocol::OpenAiResponses {
+        if let Some(effort) =
+            super::compat::codex_responses::codex_configuration_update_effort(&body)
+                .map(str::trim)
+                .filter(|effort| !effort.is_empty())
+                .map(str::to_ascii_lowercase)
+        {
+            if effort == "disabled" {
+                return Some("persistent".to_string());
+            }
+            return Some(effort);
+        }
+    }
     let effort_paths: &[&str] = match target_protocol {
         AiProtocol::OpenAiChat => &["/reasoning_effort", "/reasoning/effort"],
         AiProtocol::OpenAiResponses => &["/reasoning/effort"],
@@ -501,47 +517,44 @@ fn maybe_write_request_detail(
         && !request_skips_privacy(request);
     let request_content_type = header_value(&request.headers, "content-type");
     let response_content_type = header_value(&response.headers, "content-type");
-    let request_is_multipart = request_content_type.is_some_and(|content_type| {
-        normalized_media_type(content_type) == "multipart/form-data"
-    });
-    let store_body =
-        |body: &[u8],
-         original_len: u64,
-         enabled: bool,
-         capture_truncated: bool,
-         content_type: Option<&str>,
-         is_multipart: bool| {
-            // An intentional skip has no mapping to redact with; persist no body at
-            // all rather than the raw payload.
-            if !enabled || privacy_skipped {
-                return None;
-            }
-            if let Some(metadata) =
-                binary_body_metadata(body, original_len, content_type, is_multipart)
-            {
-                return Some(metadata);
-            }
-            if let Some(privacy) = &response.privacy {
-                let redacted = privacy.log_body(body, original_len);
-                return stored_body_text(
-                    redacted.as_bytes(),
-                    redacted.len() as u64,
-                    true,
-                    settings.log_max_body_size_kb,
-                    capture_truncated && (redacted.len() as u64) < original_len,
-                );
-            }
-            if privacy_blocked || privacy_unavailable {
-                return Some("[privacy: blocked request body omitted]".into());
-            }
-            stored_body_text(
-                body,
-                original_len,
+    let request_is_multipart = request_content_type
+        .is_some_and(|content_type| normalized_media_type(content_type) == "multipart/form-data");
+    let store_body = |body: &[u8],
+                      original_len: u64,
+                      enabled: bool,
+                      capture_truncated: bool,
+                      content_type: Option<&str>,
+                      is_multipart: bool| {
+        // An intentional skip has no mapping to redact with; persist no body at
+        // all rather than the raw payload.
+        if !enabled || privacy_skipped {
+            return None;
+        }
+        if let Some(metadata) = binary_body_metadata(body, original_len, content_type, is_multipart)
+        {
+            return Some(metadata);
+        }
+        if let Some(privacy) = &response.privacy {
+            let redacted = privacy.log_body(body, original_len);
+            return stored_body_text(
+                redacted.as_bytes(),
+                redacted.len() as u64,
                 true,
                 settings.log_max_body_size_kb,
-                capture_truncated,
-            )
-        };
+                capture_truncated && (redacted.len() as u64) < original_len,
+            );
+        }
+        if privacy_blocked || privacy_unavailable {
+            return Some("[privacy: blocked request body omitted]".into());
+        }
+        stored_body_text(
+            body,
+            original_len,
+            true,
+            settings.log_max_body_size_kb,
+            capture_truncated,
+        )
+    };
     detail.privacy = if let Some(skip) = &response.privacy_skip {
         Some(super::super::privacy::PrivacyDetail {
             provider_skipped: skip.provider_skipped_id().map(str::to_string),
@@ -1107,9 +1120,8 @@ fn binary_body_metadata(
         }
         return None;
     }
-    looks_like_binary_bytes(body).then(|| {
-        format!("[binary body omitted: content_type=unknown, bytes={original_len}]")
-    })
+    looks_like_binary_bytes(body)
+        .then(|| format!("[binary body omitted: content_type=unknown, bytes={original_len}]"))
 }
 
 fn stored_body_text(
@@ -1863,7 +1875,10 @@ mod tests {
         let fallback = usage_stats::request_log_detail_from_summary(&db, &item.trace_id)
             .unwrap()
             .expect("summary fallback detail");
-        assert_eq!(fallback.summary.pricing_model.as_deref(), Some("gpt-6.3-astra"));
+        assert_eq!(
+            fallback.summary.pricing_model.as_deref(),
+            Some("gpt-6.3-astra")
+        );
         assert_eq!(fallback.summary.pricing_tier.as_deref(), Some("272000"));
 
         let jsonl_detail = request_log::get_request_log_detail(&paths, &item.trace_id)
@@ -2113,14 +2128,9 @@ mod tests {
             started_at,
             started_at + chrono::Duration::milliseconds(20),
         );
-        let native_logs = usage_stats::request_logs(
-            &db,
-            &GatewayRequestLogFilters::default(),
-            0,
-            10,
-            true,
-        )
-        .unwrap();
+        let native_logs =
+            usage_stats::request_logs(&db, &GatewayRequestLogFilters::default(), 0, 10, true)
+                .unwrap();
         let native = native_logs
             .data
             .iter()
@@ -2131,8 +2141,7 @@ mod tests {
 
         // A valid caller hint overrides both the attribution and trace namespace.
         let mut caller_request = request_with_path(3, "/plugin/demo/v1/messages");
-        caller_request.headers =
-            vec![("x-magpie-caller-agent".to_string(), "codex".to_string())];
+        caller_request.headers = vec![("x-magpie-caller-agent".to_string(), "codex".to_string())];
         let mut caller_response = response_with_upstream_body(json!({"ok": true}));
         caller_response.provider_id = Some("provider-caller".to_string());
         caller_response.token_usage.envelope_id = Some("resp_caller".to_string());
@@ -2143,14 +2152,9 @@ mod tests {
             started_at,
             started_at + chrono::Duration::milliseconds(20),
         );
-        let caller_logs = usage_stats::request_logs(
-            &db,
-            &GatewayRequestLogFilters::default(),
-            0,
-            10,
-            true,
-        )
-        .unwrap();
+        let caller_logs =
+            usage_stats::request_logs(&db, &GatewayRequestLogFilters::default(), 0, 10, true)
+                .unwrap();
         let caller = caller_logs
             .data
             .iter()
@@ -2535,12 +2539,7 @@ mod tests {
                 GatewayCliKey::Claude,
                 "plugin",
             ),
-            (
-                "/v1/chat/completions",
-                None,
-                GatewayCliKey::Grok,
-                "plugin",
-            ),
+            ("/v1/chat/completions", None, GatewayCliKey::Grok, "plugin"),
             (
                 "/v1/chat/completions",
                 Some("codex"),
@@ -2556,8 +2555,7 @@ mod tests {
         ] {
             let mut request = request_with_path(1, path);
             if let Some(header) = header {
-                request.headers =
-                    vec![("x-magpie-caller-agent".to_string(), header.to_string())];
+                request.headers = vec![("x-magpie-caller-agent".to_string(), header.to_string())];
             }
             let mut response = response_with_upstream_body(json!({"ok": true}));
             response.cli_key = Some(borrowed);
@@ -2723,5 +2721,70 @@ mod tests {
                 "{target} must use the shared usage group"
             );
         }
+    }
+
+    #[test]
+    fn final_effort_prefers_latest_configuration_update_effort() {
+        let mut response = response_with_upstream_body(json!({
+            "reasoning": {"effort": "medium"},
+            "input": [
+                {"type": "configuration_update", "reasoning": {"effort": "high"}},
+                {"type": "configuration_update", "reasoning": {"effort": " Low "}},
+                {"type": "configuration_update", "reasoning": {"effort": "  "}}
+            ]
+        }));
+        response.source_protocol = Some(AiProtocol::OpenAiResponses);
+        response.target_protocol = Some(AiProtocol::OpenAiResponses);
+        assert_eq!(
+            final_upstream_reasoning_effort(&response).as_deref(),
+            Some("low")
+        );
+
+        // Codex's wire spelling `disabled` is displayed as `persistent`.
+        response.upstream_request_body = Some(
+            serde_json::to_vec(&json!({
+                "reasoning": {"effort": "medium"},
+                "input": [
+                    {"type": "configuration_update", "reasoning": {"effort": "disabled"}}
+                ]
+            }))
+            .unwrap(),
+        );
+        assert_eq!(
+            final_upstream_reasoning_effort(&response).as_deref(),
+            Some("persistent")
+        );
+
+        // Empty updates fall back to the top-level effort; no update keeps the
+        // existing top-level behavior.
+        response.upstream_request_body = Some(
+            serde_json::to_vec(&json!({
+                "reasoning": {"effort": "medium"},
+                "input": [
+                    {"type": "configuration_update", "reasoning": {"effort": " "}}
+                ]
+            }))
+            .unwrap(),
+        );
+        assert_eq!(
+            final_upstream_reasoning_effort(&response).as_deref(),
+            Some("medium")
+        );
+
+        // The configuration_update path applies only to the Responses wire.
+        response.upstream_request_body = Some(
+            serde_json::to_vec(&json!({
+                "reasoning_effort": "low",
+                "input": [
+                    {"type": "configuration_update", "reasoning": {"effort": "high"}}
+                ]
+            }))
+            .unwrap(),
+        );
+        response.target_protocol = Some(AiProtocol::OpenAiChat);
+        assert_eq!(
+            final_upstream_reasoning_effort(&response).as_deref(),
+            Some("low")
+        );
     }
 }

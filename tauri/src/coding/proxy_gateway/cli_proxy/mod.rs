@@ -6,6 +6,7 @@ use self::manifest::{
     validate_backup_rel_path, CliProxyManifest, CliProxyManifestFile, PreAggregateCodexCatalog,
 };
 use super::paths::ProxyGatewayPaths;
+use super::provider_protocol::client_alias_for_upstream;
 use super::runtime::{
     load_candidate_providers, load_candidate_providers_with_settings_and_selection,
     provider_priority_entries, GatewayProviderSelection, UpstreamProvider,
@@ -3477,25 +3478,50 @@ fn patch_claude_settings(
     }
 
     if write_model_fields {
+        let model_mapping = &primary_provider.model_mapping;
+        let default_model = model_mapping.default_model.as_deref();
+        let sonnet_upstream = model_mapping.sonnet_model.as_deref().or(default_model);
+        let opus_upstream = model_mapping.opus_model.as_deref().or(default_model);
+        let haiku_upstream = model_mapping.haiku_model.as_deref().or(default_model);
+        let fable_upstream = model_mapping
+            .fable_model
+            .as_deref()
+            .or(model_mapping.opus_model.as_deref())
+            .or(default_model);
         env.insert(
             "ANTHROPIC_MODEL".to_string(),
-            Value::String(CLAUDE_STANDARD_MODEL.to_string()),
+            Value::String(claude_client_model_alias(
+                CLAUDE_STANDARD_MODEL,
+                sonnet_upstream,
+            )),
         );
         env.insert(
             "ANTHROPIC_DEFAULT_HAIKU_MODEL".to_string(),
-            Value::String(CLAUDE_STANDARD_HAIKU_MODEL.to_string()),
+            Value::String(claude_client_model_alias(
+                CLAUDE_STANDARD_HAIKU_MODEL,
+                haiku_upstream,
+            )),
         );
         env.insert(
             "ANTHROPIC_DEFAULT_SONNET_MODEL".to_string(),
-            Value::String(CLAUDE_STANDARD_SONNET_MODEL.to_string()),
+            Value::String(claude_client_model_alias(
+                CLAUDE_STANDARD_SONNET_MODEL,
+                sonnet_upstream,
+            )),
         );
         env.insert(
             "ANTHROPIC_DEFAULT_OPUS_MODEL".to_string(),
-            Value::String(CLAUDE_STANDARD_OPUS_MODEL.to_string()),
+            Value::String(claude_client_model_alias(
+                CLAUDE_STANDARD_OPUS_MODEL,
+                opus_upstream,
+            )),
         );
         env.insert(
             "ANTHROPIC_DEFAULT_FABLE_MODEL".to_string(),
-            Value::String(CLAUDE_STANDARD_FABLE_MODEL.to_string()),
+            Value::String(claude_client_model_alias(
+                CLAUDE_STANDARD_FABLE_MODEL,
+                fable_upstream,
+            )),
         );
         env.remove("ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME");
         env.remove("ANTHROPIC_DEFAULT_SONNET_MODEL_NAME");
@@ -3559,6 +3585,14 @@ fn provider_model_name(family_model: Option<&str>, default_model: Option<&str>) 
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_string)
+}
+
+fn claude_client_model_alias(default_alias: &str, upstream_model: Option<&str>) -> String {
+    upstream_model
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|upstream_model| client_alias_for_upstream(default_alias, upstream_model).to_string())
+        .unwrap_or_else(|| default_alias.to_string())
 }
 
 fn restore_claude_settings(path: &Path, backup_content: Option<&str>) -> Result<(), String> {
@@ -4957,6 +4991,115 @@ mod tests {
                 .pointer("/env/ANTHROPIC_CUSTOM_MODEL_OPTION_NAME")
                 .and_then(Value::as_str),
             Some("Old custom")
+        );
+    }
+
+    #[test]
+    fn claude_model_env_fields_publish_point_release_catalog_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings_path = dir.path().join("settings.json");
+        let mut primary_provider = claude_test_provider(
+            Some("provider-default"),
+            Some("claude-haiku-4-5"),
+            Some("claude-sonnet-5.6"),
+            Some("anthropic/claude-opus-5-6-20261221"),
+        );
+        primary_provider.model_mapping.fable_model = Some("claude-fable-5.2".to_string());
+
+        patch_claude_settings(
+            &settings_path,
+            "http://127.0.0.1:37123/anthropic",
+            &primary_provider,
+            true,
+            None,
+            false,
+        )
+        .unwrap();
+
+        let patched = read_json_file(&settings_path).unwrap();
+        assert_eq!(
+            patched
+                .pointer("/env/ANTHROPIC_MODEL")
+                .and_then(Value::as_str),
+            Some("claude-sonnet-5-6")
+        );
+        assert_eq!(
+            patched
+                .pointer("/env/ANTHROPIC_DEFAULT_SONNET_MODEL")
+                .and_then(Value::as_str),
+            Some("claude-sonnet-5-6")
+        );
+        assert_eq!(
+            patched
+                .pointer("/env/ANTHROPIC_DEFAULT_OPUS_MODEL")
+                .and_then(Value::as_str),
+            Some("claude-opus-5-6")
+        );
+        assert_eq!(
+            patched
+                .pointer("/env/ANTHROPIC_DEFAULT_FABLE_MODEL")
+                .and_then(Value::as_str),
+            Some("claude-fable-5-2")
+        );
+        assert_eq!(
+            patched
+                .pointer("/env/ANTHROPIC_DEFAULT_HAIKU_MODEL")
+                .and_then(Value::as_str),
+            Some("claude-haiku-4-5")
+        );
+    }
+
+    #[test]
+    fn claude_model_env_fields_keep_5_5_compatibility_and_generation_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings_path = dir.path().join("settings.json");
+        let primary_provider = claude_test_provider(
+            Some("claude-sonnet-5.5"),
+            None,
+            Some("claude-sonnet-5.5"),
+            Some("claude-opus-5"),
+        );
+
+        patch_claude_settings(
+            &settings_path,
+            "http://127.0.0.1:37123/anthropic",
+            &primary_provider,
+            true,
+            None,
+            false,
+        )
+        .unwrap();
+
+        let patched = read_json_file(&settings_path).unwrap();
+        assert_eq!(
+            patched
+                .pointer("/env/ANTHROPIC_MODEL")
+                .and_then(Value::as_str),
+            Some("claude-sonnet-5-5")
+        );
+        assert_eq!(
+            patched
+                .pointer("/env/ANTHROPIC_DEFAULT_SONNET_MODEL")
+                .and_then(Value::as_str),
+            Some("claude-sonnet-5-5")
+        );
+        assert_eq!(
+            patched
+                .pointer("/env/ANTHROPIC_DEFAULT_OPUS_MODEL")
+                .and_then(Value::as_str),
+            Some("claude-opus-5")
+        );
+        assert_eq!(
+            patched
+                .pointer("/env/ANTHROPIC_DEFAULT_HAIKU_MODEL")
+                .and_then(Value::as_str),
+            Some("claude-haiku-4-5")
+        );
+        assert_eq!(
+            patched
+                .pointer("/env/ANTHROPIC_DEFAULT_FABLE_MODEL")
+                .and_then(Value::as_str),
+            Some("claude-fable-5")
         );
     }
 

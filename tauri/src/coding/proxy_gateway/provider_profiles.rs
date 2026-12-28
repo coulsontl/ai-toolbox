@@ -780,6 +780,38 @@ mod tests {
     }
 
     #[test]
+    fn bundled_kimi_for_coding_catalog_uses_one_million_context_window() {
+        let bundled = get_bundled_gateway_provider_profiles().unwrap();
+        let profiles = bundled["profiles"].as_array().unwrap();
+        let kimi_coding = profiles
+            .iter()
+            .find(|profile| profile["id"].as_str() == Some("kimi_coding"))
+            .expect("bundled Kimi For Coding profile");
+
+        let mut checked = 0;
+        for tool in ["codex", "gemini", "grok"] {
+            let endpoints = kimi_coding["tools"][tool]["endpoints"]
+                .as_array()
+                .unwrap_or_else(|| panic!("kimi_coding {tool} endpoints"));
+            for endpoint in endpoints {
+                let Some(models) = endpoint
+                    .pointer("/modelCatalog/models")
+                    .and_then(Value::as_array)
+                else {
+                    continue;
+                };
+                for model in models {
+                    if model["model"].as_str() == Some("kimi-for-coding") {
+                        assert_eq!(model["contextWindow"].as_u64(), Some(1_048_576));
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 3);
+    }
+
+    #[test]
     fn bundled_doubao_coding_plan_targets_the_coding_endpoints() {
         let bundled = get_bundled_gateway_provider_profiles().unwrap();
         let profiles = bundled["profiles"].as_array().unwrap();

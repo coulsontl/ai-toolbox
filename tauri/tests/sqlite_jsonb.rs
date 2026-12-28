@@ -18,7 +18,8 @@ use ai_toolbox_lib::db::schema::{
     SkillEntityKind, SyncEntityKind, ALL_TABLES,
 };
 use ai_toolbox_lib::db::sqlite_state::{
-    initialize_connection, SqliteDbState, SQLITE_MIGRATION_BACKUP_DIR,
+    initialize_connection, is_pre_migration_backup_failure, SqliteDbState,
+    PRE_MIGRATION_BACKUP_FAILED_PREFIX, SQLITE_MIGRATION_BACKUP_DIR,
 };
 use rusqlite::Connection;
 use serde_json::{json, Value};
@@ -730,6 +731,101 @@ fn sqlite_state_open_creates_pre_migration_backup_before_schema_upgrade() {
             |row| row.get(0),
         )
         .expect("read backup settings");
+    assert_eq!(language, "zh-CN");
+}
+
+#[test]
+fn sqlite_state_open_enables_incremental_auto_vacuum_for_new_file_database() {
+    let temp_dir = tempfile::tempdir().expect("tempdir");
+    let db_path = temp_dir.path().join("ai-toolbox.db");
+
+    let state = SqliteDbState::open(db_path).expect("open new sqlite database");
+    let (auto_vacuum, journal_mode): (i64, String) = state
+        .with_conn(|conn| {
+            let auto_vacuum: i64 = conn
+                .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))
+                .map_err(|error| error.to_string())?;
+            let journal_mode: String = conn
+                .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+                .map_err(|error| error.to_string())?;
+            Ok((auto_vacuum, journal_mode))
+        })
+        .expect("read pragmas");
+    assert_eq!(auto_vacuum, 2, "new databases must use INCREMENTAL auto-vacuum");
+    assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
+}
+
+#[test]
+fn sqlite_state_open_fails_closed_when_pre_migration_backup_cannot_be_created() {
+    let temp_dir = tempfile::tempdir().expect("tempdir");
+    let db_path = temp_dir.path().join("ai-toolbox.db");
+    {
+        let mut conn = Connection::open(&db_path).expect("open temp sqlite");
+        initialize_connection(&mut conn).expect("initialize sqlite");
+        db_put(
+            &conn,
+            DbTable::Settings,
+            "app",
+            &json!({"language": "zh-CN"}),
+        )
+        .expect("put settings");
+        migrations::set_user_version(&conn, TARGET_SCHEMA_VERSION - 1)
+            .expect("set old user_version");
+    }
+    // A plain file where the backup directory should be makes create_dir_all
+    // fail on every platform, simulating an unwritable/blocked backup folder.
+    let backup_dir_blocker = temp_dir.path().join(SQLITE_MIGRATION_BACKUP_DIR);
+    fs::write(&backup_dir_blocker, b"blocked").expect("create backup dir blocker");
+    let original_bytes = fs::read(&db_path).expect("read original database bytes");
+
+    let error = match SqliteDbState::open(db_path.clone()) {
+        Ok(_) => panic!("failed pre-migration backup must block the upgrade"),
+        Err(error) => error,
+    };
+    assert!(
+        error.contains(PRE_MIGRATION_BACKUP_FAILED_PREFIX),
+        "error must carry the recovery prefix: {error}"
+    );
+    assert!(is_pre_migration_backup_failure(&error));
+    assert_eq!(
+        fs::read(&db_path).expect("read database bytes after failure"),
+        original_bytes,
+        "fail-closed backup failure must not write to the database file"
+    );
+    {
+        let conn = Connection::open(&db_path).expect("reopen unchanged sqlite");
+        assert_eq!(
+            migrations::get_user_version(&conn).expect("read user_version"),
+            TARGET_SCHEMA_VERSION - 1,
+            "schema version must not advance when the backup failed"
+        );
+        let language: String = conn
+            .query_row(
+                "SELECT json_extract(data, '$.language') FROM settings WHERE id = 'app'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read original settings");
+        assert_eq!(language, "zh-CN");
+    }
+
+    // The explicit user opt-in upgrades without a backup.
+    let state = SqliteDbState::open_without_pre_migration_backup(db_path.clone())
+        .expect("open without pre-migration backup");
+    let migrated_version = state
+        .with_conn(migrations::get_user_version)
+        .expect("read migrated user_version");
+    assert_eq!(migrated_version, TARGET_SCHEMA_VERSION);
+    let language: String = state
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT json_extract(data, '$.language') FROM settings WHERE id = 'app'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())
+        })
+        .expect("read migrated settings");
     assert_eq!(language, "zh-CN");
 }
 

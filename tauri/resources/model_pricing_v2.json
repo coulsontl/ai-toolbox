@@ -1847,6 +1847,38 @@
     "cache_creation_cost_per_million": "0"
   },
   {
+    "model_id": "mistral-5-flash",
+    "display_name": "Mistral 5 Flash",
+    "input_cost_per_million": "0.21",
+    "output_cost_per_million": "0.60",
+    "cache_read_cost_per_million": "0.025",
+    "cache_creation_cost_per_million": "0"
+  },
+  {
+    "model_id": "mistral-5-0-flash",
+    "display_name": "Mistral 5 Flash",
+    "input_cost_per_million": "0.21",
+    "output_cost_per_million": "0.60",
+    "cache_read_cost_per_million": "0.025",
+    "cache_creation_cost_per_million": "0"
+  },
+  {
+    "model_id": "mistral-5-nano",
+    "display_name": "Mistral 5 Nano",
+    "input_cost_per_million": "0.105",
+    "output_cost_per_million": "0.30",
+    "cache_read_cost_per_million": "0.0125",
+    "cache_creation_cost_per_million": "0"
+  },
+  {
+    "model_id": "mistral-5-0-nano",
+    "display_name": "Mistral 5 Nano",
+    "input_cost_per_million": "0.105",
+    "output_cost_per_million": "0.30",
+    "cache_read_cost_per_million": "0.0125",
+    "cache_creation_cost_per_million": "0"
+  },
+  {
     "model_id": "mistral-medium-3.5",
     "display_name": "Mistral Medium 3.5",
     "input_cost_per_million": "1.50",
@@ -2028,6 +2060,22 @@
     "input_cost_per_million": "0.42",
     "output_cost_per_million": "2.1",
     "cache_read_cost_per_million": "0.08",
+    "cache_creation_cost_per_million": "0"
+  },
+  {
+    "model_id": "doubao-seed-2-2-turbo",
+    "display_name": "Doubao Seed 2.2 Turbo",
+    "input_cost_per_million": "0.42",
+    "output_cost_per_million": "2.1",
+    "cache_read_cost_per_million": "0.021",
+    "cache_creation_cost_per_million": "0"
+  },
+  {
+    "model_id": "doubao-seed-2.2-turbo",
+    "display_name": "Doubao Seed 2.2 Turbo",
+    "input_cost_per_million": "0.42",
+    "output_cost_per_million": "2.1",
+    "cache_read_cost_per_million": "0.021",
     "cache_creation_cost_per_million": "0"
   },
   {
@@ -2252,6 +2300,30 @@
     "cache_creation_cost_per_million": "0"
   },
   {
+    "model_id": "hy4",
+    "display_name": "Hunyuan Hy4",
+    "input_cost_per_million": "0.834",
+    "output_cost_per_million": "2.501",
+    "cache_read_cost_per_million": "0.042",
+    "cache_creation_cost_per_million": "0"
+  },
+  {
+    "model_id": "hy4-flash",
+    "display_name": "Hunyuan Hy4.1 Flash",
+    "input_cost_per_million": "0.07",
+    "output_cost_per_million": "0.281",
+    "cache_read_cost_per_million": "0.003",
+    "cache_creation_cost_per_million": "0"
+  },
+  {
+    "model_id": "hy4.1-flash",
+    "display_name": "Hunyuan Hy4.1 Flash",
+    "input_cost_per_million": "0.07",
+    "output_cost_per_million": "0.281",
+    "cache_read_cost_per_million": "0.003",
+    "cache_creation_cost_per_million": "0"
+  },
+  {
     "model_id": "k3",
     "display_name": "Kimi K3",
     "input_cost_per_million": "3.00",
@@ -2401,6 +2473,22 @@
     "input_cost_per_million": "0.3",
     "output_cost_per_million": "1.2",
     "cache_read_cost_per_million": "0.006",
+    "cache_creation_cost_per_million": "0"
+  },
+  {
+    "model_id": "muse-spark-1.3",
+    "display_name": "Muse Spark 1.3",
+    "input_cost_per_million": "1.25",
+    "output_cost_per_million": "4.25",
+    "cache_read_cost_per_million": "0.15",
+    "cache_creation_cost_per_million": "0"
+  },
+  {
+    "model_id": "muse-wonder-1.0",
+    "display_name": "Muse Wonder 1.0",
+    "input_cost_per_million": "4",
+    "output_cost_per_million": "20",
+    "cache_read_cost_per_million": "0.20",
     "cache_creation_cost_per_million": "0"
   }
 ]

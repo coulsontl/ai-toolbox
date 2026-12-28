@@ -211,6 +211,10 @@ fn request_body(request: &ExtensionNetRequest) -> Result<Option<Vec<u8>>, String
     Ok(None)
 }
 
+fn normalize_net_proxy_url(proxy_url: &str) -> String {
+    crate::http_client::with_socks5_remote_dns(proxy_url.trim())
+}
+
 fn build_client(proxy_url: &str, direct: bool, timeout: Duration) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
         // Redirects are followed by hand so each hop is re-validated.
@@ -221,10 +225,11 @@ fn build_client(proxy_url: &str, direct: bool, timeout: Duration) -> Result<reqw
         .no_brotli()
         .no_zstd()
         .no_deflate();
-    if direct || proxy_url.trim().is_empty() {
+    let normalized_proxy_url = normalize_net_proxy_url(proxy_url);
+    if direct || normalized_proxy_url.is_empty() {
         builder = builder.no_proxy();
     } else {
-        let proxy = reqwest::Proxy::all(proxy_url.trim())
+        let proxy = reqwest::Proxy::all(&normalized_proxy_url)
             .map_err(|error| format!("Invalid app proxy URL: {error}"))?;
         builder = builder.proxy(proxy);
     }
@@ -650,5 +655,25 @@ mod tests {
         assert_eq!(result["isBinary"], true);
         assert_eq!(result["bodyBase64"], BASE64.encode([1u8, 2, 3]));
         assert!(result.get("bodyText").is_none());
+    }
+
+    #[test]
+    fn extension_net_proxy_urls_upgrade_socks5_to_remote_dns() {
+        assert_eq!(
+            normalize_net_proxy_url("socks5://127.0.0.1:1080"),
+            "socks5h://127.0.0.1:1080"
+        );
+        assert_eq!(
+            normalize_net_proxy_url("  SOCKS5://user:pass@proxy.example.com:1080  "),
+            "socks5h://user:pass@proxy.example.com:1080"
+        );
+        assert_eq!(
+            normalize_net_proxy_url("socks5h://127.0.0.1:1080"),
+            "socks5h://127.0.0.1:1080"
+        );
+        assert_eq!(
+            normalize_net_proxy_url("http://127.0.0.1:7890"),
+            "http://127.0.0.1:7890"
+        );
     }
 }

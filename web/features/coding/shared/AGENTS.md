@@ -16,6 +16,7 @@
 
 - `configSaveBase.ts` 是「只拥有配置文件一部分的编辑面如何落盘」的共享规则：保存前必须重读文件，读得到就用文件副本做基底（`pickConfigSaveBase()`），读不到（notFound/parseError/error）才回退页面内存副本。原因是隐藏字段由别的入口直接写文件（MCP 页、托盘、深链导入、备份恢复），用陈旧内存副本合并会把它们整段回退——issue #406（OpenCode「其他配置」失焦把 MCP 页刚加进 `opencode.json` 的 server 写没了）与 OpenClaw 同形缺陷都源于此。新增这类编辑面（或给现有编辑面加自动保存）时先接这个规则，不要自建第二套判断。回归：`web/test/features/coding/shared/configSaveBase.test.ts`。
 - `useRootDirectoryConfig` + `RootDirectoryModal` 把 Claude/Codex 的根目录编辑语义统一起来，避免两个页面对 `custom/env/shell/default` 的解释漂移。
+- `desktopAppRestart/` 统一 Claude Desktop / Antigravity / Codex 桌面客户端的重启提示：`desktopAppRestart.ts` 是纯决策（是否展示、何时确认、混合 holder 的确认模式），`DesktopAppRestartConfirm.tsx` 提供带「不再提示」勾选的共享确认框（确认后持久化 `confirm_before_desktop_app_restart = false`），`useDesktopAppRestart.tsx` 负责状态探测、手动重启、成功提示 + 常驻重启通知。后端命令为 `get_desktop_app_status` / `restart_desktop_app`（`coding::desktop_app`）。
 - Claude/Codex/Grok CLI/Gemini CLI 复用共享根目录交互，而 OpenCode/OpenClaw 继续使用各自的配置文件路径弹窗；这是“根目录模块”和“文件路径模块”的前端分层，不要为了复用把两类语义硬揉到一个 modal 里。
 - `favoriteProviders.ts` 用 source 前缀和 payload 约定把 OpenCode/Claude/Codex/OpenClaw 的收藏 provider 统一建模，避免不同页面各存一套不兼容 key。
 - `GlobalPromptSettings`、`SessionManagerPanel`、`ProviderConnectivityTestModal` 等共享组件都要求业务方通过 service/api 注入，不自己硬编码某个模块的存储细节。

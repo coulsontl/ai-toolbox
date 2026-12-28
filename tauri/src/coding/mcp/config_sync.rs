@@ -721,6 +721,21 @@ fn build_toml_edit_server_config(
         &["startup_timeout_sec", "tool_timeout_sec"],
     )?;
 
+    // Codex does not recognize `toolCallTimeoutMs` (it warns and ignores it).
+    // Convert a positive millisecond timeout to Codex's native seconds field
+    // unless the stored config already sets `tool_timeout_sec`; keep fractional
+    // seconds (e.g. 250ms -> 0.25) and never mutate the shared stored config.
+    if !t.contains_key("tool_timeout_sec") {
+        if let Some(milliseconds) = server
+            .server_config
+            .get("toolCallTimeoutMs")
+            .and_then(Value::as_f64)
+            .filter(|milliseconds| *milliseconds > 0.0)
+        {
+            t["tool_timeout_sec"] = toml_edit::value(milliseconds / 1000.0);
+        }
+    }
+
     Ok(t)
 }
 
@@ -2361,6 +2376,61 @@ mod tests {
         assert_eq!(table["command"].as_str(), Some("npx"));
         assert_eq!(table["startup_timeout_sec"].as_integer(), Some(120));
         assert_eq!(table["tool_timeout_sec"].as_integer(), Some(300));
+    }
+
+    #[test]
+    fn codex_toml_config_converts_tool_call_timeout_ms_to_seconds() {
+        for (milliseconds, seconds) in [
+            (60_000, 60.0),
+            (300_000, 300.0),
+            (600_000, 600.0),
+            (250, 0.25),
+        ] {
+            let mut server = build_npx_stdio_server();
+            server.server_config["toolCallTimeoutMs"] = json!(milliseconds);
+
+            let table = build_toml_edit_server_config(&server, false).expect("build Codex MCP");
+            assert!(table.get("toolCallTimeoutMs").is_none());
+            assert_eq!(table["tool_timeout_sec"].as_float(), Some(seconds));
+
+            let mut remote = build_http_server();
+            remote.server_config["toolCallTimeoutMs"] = json!(milliseconds);
+            let remote_table =
+                build_toml_edit_server_config(&remote, false).expect("build Codex HTTP MCP");
+            assert_eq!(remote_table["tool_timeout_sec"].as_float(), Some(seconds));
+
+            // The shared stored config and other tools' builders stay untouched.
+            assert_eq!(server.server_config["toolCallTimeoutMs"], json!(milliseconds));
+            let grok_table =
+                build_grok_toml_server_config(&server, false).expect("build Grok MCP");
+            assert!(grok_table.get("toolCallTimeoutMs").is_none());
+            assert!(grok_table.get("tool_timeout_sec").is_none());
+            let json_config = build_json_server_config(&server, None, true, "claude_code", false)
+                .expect("build Claude Code MCP");
+            assert!(json_config.get("tool_timeout_sec").is_none());
+        }
+    }
+
+    #[test]
+    fn codex_toml_config_prefers_native_timeout_over_milliseconds() {
+        let mut server = build_npx_stdio_server();
+        server.server_config["toolCallTimeoutMs"] = json!(60_000);
+        server.server_config["tool_timeout_sec"] = json!(120);
+
+        let table = build_toml_edit_server_config(&server, false).expect("build Codex MCP");
+        assert_eq!(table["tool_timeout_sec"].as_integer(), Some(120));
+    }
+
+    #[test]
+    fn codex_toml_config_drops_invalid_tool_call_timeout_ms() {
+        for invalid in [json!(0), json!(-1), json!("invalid")] {
+            let mut server = build_npx_stdio_server();
+            server.server_config["toolCallTimeoutMs"] = invalid;
+
+            let table = build_toml_edit_server_config(&server, false).expect("build Codex MCP");
+            assert!(table.get("toolCallTimeoutMs").is_none());
+            assert!(table.get("tool_timeout_sec").is_none());
+        }
     }
 
     #[test]

@@ -19,6 +19,7 @@ mod pipeline;
 mod privacy_notify;
 mod providers;
 mod rectifier;
+mod request_compression;
 pub(crate) use providers::codex_base_url_from_config;
 #[cfg(test)]
 pub(crate) use providers::provider_from_record_for_test;

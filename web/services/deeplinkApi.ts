@@ -10,7 +10,7 @@
 
 import { invoke } from '@tauri-apps/api/core';
 import { isWebRuntime } from '../platform/runtimeCapabilities';
-import type { ProviderShareApp, SharedConnectionFields } from '../features/shared/deepLink/providerTransfer';
+import type { ProviderShareApp, SharedConnectionFields, SharedModel } from '../features/shared/deepLink/providerTransfer';
 
 /** The app targeted by the deep link. */
 export type DeepLinkApp = ProviderShareApp;
@@ -66,6 +66,8 @@ export interface DeepLinkImportPreview {
   profilePreserved: boolean;
   /** Roles this build does not understand; dropped instead of failing. */
   ignoredRoles: string[];
+  /** Models the import will save, including legacy Codex modelCatalog entries. */
+  models: SharedModel[];
 }
 
 export const previewDeepLinkImport = (request: DeepLinkImportRequest) =>

@@ -298,6 +298,11 @@ struct SourceState {
     /// directories stay inside one state row instead of bloating `load_states`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     scanned_runs: BTreeMap<String, (u64, u64)>,
+    /// Extra per-source fingerprint (currently Grok Build 2.0 gate siblings:
+    /// `meta.json` and import/fork markers). A change to any sibling must
+    /// re-evaluate the file even when its own mtime/size is unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auxiliary_fingerprint: Option<String>,
 }
 
 fn sync_mutex() -> &'static tokio::sync::Mutex<()> {
@@ -1618,14 +1623,27 @@ fn default_session_roots(db: &SqliteDbState, cli_key: GatewayUsageTool) -> Vec<P
         roots.push(location.host_path.join(suffix));
         // Grok's per-request token counts live in `logs/unified.jsonl`, not in
         // the session mirror tree; the mirror is kept for older installs.
+        // Grok Build 2.0 keeps per-turn usage in agent-host{,-daemon}/sessions.
         if cli_key == GatewayUsageTool::Grok {
             roots.push(location.host_path.join("logs"));
+            for host_root in grok::host_session_roots(&location.host_path) {
+                if !roots.contains(&host_root) {
+                    roots.push(host_root);
+                }
+            }
         }
     }
     if let Some(home) = dirs::home_dir() {
         let default = home.join(home_name).join(suffix);
         if !roots.contains(&default) {
             roots.push(default);
+        }
+        if cli_key == GatewayUsageTool::Grok {
+            for host_root in grok::host_session_roots(&home.join(home_name)) {
+                if !roots.contains(&host_root) {
+                    roots.push(host_root);
+                }
+            }
         }
         // Gemini CLI keeps a second tree beside `tmp/`: the desktop/IDE
         // integration writes its sessions under `.gemini/gemini-cli`. The
@@ -2354,6 +2372,11 @@ fn scan_rebuild_sources(
                 )
             })?;
             scanned += files.len();
+            if tool == GatewayUsageTool::Grok {
+                let root_paths: Vec<PathBuf> =
+                    roots.iter().map(|root| root.path.clone()).collect();
+                scanned += grok::host_usage_files(&root_paths).len();
+            }
             if is_qoder_cli(tool) {
                 if let Some(runs_dir) = qoder_fork_runs_dir_for_sources(sources, tool) {
                     if let Ok(entries) = fs::read_dir(&runs_dir) {
@@ -3196,6 +3219,26 @@ fn sync_sources_core_with_qoder_contexts(
             progress.skipped_records = result.skipped_records;
             progress.failed_files = result.failed_files;
         });
+    }
+    // Grok Build 2.0 stores per-turn usage in `agent-host{,-daemon}/sessions/
+    // <id>/usage.json`; the generic transcript walk only sees the legacy
+    // updates/unified logs, so its dedicated adapter runs after them (unified
+    // records already in `states` let the adapter skip covered sessions).
+    let grok_roots = sources
+        .iter()
+        .filter(|(cli_key, _)| *cli_key == GatewayUsageTool::Grok)
+        .map(|(_, root)| root.clone())
+        .collect::<Vec<_>>();
+    if !grok_roots.is_empty() {
+        match grok::sync_host_usage_files(db, &grok_roots, &mut states, &mut claimed_proxies, now)
+        {
+            Ok(changes) => result.merge(changes),
+            Err(error) => {
+                result.failed_files += 1;
+                failed_tools.insert(GatewayUsageTool::Grok);
+                log::warn!("Grok Build 2.0 session usage sync failed: {error}");
+            }
+        }
     }
     for (cli_key, root) in sources {
         if *cli_key == GatewayUsageTool::OpenClaw {

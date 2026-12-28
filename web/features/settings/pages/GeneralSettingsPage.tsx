@@ -365,6 +365,8 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
     keepComputerAwake,
     keepComputerAwakeUpdating,
     keepComputerAwakeError,
+    confirmBeforeDesktopAppRestart,
+    setConfirmBeforeDesktopAppRestart,
     setLaunchOnStartup,
     setMinimizeToTrayOnClose,
     setStartMinimized,
@@ -403,6 +405,12 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
     void setKeepComputerAwake(enabled).catch((error) => {
       // The store retains the error for the inline, accessible failure message.
       console.error('Failed to update keep-awake setting:', error);
+    });
+  };
+
+  const handleConfirmBeforeDesktopAppRestartChange = (enabled: boolean) => {
+    void setConfirmBeforeDesktopAppRestart(enabled).catch((error) => {
+      console.error('Failed to update desktop app restart confirmation setting:', error);
     });
   };
 
@@ -1609,6 +1617,21 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
                   ariaLabel={t('settings.window.keepComputerAwake')}
                   ariaDescribedBy={keepComputerAwakeError ? 'keep-awake-error' : undefined}
                   onChange={handleKeepComputerAwakeChange}
+                />
+              </div>
+            )}
+            {capabilities.runtimeMode === 'desktop' && (
+              <div className={styles.keepAwakeRow}>
+                <div className={styles.keepAwakeContent}>
+                  <Text>{t('settings.window.confirmBeforeDesktopAppRestart')}</Text>
+                  <Text type="secondary" className={styles.keepAwakeHint}>
+                    {t('settings.window.confirmBeforeDesktopAppRestartDesc')}
+                  </Text>
+                </div>
+                <AppSwitch
+                  checked={confirmBeforeDesktopAppRestart}
+                  ariaLabel={t('settings.window.confirmBeforeDesktopAppRestart')}
+                  onChange={handleConfirmBeforeDesktopAppRestartChange}
                 />
               </div>
             )}
