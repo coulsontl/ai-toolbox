@@ -16,10 +16,6 @@ import { useTranslation } from 'react-i18next';
 import { getCodexDaemonStatus, restartCodexDaemon } from '@/services/codexApi';
 import { useSettingsStore } from '@/stores';
 import {
-  openDesktopAppRestartConfirm,
-  resolveDesktopAppRestartConfirmation,
-} from '@/features/coding/shared/desktopAppRestart';
-import {
   describeCodexDaemonHolders,
   resolveCodexDaemonRestartAction,
 } from '../utils/codexDaemonNotice';
@@ -176,27 +172,13 @@ export const useCodexDaemonNotice = () => {
             type="primary"
             size="small"
             onClick={() => {
-              const confirmBefore =
-                useSettingsStore.getState().confirmBeforeDesktopAppRestart;
-              const confirmationMode = resolveDesktopAppRestartConfirmation(
-                { hasBackgroundHolder: hasDaemon, hasDesktopApp },
-                confirmBefore,
-              );
-              if (confirmationMode === 'direct') {
-                notification.destroy(notificationKey);
-                void runRestart({ hasDaemon, hasDesktopApp });
-                return;
-              }
               const copy = describeRestartCopy(hasDaemon, hasDesktopApp);
-              openDesktopAppRestartConfirm({
-                modal,
+              modal.confirm({
                 title: copy.title,
-                description: copy.description,
+                content: copy.description,
                 okText: copy.okText,
                 cancelText: t('common.cancel'),
-                includeDontAskAgain: confirmationMode === 'confirm-with-dont-ask',
-                dontAskAgainLabel: t('desktopApp.dontAskAgain'),
-                onConfirm: async () => {
+                onOk: async () => {
                   // Drop the prompt either way; the outcome arrives as a
                   // message, so leaving it up would contradict the toast.
                   notification.destroy(notificationKey);
@@ -258,30 +240,13 @@ export const useCodexDaemonNotice = () => {
       manualRestartInFlightRef.current = false;
       setManualRestarting(false);
     };
-    const confirmBefore =
-      useSettingsStore.getState().confirmBeforeDesktopAppRestart;
-    const confirmationMode = resolveDesktopAppRestartConfirmation(
-      { hasBackgroundHolder: hasDaemon, hasDesktopApp },
-      confirmBefore,
-    );
-    if (confirmationMode === 'direct') {
-      try {
-        await runRestart({ hasDaemon, hasDesktopApp });
-      } finally {
-        releaseManualRestart();
-      }
-      return;
-    }
     const copy = describeRestartCopy(hasDaemon, hasDesktopApp);
-    openDesktopAppRestartConfirm({
-      modal,
+    modal.confirm({
       title: copy.title,
-      description: copy.description,
+      content: copy.description,
       okText: copy.okText,
       cancelText: t('common.cancel'),
-      includeDontAskAgain: confirmationMode === 'confirm-with-dont-ask',
-      dontAskAgainLabel: t('desktopApp.dontAskAgain'),
-      onConfirm: async () => {
+      onOk: async () => {
         try {
           await runRestart({ hasDaemon, hasDesktopApp });
         } finally {

@@ -606,11 +606,13 @@ pub struct AppSettings {
     /// asking, `off` does neither. Stored as a string; unknown values fall back
     /// to `prompt` (see `get_opencode_runtime_restart_mode`).
     pub opencode_runtime_restart_mode: String,
-    /// Ask before restarting a running desktop app (Claude Desktop / Antigravity
-    /// / Codex desktop holder). The restart confirm dialog offers a "don't ask
-    /// again" checkbox that flips this to `false`; the general settings switch
-    /// lets the user turn it back on at any time (default: true).
-    pub confirm_before_desktop_app_restart: bool,
+    /// What to do after applying a Claude Desktop provider while the desktop
+    /// app still holds the previous config: `prompt` shows the restart
+    /// notification, `auto` restarts without asking, `off` does neither.
+    /// Stored as a string; unknown values fall back to `prompt` (see
+    /// `get_claude_desktop_restart_mode`).
+    #[serde(default = "default_claude_desktop_restart_mode")]
+    pub claude_desktop_restart_mode: String,
     /// Let official Codex sessions use the shared custom history bucket (default: false)
     pub codex_unified_session_history_enabled: bool,
     /// Append --dangerously-skip-permissions when launching Claude provider CLI (default: false)
@@ -742,7 +744,7 @@ impl Default for AppSettings {
             antigravity_process_restart_mode: default_antigravity_process_restart_mode(),
             codex_daemon_restart_mode: default_codex_daemon_restart_mode(),
             opencode_runtime_restart_mode: default_opencode_runtime_restart_mode(),
-            confirm_before_desktop_app_restart: true,
+            claude_desktop_restart_mode: default_claude_desktop_restart_mode(),
             codex_unified_session_history_enabled: false,
             claude_cli_launch_full_access: false,
             codex_cli_launch_full_access: false,
@@ -797,6 +799,14 @@ pub const DEFAULT_OPENCODE_RUNTIME_RESTART_MODE: &str = "prompt";
 
 pub fn default_opencode_runtime_restart_mode() -> String {
     DEFAULT_OPENCODE_RUNTIME_RESTART_MODE.to_string()
+}
+
+/// Default for `claude_desktop_restart_mode`: keep the existing behaviour,
+/// where a running Claude Desktop triggers the restart notification.
+pub const DEFAULT_CLAUDE_DESKTOP_RESTART_MODE: &str = "prompt";
+
+pub fn default_claude_desktop_restart_mode() -> String {
+    DEFAULT_CLAUDE_DESKTOP_RESTART_MODE.to_string()
 }
 
 pub fn default_sidebar_hidden_by_page() -> HashMap<String, bool> {

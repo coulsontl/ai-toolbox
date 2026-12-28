@@ -110,11 +110,7 @@ pub fn from_db_value(value: Value) -> AppSettings {
         antigravity_process_restart_mode: get_antigravity_process_restart_mode(&value),
         codex_daemon_restart_mode: get_codex_daemon_restart_mode(&value),
         opencode_runtime_restart_mode: get_opencode_runtime_restart_mode(&value),
-        confirm_before_desktop_app_restart: get_bool(
-            &value,
-            "confirm_before_desktop_app_restart",
-            true,
-        ),
+        claude_desktop_restart_mode: get_claude_desktop_restart_mode(&value),
         codex_unified_session_history_enabled: get_bool(
             &value,
             "codex_unified_session_history_enabled",
@@ -209,6 +205,18 @@ fn get_opencode_runtime_restart_mode(value: &Value) -> String {
         .and_then(|v| v.as_str())
         .filter(|mode| matches!(*mode, "prompt" | "auto" | "off"))
         .unwrap_or(crate::settings::types::DEFAULT_OPENCODE_RUNTIME_RESTART_MODE)
+        .to_string()
+}
+
+/// Claude Desktop restart mode, whitelisted: an unknown or missing value
+/// (older database, hand-edited JSON) falls back to `prompt`, which is the
+/// behaviour users already had before this setting existed.
+fn get_claude_desktop_restart_mode(value: &Value) -> String {
+    value
+        .get("claude_desktop_restart_mode")
+        .and_then(|v| v.as_str())
+        .filter(|mode| matches!(*mode, "prompt" | "auto" | "off"))
+        .unwrap_or(crate::settings::types::DEFAULT_CLAUDE_DESKTOP_RESTART_MODE)
         .to_string()
 }
 
@@ -769,8 +777,9 @@ fn get_backup_file_filter_rules(value: &Value) -> Vec<BackupFileFilterRule> {
 mod tests {
     use super::{from_db_value, to_db_value};
     use crate::settings::{
-        DEFAULT_ANTIGRAVITY_PROCESS_RESTART_MODE, DEFAULT_CODEX_DAEMON_RESTART_MODE,
-        DEFAULT_NAV_LAYOUT, DEFAULT_OPENCODE_RUNTIME_RESTART_MODE,
+        DEFAULT_ANTIGRAVITY_PROCESS_RESTART_MODE, DEFAULT_CLAUDE_DESKTOP_RESTART_MODE,
+        DEFAULT_CODEX_DAEMON_RESTART_MODE, DEFAULT_NAV_LAYOUT,
+        DEFAULT_OPENCODE_RUNTIME_RESTART_MODE,
     };
     use serde_json::json;
 
@@ -1740,19 +1749,43 @@ mod tests {
     }
 
     #[test]
-    fn confirm_before_desktop_app_restart_defaults_to_true() {
-        assert!(from_db_value(json!({})).confirm_before_desktop_app_restart);
+    fn claude_desktop_restart_mode_defaults_to_prompt() {
+        assert_eq!(
+            from_db_value(json!({})).claude_desktop_restart_mode,
+            DEFAULT_CLAUDE_DESKTOP_RESTART_MODE
+        );
     }
 
     #[test]
-    fn confirm_before_desktop_app_restart_round_trips_explicit_false() {
+    fn claude_desktop_restart_mode_round_trips_known_values() {
+        for mode in ["prompt", "auto", "off"] {
+            let settings = from_db_value(json!({ "claude_desktop_restart_mode": mode }));
+            assert_eq!(settings.claude_desktop_restart_mode, mode);
+
+            let round_tripped = from_db_value(to_db_value(&settings));
+            assert_eq!(round_tripped.claude_desktop_restart_mode, mode);
+        }
+    }
+
+    #[test]
+    fn claude_desktop_restart_mode_falls_back_on_unknown_value() {
+        let settings = from_db_value(json!({ "claude_desktop_restart_mode": "sometimes" }));
+        assert_eq!(
+            settings.claude_desktop_restart_mode,
+            DEFAULT_CLAUDE_DESKTOP_RESTART_MODE
+        );
+    }
+
+    #[test]
+    fn legacy_confirm_before_desktop_app_restart_key_is_ignored() {
         let settings = from_db_value(json!({
             "confirm_before_desktop_app_restart": false,
+            "claude_desktop_restart_mode": "auto",
         }));
-        assert!(!settings.confirm_before_desktop_app_restart);
+        assert_eq!(settings.claude_desktop_restart_mode, "auto");
 
-        let round_tripped = from_db_value(to_db_value(&settings));
-        assert!(!round_tripped.confirm_before_desktop_app_restart);
+        let stored = to_db_value(&settings);
+        assert!(stored.get("confirm_before_desktop_app_restart").is_none());
     }
 
     #[test]

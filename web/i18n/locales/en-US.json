@@ -2099,9 +2099,7 @@
       "lightweightOnClose": "Enter lightweight mode on close",
       "keepComputerAwake": "Keep computer running",
       "keepComputerAwakeDesc": "Prevents the system from sleeping due to idle. Manual sleep / lid close still works.",
-      "keepComputerAwakeFailed": "Could not apply the keep-awake setting: {{error}}",
-      "confirmBeforeDesktopAppRestart": "Confirm before restarting desktop apps",
-      "confirmBeforeDesktopAppRestartDesc": "When off, restarting a running desktop app skips confirmation. You can turn it back on here at any time."
+      "keepComputerAwakeFailed": "Could not apply the keep-awake setting: {{error}}"
     },
     "tabVisibility": {
       "hint": "Choose which modules to display in the top tab bar. Drag to reorder modules, or collapse less-used right-side entries.",
@@ -6670,6 +6668,16 @@
     "pageHint": "Add multiple provider configurations and switch between them with \"Apply\" or the tray menu. \"Common config\" is shared by all providers and merged into the provider config when applied.",
     "pageWarning": "Note: configurations are stored in the app database. Do not edit the local config files manually — the next \"Apply\" overwrites them.",
     "unsupportedPlatform": "Claude Desktop 3P config management is not supported on this platform",
+    "settings": {
+      "restartMode": "Restart behaviour after applying a provider",
+      "restartModeHint": "Claude Desktop reads its configuration at startup and keeps holding it. This decides what happens when it is still running as a new provider is applied. The default is to ask first.",
+      "restartModePrompt": "Ask me first",
+      "restartModeAuto": "Restart without asking",
+      "restartModeOff": "Do nothing",
+      "restartModePromptSaved": "Saved: you will be asked to restart after applying",
+      "restartModeAutoSaved": "Saved: applying will restart automatically without asking",
+      "restartModeOffSaved": "Saved: applying will neither prompt nor restart"
+    },
     "provider": {
       "nameRequired": "Please enter a provider name",
       "baseUrlRequired": "Please enter the Base URL",
@@ -11139,10 +11147,10 @@
     "restartNoticeDescription": "Restart {{name}} to apply the new configuration.",
     "restarted": "{{name}} restarted",
     "restartFailed": "Failed to restart {{name}}: {{error}}",
+    "autoRestarting": "Restarting {{name}} so it picks up the new configuration…",
     "confirmRestartTitle": "Restart {{name}}?",
     "confirmRestartDescription": "Restarting closes and reopens {{name}}, interrupting any ongoing conversation.",
     "confirmRestartOk": "Restart {{name}}",
-    "dontAskAgain": "Don't ask again",
     "notInstalled": "{{name}} is not installed",
     "notSupported": "Controlling {{name}} is not supported on this platform",
     "probeFailed": "Failed to detect {{name}} status: {{error}}"

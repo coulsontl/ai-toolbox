@@ -39,6 +39,11 @@ import {
   normalizeAntigravityProcessRestartMode,
   type AntigravityProcessRestartMode,
 } from '@/utils/antigravityProcessRestartMode';
+import {
+  DEFAULT_CLAUDE_DESKTOP_RESTART_MODE,
+  normalizeClaudeDesktopRestartMode,
+  type ClaudeDesktopRestartMode,
+} from '@/features/coding/shared/desktopAppRestart/desktopAppRestart';
 import { createKeepAwakeSettingsSlice, type KeepAwakeSettingsState } from './keepAwakeSettings';
 import { backupSettingsStatePatch, buildLaunchOnStartupSettings } from './settingsStoreUtils';
 import { getCachedRuntimeCapabilities } from '@/platform/runtimeCapabilities';
@@ -162,8 +167,8 @@ interface SettingsState extends KeepAwakeSettingsState {
   codexPreserveOfficialAuthOnSwitch: boolean;
   /** What to do after an apply while a Codex process still holds the old config. */
   codexDaemonRestartMode: CodexDaemonRestartMode;
-  /** Ask before restarting a running desktop app (Claude Desktop / Antigravity / ChatGPT). */
-  confirmBeforeDesktopAppRestart: boolean;
+  /** What to do after an apply while Claude Desktop still holds the old config. */
+  claudeDesktopRestartMode: ClaudeDesktopRestartMode;
   codexUnifiedSessionHistoryEnabled: boolean;
 
   // Antigravity options
@@ -229,8 +234,8 @@ interface SettingsState extends KeepAwakeSettingsState {
   setOpenCodeRuntimeRestartMode: (mode: OpenCodeRuntimeRestartMode) => Promise<void>;
   setCodexPreserveOfficialAuthOnSwitch: (enabled: boolean) => Promise<void>;
   setCodexDaemonRestartMode: (mode: CodexDaemonRestartMode) => Promise<void>;
-  /** Persist the "confirm before restarting desktop apps" preference. */
-  setConfirmBeforeDesktopAppRestart: (enabled: boolean) => Promise<void>;
+  /** Persist the three-state Claude Desktop restart handling preference. */
+  setClaudeDesktopRestartMode: (mode: ClaudeDesktopRestartMode) => Promise<void>;
   setCodexUnifiedSessionHistoryEnabled: (enabled: boolean) => void;
   /** Persist the three-state Antigravity old-process handling preference. */
   setAntigravityProcessRestartMode: (mode: AntigravityProcessRestartMode) => Promise<void>;
@@ -338,7 +343,7 @@ export const useSettingsStore = create<SettingsState>()((set, get) => ({
   opencodeRuntimeRestartMode: 'prompt',
   codexPreserveOfficialAuthOnSwitch: false,
   codexDaemonRestartMode: 'prompt',
-  confirmBeforeDesktopAppRestart: true,
+  claudeDesktopRestartMode: DEFAULT_CLAUDE_DESKTOP_RESTART_MODE,
   codexUnifiedSessionHistoryEnabled: false,
   antigravityProcessRestartMode: DEFAULT_ANTIGRAVITY_PROCESS_RESTART_MODE,
   claudeCliLaunchFullAccess: false,
@@ -400,7 +405,9 @@ export const useSettingsStore = create<SettingsState>()((set, get) => ({
         opencodeRuntimeRestartMode: settings.opencode_runtime_restart_mode ?? 'prompt',
         codexPreserveOfficialAuthOnSwitch: settings.codex_preserve_official_auth_on_switch ?? false,
         codexDaemonRestartMode: settings.codex_daemon_restart_mode ?? 'prompt',
-        confirmBeforeDesktopAppRestart: settings.confirm_before_desktop_app_restart ?? true,
+        claudeDesktopRestartMode: normalizeClaudeDesktopRestartMode(
+          settings.claude_desktop_restart_mode,
+        ),
         codexUnifiedSessionHistoryEnabled: settings.codex_unified_session_history_enabled ?? false,
         antigravityProcessRestartMode: normalizeAntigravityProcessRestartMode(
           settings.antigravity_process_restart_mode,
@@ -790,20 +797,20 @@ export const useSettingsStore = create<SettingsState>()((set, get) => ({
     set({ codexDaemonRestartMode: result.mode });
   },
 
-  setConfirmBeforeDesktopAppRestart: async (enabled) => {
-    const previousValue = get().confirmBeforeDesktopAppRestart;
-    set({ confirmBeforeDesktopAppRestart: enabled });
+  setClaudeDesktopRestartMode: async (mode) => {
+    const previousValue = get().claudeDesktopRestartMode;
+    set({ claudeDesktopRestartMode: mode });
 
     try {
       const currentSettings = await getSettings();
       const newSettings: AppSettings = {
         ...currentSettings,
-        confirm_before_desktop_app_restart: enabled,
+        claude_desktop_restart_mode: mode,
       };
       await saveSettings(newSettings);
     } catch (error) {
-      // Keep the switch in sync with the database; the caller shows the error.
-      set({ confirmBeforeDesktopAppRestart: previousValue });
+      // Keep the selection in sync with the database; the caller shows the error.
+      set({ claudeDesktopRestartMode: previousValue });
       throw error;
     }
   },

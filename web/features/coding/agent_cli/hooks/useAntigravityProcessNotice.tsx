@@ -24,10 +24,6 @@ import {
 import { getDesktopAppStatus } from '@/services/desktopAppApi';
 import { useSettingsStore } from '@/stores';
 import { resolveAntigravityProcessRestartAction } from '@/utils/antigravityProcessRestartMode';
-import {
-  openDesktopAppRestartConfirm,
-  resolveDesktopAppRestartConfirmation,
-} from '@/features/coding/shared/desktopAppRestart';
 
 const NOTIFICATION_KEY = 'antigravity-stale-processes';
 const AUTO_RESTART_TOAST_KEY = 'antigravity-process-auto-restart';
@@ -186,26 +182,12 @@ export function useAntigravityProcessNotice({
             type="primary"
             size="small"
             onClick={() => {
-              const confirmBefore =
-                useSettingsStore.getState().confirmBeforeDesktopAppRestart;
-              const confirmationMode = resolveDesktopAppRestartConfirmation(
-                { hasBackgroundHolder: hasCli, hasDesktopApp: hasDesktop },
-                confirmBefore,
-              );
-              if (confirmationMode === 'direct') {
-                notification.destroy(NOTIFICATION_KEY);
-                void runProcessRestart(status);
-                return;
-              }
-              openDesktopAppRestartConfirm({
-                modal,
+              modal.confirm({
                 title: t('agentCli.antigravityProcess.confirmTitle'),
-                description: confirmDescription,
+                content: confirmDescription,
                 okText: actionLabel,
                 cancelText: t('common.cancel'),
-                includeDontAskAgain: confirmationMode === 'confirm-with-dont-ask',
-                dontAskAgainLabel: t('desktopApp.dontAskAgain'),
-                onConfirm: async () => {
+                onOk: async () => {
                   // Drop the prompt either way; the outcome arrives as a
                   // message, so leaving it up would contradict the toast.
                   notification.destroy(NOTIFICATION_KEY);
@@ -370,34 +352,14 @@ export function useAntigravityProcessNotice({
       cliRunning: Boolean(status.cliRunning),
       desktopRunning: Boolean(status.desktopRunning),
     };
-    const confirmBefore =
-      useSettingsStore.getState().confirmBeforeDesktopAppRestart;
-    const confirmationMode = resolveDesktopAppRestartConfirmation(
-      {
-        hasBackgroundHolder: holders.cliRunning,
-        hasDesktopApp: holders.desktopRunning,
-      },
-      confirmBefore,
-    );
-    if (confirmationMode === 'direct') {
-      try {
-        await runProcessRestart(holders);
-      } finally {
-        release();
-      }
-      return;
-    }
     const { actionLabel, confirmDescription } =
       describeProcessActionCopy(holders);
-    openDesktopAppRestartConfirm({
-      modal,
+    modal.confirm({
       title: t('agentCli.antigravityProcess.confirmTitle'),
-      description: confirmDescription,
+      content: confirmDescription,
       okText: actionLabel,
       cancelText: t('common.cancel'),
-      includeDontAskAgain: confirmationMode === 'confirm-with-dont-ask',
-      dontAskAgainLabel: t('desktopApp.dontAskAgain'),
-      onConfirm: async () => {
+      onOk: async () => {
         try {
           await runProcessRestart(holders);
         } finally {

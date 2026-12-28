@@ -7,18 +7,20 @@ import {
   type DesktopAppId,
   type DesktopAppStatus,
 } from '@/services/desktopAppApi';
-import { useSettingsStore } from '@/stores';
 import {
+  resolveDesktopAppRestartAction,
   shouldConfirmDesktopAppRestart,
   shouldOfferDesktopAppRestart,
+  type ClaudeDesktopRestartMode,
 } from './desktopAppRestart';
-import { openDesktopAppRestartConfirm } from './DesktopAppRestartConfirm';
 
 export interface UseDesktopAppRestartOptions {
   appId: DesktopAppId;
   displayName: string;
   /** Probe status on mount and allow restart prompts. */
   enabled?: boolean;
+  /** What to do after a config write while the app is still running. */
+  restartMode?: ClaudeDesktopRestartMode;
 }
 
 const errorMessage = (error: unknown) =>
@@ -28,6 +30,7 @@ export const useDesktopAppRestart = ({
   appId,
   displayName,
   enabled = true,
+  restartMode = 'prompt',
 }: UseDesktopAppRestartOptions) => {
   const { t } = useTranslation();
   const { notification, message, modal } = App.useApp();
@@ -113,21 +116,16 @@ export const useDesktopAppRestart = ({
         return;
       }
 
-      const confirmBefore =
-        useSettingsStore.getState().confirmBeforeDesktopAppRestart;
-      if (shouldConfirmDesktopAppRestart(current, confirmBefore)) {
+      if (shouldConfirmDesktopAppRestart(current)) {
         handedToModal = true;
-        openDesktopAppRestartConfirm({
-          modal,
+        modal.confirm({
           title: t('desktopApp.confirmRestartTitle', { name: displayName }),
-          description: t('desktopApp.confirmRestartDescription', {
+          content: t('desktopApp.confirmRestartDescription', {
             name: displayName,
           }),
           okText: t('desktopApp.confirmRestartOk', { name: displayName }),
           cancelText: t('common.cancel'),
-          includeDontAskAgain: true,
-          dontAskAgainLabel: t('desktopApp.dontAskAgain'),
-          onConfirm: async () => {
+          onOk: async () => {
             try {
               await performRestart();
             } finally {
@@ -158,9 +156,38 @@ export const useDesktopAppRestart = ({
       console.error('Failed to probe desktop app status:', error);
       return;
     }
-    if (!shouldOfferDesktopAppRestart(current)) {
+    const action = resolveDesktopAppRestartAction(current, restartMode);
+    if (action === 'none') {
       return;
     }
+
+    // `auto`: restart without asking, then report the outcome. A failure here
+    // is surfaced, not swallowed — the user chose to skip the prompt, but they
+    // still must not be left believing the new config is live.
+    if (action === 'auto') {
+      if (restartInFlightRef.current) {
+        return;
+      }
+      restartInFlightRef.current = true;
+      setRestarting(true);
+      const autoKey = `desktop-app-auto-restart-${appId}`;
+      message.loading({
+        key: autoKey,
+        content: t('desktopApp.autoRestarting', { name: displayName }),
+        duration: 0,
+      });
+      try {
+        await performRestart();
+      } finally {
+        // Destroy only the loading toast; the outcome message has its own
+        // (implicit) key and must survive this call.
+        message.destroy(autoKey);
+        restartInFlightRef.current = false;
+        setRestarting(false);
+      }
+      return;
+    }
+
     const notificationKey = `desktop-app-restart-${appId}`;
     notification.info({
       key: notificationKey,
@@ -188,7 +215,18 @@ export const useDesktopAppRestart = ({
         </Space>
       ),
     });
-  }, [appId, displayName, enabled, fetchStatus, notification, t, triggerRestart]);
+  }, [
+    appId,
+    displayName,
+    enabled,
+    fetchStatus,
+    message,
+    notification,
+    performRestart,
+    restartMode,
+    t,
+    triggerRestart,
+  ]);
 
   const showSuccessWithRestartNotice = useCallback(
     (successMessage: string) => {

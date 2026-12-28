@@ -14,7 +14,9 @@ import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
 import { revealItemInDir } from '@tauri-apps/plugin-opener';
 import FileConfigPreviewModal from '@/components/common/FileConfigPreviewModal';
-import SidebarSettingsModal from '@/components/common/SidebarSettingsModal';
+import SidebarSettingsModal, {
+  SettingsSelectRow,
+} from '@/components/common/SidebarSettingsModal';
 import {
   DndContext,
   closestCenter,
@@ -56,7 +58,11 @@ import {
 import { claudeDesktopPromptApi } from '@/services/claudeDesktopPromptApi';
 import { GlobalPromptSettings } from '@/features/coding/shared/prompt';
 import { SessionManagerPanel } from '@/features/coding/shared/sessionManager';
-import { useDesktopAppRestart } from '@/features/coding/shared/desktopAppRestart';
+import {
+  useDesktopAppRestart,
+  type ClaudeDesktopRestartMode,
+} from '@/features/coding/shared/desktopAppRestart';
+import { isWebRuntime } from '@/platform/runtimeCapabilities';
 import {
   PROVIDER_SORT_MODES,
   backupProvidersBeforeDelete,
@@ -362,7 +368,14 @@ const ClaudeDesktopPage: React.FC = () => {
   const { t } = useTranslation();
   const { shareProvider, shareModal } = useProviderSharing('claudedesktop', () => loadConfig());
   const { claudeProviderRefreshKey } = useRefreshStore();
-  const { sidebarHiddenByPage, setSidebarHidden } = useSettingsStore();
+  const {
+    sidebarHiddenByPage,
+    setSidebarHidden,
+    claudeDesktopRestartMode,
+    setClaudeDesktopRestartMode,
+  } = useSettingsStore();
+  const [savingClaudeDesktopRestartMode, setSavingClaudeDesktopRestartMode] =
+    React.useState(false);
   const {
     installed: claudeDesktopInstalled,
     restarting: claudeDesktopRestarting,
@@ -372,6 +385,8 @@ const ClaudeDesktopPage: React.FC = () => {
   } = useDesktopAppRestart({
     appId: 'claude_desktop',
     displayName: 'Claude Desktop',
+    enabled: !isWebRuntime(),
+    restartMode: claudeDesktopRestartMode,
   });
   const [loading, setLoading] = React.useState(false);
   const [pathInfo, setPathInfo] = React.useState<ClaudeDesktopPathInfo | null>(null);
@@ -508,6 +523,33 @@ const ClaudeDesktopPage: React.FC = () => {
       window.removeEventListener(TRAY_CONFIG_REFRESH_EVENT, handleTrayConfigRefresh);
     };
   }, []);
+
+  const handleClaudeDesktopRestartModeChange = async (
+    mode: ClaudeDesktopRestartMode,
+  ) => {
+    if (mode === claudeDesktopRestartMode) {
+      return;
+    }
+    setSavingClaudeDesktopRestartMode(true);
+    try {
+      await setClaudeDesktopRestartMode(mode);
+      // Name the chosen behaviour in the toast: the Select sits in a modal the
+      // user is about to close, so this is the only confirmation they get.
+      const confirmationKey =
+        mode === 'auto'
+          ? 'claudedesktop.settings.restartModeAutoSaved'
+          : mode === 'off'
+            ? 'claudedesktop.settings.restartModeOffSaved'
+            : 'claudedesktop.settings.restartModePromptSaved';
+      message.success(t(confirmationKey));
+    } catch (error) {
+      console.error('Failed to update Claude Desktop restart mode:', error);
+      const errorMsg = error instanceof Error ? error.message : String(error);
+      message.error(errorMsg || t('common.error'));
+    } finally {
+      setSavingClaudeDesktopRestartMode(false);
+    }
+  };
 
   const handlePreviewCurrentConfig = async () => {
     try {
@@ -1325,7 +1367,34 @@ const ClaudeDesktopPage: React.FC = () => {
         onSidebarVisibleChange={async (visible) => {
           await setSidebarHidden('claudedesktop', !visible);
         }}
-      />
+      >
+        <SettingsSelectRow
+          title={t('claudedesktop.settings.restartMode')}
+          hint={t('claudedesktop.settings.restartModeHint')}
+          value={claudeDesktopRestartMode}
+          disabled={savingClaudeDesktopRestartMode}
+          selectWidth={220}
+          options={[
+            {
+              value: 'prompt',
+              label: t('claudedesktop.settings.restartModePrompt'),
+            },
+            {
+              value: 'auto',
+              label: t('claudedesktop.settings.restartModeAuto'),
+            },
+            {
+              value: 'off',
+              label: t('claudedesktop.settings.restartModeOff'),
+            },
+          ]}
+          onChange={(mode) => {
+            void handleClaudeDesktopRestartModeChange(
+              mode as ClaudeDesktopRestartMode,
+            );
+          }}
+        />
+      </SidebarSettingsModal>
 
       {shareModal}
     </SectionSidebarLayout>
