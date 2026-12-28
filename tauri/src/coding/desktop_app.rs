@@ -193,6 +193,45 @@ fn unquote_windows_value(raw: &str) -> &str {
     raw.trim().trim_matches('"').trim()
 }
 
+/// Windows-style path helpers that also behave the same on Unix test hosts.
+#[cfg(any(target_os = "windows", test))]
+fn windows_path_file_name(path: &str) -> Option<&str> {
+    let trimmed = path.trim_end_matches(['\\', '/']);
+    let name = trimmed.rsplit(['\\', '/']).next()?;
+    (!name.is_empty()).then_some(name)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_path_parent(path: &str) -> Option<PathBuf> {
+    let trimmed = path.trim_end_matches(['\\', '/']);
+    let Some(index) = trimmed.rfind(['\\', '/']) else {
+        return Some(PathBuf::new());
+    };
+    if index == 0 {
+        return Some(PathBuf::from(&trimmed[..1]));
+    }
+    let parent = &trimmed[..index];
+    if parent.len() == 2 && parent.as_bytes().get(1) == Some(&b':') {
+        return Some(PathBuf::from(format!("{parent}\\")));
+    }
+    Some(PathBuf::from(parent))
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_path_join(dir: &Path, name: &str) -> PathBuf {
+    let raw = dir.to_string_lossy();
+    let trimmed = raw.trim_end_matches(['\\', '/']);
+    if trimmed.is_empty() {
+        return PathBuf::from(name);
+    }
+    let separator = if trimmed.contains('\\') || !trimmed.contains('/') {
+        '\\'
+    } else {
+        '/'
+    };
+    PathBuf::from(format!("{trimmed}{separator}{name}"))
+}
+
 /// Extract the executable from `DisplayIcon` (for example
 /// `"C:\Apps\Claude\Claude.exe",0`), ignoring icon indexes and other programs.
 #[cfg(any(target_os = "windows", test))]
@@ -211,10 +250,9 @@ fn exe_from_display_icon(raw: &str, exe_name: &str) -> Option<PathBuf> {
         }
         _ => trimmed,
     };
-    let path = PathBuf::from(path);
-    path.file_name()
+    windows_path_file_name(path)
         .is_some_and(|name| name.eq_ignore_ascii_case(exe_name))
-        .then_some(path)
+        .then(|| PathBuf::from(path))
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -230,7 +268,7 @@ fn uninstaller_dir(raw: &str) -> Option<PathBuf> {
     } else {
         trimmed.split_whitespace().next()?
     };
-    Path::new(exe).parent().map(Path::to_path_buf)
+    windows_path_parent(exe)
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -256,7 +294,7 @@ fn windows_uninstall_exe_candidates(entry: &WindowsUninstallEntry, exe_name: &st
         .map(PathBuf::from);
     let uninstall_dir = entry.uninstall_string.as_deref().and_then(uninstaller_dir);
     for dir in [install_dir, uninstall_dir].into_iter().flatten() {
-        push_unique(dir.join(exe_name));
+        push_unique(windows_path_join(&dir, exe_name));
     }
     candidates
 }
@@ -270,7 +308,8 @@ fn windows_detect_exe(
     exists: impl Fn(&Path) -> bool,
 ) -> Option<PathBuf> {
     let is_app = |path: &Path| {
-        exists(path) && path.parent().is_some_and(|dir| !is_vscode_ide(dir))
+        exists(path)
+            && windows_path_parent(&path.to_string_lossy()).is_some_and(|dir| !is_vscode_ide(&dir))
     };
     for entry in entries {
         if !is_display_name_of(&entry.display_name, product_name) {
@@ -404,7 +443,8 @@ fn windows_process_matches(row: &WindowsProcessRow, target: &WindowsTarget) -> b
         return false;
     }
     let exe = normalize_windows_path(&row.exe_path);
-    if exe.eq_ignore_ascii_case(&normalize_windows_path(&target.launch)) {
+    let launch = normalize_windows_path(&target.launch);
+    if exe.eq_ignore_ascii_case(&launch) {
         return true;
     }
     if let Some(root) = target.install_root.as_deref() {
@@ -418,11 +458,7 @@ fn windows_process_matches(row: &WindowsProcessRow, target: &WindowsTarget) -> b
             .get(..prefix.len())
             .is_some_and(|head| head.eq_ignore_ascii_case(&prefix))
         {
-            let expected_name = target
-                .launch
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("Claude.exe");
+            let expected_name = windows_path_file_name(&launch).unwrap_or("Claude.exe");
             if exe
                 .rsplit('\\')
                 .next()
