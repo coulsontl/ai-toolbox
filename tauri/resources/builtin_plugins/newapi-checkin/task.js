@@ -32,6 +32,7 @@ const DASHBOARD_REFRESH_SKEW_SECS = 60;
 const COMPAT_USER_ID_HEADERS = ['New-Api-User', 'Veloera-User', 'X-Api-User', 'voapi-user', 'User-id', 'neo-api-user'];
 const NUMERIC_USER_ID_PATTERN = /^\d+$/;
 const SUPPORTED_PROTOCOLS = ['auto', 'new_api', 'veloera', 'wong', 'anyrouter', 'custom'];
+const DEFAULT_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36';
 
 // ---------------------------------------------------------------------------
 // Small generic helpers
@@ -505,6 +506,8 @@ async function saveSession(ctx, session) { await ctx.storage.set(SESSION_KEY, se
 function buildSiteHeaders(baseUrl, refererPath) {
   return {
     Accept: 'application/json, text/plain, */*',
+    'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+    'User-Agent': DEFAULT_USER_AGENT,
     Origin: baseUrl,
     Referer: joinUrl(baseUrl, refererPath || '/console'),
   };
@@ -555,8 +558,12 @@ async function syncResponseCookies(ctx, session, response) {
 // CF auto-solve (Turnstile token + Cloudflare full-page cf_clearance)
 // ---------------------------------------------------------------------------
 
-// Per-run state: sandbox scripts are evaluated fresh for every run.
+// Per-run state: sandbox scripts are evaluated fresh for every run. A fresh
+// cf_clearance + userAgent pair is reused from ctx.storage across runs.
 const cfClearanceState = { baseUrl: '', cookie: '', userAgent: '' };
+const CF_CLEARANCE_KEY = 'newapi_cf_clearance_v1';
+const CF_CLEARANCE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+let cfClearanceLoadedBase = '';
 const siteHttpClients = new Map();
 
 function solverIsUsable(ctx, methodName = 'solveTurnstile') {
@@ -608,15 +615,66 @@ function clearanceCookieFromSolution(solution) {
   return `${name}=${value}`;
 }
 
-function writeCfClearanceState(baseUrl, solution, userAgentFallback) {
+async function ensureCfClearanceLoaded(ctx, baseUrl) {
+  if (isPreviewTrigger(ctx)) return;
+  const normalizedBase = normalizeClearanceBaseUrl(baseUrl);
+  if (!normalizedBase || cfClearanceLoadedBase === normalizedBase) return;
+  cfClearanceLoadedBase = normalizedBase;
+  let raw;
+  try {
+    raw = await ctx.storage.get(CF_CLEARANCE_KEY);
+  } catch (error) {
+    ctx.log('读取 CF 整页挑战缓存失败（忽略）:', errorMessage(error));
+    return;
+  }
+  const cached = parseJsonSafe(raw);
+  if (!isRecord(cached)) return;
+  if (normalizeClearanceBaseUrl(cached.baseUrl) !== normalizedBase) return;
+  const cookie = typeof cached.cookie === 'string' ? cached.cookie.trim() : '';
+  const userAgent = typeof cached.userAgent === 'string' ? cached.userAgent.trim() : '';
+  const updatedAt = Number(cached.updatedAt);
+  if (!cookie || !userAgent || !Number.isFinite(updatedAt)) return;
+  const now = Date.now();
+  if (updatedAt > now + 5 * 60 * 1000) return;
+  if (now - updatedAt > CF_CLEARANCE_MAX_AGE_MS) return;
+  cfClearanceState.baseUrl = normalizedBase;
+  cfClearanceState.cookie = cookie;
+  cfClearanceState.userAgent = userAgent;
+}
+
+async function clearCfClearanceState(ctx) {
+  cfClearanceState.baseUrl = '';
+  cfClearanceState.cookie = '';
+  cfClearanceState.userAgent = '';
+  if (!ctx || isPreviewTrigger(ctx)) return;
+  try {
+    await ctx.storage.delete(CF_CLEARANCE_KEY);
+  } catch (error) {
+    ctx.log('清理 CF 整页挑战缓存失败（忽略）:', errorMessage(error));
+  }
+}
+
+async function writeCfClearanceState(ctx, baseUrl, solution, userAgentFallback) {
   const normalizedBase = normalizeClearanceBaseUrl(baseUrl);
   const cookie = clearanceCookieFromSolution(solution);
   if (!normalizedBase || !cookie) return;
   const solutionUserAgent = solution && typeof solution.userAgent === 'string' ? solution.userAgent.trim() : '';
   const fallbackUserAgent = typeof userAgentFallback === 'string' ? userAgentFallback.trim() : '';
+  const userAgent = solutionUserAgent || fallbackUserAgent;
   cfClearanceState.baseUrl = normalizedBase;
   cfClearanceState.cookie = cookie;
-  cfClearanceState.userAgent = solutionUserAgent || fallbackUserAgent;
+  cfClearanceState.userAgent = userAgent;
+  if (isPreviewTrigger(ctx) || !userAgent) return;
+  try {
+    await ctx.storage.set(CF_CLEARANCE_KEY, {
+      baseUrl: normalizedBase,
+      cookie,
+      userAgent,
+      updatedAt: Date.now(),
+    });
+  } catch (error) {
+    ctx.log('写入 CF 整页挑战缓存失败（忽略）:', errorMessage(error));
+  }
 }
 
 function applyCfClearanceHeaders(baseUrl, headers) {
@@ -665,6 +723,7 @@ function isCloudflareChallengeResponse(res) {
 function createSiteHttp(ctx, baseUrl) {
   const siteBase = String(baseUrl || '');
   async function send(method, url, body, init) {
+    await ensureCfClearanceLoaded(ctx, siteBase);
     const requestInit = { ...(init || {}) };
     requestInit.headers = applyCfClearanceHeaders(siteBase, requestInit.headers);
     if (method === 'POST') return await ctx.http.post(url, body, requestInit);
@@ -675,6 +734,7 @@ function createSiteHttp(ctx, baseUrl) {
     if (!siteBase) return res;
     let solveCount = 0;
     while (isCloudflareChallengeResponse(res) && solveCount < 2) {
+      if (cfClearanceState.cookie) await clearCfClearanceState(ctx);
       if (!solverIsUsable(ctx, 'solveCfClearance')) break;
       let solution;
       try {
@@ -686,12 +746,13 @@ function createSiteHttp(ctx, baseUrl) {
           : '';
         throw new Error(`站点触发 Cloudflare 整页挑战，CF 自动求解失败：${reason}${proxyHint}`);
       }
-      writeCfClearanceState(siteBase, solution, solution && solution.userAgent);
+      await writeCfClearanceState(ctx, siteBase, solution, solution && solution.userAgent);
       ctx.log(`CF 整页挑战求解完成（${siteBase}）`);
       solveCount += 1;
       res = await send(method, url, body, init);
     }
     if (isCloudflareChallengeResponse(res) && solveCount >= 2) {
+      if (cfClearanceState.cookie) await clearCfClearanceState(ctx);
       throw new Error(`站点触发 Cloudflare 整页挑战，CF 自动求解后仍被拦截（HTTP ${res.status}）`);
     }
     return res;
@@ -733,7 +794,7 @@ async function solveTurnstileFor(ctx, siteInfo, purposeLabel) {
   const comboClearance = isRecord(result) ? result.cfClearance : null;
   const comboUserAgent = isRecord(result) && typeof result.userAgent === 'string' ? result.userAgent.trim() : '';
   if (isRecord(comboClearance) && (comboClearance.cookie || comboClearance.value) && comboUserAgent) {
-    writeCfClearanceState(siteInfo.baseUrl, comboClearance, comboUserAgent);
+    await writeCfClearanceState(ctx, siteInfo.baseUrl, comboClearance, comboUserAgent);
   }
   ctx.log(`CF 自动求解完成（${purposeLabel}）`);
   return token;
@@ -1286,8 +1347,27 @@ function isMethodDisabledMessage(message) {
   );
 }
 
-// Avoid matching plain "验证码错误" (2FA code errors); Turnstile copy carries the widget name.
-function isTurnstileMessage(message) { return /turnstile|人机验证|captcha|cf-chl|cloudflare/i.test(String(message || '')); }
+// Match only Turnstile / human-verification failures; a bare "cloudflare" or
+// plain "验证码错误" (2FA code errors) must not trigger the captcha solver.
+const TURNSTILE_ERROR_HINTS = [
+  'token', 'verify', 'verification', 'invalid', 'failed', 'fail', 'required', 'missing', 'empty', 'expired',
+  '校验', '验证', '为空', '失败', '无效', '过期', '缺少', '未通过',
+];
+const CAPTCHA_ERROR_HINTS = [
+  'token', 'verify', 'verification', 'invalid', 'failed', 'fail', 'required', 'missing', 'empty', 'expired',
+  '校验', '验证', '为空', '失败', '无效', '过期', '缺少', '未通过',
+];
+
+function includesAnyHint(text, hints) { return hints.some((hint) => text.includes(hint)); }
+
+function isTurnstileMessage(message) {
+  const normalized = String(message || '').toLowerCase();
+  if (!normalized) return false;
+  if (normalized.includes('人机验证') || normalized.includes('cf-chl')) return true;
+  if (normalized.includes('turnstile') && includesAnyHint(normalized, TURNSTILE_ERROR_HINTS)) return true;
+  if (normalized.includes('captcha') && includesAnyHint(normalized, CAPTCHA_ERROR_HINTS)) return true;
+  return false;
+}
 
 function isRateLimitedMessage(message) {
   const raw = String(message || '');
@@ -1502,22 +1582,10 @@ async function readVeloeraCheckinStatus(ctx, baseUrl, session, siteInfo) {
 // Generic check-in submitter + readback confirmation
 // ---------------------------------------------------------------------------
 
-async function submitProtocolCheckin(
-  ctx, siteInfo, session, protocol, pathPart, extraHeaders, allowProactiveTurnstile = true,
-) {
+async function submitProtocolCheckin(ctx, siteInfo, session, protocol, pathPart, extraHeaders) {
   const baseUrl = siteInfo.baseUrl;
   const baseCheckinUrl = joinUrl(baseUrl, pathPart);
-  const tokenSession = Boolean(session && (session.authType === 'token' || session.mode === 'token'));
-  const proactiveTurnstile = Boolean(
-    allowProactiveTurnstile &&
-    siteInfo && siteInfo.status && siteInfo.status.turnstile_check === true &&
-    tokenSession && solverIsUsable(ctx, 'solveTurnstile'),
-  );
   let url = baseCheckinUrl;
-  if (proactiveTurnstile) {
-    const proactiveToken = await solveTurnstileFor(ctx, siteInfo, '签到');
-    url = withQueryParam(baseCheckinUrl, 'turnstile', proactiveToken);
-  }
   ctx.log('请求签到接口:', redactUrlForLog(url));
   const headers = { ...buildAuthHeaders(baseUrl, session, '/console'), ...(extraHeaders || {}) };
   let res = await siteHttp(ctx, baseUrl).post(url, {}, { headers });
@@ -1574,12 +1642,8 @@ async function submitProtocolCheckin(
   return { ...failure, protocol, session: nextSession };
 }
 
-async function submitWithReadback(
-  ctx, siteInfo, session, protocol, pathPart, extraHeaders, allowProactiveTurnstile = true,
-) {
-  const result = await submitProtocolCheckin(
-    ctx, siteInfo, session, protocol, pathPart, extraHeaders, allowProactiveTurnstile,
-  );
+async function submitWithReadback(ctx, siteInfo, session, protocol, pathPart, extraHeaders) {
+  const result = await submitProtocolCheckin(ctx, siteInfo, session, protocol, pathPart, extraHeaders);
   if (result.status !== 'failed' && result.status !== 'html') return result;
   ctx.log('签到接口返回异常，回读签到状态确认是否已签到...');
   const activeSession = result.session || session;
@@ -1695,23 +1759,21 @@ async function runAutoCheckinFlow(ctx, siteInfo, session) {
   if (veloRead.kind === 'error' && isTerminalFailureStatus(veloRead.failure.status)) return veloRead.failure;
 
   tried.push(ANYROUTER_SIGN_IN_PATH);
-  // Candidate probes must not spend Turnstile quota proactively: only a probe
-  // that responds with a Turnstile error triggers the reactive retry below.
   const anyResult = await submitProtocolCheckin(
     ctx, siteInfo, session, 'anyrouter', ANYROUTER_SIGN_IN_PATH,
-    { 'X-Requested-With': 'XMLHttpRequest' }, false,
+    { 'X-Requested-With': 'XMLHttpRequest' },
   );
   if (anyResult.status !== 'not_found' && anyResult.status !== 'html') return anyResult;
 
   tried.push(VELOERA_CHECKIN_PATH);
   const veloResult = await submitWithReadback(
-    ctx, siteInfo, session, 'veloera', VELOERA_CHECKIN_PATH, undefined, false,
+    ctx, siteInfo, session, 'veloera', VELOERA_CHECKIN_PATH,
   );
   if (veloResult.status !== 'not_found' && veloResult.status !== 'html') return veloResult;
 
   tried.push(configuredPath);
   const newApiResult = await submitWithReadback(
-    ctx, siteInfo, session, 'new_api', configuredPath, undefined, false,
+    ctx, siteInfo, session, 'new_api', configuredPath,
   );
   if (newApiResult.status !== 'not_found') return newApiResult;
 
@@ -1939,6 +2001,7 @@ export async function onAction(action, ctx) {
 
   if (action === 'clear_session') {
     await performLogout(ctx, undefined);
+    await clearCfClearanceState(ctx);
     ctx.log(authType === 'password' ? '已退出并清空缓存登录态' : '已清除本地会话缓存');
     return {
       level: 'info',

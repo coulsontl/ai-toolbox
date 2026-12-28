@@ -852,6 +852,34 @@ mod tests {
             .unwrap_or(Value::Null)
     }
 
+    const DEFAULT_SITE_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
+
+    fn cf_clearance_now_ms() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64
+    }
+
+    fn seed_cf_clearance_cache(
+        host: &MockHost,
+        base_url: &str,
+        cookie: &str,
+        user_agent: &str,
+        updated_at: i64,
+    ) {
+        let record = json!({
+            "baseUrl": base_url,
+            "cookie": cookie,
+            "userAgent": user_agent,
+            "updatedAt": updated_at,
+        });
+        host.storage
+            .lock()
+            .unwrap()
+            .insert("newapi_cf_clearance_v1".to_string(), record.to_string());
+    }
+
     fn mock_query_param(request: &MockRequest, key: &str) -> Option<String> {
         let path = request.path();
         let query = path.split_once('?')?.1;
@@ -3577,7 +3605,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn token_mode_checkin_proactively_attaches_turnstile_token() {
+    async fn token_mode_checkin_skips_turnstile_when_direct_post_succeeds() {
         let violations = new_violations();
         let quota = Arc::new(Mutex::new(1_000_000i64));
         let host = MockHost::new({
@@ -3618,9 +3646,9 @@ mod tests {
                 ("POST", "/api/user/checkin") => {
                     expect_eq(
                         &violations,
-                        "checkin query turnstile",
-                        mock_query_param(request, "turnstile").as_deref(),
-                        Some("tok-1"),
+                        "direct checkin must not carry turnstile query",
+                        mock_query_param(request, "turnstile"),
+                        None,
                     );
                     *quota.lock().unwrap() += 500_000;
                     MockResponse::ok(json!({
@@ -3648,7 +3676,97 @@ mod tests {
 
         let result = run_task_js_with_captcha(host.clone(), form, "schedule", None, None)
             .await
-            .expect("token checkin with proactive turnstile");
+            .expect("token checkin without proactive turnstile");
+        expect_no_violations(&violations);
+        assert_eq!(result["level"], "success");
+        assert!(result["message"].as_str().unwrap().contains("签到成功"));
+        assert!(
+            host.captcha_requests().is_empty(),
+            "direct checkin success must not solve turnstile: {:?}",
+            host.captcha_requests()
+        );
+        let checkin_posts = host.requests_matching("POST", "/api/user/checkin");
+        assert_eq!(checkin_posts.len(), 1);
+        assert_eq!(mock_query_param(&checkin_posts[0], "turnstile"), None);
+        let logs = host.logs.lock().unwrap().clone();
+        assert!(
+            !logs.iter().any(|line| line.contains("CF 自动求解完成（签到）")),
+            "{logs:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn token_mode_checkin_solves_turnstile_reactively_on_rejection() {
+        let violations = new_violations();
+        let quota = Arc::new(Mutex::new(1_000_000i64));
+        let host = MockHost::new({
+            let violations = violations.clone();
+            let quota = quota.clone();
+            move |request| match (request.method.as_str(), request.path_without_query().as_str()) {
+                ("GET", "/api/status") => MockResponse::ok(json!({
+                    "success": true,
+                    "data": {
+                        "system_name": "New API",
+                        "quota_per_unit": 500000,
+                        "turnstile_check": true,
+                        "turnstile_site_key": "site-key",
+                        "checkin_enabled": true
+                    }
+                })),
+                ("GET", "/api/user/self") => {
+                    expect_header(&violations, request, "authorization", "Bearer token-access");
+                    let current_quota = *quota.lock().unwrap();
+                    MockResponse::ok(json!({
+                        "success": true,
+                        "data": {"id": 7, "username": "alice", "quota": current_quota, "used_quota": 0}
+                    }))
+                }
+                ("GET", "/api/user/checkin") => MockResponse::ok(json!({
+                    "success": true,
+                    "data": {"enabled": true, "stats": {"checked_in_today": false, "records": []}}
+                })),
+                ("POST", "/api/user/checkin") => {
+                    expect_header(&violations, request, "authorization", "Bearer token-access");
+                    if mock_query_param(request, "turnstile").as_deref() == Some("tok-1") {
+                        *quota.lock().unwrap() += 100_000;
+                        MockResponse::ok(json!({
+                            "success": true,
+                            "message": "签到成功",
+                            "data": {"quota_awarded": 100000}
+                        }))
+                    } else {
+                        expect_eq(
+                            &violations,
+                            "first checkin post must not carry proactive turnstile",
+                            mock_query_param(request, "turnstile"),
+                            None,
+                        );
+                        MockResponse::ok(json!({
+                            "success": false,
+                            "message": "Turnstile token 为空"
+                        }))
+                    }
+                }
+                other => {
+                    record_violation(&violations, format!("unexpected {other:?} {}", request.url));
+                    MockResponse::text(404, "not found")
+                }
+            }
+        });
+        host.set_captcha_route(|_payload| {
+            Ok(json!({
+                "token": "tok-1",
+                "userAgent": null,
+                "cfClearance": null
+            }))
+        });
+        let mut form = base_form("token");
+        form["accessToken"] = json!("token-access");
+        form["userId"] = json!("7");
+
+        let result = run_task_js_with_captcha(host.clone(), form, "schedule", None, None)
+            .await
+            .expect("token checkin with reactive turnstile");
         expect_no_violations(&violations);
         assert_eq!(result["level"], "success");
         assert!(result["message"].as_str().unwrap().contains("签到成功"));
@@ -3658,18 +3776,81 @@ mod tests {
         assert_eq!(captcha_requests[0]["url"], "https://site.example/login");
         assert_eq!(captcha_requests[0]["sitekey"], "site-key");
         let checkin_posts = host.requests_matching("POST", "/api/user/checkin");
-        assert_eq!(checkin_posts.len(), 1);
-        assert!(
-            checkin_posts[0].path().contains("turnstile=tok-1"),
-            "{}",
-            checkin_posts[0].path()
+        assert_eq!(checkin_posts.len(), 2);
+        assert_eq!(mock_query_param(&checkin_posts[0], "turnstile"), None);
+        assert_eq!(
+            mock_query_param(&checkin_posts[1], "turnstile").as_deref(),
+            Some("tok-1")
         );
         let logs = host.logs.lock().unwrap().clone();
-        assert!(
-            logs.iter().any(|line| line.contains("CF 自动求解完成（签到）")),
-            "{logs:?}"
-        );
         assert!(!logs.iter().any(|line| line.contains("tok-1")), "{logs:?}");
+    }
+
+    #[tokio::test]
+    async fn checkin_cloudflare_upstream_error_is_not_treated_as_turnstile() {
+        let violations = new_violations();
+        let host = MockHost::new({
+            let violations = violations.clone();
+            move |request| match (request.method.as_str(), request.path_without_query().as_str()) {
+                ("GET", "/api/status") => MockResponse::ok(json!({
+                    "success": true,
+                    "data": {
+                        "system_name": "New API",
+                        "quota_per_unit": 500000,
+                        "turnstile_check": true,
+                        "turnstile_site_key": "site-key",
+                        "checkin_enabled": true
+                    }
+                })),
+                ("GET", "/api/user/self") => MockResponse::ok(json!({
+                    "success": true,
+                    "data": {"id": 7, "username": "alice", "quota": 1000000, "used_quota": 0}
+                })),
+                ("GET", "/api/user/checkin") => MockResponse::ok(json!({
+                    "success": true,
+                    "data": {"enabled": true, "stats": {"checked_in_today": false, "records": []}}
+                })),
+                ("POST", "/api/user/checkin") => {
+                    expect_eq(
+                        &violations,
+                        "cloudflare upstream error must not retry with turnstile",
+                        mock_query_param(request, "turnstile"),
+                        None,
+                    );
+                    MockResponse::ok(json!({
+                        "success": false,
+                        "message": "Cloudflare 502 upstream error"
+                    }))
+                }
+                other => {
+                    record_violation(&violations, format!("unexpected {other:?} {}", request.url));
+                    MockResponse::text(404, "not found")
+                }
+            }
+        });
+        host.set_captcha_route(|_payload| {
+            Err("plain cloudflare upstream errors must not call the captcha solver".to_string())
+        });
+        let mut form = base_form("token");
+        form["accessToken"] = json!("token-access");
+        form["userId"] = json!("7");
+
+        let error = run_task_js_with_captcha(host.clone(), form, "schedule", None, None)
+            .await
+            .expect_err("cloudflare upstream failure stays a normal failure");
+        expect_no_violations(&violations);
+        assert!(
+            error.contains("签到失败") && error.contains("Cloudflare 502 upstream error"),
+            "{error}"
+        );
+        assert!(
+            host.captcha_requests().is_empty(),
+            "cloudflare upstream error must not solve turnstile: {:?}",
+            host.captcha_requests()
+        );
+        assert_eq!(host.requests_matching("POST", "/api/user/checkin").len(), 1);
+        assert_eq!(host.notifications().len(), 1);
+        assert!(host.notifications()[0].0.contains("执行失败"));
     }
 
     #[tokio::test]
@@ -4073,6 +4254,146 @@ mod tests {
             }),
             "{logs:?}"
         );
+        let stored: Value = serde_json::from_str(
+            &host
+                .storage_map()
+                .get("newapi_cf_clearance_v1")
+                .expect("combo cf_clearance persisted to task storage")
+                .clone(),
+        )
+        .unwrap();
+        assert_eq!(stored["baseUrl"], "https://site.example");
+        assert_eq!(stored["cookie"], "cf_clearance=combo-1");
+        assert_eq!(stored["userAgent"], "Combo-UA");
+    }
+
+    #[tokio::test]
+    async fn preview_mode_never_reads_or_deletes_persisted_cf_clearance() {
+        let violations = new_violations();
+        let host = MockHost::new({
+            let violations = violations.clone();
+            move |request| match (request.method.as_str(), request.path_without_query().as_str()) {
+                ("GET", "/api/status") => {
+                    expect_header(&violations, request, "user-agent", DEFAULT_SITE_USER_AGENT);
+                    expect_eq(
+                        &violations,
+                        "preview must not load cf_clearance cookie",
+                        request
+                            .header("cookie")
+                            .map(|value| value.contains("cf_clearance"))
+                            .unwrap_or(false),
+                        false,
+                    );
+                    MockResponse::ok(json!({
+                        "success": true,
+                        "data": {"system_name": "New API", "quota_per_unit": 500000}
+                    }))
+                }
+                ("GET", "/api/user/self") => {
+                    expect_header(&violations, request, "user-agent", DEFAULT_SITE_USER_AGENT);
+                    expect_eq(
+                        &violations,
+                        "preview must not attach cf_clearance cookie",
+                        request
+                            .header("cookie")
+                            .map(|value| value.contains("cf_clearance"))
+                            .unwrap_or(false),
+                        false,
+                    );
+                    MockResponse::ok(json!({
+                        "success": true,
+                        "data": {"id": 7, "username": "preview-user", "quota": 1000000, "used_quota": 0}
+                    }))
+                }
+                other => {
+                    record_violation(&violations, format!("unexpected {other:?} {}", request.url));
+                    MockResponse::text(404, "not found")
+                }
+            }
+        });
+        host.set_captcha_route(|_payload| Err("preview must not solve".to_string()));
+        seed_cf_clearance_cache(
+            &host,
+            "https://site.example",
+            "cf_clearance=preview-1",
+            "Preview-UA",
+            cf_clearance_now_ms(),
+        );
+        let seeded = host
+            .storage_map()
+            .get("newapi_cf_clearance_v1")
+            .cloned()
+            .unwrap();
+        let mut form = base_form("cookie");
+        form["cookie"] = json!("session=preview");
+
+        let result = run_task_js_with_captcha(
+            host.clone(),
+            form,
+            "preview",
+            Some("test_login"),
+            None,
+        )
+        .await
+        .expect("preview cookie validation");
+        expect_no_violations(&violations);
+        assert_eq!(result["level"], "success");
+        assert!(host.captcha_requests().is_empty());
+        assert_eq!(
+            host.storage_map().get("newapi_cf_clearance_v1").cloned(),
+            Some(seeded),
+            "preview must leave persisted cf_clearance untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_cloudflare_challenge_clears_persisted_clearance_before_throwing() {
+        let challenge_html = r#"<!doctype html><html><head><title>Just a moment...</title><script src="https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1"></script></head><body>Checking your browser before accessing</body></html>"#;
+        let solve_count = Arc::new(AtomicUsize::new(0));
+        let host = MockHost::new({
+            let challenge_html = challenge_html.to_string();
+            move |request| match (request.method.as_str(), request.path_without_query().as_str()) {
+                ("GET", "/api/status") => MockResponse::ok(json!({
+                    "success": true,
+                    "data": {"system_name": "New API", "quota_per_unit": 500000}
+                })),
+                ("GET", "/api/user/self") => MockResponse::text(403, &challenge_html),
+                other => {
+                    let _ = other;
+                    MockResponse::text(404, "not found")
+                }
+            }
+        });
+        host.set_captcha_route({
+            let solve_count = solve_count.clone();
+            move |_payload| {
+                let index = solve_count.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({
+                    "cookie": format!("cf_clearance=loop-{}", index + 1),
+                    "name": "cf_clearance",
+                    "value": format!("loop-{}", index + 1),
+                    "userAgent": "Loop-UA"
+                }))
+            }
+        });
+        let mut form = base_form("cookie");
+        form["cookie"] = json!("session=loop");
+        form["cookieUserId"] = json!("7");
+        form["mode"] = json!("login_keepalive");
+
+        let error = run_task_js_with_captcha(host.clone(), form, "schedule", None, None)
+            .await
+            .expect_err("repeated challenge must fail");
+        assert!(
+            error.contains("站点触发 Cloudflare 整页挑战，CF 自动求解后仍被拦截（HTTP 403）"),
+            "{error}"
+        );
+        assert_eq!(host.captcha_requests().len(), 2);
+        assert!(
+            !host.storage_map().contains_key("newapi_cf_clearance_v1"),
+            "failed clearance must not stay in task storage: {:?}",
+            host.storage_map()
+        );
     }
 
     #[tokio::test]
@@ -4255,5 +4576,369 @@ mod tests {
             "{error}"
         );
         assert_eq!(host.captcha_requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn site_headers_use_default_user_agent_until_clearance_binds_one() {
+        let violations = new_violations();
+        let status_blocked = Arc::new(AtomicBool::new(true));
+        let challenge_html = r#"<!doctype html><html><head><title>Just a moment...</title><script src="https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1"></script></head><body>Checking your browser before accessing</body></html>"#;
+        let host = MockHost::new({
+            let violations = violations.clone();
+            let status_blocked = status_blocked.clone();
+            let challenge_html = challenge_html.to_string();
+            move |request| match (request.method.as_str(), request.path_without_query().as_str()) {
+                ("GET", "/api/status") => {
+                    expect_header(
+                        &violations,
+                        request,
+                        "accept-language",
+                        "zh-CN,zh;q=0.9,en;q=0.8",
+                    );
+                    if status_blocked.load(Ordering::SeqCst) {
+                        expect_header(&violations, request, "user-agent", DEFAULT_SITE_USER_AGENT);
+                        MockResponse::text(403, &challenge_html)
+                    } else {
+                        expect_header(&violations, request, "user-agent", "Bound-UA");
+                        expect_header_contains(&violations, request, "cookie", "cf_clearance=ua-1");
+                        MockResponse::ok(json!({
+                            "success": true,
+                            "data": {
+                                "system_name": "New API",
+                                "quota_per_unit": 500000,
+                                "checkin_enabled": true
+                            }
+                        }))
+                    }
+                }
+                ("GET", "/api/user/self") => {
+                    expect_header(
+                        &violations,
+                        request,
+                        "accept-language",
+                        "zh-CN,zh;q=0.9,en;q=0.8",
+                    );
+                    expect_header(&violations, request, "user-agent", "Bound-UA");
+                    expect_header_contains(&violations, request, "cookie", "session=ua");
+                    expect_header_contains(&violations, request, "cookie", "cf_clearance=ua-1");
+                    MockResponse::ok(json!({
+                        "success": true,
+                        "data": {"id": 7, "username": "cf-user", "quota": 1000000, "used_quota": 0}
+                    }))
+                }
+                other => {
+                    record_violation(&violations, format!("unexpected {other:?} {}", request.url));
+                    MockResponse::text(404, "not found")
+                }
+            }
+        });
+        host.set_captcha_route({
+            let status_blocked = status_blocked.clone();
+            move |_payload| {
+                status_blocked.store(false, Ordering::SeqCst);
+                Ok(json!({
+                    "cookie": "cf_clearance=ua-1",
+                    "name": "cf_clearance",
+                    "value": "ua-1",
+                    "userAgent": "Bound-UA"
+                }))
+            }
+        });
+        let mut form = base_form("cookie");
+        form["cookie"] = json!("session=ua");
+        form["cookieUserId"] = json!("7");
+        form["mode"] = json!("login_keepalive");
+
+        let result = run_task_js_with_captcha(host.clone(), form, "schedule", None, None)
+            .await
+            .expect("headers switch to the clearance-bound user agent");
+        expect_no_violations(&violations);
+        assert_eq!(result["level"], "success");
+        assert_eq!(host.requests_matching("GET", "/api/user/self").len(), 1);
+        assert_eq!(host.captcha_requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn cached_cf_clearance_is_reused_across_runs_without_solving() {
+        let violations = new_violations();
+        let host = MockHost::new({
+            let violations = violations.clone();
+            move |request| match (request.method.as_str(), request.path_without_query().as_str()) {
+                ("GET", "/api/status") => {
+                    expect_header(&violations, request, "user-agent", "Cached-UA");
+                    expect_header_contains(&violations, request, "cookie", "cf_clearance=cached-1");
+                    MockResponse::ok(json!({
+                        "success": true,
+                        "data": {
+                            "system_name": "New API",
+                            "quota_per_unit": 500000,
+                            "checkin_enabled": true
+                        }
+                    }))
+                }
+                ("GET", "/api/user/self") => {
+                    expect_header(&violations, request, "user-agent", "Cached-UA");
+                    expect_header_contains(&violations, request, "cookie", "session=cached");
+                    expect_header_contains(&violations, request, "cookie", "cf_clearance=cached-1");
+                    MockResponse::ok(json!({
+                        "success": true,
+                        "data": {"id": 7, "username": "cached-user", "quota": 1000000, "used_quota": 0}
+                    }))
+                }
+                other => {
+                    record_violation(&violations, format!("unexpected {other:?} {}", request.url));
+                    MockResponse::text(404, "not found")
+                }
+            }
+        });
+        host.set_captcha_route(|_payload| {
+            Err("cached cf_clearance must not trigger a solver call".to_string())
+        });
+        seed_cf_clearance_cache(
+            &host,
+            "https://site.example",
+            "cf_clearance=cached-1",
+            "Cached-UA",
+            cf_clearance_now_ms() - 60_000,
+        );
+        let mut form = base_form("cookie");
+        form["cookie"] = json!("session=cached");
+        form["cookieUserId"] = json!("7");
+        form["mode"] = json!("login_keepalive");
+
+        let result = run_task_js_with_captcha(host.clone(), form, "schedule", None, None)
+            .await
+            .expect("cached clearance reused");
+        expect_no_violations(&violations);
+        assert_eq!(result["level"], "success");
+        assert!(host.captcha_requests().is_empty());
+        let stored: Value = serde_json::from_str(
+            &host
+                .storage_map()
+                .get("newapi_cf_clearance_v1")
+                .cloned()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(stored["cookie"], "cf_clearance=cached-1");
+        assert_eq!(stored["userAgent"], "Cached-UA");
+    }
+
+    #[tokio::test]
+    async fn expired_cf_clearance_cache_is_not_sent() {
+        let violations = new_violations();
+        let host = MockHost::new({
+            let violations = violations.clone();
+            move |request| match (request.method.as_str(), request.path_without_query().as_str()) {
+                ("GET", "/api/status") => {
+                    expect_header(&violations, request, "user-agent", DEFAULT_SITE_USER_AGENT);
+                    expect_eq(
+                        &violations,
+                        "expired clearance cookie must not be sent",
+                        request.header("cookie"),
+                        None,
+                    );
+                    MockResponse::ok(json!({
+                        "success": true,
+                        "data": {
+                            "system_name": "New API",
+                            "quota_per_unit": 500000,
+                            "checkin_enabled": true
+                        }
+                    }))
+                }
+                ("GET", "/api/user/self") => {
+                    expect_header(&violations, request, "user-agent", DEFAULT_SITE_USER_AGENT);
+                    expect_header(&violations, request, "cookie", "session=expired");
+                    MockResponse::ok(json!({
+                        "success": true,
+                        "data": {"id": 7, "username": "expired-user", "quota": 1000000, "used_quota": 0}
+                    }))
+                }
+                other => {
+                    record_violation(&violations, format!("unexpected {other:?} {}", request.url));
+                    MockResponse::text(404, "not found")
+                }
+            }
+        });
+        host.set_captcha_route(|_payload| Err("expired clearance must not solve".to_string()));
+        seed_cf_clearance_cache(
+            &host,
+            "https://site.example",
+            "cf_clearance=expired-1",
+            "Expired-UA",
+            cf_clearance_now_ms() - 24 * 60 * 60 * 1000 - 60_000,
+        );
+        let mut form = base_form("cookie");
+        form["cookie"] = json!("session=expired");
+        form["cookieUserId"] = json!("7");
+        form["mode"] = json!("login_keepalive");
+
+        let result = run_task_js_with_captcha(host.clone(), form, "schedule", None, None)
+            .await
+            .expect("expired clearance ignored");
+        expect_no_violations(&violations);
+        assert_eq!(result["level"], "success");
+        assert!(host.captcha_requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn stale_cached_cf_clearance_is_cleared_and_refreshed_on_challenge() {
+        let violations = new_violations();
+        let status_blocked = Arc::new(AtomicBool::new(true));
+        let challenge_html = r#"<!doctype html><html><head><title>Just a moment...</title><script src="https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1"></script></head><body>Checking your browser before accessing</body></html>"#;
+        let host = MockHost::new({
+            let violations = violations.clone();
+            let status_blocked = status_blocked.clone();
+            let challenge_html = challenge_html.to_string();
+            move |request| match (request.method.as_str(), request.path_without_query().as_str()) {
+                ("GET", "/api/status") => {
+                    if status_blocked.load(Ordering::SeqCst) {
+                        expect_header(&violations, request, "user-agent", "Stale-UA");
+                        expect_header_contains(&violations, request, "cookie", "cf_clearance=stale-1");
+                        MockResponse::text(403, &challenge_html)
+                    } else {
+                        expect_header(&violations, request, "user-agent", "Fresh-UA");
+                        expect_header_contains(&violations, request, "cookie", "cf_clearance=fresh-1");
+                        expect_eq(
+                            &violations,
+                            "stale clearance must be replaced",
+                            request.header("cookie").unwrap_or("").contains("stale-1"),
+                            false,
+                        );
+                        MockResponse::ok(json!({
+                            "success": true,
+                            "data": {
+                                "system_name": "New API",
+                                "quota_per_unit": 500000,
+                                "checkin_enabled": true
+                            }
+                        }))
+                    }
+                }
+                ("GET", "/api/user/self") => {
+                    expect_header(&violations, request, "user-agent", "Fresh-UA");
+                    expect_header_contains(&violations, request, "cookie", "session=stale");
+                    expect_header_contains(&violations, request, "cookie", "cf_clearance=fresh-1");
+                    MockResponse::ok(json!({
+                        "success": true,
+                        "data": {"id": 7, "username": "stale-user", "quota": 1000000, "used_quota": 0}
+                    }))
+                }
+                other => {
+                    record_violation(&violations, format!("unexpected {other:?} {}", request.url));
+                    MockResponse::text(404, "not found")
+                }
+            }
+        });
+        host.set_captcha_route({
+            let status_blocked = status_blocked.clone();
+            move |payload| {
+                assert_eq!(payload["kind"], "cf_clearance");
+                status_blocked.store(false, Ordering::SeqCst);
+                Ok(json!({
+                    "cookie": "cf_clearance=fresh-1",
+                    "name": "cf_clearance",
+                    "value": "fresh-1",
+                    "userAgent": "Fresh-UA"
+                }))
+            }
+        });
+        seed_cf_clearance_cache(
+            &host,
+            "https://site.example",
+            "cf_clearance=stale-1",
+            "Stale-UA",
+            cf_clearance_now_ms() - 60_000,
+        );
+        let mut form = base_form("cookie");
+        form["cookie"] = json!("session=stale");
+        form["cookieUserId"] = json!("7");
+        form["mode"] = json!("login_keepalive");
+
+        let result = run_task_js_with_captcha(host.clone(), form, "schedule", None, None)
+            .await
+            .expect("stale clearance refreshed after challenge");
+        expect_no_violations(&violations);
+        assert_eq!(result["level"], "success");
+        let captcha_requests = host.captcha_requests();
+        assert_eq!(captcha_requests.len(), 1, "{captcha_requests:?}");
+        assert_eq!(captcha_requests[0]["kind"], "cf_clearance");
+        let stored: Value = serde_json::from_str(
+            &host
+                .storage_map()
+                .get("newapi_cf_clearance_v1")
+                .cloned()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(stored["baseUrl"], "https://site.example");
+        assert_eq!(stored["cookie"], "cf_clearance=fresh-1");
+        assert_eq!(stored["userAgent"], "Fresh-UA");
+        let logs = host.logs.lock().unwrap().clone();
+        assert!(
+            logs.iter().any(|line| line.contains("CF 整页挑战求解完成")),
+            "{logs:?}"
+        );
+        assert!(
+            !logs.iter().any(|line| {
+                line.contains("fresh-1") || line.contains("stale-1") || line.contains("Fresh-UA")
+            }),
+            "clearance cookie and user agent must not be logged: {logs:?}"
+        );
+        let message = result["message"].as_str().unwrap();
+        assert!(
+            !message.contains("fresh-1") && !message.contains("stale-1"),
+            "{message}"
+        );
+        let status = result["status"].to_string();
+        assert!(
+            !status.contains("fresh-1") && !status.contains("stale-1"),
+            "{status}"
+        );
+    }
+
+    #[tokio::test]
+    async fn clear_session_removes_persisted_cf_clearance() {
+        let host = MockHost::new(|_request| MockResponse::text(404, "not found"));
+        seed_cf_clearance_cache(
+            &host,
+            "https://site.example",
+            "cf_clearance=clear-me",
+            "Clear-UA",
+            cf_clearance_now_ms(),
+        );
+        host.storage.lock().unwrap().insert(
+            "newapi_session_v1".to_string(),
+            json!({
+                "baseUrl": "https://site.example",
+                "cookie": "session=cookie",
+                "userId": "7"
+            })
+            .to_string(),
+        );
+
+        let result = run_task_js(
+            host.clone(),
+            base_form("cookie"),
+            "action",
+            Some("clear_session"),
+            None,
+        )
+        .await
+        .expect("clear_session clears cached clearance");
+        assert_eq!(result["level"], "info");
+        assert!(result["message"].as_str().unwrap().contains("已清除本地缓存"));
+        let storage = host.storage_map();
+        assert!(!storage.contains_key("newapi_cf_clearance_v1"), "{storage:?}");
+        assert!(!storage.contains_key("newapi_session_v1"), "{storage:?}");
+        assert!(host.requests().is_empty());
+        let logs = host.logs.lock().unwrap().clone();
+        assert!(
+            !logs
+                .iter()
+                .any(|line| line.contains("clear-me") || line.contains("Clear-UA")),
+            "{logs:?}"
+        );
     }
 }
