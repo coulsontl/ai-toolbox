@@ -17,7 +17,8 @@
 }
 
 /* Rail chrome mirrors the plugin center sidebar: a header with the brand mark
-   and the collapse toggle on top, then the tab list below. */
+   and the collapse toggle on top, then the tab list below. Both variants float
+   as rounded cards that reach the viewport bottom. */
 .sidebar {
   display: flex;
   flex: 0 0 196px;
@@ -27,6 +28,7 @@
   gap: 8px;
   box-sizing: border-box;
   padding: 12px 10px;
+  border-radius: 12px;
   background: var(--color-bg-elevated);
   box-shadow: var(--shadow-surface);
   transition: flex-basis 0.16s ease, width 0.16s ease;
@@ -38,6 +40,13 @@
   }
 }
 
+/* Page rail floats over the layout canvas with the same gutter as the page
+   content (20px top, 24px left/bottom); stretch fills the layout height so it
+   reaches the viewport bottom like the embedded gateway rail. */
+.page .sidebar {
+  margin: 20px 0 24px 24px;
+}
+
 .embedded .sidebar {
   position: sticky;
   top: calc(var(--gateway-header-height, 64px) + 12px);
@@ -45,8 +54,6 @@
   /* Reach the bottom of the viewport at rest: content padding + page gap. */
   height: calc(100vh - var(--content-top-offset) - var(--gateway-header-height, 64px) - 64px);
   min-height: 260px;
-  /* Embedded rails float over the page, so give them the card radius. */
-  border-radius: 12px;
 }
 
 .sidebarCollapsed {
@@ -271,6 +278,7 @@
   }
 
   .sidebar,
+  .page .sidebar,
   .embedded .sidebar {
     position: static;
     width: 100%;
@@ -279,12 +287,14 @@
     max-height: none;
     flex: 0 0 auto;
     gap: 0;
+    margin: 0;
     padding: 8px 12px;
     border-bottom: 1px solid var(--color-border);
     border-radius: 0;
   }
 
   .sidebarCollapsed,
+  .page .sidebarCollapsed,
   .embedded .sidebarCollapsed {
     width: 100%;
     flex: 0 0 auto;

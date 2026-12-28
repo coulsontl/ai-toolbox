@@ -834,6 +834,14 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
+
+  /* The status pill already carries the tone background; strip the code chip
+     fill so it does not cover the pill underneath. */
+  .readerCode {
+    padding: 0;
+    background: transparent;
+    color: inherit;
+  }
 }
 
 .runtimeFooter {

@@ -1075,7 +1075,9 @@
 .endpointRow {
   display: grid;
   min-width: 0;
-  grid-template-columns: 168px minmax(0, 1fr) 30px;
+  /* Wide enough for the longest endpoint label ("OpenAI compatible (Chat /
+     Responses)") to stay on one line at 11px; the URL column keeps the slack. */
+  grid-template-columns: 208px minmax(0, 1fr) 30px;
   align-items: center;
   gap: 8px;
   padding: 6px 8px;

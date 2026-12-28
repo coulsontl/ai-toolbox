@@ -2102,7 +2102,7 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
         open={selectedTraceId !== null}
         onClose={closeDetail}
         placement="right"
-        size="min(1040px, 92vw)"
+        size="min(760px, 84vw)"
         destroyOnHidden
         rootClassName={styles.detailDrawer}
         styles={{ body: { padding: 0, display: 'flex', flexDirection: 'column', minHeight: 0 } }}
