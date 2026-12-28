@@ -1,7 +1,7 @@
 import React from 'react';
 import { useProviderSharing } from '@/features/coding/shared/providerShare';
 import AllApiHubIcon from '@/components/common/AllApiHubIcon';
-import { Typography, Button, Space, message, Modal } from '@/ui';
+import { Button, Space, message, Modal } from '@/ui';
 import {
   DatabaseOutlined,
   ExclamationCircleOutlined,
@@ -132,8 +132,6 @@ import {
   parseClaudeSettingsConfig,
   stripClaudeOneMMarker,
 } from '../../claudecode/utils/claudeModelConfig';
-const { Text } = Typography;
-
 const DEFAULT_BASE_URL = 'https://api.anthropic.com/v1';
 
 function normalizeBaseUrl(baseUrl?: string): string {
@@ -1111,6 +1109,11 @@ const ClaudeDesktopPage: React.FC = () => {
           onOpenFolder={handleOpenFolder}
           onRefresh={handleRefreshPage}
           onMoreOptions={() => setSettingsModalOpen(true)}
+          hint={
+            pathInfo && !pathInfo.supported
+              ? (pathInfo.message || t('claudedesktop.unsupportedPlatform'))
+              : undefined
+          }
           extraActions={claudeDesktopInstalled ? (
             <Button
               type="text"
@@ -1124,13 +1127,6 @@ const ClaudeDesktopPage: React.FC = () => {
             </Button>
           ) : undefined}
         />
-        {pathInfo && !pathInfo.supported && (
-          <div style={{ marginTop: -8, marginBottom: 12 }}>
-            <Text type="secondary" style={{ fontSize: 12 }}>
-              {pathInfo.message || t('claudedesktop.unsupportedPlatform')}
-            </Text>
-          </div>
-        )}
 
         <ProviderListSection
           sectionId="claudedesktop-providers"

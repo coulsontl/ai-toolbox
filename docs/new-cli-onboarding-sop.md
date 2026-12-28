@@ -574,8 +574,15 @@ import CodingPageHeader from '@/features/coding/shared/CodingPageHeader';
 | `onRefresh` | 传了才显示「刷新配置」 |
 | `onMoreOptions` | 传了才显示「更多选项」 |
 | `extraActions` | 追加额外文字按钮（openclaw 的「打开 Web UI」、opencode 的「同步模型」） |
+| `hint` | 页头副标题行下方的整页级轻量说明 / 状态提示。组件统一提供外框与间距（`marginTop: 4`、12px、`--color-text-secondary`、2px 左边线、`paddingLeft: 8`、纵向 `gap: 4`）；调用方只传文本或裸子元素，**不要在页头外用负 margin 拼接**。无任何内容时传 `undefined`，否则会渲染出空的左竖线 |
 
-> **没有 `hint` prop**（2026-10-07 删除）。页面级提示块统一放 `ProviderListSection` 的 `hint`，与 Codex / ZCode / Claude Code 同位置；原先头部这个 `hint` 只有 omo_native 一个调用方，且组件裸渲染它、把样式留给调用方手抄，照抄的那份漏了样式。
+> **三层提示分工**（2026-12-28 统一，替代 2026-10-07「没有 `hint` prop」的旧规则）：
+>
+> 1. `CodingPageHeader.hint`：整页级轻量说明或页头警告（如 opencode 的 pageHint + V2 状态、openclaw 的 configFileHint、hermes/codebuddy/workbuddy 的 pageHint、claudedesktop 的平台不支持提示、agent_cli 的 description / 异常 takeover / warning 诊断）。样式由组件统一提供，业务页禁止在页头外用负 margin 把提示拼回副标题下方。
+> 2. `ProviderListSection.hint`：供应商列表级说明，与 Codex / ZCode / Claude Code 同位置。
+> 3. 独立 `<Alert>`：阻断 / 错误 / 一次性迁移横幅。
+>
+> 旧 `hint` prop（2026-10-07 删除）的问题是组件裸渲染它、把样式留给调用方手抄，照抄的那份漏了样式；新 `hint` 把外框与间距收回组件，调用方只传内容。
 
 **文案一律走 `common.*`，没有 per-CLI 覆盖 prop**：`viewDocs` / `configPath` / `customizeConfigDir` / `openFolder` / `refreshConfig` / `previewConfig` / `moreOptions`。
 
@@ -1232,7 +1239,7 @@ pnpm run test:provider-card-layout        # 官方卡片作为列表成员时，
 | omo_native | ✅ 已迁移（2026-10-07） |
 | kimi | ✅ 已迁移（2026-10-08；5 组 key 中文 2 处不同仍统一取 `common.*`，见下） |
 | opencode | ✅ 已迁移（2026-10-19；V1→V2 迁移开关未定稿时 `customizeConfigDisabled` 置灰「自定义配置目录」并配 `customizeConfigDisabledReason` 悬停说明，`extraActions` 放「同步预设模型」；页头 6 组 key 统一取 `common.*`，中文措辞未变；页头外层不再自带 `marginBottom`，间距由 `CodingPageHeader` 自己那 16px 提供，否则会叠成 32px） |
-| claudedesktop | ✅ 已迁移（2026-10-20；**不传 `onCustomizeConfig`**——本模块没有自定义根目录能力；平台不支持时在页头下方补一行 `claudedesktop.unsupportedPlatform`，页头与工具栏文案统一取 `common.*`） |
+| claudedesktop | ✅ 已迁移（2026-10-20；**不传 `onCustomizeConfig`**——本模块没有自定义根目录能力；平台不支持时经 `CodingPageHeader.hint` 显示 `claudedesktop.unsupportedPlatform`，页头与工具栏文案统一取 `common.*`） |
 | geminicli | ✅ 已迁移（2026-10-20；`onPreviewConfig` 仅在已应用时传） |
 | grok | ✅ 已迁移（2026-10-20） |
 | openclaw | ✅ 已迁移（2026-10-21）。页头这一层没有覆盖 prop；`openclaw.previewConfig` 仍在用，但那是**预览弹窗自己的标题**（`FileConfigPreviewModal` 的 `title`），不是页头的「预览配置」链接 |
@@ -1254,7 +1261,7 @@ pnpm run test:provider-card-layout        # 官方卡片作为列表成员时，
 ```
 
 - **为什么是 `block` 而不是 `flex column` 且不写 gap**：`block` 下相邻区块的 `margin-bottom` 与下一个区块自身（或其首个子元素）的 `margin-top` 会**折叠**；`flex` 容器不折叠，所以只要某个区块的根节点自身带 16px（`ProviderListSection` 的 `Collapse`、`SessionManagerPanel`、`GlobalPromptSettings` 都带），间距就会翻倍成 32px。这是 §13.1 模式十「间距借自邻居」的页面级版本。
-- **页头下方的提示行**（hermes 的 `pageHint`、openclaw 的 `configFileHint`、opencode 的 hint + V2 状态）用 `marginTop: -12px` 把自己拉到页头 16px 下边距里面（视觉上属于页头），然后自己补 `marginBottom: 16px` 顶住第一个区块。
+- **页头下方的提示行**（hermes 的 `pageHint`、openclaw 的 `configFileHint`、opencode 的 hint + V2 状态、codebuddy / workbuddy 的 `pageHint`、claudedesktop 的平台提示）统一经 `CodingPageHeader.hint` 渲染，由组件提供外框、间距与 16px 下边距；页面不再用 `marginTop: -12px` 把提示拼回页头，也不要再自带 `marginBottom`。
 - **Alert / 通知条**同理：它是「关于页头的说明」，与页头同属一个视觉块，用 12px 收尾即可，不要用 16px 去和区块抢节奏。
 - 机械守卫：`pnpm run test:page-rhythm`（本节由此而来，8 项断言：四个页面 × 页头→首区块 / 区块→区块，都必须量到 16px）。
 
@@ -3031,7 +3038,7 @@ const existingModels = provider
 | `onMoreOptions` | 「更多选项」 | ✅ 传 |
 | `extraActions` | 路径行追加文字按钮 | 有意不传（无「打开 Web UI」类入口） |
 
-> **没有 `hint` prop**（2026-10-07 删除）：页面级提示块统一放 `ProviderListSection` 的 `hint`。
+> `hint` 见 §4.1 的三层分工（整页级轻量说明走 `CodingPageHeader.hint`，供应商列表级说明走 `ProviderListSection.hint`，阻断/错误/一次性迁移横幅用独立 `<Alert>`）。
 
 **`providerCardVariants`（`shared/providerCardVariants/types.ts`）** —— 三种样式共用同一套 props；样式只决定**位置**，不决定**内容**。CLI 侧的 `*ProviderCard.tsx` 是薄映射层（守卫：`pnpm run test:provider-card-layout`）。
 

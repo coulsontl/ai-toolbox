@@ -1553,6 +1553,9 @@ const HermesPage: React.FC = () => {
             onOpenFolder={handleOpenRootFolder}
             onRefresh={handleRefreshConfig}
             onMoreOptions={() => setSettingsModalOpen(true)}
+            hint={t('hermes.pageHint', {
+              defaultValue: 'Hermes reads a single config.yaml; provider facts come from the runtime file. Built-in (read-only) providers are managed by the providers: dict.',
+            })}
             extraActions={(
               <Button
                 type="text"
@@ -1565,11 +1568,6 @@ const HermesPage: React.FC = () => {
               </Button>
             )}
           />
-          <div className={styles.pageHint}>
-            {t('hermes.pageHint', {
-              defaultValue: 'Hermes reads a single config.yaml; provider facts come from the runtime file. Built-in (read-only) providers are managed by the providers: dict.',
-            })}
-          </div>
 
           <div
             id="hermes-model-settings"

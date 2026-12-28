@@ -52,6 +52,13 @@ export interface CodingPageHeaderProps {
 
   /** Extra text buttons appended to the config-path row (e.g. OpenClaw's "Open Web UI"). */
   extraActions?: React.ReactNode;
+  /**
+   * Lightweight page-level note or status line rendered directly under the
+   * subtitle row. This component owns the frame and spacing (left rule, 12px,
+   * secondary text, 4px gap between lines); callers pass text or bare children
+   * and must not splice it in from outside with negative margins.
+   */
+  hint?: React.ReactNode;
 }
 
 const textButtonStyle: React.CSSProperties = { padding: 0, fontSize: 12 };
@@ -78,6 +85,7 @@ const CodingPageHeader: React.FC<CodingPageHeaderProps> = ({
   onRefresh,
   onMoreOptions,
   extraActions,
+  hint,
 }) => {
   const { t } = useTranslation();
   const supportsLocalFolderReveal = useRuntimeStore((state) => state.capabilities.supportsLocalFolderReveal);
@@ -176,6 +184,22 @@ const CodingPageHeader: React.FC<CodingPageHeaderProps> = ({
           </Space>
         )}
       </div>
+      {hint && (
+        <div
+          style={{
+            marginTop: 4,
+            fontSize: 12,
+            color: 'var(--color-text-secondary)',
+            borderLeft: '2px solid var(--color-border)',
+            paddingLeft: 8,
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 4,
+          }}
+        >
+          {hint}
+        </div>
+      )}
     </div>
   );
 };

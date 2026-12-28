@@ -540,8 +540,8 @@ const WorkbuddyPage: React.FC = () => {
               void reload();
             }}
             onMoreOptions={() => setSettingsModalOpen(true)}
+            hint={t('workbuddy.pageHint')}
           />
-          <div className={styles.pageHint}>{t('workbuddy.pageHint')}</div>
 
           <div
             id="workbuddy-providers"

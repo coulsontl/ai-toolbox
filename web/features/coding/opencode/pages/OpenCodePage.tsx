@@ -2378,14 +2378,13 @@ const OpenCodePage: React.FC = () => {
         >
           <div className={styles.opencodePageContent}>
             {/*
-             * The page hint stays under the header instead of moving into
-             * `ProviderListSection.hint`: this text describes how the whole
-             * page reads and writes the config file, not the provider list.
-             * `CodingPageHeader` already brings a 16px bottom margin, so the
-             * hint pulls itself back up to the old 4px gap and the wrapper
-             * supplies the 16px before the next section.
+             * The page hint stays in `CodingPageHeader.hint` instead of moving
+             * into `ProviderListSection.hint`: this text describes how the
+             * whole page reads and writes the config file, not the provider
+             * list. `CodingPageHeader` already brings the 16px bottom margin
+             * and the hint frame, so the wrapper only carries the visual order.
              */}
-            <div style={{ order: 0, marginBottom: 16 }}>
+            <div style={{ order: 0 }}>
               <CodingPageHeader
                 title={t('opencode.title')}
                 docsUrl="https://opencode.ai/docs/config/#format"
@@ -2405,6 +2404,45 @@ const OpenCodePage: React.FC = () => {
                   refreshTrayMenu();
                 }}
                 onMoreOptions={() => setSettingsModalOpen(true)}
+                hint={(
+                  <>
+                    {/* The hint + V2 state are one block: both state how the
+                        page treats the config file. The V2 line has two
+                        forms, and the enabled one is not optional — a page
+                        that only explains the migration while it is OFF leaves
+                        a V2 user with no way to tell whether the switch took
+                        effect. The disabled banner is dismissible; the enabled
+                        line is a state statement, so it stays. Neither renders
+                        while the mode is still loading, or the banner flashes
+                        on every mount for V2 users. */}
+                    <div>{t('opencode.pageHint')}</div>
+                    {!v2MigrationLoading && v2MigrationEnabled && (
+                      <div style={{ lineHeight: 1.5 }}>
+                        {t('opencode.v2Migration.activeHint')}
+                      </div>
+                    )}
+                    {!v2MigrationLoading && !v2MigrationEnabled && !v2HintDismissed && (
+                      <div
+                        style={{
+                          display: 'flex',
+                          alignItems: 'flex-start',
+                          gap: 8,
+                          lineHeight: 1.5,
+                        }}
+                      >
+                        <span style={{ flex: 1 }}>{t('opencode.v2Migration.banner')}</span>
+                        <Button
+                          type="text"
+                          size="small"
+                          aria-label={t('common.close')}
+                          icon={<CloseOutlined />}
+                          onClick={dismissV2Hint}
+                          style={{ flex: 'none', width: 16, height: 16, minWidth: 16, padding: 0, color: 'inherit' }}
+                        />
+                      </div>
+                    )}
+                  </>
+                )}
                 extraActions={(
                   <Space size="small">
                     <Button
@@ -2430,51 +2468,6 @@ const OpenCodePage: React.FC = () => {
                   </Space>
                 )}
               />
-              {/* The hint + V2 state are one block: both state how the page
-                  treats the config file. The V2 line has two forms, and the
-                  enabled one is not optional — a page that only explains the
-                  migration while it is OFF leaves a V2 user with no way to
-                  tell whether the switch took effect. The disabled banner is
-                  dismissible; the enabled line is a state statement, so it
-                  stays. Neither renders while the mode is still loading, or
-                  the banner flashes on every mount for V2 users. */}
-              <div
-                style={{
-                  fontSize: 12,
-                  color: 'var(--color-text-secondary)',
-                  borderLeft: '2px solid var(--color-border)',
-                  paddingLeft: 8,
-                  marginTop: -12,
-                }}
-              >
-                <div>{t('opencode.pageHint')}</div>
-                {!v2MigrationLoading && v2MigrationEnabled && (
-                  <div style={{ marginTop: 4, lineHeight: 1.5 }}>
-                    {t('opencode.v2Migration.activeHint')}
-                  </div>
-                )}
-                {!v2MigrationLoading && !v2MigrationEnabled && !v2HintDismissed && (
-                  <div
-                    style={{
-                      display: 'flex',
-                      alignItems: 'flex-start',
-                      gap: 8,
-                      marginTop: 4,
-                      lineHeight: 1.5,
-                    }}
-                  >
-                    <span style={{ flex: 1 }}>{t('opencode.v2Migration.banner')}</span>
-                    <Button
-                      type="text"
-                      size="small"
-                      aria-label={t('common.close')}
-                      icon={<CloseOutlined />}
-                      onClick={dismissV2Hint}
-                      style={{ flex: 'none', width: 16, height: 16, minWidth: 16, padding: 0, color: 'inherit' }}
-                    />
-                  </div>
-                )}
-              </div>
             </div>
 
             <div

@@ -9,7 +9,10 @@ import AgentDetectOfficialAccountCard from '@/features/coding/agent_cli/componen
 import AgentOfficialAccountCard from '@/features/coding/agent_cli/components/AgentOfficialAccountCard';
 import AgentOfficialAccountDetailsModal from '@/features/coding/agent_cli/components/AgentOfficialAccountDetailsModal';
 import AgentOfficialLoginModal from '@/features/coding/agent_cli/components/AgentOfficialLoginModal';
-import AgentPageNotices from '@/features/coding/agent_cli/components/AgentPageNotices';
+import AgentPageNotices, {
+  AgentHeaderHint,
+  hasAgentHeaderHint,
+} from '@/features/coding/agent_cli/components/AgentPageNotices';
 import AgentProviderCollection from '@/features/coding/agent_cli/components/AgentProviderCollection';
 import AgentProviderFormModal from '@/features/coding/agent_cli/components/AgentProviderFormModal';
 import AgentProviderSection, {
@@ -300,6 +303,17 @@ const PluginCliPageBody: React.FC<PluginCliPageBodyProps> = ({ agentId }) => {
   } = pageView;
 
   const providerMode = agent.providers?.mode ?? 'gateway_only';
+  const headerHintProps = {
+    description: localizedDescription,
+    language: i18n.language,
+    takeoverWarning,
+    warnings: warningDiagnostics,
+  };
+  // Only pass a hint when at least one line is non-empty; an empty hint would
+  // still draw `CodingPageHeader.hint`'s left rule.
+  const headerHint = hasAgentHeaderHint(headerHintProps)
+    ? <AgentHeaderHint {...headerHintProps} />
+    : undefined;
 
   const detectOfficialAccountsCard = (
     <AgentDetectOfficialAccountCard
@@ -383,6 +397,7 @@ const PluginCliPageBody: React.FC<PluginCliPageBodyProps> = ({ agentId }) => {
         onOpenFolder={primaryFile ? openPrimaryFileFolder : undefined}
         onRefresh={() => void loadAll()}
         onMoreOptions={() => setSettingsModalOpen(true)}
+        hint={headerHint}
         extraActions={
           <Space size="small">
             <Text type="secondary" style={{ fontSize: 12 }}>
@@ -405,9 +420,9 @@ const PluginCliPageBody: React.FC<PluginCliPageBodyProps> = ({ agentId }) => {
       />
 
       <AgentPageNotices
-        description={localizedDescription} language={i18n.language}
-        takeoverWarning={takeoverWarning} warnings={warningDiagnostics}
-        errors={alertDiagnostics} agentEnabled={agent.enabled}
+        language={i18n.language}
+        errors={alertDiagnostics}
+        agentEnabled={agent.enabled}
       />
 
       <AgentProviderSection

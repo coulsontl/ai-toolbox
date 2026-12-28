@@ -1580,6 +1580,7 @@ const OpenClawPage: React.FC = () => {
               onOpenFolder={handleOpenFolder}
               onRefresh={handleRefresh}
               onMoreOptions={() => setSettingsModalOpen(true)}
+              hint={t('openclaw.configFileHint')}
               extraActions={(
                 <>
                   {/* The shared "customize config dir" button says *directory*;
@@ -1607,22 +1608,6 @@ const OpenClawPage: React.FC = () => {
                 </>
               )}
             />
-
-            {/* Describes the whole page (it names the config file as the source
-                of truth), not the provider list, so it stays under the header
-                rather than moving into `ProviderListSection.hint`. */}
-            <div
-              style={{
-                fontSize: 12,
-                color: 'var(--color-text-tertiary)',
-                borderLeft: '2px solid var(--color-border)',
-                paddingLeft: 8,
-                marginTop: -12,
-                marginBottom: 16,
-              }}
-            >
-              {t('openclaw.configFileHint')}
-            </div>
 
             <OpenClawHealthBanner warnings={healthWarnings} onReload={handleRefresh} />
 

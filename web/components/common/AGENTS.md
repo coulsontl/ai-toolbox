@@ -21,6 +21,7 @@
 
 ## 易错点与历史坑（Gotchas）
 
+- **dev 模式下 JSON / YAML / Markdown / JS 全部失去语法高亮（全 `.mtk1`）而 TOML 正常**：先不要怀疑 `JsonEditor` 或 `monaco.contribution` 代码——通常是长驻 Vite 开发进程内存里的旧 `browserHash` 与磁盘 `node_modules/.vite/deps/_metadata.json` 失步，导致 Monaco 懒加载 `jsonMode-*.js` / `yaml-*.js` chunk 时返回 `HTTP 504 Outdated Optimize Dep`（`onLanguage` 回调触发一次即 dispose，而 TOML 是同步注册所以不受影响）。先比对 `curl -sS http://127.0.0.1:5173/web/components/common/JsonEditor/index.tsx` 中的 `?v=` 与 `_metadata.json` 的 `browserHash`，重启 `pnpm dev:debug` / Vite 即可恢复。
 - TOML 双引号字符串的“未闭合”规则中，转义分支 `\\.` 与普通字符分支必须互斥。普通字符分支必须排除反斜杠，使用 `[^"\\]`，不能退回会同时匹配反斜杠的 `[^\"]`。
 - 不要只用普通短配置验证 tokenizer。Codex `notify` 等配置会把 JSON 嵌入 TOML 字符串，形成包含大量反斜杠和转义引号的超长单行。
 - `FetchModelsModal` 的展示顺序统一按 `sort.ts` 的 owner 分组排序（locale 钉死 `en` 保证确定性）；`priorityOwnedBy` 是可选 prop，消费方（如 Codex 置顶 openai）自选，**不得**把具体厂商偏好写进默认行为。`onSuccess` 的 `orderedModelIds` 是完整列表的显示顺序（含未勾选项），供消费方对齐自身列表/映射顺序；`selectedModels` 必须从**完整列表**的排序结果里过滤（现在 `handleConfirm` 的做法），不能从搜索过滤后的视图取——否则搜索状态下确认会静默丢弃被过滤隐藏的已勾选模型。

@@ -563,8 +563,8 @@ const CodebuddyPage: React.FC = () => {
               void reload();
             }}
             onMoreOptions={() => setSettingsModalOpen(true)}
+            hint={t('codebuddy.pageHint')}
           />
-          <div className={styles.pageHint}>{t('codebuddy.pageHint')}</div>
 
           <div
             id="codebuddy-providers"
