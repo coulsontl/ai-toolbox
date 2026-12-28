@@ -110,7 +110,9 @@ const ProviderTransferModal: React.FC<Props> = ({ request, mode, credentialUnava
 
   return (
     <Modal open={request !== null} title={t(mode === 'share' ? 'common.deepLink.shareTitle' : 'common.deepLink.title')}
-      width={STANDARD_FORM_MODAL_WIDTH} centered onCancel={onClose} footer={null} closable={!importing} mask={{ closable: !importing }} keyboard={!importing}>
+      width={STANDARD_FORM_MODAL_WIDTH} centered onCancel={onClose} footer={null} closable={!importing} mask={{ closable: !importing }} keyboard={!importing}
+      // Global deep-link overlay: stay above local elevated modals (1050/1100/1200).
+      zIndex={1300}>
       <p className={styles.description}>{t('common.deepLink.transferDescription')}</p>
       {draft && <>
         <div className={styles.form}>

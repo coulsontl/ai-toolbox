@@ -53,6 +53,11 @@ const OpenCodeAgentPromptModal: React.FC<OpenCodeAgentPromptModalProps> = ({
       centered
       width={STANDARD_FORM_MODAL_WIDTH}
       onCancel={onCancel}
+      // Also opened from inside the add-agent modal (default z-index 1000);
+      // as a sibling modal it cannot inherit ZIndexContext, and antd portals
+      // keep their container in body after first open, so it needs an explicit
+      // higher z-index.
+      zIndex={1100}
       footer={[
         <Button key="cancel" onClick={onCancel}>
           {t('common.cancel')}

@@ -41,7 +41,14 @@ const UpdateProgressModal: React.FC<UpdateProgressModalProps> = ({
   total,
 }) => {
   return (
-    <Modal title={i18n.t('settings.about.downloadingUpdate')} open={open} closable={false} footer={null}>
+    <Modal
+      title={i18n.t('settings.about.downloadingUpdate')}
+      open={open}
+      closable={false}
+      footer={null}
+      // App-level overlay: stay above local elevated modals (1050/1100/1200).
+      zIndex={1300}
+    >
       <div style={{ padding: '20px 0' }}>
         <Progress
           percent={progress}

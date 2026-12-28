@@ -461,6 +461,10 @@ const CheckinPlanEditorModal: React.FC<CheckinPlanEditorModalProps> = ({
       rootClassName={`${styles.modalRoot} ${styles.editorModalRoot}`}
       mask={{ closable: !saving }}
       closable={!saving}
+      // Its sibling CheckinOrchestrationModal sets zIndex 1100 and this modal
+      // renders outside its ZIndexContext, so it needs an explicit higher
+      // z-index to stay on top.
+      zIndex={1200}
     >
       <div className={styles.editorContent}>
         <div className={styles.editorBody}>

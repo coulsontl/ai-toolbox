@@ -140,6 +140,9 @@ export const ControlApiApprovalModal: React.FC = () => {
       keyboard={false}
       centered
       width={520}
+      // App-level approval gate: must stay above local elevated modals
+      // (1050/1100/1200).
+      zIndex={1300}
       title={
         <Space size={8}>
           {isHighRisk ? (

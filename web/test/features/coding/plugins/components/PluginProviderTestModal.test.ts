@@ -20,6 +20,21 @@ const accountsViewSource = readSource(
 const drawerSource = readSource(
   '../../../../../features/coding/plugins/components/PluginProviderDetailDrawer.tsx',
 );
+const checkinPlanEditorSource = readSource(
+  '../../../../../features/coding/plugins/components/CheckinPlanEditorModal.tsx',
+);
+const agentPromptModalSource = readSource(
+  '../../../../../features/coding/opencode/components/OpenCodeAgentPromptModal.tsx',
+);
+const controlApiApprovalSource = readSource(
+  '../../../../../components/common/ControlApiApprovalModal.tsx',
+);
+const updateProgressSource = readSource(
+  '../../../../../components/common/UpdateProgressModal.tsx',
+);
+const providerTransferSource = readSource(
+  '../../../../../features/shared/deepLink/ProviderTransferModal.tsx',
+);
 
 /** Scan a JSX opening tag until its closing `>`, skipping `{...}` expressions. */
 const extractOpeningTag = (source: string, startIndex: number): string => {
@@ -48,6 +63,20 @@ const assertModalZIndexAboveDrawer = (source: string, label: string) => {
   );
 };
 
+const getModalOpeningTag = (source: string, label: string): string => {
+  const modalStart = source.indexOf('<Modal');
+  assert.notEqual(modalStart, -1, `${label} renders an antd Modal`);
+  return extractOpeningTag(source, modalStart);
+};
+
+/** Read the numeric `zIndex={N}` JSX attribute line (ignores comments). */
+const readModalZIndex = (source: string, label: string): number => {
+  const openingTag = getModalOpeningTag(source, label);
+  const match = /^[ \t]*zIndex=\{(\d+)\}/m.exec(openingTag);
+  assert.ok(match, `${label} Modal must set an explicit numeric zIndex`);
+  return Number(match[1]);
+};
+
 test('plugin provider test modal stays above the provider detail drawer', () => {
   assertModalZIndexAboveDrawer(testModalSource, 'PluginProviderTestModal');
   // The modal is a sibling of the drawer, so it cannot inherit the drawer's
@@ -70,6 +99,47 @@ test('modals nested inside the drawer keep inheriting the drawer z-index context
     assert.ok(
       nestedIndex > 0 && nestedIndex < drawerCloseIndex,
       `${nested} must stay nested inside <Drawer> to inherit ZIndexContext`,
+    );
+  }
+});
+
+test('checkin plan editor modal sits above the orchestration modal it opens from', () => {
+  const openingTag = getModalOpeningTag(checkinPlanEditorSource, 'CheckinPlanEditorModal');
+  assert.match(
+    openingTag,
+    /\bzIndex=\{1200\}/,
+    'CheckinPlanEditorModal Modal must set zIndex={1200}',
+  );
+  const orchestrationZIndex = readModalZIndex(checkinModalSource, 'CheckinOrchestrationModal');
+  const planEditorZIndex = readModalZIndex(checkinPlanEditorSource, 'CheckinPlanEditorModal');
+  assert.equal(orchestrationZIndex, 1100);
+  assert.ok(
+    planEditorZIndex > orchestrationZIndex,
+    `CheckinPlanEditorModal zIndex (${planEditorZIndex}) must be greater than CheckinOrchestrationModal zIndex (${orchestrationZIndex})`,
+  );
+});
+
+test('OpenCode agent prompt modal sits above the add-agent modal that opens it', () => {
+  const openingTag = getModalOpeningTag(agentPromptModalSource, 'OpenCodeAgentPromptModal');
+  assert.match(
+    openingTag,
+    /\bzIndex=\{1100\}/,
+    'OpenCodeAgentPromptModal Modal must set zIndex={1100}',
+  );
+  assert.equal(readModalZIndex(agentPromptModalSource, 'OpenCodeAgentPromptModal'), 1100);
+});
+
+test('app-level modals stay above local elevated modals', () => {
+  const appLevelModals: Array<[string, string]> = [
+    ['ControlApiApprovalModal', controlApiApprovalSource],
+    ['UpdateProgressModal', updateProgressSource],
+    ['ProviderTransferModal', providerTransferSource],
+  ];
+  for (const [label, source] of appLevelModals) {
+    const zIndex = readModalZIndex(source, label);
+    assert.ok(
+      zIndex >= 1300,
+      `${label} Modal zIndex (${zIndex}) must be >= 1300 to stay above local elevated modals`,
     );
   }
 });
