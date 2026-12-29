@@ -28,12 +28,12 @@ const profileFixture = (patch: Partial<ProxyProfile> = {}): ProxyProfile => ({
   ...patch,
 });
 
-test('CF captcha proxy selection only allows inherit, direct and profile over HTTP/HTTPS', () => {
-  assert.deepEqual([...CAPTCHA_PROXY_MODES], ['inherit', 'direct', 'profile']);
-  assert.deepEqual([...CAPTCHA_PROXY_PROTOCOLS], ['http', 'https']);
+test('CF captcha connection proxy supports inherit, system, direct and profile over HTTP/HTTPS/SOCKS5', () => {
+  assert.deepEqual([...CAPTCHA_PROXY_MODES], ['inherit', 'system', 'direct', 'profile']);
+  assert.deepEqual([...CAPTCHA_PROXY_PROTOCOLS], ['http', 'https', 'socks5']);
 });
 
-test('filterCaptchaProxyProfiles hides SOCKS5 and disabled profiles', () => {
+test('filterCaptchaProxyProfiles keeps every enabled protocol and hides disabled profiles', () => {
   const profiles = [
     profileFixture({ id: 'http-on', protocol: 'http', enabled: true }),
     profileFixture({ id: 'https-on', protocol: 'https', enabled: true }),
@@ -43,17 +43,25 @@ test('filterCaptchaProxyProfiles hides SOCKS5 and disabled profiles', () => {
 
   assert.deepEqual(
     filterCaptchaProxyProfiles(profiles).map((profile) => profile.id),
-    ['http-on', 'https-on'],
+    ['http-on', 'https-on', 'socks-on'],
   );
 });
 
-test('normalizeCaptchaProxySelection maps unsupported or missing modes to inherit', () => {
+test('normalizeCaptchaProxySelection keeps supported modes and drops stale profile ids', () => {
   assert.deepEqual(normalizeCaptchaProxySelection(null), { mode: 'inherit', proxyId: null });
   assert.deepEqual(normalizeCaptchaProxySelection(undefined), { mode: 'inherit', proxyId: null });
   assert.deepEqual(normalizeCaptchaProxySelection({ mode: 'system' }), {
-    mode: 'inherit',
+    mode: 'system',
     proxyId: null,
   });
+  assert.deepEqual(
+    normalizeCaptchaProxySelection({ mode: 'system', proxyId: 'stale' }),
+    { mode: 'system', proxyId: null },
+  );
+  assert.deepEqual(
+    normalizeCaptchaProxySelection({ mode: 'inherit', proxyId: 'stale' }),
+    { mode: 'inherit', proxyId: null },
+  );
   assert.deepEqual(
     normalizeCaptchaProxySelection({ mode: 'direct', proxyId: 'stale' }),
     { mode: 'direct', proxyId: null },
@@ -64,12 +72,12 @@ test('normalizeCaptchaProxySelection maps unsupported or missing modes to inheri
   );
 });
 
-test('isCaptchaProxySelectionValid requires a currently available HTTP/HTTPS profile', () => {
-  const availableProfiles = [{ id: 'http-on' }, { id: 'https-on' }];
+test('isCaptchaProxySelectionValid accepts inherit, system and direct and requires an available profile', () => {
+  const availableProfiles = [{ id: 'http-on' }, { id: 'https-on' }, { id: 'socks-on' }];
 
   assert.equal(isCaptchaProxySelectionValid({ mode: 'inherit' }, availableProfiles), true);
+  assert.equal(isCaptchaProxySelectionValid({ mode: 'system' }, availableProfiles), true);
   assert.equal(isCaptchaProxySelectionValid({ mode: 'direct' }, availableProfiles), true);
-  assert.equal(isCaptchaProxySelectionValid({ mode: 'system' }, availableProfiles), false);
 
   assert.equal(
     isCaptchaProxySelectionValid({ mode: 'profile', proxyId: 'http-on' }, availableProfiles),
@@ -81,7 +89,7 @@ test('isCaptchaProxySelectionValid requires a currently available HTTP/HTTPS pro
   );
   assert.equal(
     isCaptchaProxySelectionValid({ mode: 'profile', proxyId: 'socks-on' }, availableProfiles),
-    false,
+    true,
   );
   assert.equal(
     isCaptchaProxySelectionValid({ mode: 'profile', proxyId: 'gone' }, availableProfiles),
@@ -98,6 +106,10 @@ test('isCaptchaProxySelectionValid requires a currently available HTTP/HTTPS pro
 test('buildCaptchaProxyPatchSelection drops stale profile ids outside profile mode', () => {
   assert.deepEqual(buildCaptchaProxyPatchSelection({ mode: 'inherit' }), {
     mode: 'inherit',
+    proxyId: null,
+  });
+  assert.deepEqual(buildCaptchaProxyPatchSelection({ mode: 'system', proxyId: 'stale' }), {
+    mode: 'system',
     proxyId: null,
   });
   assert.deepEqual(buildCaptchaProxyPatchSelection({ mode: 'direct', proxyId: 'stale' }), {

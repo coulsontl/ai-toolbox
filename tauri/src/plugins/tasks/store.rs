@@ -1787,8 +1787,8 @@ pub fn preview_update_captcha_service(
 
 /// Resolve and validate the target service for a connection test without
 /// persisting anything. Connection tests may run while CF auto-solve is
-/// disabled, so only the selected service and any drafted proxy selection are
-/// validated.
+/// disabled, so only the selected service and the effective proxy selection
+/// after merging any draft patch are validated.
 pub fn preview_test_captcha_service(
     db: &SqliteDbState,
     paths: &PluginPaths,
@@ -1798,9 +1798,9 @@ pub fn preview_test_captcha_service(
     let mut record = get_captcha_settings_record(db)?;
     if let Some(patch) = draft_patch {
         apply_captcha_patch(paths, &mut record, patch)?;
-        if let Some(selection) = &patch.proxy_selection {
-            validate_captcha_proxy_selection(db, selection)?;
-        }
+    }
+    if let Some(selection) = &record.proxy_selection {
+        validate_captcha_proxy_selection(db, selection)?;
     }
     let requested_id = service_id
         .map(str::trim)
@@ -1916,9 +1916,10 @@ pub fn apply_captcha_patch(
 
 /// Normalize one CF auto-solve proxy selection.
 ///
-/// Only `inherit`, `direct` and `profile` are accepted: the cloud solver needs
-/// an explicit HTTP proxy URL, so the application-wide `system` mode has no
-/// wire representation. `inherit` collapses to `None` so it is never persisted.
+/// `proxySelection` selects the local connection proxy used to reach the
+/// solver service URL, so every task proxy mode is accepted: `inherit`,
+/// `system`, `direct` and `profile`. `inherit` collapses to `None` so it is
+/// never persisted.
 pub fn normalize_captcha_proxy_selection(
     selection: Option<ProxySelection>,
 ) -> Result<Option<ProxySelection>, String> {
@@ -1948,26 +1949,31 @@ pub fn normalize_captcha_proxy_selection(
             }
             Ok(Some(ProxySelection::direct()))
         }
+        "system" => {
+            if proxy_id.is_some() {
+                return Err(
+                    "CF auto-solve proxy mode 'system' does not accept a proxyId".to_string(),
+                );
+            }
+            Ok(Some(ProxySelection::system()))
+        }
         "profile" => {
             let proxy_id = proxy_id.ok_or_else(|| {
                 "CF auto-solve proxy mode 'profile' requires a proxyId".to_string()
             })?;
             Ok(Some(ProxySelection::profile(proxy_id)))
         }
-        "system" => Err(
-            "CF auto-solve does not support the system proxy mode; choose inherit, direct or a proxy profile"
-                .to_string(),
-        ),
         other => Err(format!(
-            "Invalid CF auto-solve proxy mode '{other}'; expected inherit, direct or profile"
+            "Invalid CF auto-solve proxy mode '{other}'; expected inherit, system, direct or profile"
         )),
     }
 }
 
 /// Validate a CF auto-solve proxy selection against the named proxy pool.
 ///
-/// A `profile` selection must reference an existing, enabled HTTP(S) profile;
-/// SOCKS5 is rejected because the cloud solver only accepts HTTP proxies.
+/// A `profile` selection must reference an existing, enabled profile; HTTP,
+/// HTTPS and SOCKS5 profiles are all supported because this proxy only connects
+/// the local client to the solver service URL.
 pub fn validate_captcha_proxy_selection(
     db: &SqliteDbState,
     selection: &ProxySelection,
@@ -1985,12 +1991,6 @@ pub fn validate_captcha_proxy_selection(
     if !profile.enabled {
         return Err(format!(
             "Selected CF auto-solve proxy profile '{proxy_id}' is disabled"
-        ));
-    }
-    let protocol = profile.protocol.trim().to_ascii_lowercase();
-    if !matches!(protocol.as_str(), "http" | "https") {
-        return Err(format!(
-            "Selected CF auto-solve proxy profile '{proxy_id}' uses '{protocol}'; only HTTP and HTTPS proxies are supported (SOCKS5 cannot be used)"
         ));
     }
     Ok(())
@@ -4405,18 +4405,7 @@ mod tests {
         let paths = PluginPaths::new(temp.path());
         let db = test_db();
 
-        let error = save_captcha_settings(
-            &db,
-            &paths,
-            TaskCaptchaSettingsPatch {
-                proxy_selection: Some(ProxySelection::system()),
-                ..Default::default()
-            },
-        )
-        .unwrap_err();
-        assert!(error.contains("system proxy mode"), "{error}");
-
-        for mode in ["inherit", "direct"] {
+        for mode in ["inherit", "direct", "system"] {
             let error = save_captcha_settings(
                 &db,
                 &paths,
@@ -4443,21 +4432,18 @@ mod tests {
         .unwrap_err();
         assert!(error.contains("was not found"), "{error}");
 
-        let input = |name: &str, protocol: &str, enabled: bool| {
+        let disabled = crate::settings::proxy_pool::save_proxy_profile(
+            &db,
             crate::settings::proxy_pool::SaveProxyProfileInput {
                 id: None,
-                name: name.to_string(),
-                protocol: protocol.to_string(),
+                name: "Disabled".to_string(),
+                protocol: "http".to_string(),
                 host: "127.0.0.1".to_string(),
                 port: 1080,
                 username: None,
                 password: None,
-                enabled: Some(enabled),
-            }
-        };
-        let disabled = crate::settings::proxy_pool::save_proxy_profile(
-            &db,
-            input("Disabled", "http", false),
+                enabled: Some(false),
+            },
         )
         .unwrap();
         let error = save_captcha_settings(
@@ -4470,23 +4456,6 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.contains("is disabled"), "{error}");
-
-        let socks = crate::settings::proxy_pool::save_proxy_profile(
-            &db,
-            input("Socks", "socks5", true),
-        )
-        .unwrap();
-        let error = save_captcha_settings(
-            &db,
-            &paths,
-            TaskCaptchaSettingsPatch {
-                proxy_selection: Some(ProxySelection::profile(socks.id)),
-                ..Default::default()
-            },
-        )
-        .unwrap_err();
-        assert!(error.contains("SOCKS5"), "{error}");
-        assert!(error.contains("only HTTP and HTTPS"), "{error}");
 
         let error = save_captcha_settings(
             &db,
@@ -4590,6 +4559,109 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.contains("At most"), "{error}");
+    }
+
+    #[test]
+    fn captcha_proxy_selection_accepts_system_and_socks5_profiles() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(temp.path());
+        let db = test_db();
+
+        let view = save_captcha_settings(
+            &db,
+            &paths,
+            TaskCaptchaSettingsPatch {
+                proxy_selection: Some(ProxySelection::system()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(view.proxy_selection, ProxySelection::system());
+        assert_eq!(
+            get_captcha_settings_record(&db).unwrap().proxy_selection,
+            Some(ProxySelection::system())
+        );
+
+        let socks = crate::settings::proxy_pool::save_proxy_profile(
+            &db,
+            crate::settings::proxy_pool::SaveProxyProfileInput {
+                id: None,
+                name: "Socks".to_string(),
+                protocol: "socks5".to_string(),
+                host: "127.0.0.1".to_string(),
+                port: 1080,
+                username: None,
+                password: None,
+                enabled: Some(true),
+            },
+        )
+        .unwrap();
+        let view = save_captcha_settings(
+            &db,
+            &paths,
+            TaskCaptchaSettingsPatch {
+                proxy_selection: Some(ProxySelection::profile(socks.id.clone())),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(view.proxy_selection, ProxySelection::profile(socks.id));
+    }
+
+    #[test]
+    fn captcha_test_preview_validates_the_effective_proxy_selection() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(temp.path());
+        let db = test_db();
+
+        let profile = crate::settings::proxy_pool::save_proxy_profile(
+            &db,
+            crate::settings::proxy_pool::SaveProxyProfileInput {
+                id: None,
+                name: "Corp".to_string(),
+                protocol: "http".to_string(),
+                host: "127.0.0.1".to_string(),
+                port: 7890,
+                username: None,
+                password: None,
+                enabled: Some(true),
+            },
+        )
+        .unwrap();
+        save_captcha_settings(
+            &db,
+            &paths,
+            TaskCaptchaSettingsPatch {
+                proxy_selection: Some(ProxySelection::profile(profile.id.clone())),
+                services: Some(vec![TaskCaptchaServicePatch {
+                    preset: Some(TaskCaptchaServicePreset::Custom),
+                    name: Some("Primary".to_string()),
+                    base_url: Some("https://solver.example.com".to_string()),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(preview_test_captcha_service(&db, &paths, None, None).is_ok());
+
+        // Disabling the stored profile after saving blocks the test before probing.
+        crate::settings::proxy_pool::toggle_proxy_profile(&db, &profile.id, false).unwrap();
+        let error = preview_test_captcha_service(&db, &paths, None, None).unwrap_err();
+        assert!(error.contains("is disabled"), "{error}");
+
+        // A draft patch that switches to another selection is still accepted.
+        let preview = preview_test_captcha_service(
+            &db,
+            &paths,
+            None,
+            Some(&TaskCaptchaSettingsPatch {
+                proxy_selection: Some(ProxySelection::direct()),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        assert_eq!(preview.name, "Primary");
     }
 
     #[test]

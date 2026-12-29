@@ -4,188 +4,22 @@
   gap: 16px;
 }
 
-.sidebar {
+.rail {
   position: sticky;
   top: 16px;
+  max-height: calc(100vh - 88px);
+  z-index: 1;
+  align-self: flex-start;
+}
+
+/* Expanded rail hugs its content between a compact minimum and a hard maximum
+   so short labels do not leave a blank band while long titles ellipsize. The
+   collapsed 56px rail is owned by SidebarRail's .railCollapsed rule. */
+.rail.railExpanded {
   flex: 0 0 auto;
   width: max-content;
   min-width: 164px;
   max-width: 232px;
-  max-height: calc(100vh - 88px);
-  overflow-y: auto;
-  overflow-x: hidden;
-  padding: 10px;
-  border-radius: 12px;
-  background: var(--color-bg-container);
-  border: 1px solid var(--color-border-card);
-  box-shadow: var(--shadow-surface);
-  box-sizing: border-box;
-  z-index: 1;
-  align-self: flex-start;
-
-  :global([data-theme='light']) & {
-    border-color: transparent;
-  }
-
-  /* ant-menu light inline/vertical will render a divider on the right via border-inline-end */
-  :global(.ant-menu-root) {
-    border-inline-end: none !important;
-  }
-}
-
-.sidebarCollapsed {
-  flex: 0 0 56px;
-  width: 56px;
-  min-width: 56px;
-  max-width: 56px;
-  padding: 8px 0;
-}
-
-.sidebarCollapsed :global(.ant-menu) {
-  padding: 0 !important;
-  width: 100%;
-  overflow-x: hidden;
-}
-
-.sidebarCollapsed :global(.ant-menu-root) {
-  padding: 0 8px !important;
-  margin: 0 !important;
-}
-
-.sidebarCollapsed :global(.ant-menu-inline) {
-  padding: 0 !important;
-  margin: 0 !important;
-}
-
-.sidebarCollapsed .sidebarHeader {
-  justify-content: center;
-  gap: 0;
-  padding: 0;
-  margin-bottom: 6px;
-}
-
-.sidebarCollapsed :global(.ant-menu-item) {
-  justify-content: center;
-  align-items: center;
-  padding: 0 !important;
-  margin: 0 !important;
-  display: flex;
-  height: 40px;
-  width: 40px !important;
-  min-width: 40px !important;
-  max-width: 40px !important;
-  box-sizing: border-box;
-}
-
-.sidebarCollapsed :global(.ant-menu-item .ant-menu-item-icon) {
-  margin: 0 !important;
-  margin-inline-end: 0 !important;
-  margin-left: 0 !important;
-  margin-right: 0 !important;
-  width: 48px;
-  display: flex;
-  justify-content: center;
-  align-items: center;
-  flex: 0 0 48px;
-}
-
-.sidebarCollapsed :global(.ant-menu-item .ant-menu-item-icon > span) {
-  margin: 0 !important;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 100%;
-}
-
-.sidebarCollapsed :global(.ant-menu-title-content) {
-  display: none !important;
-}
-
-.sidebarHeader {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 0 2px 0 6px;
-  margin-bottom: 6px;
-}
-
-/* Single-line ellipsis guard: long sidebar titles must not push the collapse
-   button out or widen the content-sized rail past its max-width. */
-.sidebarTitle {
-  min-width: 0;
-  flex: 1;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 13px;
-  line-height: 20px;
-  color: var(--color-text-primary);
-}
-
-/* Expanded menu rows: compact 34px rows with a 10px inline inset so labels hug
-   the rail, and the same soft accent selected state as SettingsSplitLayout /
-   LeftNavSidebar. Scoped to the expanded rail so the collapsed 40x40 icon
-   buttons keep their own sizing. */
-.sidebar:not(.sidebarCollapsed) {
-  :global(.ant-menu) {
-    background: transparent;
-  }
-
-  :global(.ant-menu-item) {
-    height: 34px;
-    line-height: 34px;
-    margin: 2px 0;
-    padding-inline: 10px !important;
-    width: 100%;
-    border-radius: 8px;
-    font-size: 13px;
-    color: var(--color-text-primary);
-  }
-
-  :global(.ant-menu-title-content) {
-    line-height: 20px;
-  }
-
-  :global(.ant-menu-item-selected) {
-    background: var(--color-bg-selected);
-    color: var(--ant-color-primary-active, #096dd9);
-  }
-}
-
-:global([data-theme='dark']) .sidebar:not(.sidebarCollapsed) :global(.ant-menu-item-selected) {
-  background: color-mix(in srgb, var(--ant-color-primary, var(--color-primary)) 18%, transparent);
-  color: var(--ant-color-primary-hover, #3c9ae8);
-}
-
-/* Matches the settings rail toggle: a 30px square icon button instead of the
-   antd text button so every left rail shares one collapse affordance. */
-.collapseButton {
-  display: inline-flex;
-  width: 30px;
-  height: 30px;
-  flex: 0 0 auto;
-  align-items: center;
-  justify-content: center;
-  padding: 0;
-  border: none;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--color-text-primary);
-  cursor: pointer;
-  transition:
-    background 0.16s ease,
-    color 0.16s ease;
-
-  &:hover {
-    background: var(--color-bg-hover);
-    color: var(--color-text-primary);
-  }
-
-  &:focus-visible {
-    outline: 2px solid var(--ant-color-primary, var(--color-primary));
-    outline-offset: 2px;
-  }
 }
 
 .content {
@@ -198,4 +32,3 @@
 .content :global([data-opencode-sidebar-section="true"]) {
   scroll-margin-top: 84px;
 }
-

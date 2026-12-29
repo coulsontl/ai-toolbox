@@ -1,7 +1,5 @@
 import React from 'react';
-import { Tooltip } from '@/ui';
-import { PanelLeftClose, PanelLeftOpen } from 'lucide-react';
-import { useTranslation } from 'react-i18next';
+import SidebarRail, { SidebarRailItem } from '../SidebarRail';
 import styles from './SettingsSplitLayout.module.less';
 
 export interface SettingsSplitLayoutItem {
@@ -43,11 +41,27 @@ const SettingsSplitLayout: React.FC<SettingsSplitLayoutProps> = ({
   ariaLabel,
   children,
 }) => {
-  const { t } = useTranslation();
   const idPrefix = React.useId();
   const navRef = React.useRef<HTMLElement | null>(null);
   const contentRef = React.useRef<HTMLDivElement | null>(null);
   const [collapsed, setCollapsed] = React.useState(false);
+  const [isNarrow, setIsNarrow] = React.useState(() => (
+    typeof window !== 'undefined'
+    && typeof window.matchMedia === 'function'
+    && window.matchMedia('(max-width: 760px)').matches
+  ));
+  const effectiveCollapsed = collapsed && !isNarrow;
+
+  React.useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return;
+    }
+    const mediaQuery = window.matchMedia('(max-width: 760px)');
+    const handleChange = () => setIsNarrow(mediaQuery.matches);
+    handleChange();
+    mediaQuery.addEventListener('change', handleChange);
+    return () => mediaQuery.removeEventListener('change', handleChange);
+  }, []);
 
   // Switching categories in the fixed-height page variant should start the new
   // detail column at its top instead of keeping the previous scroll offset.
@@ -104,69 +118,40 @@ const SettingsSplitLayout: React.FC<SettingsSplitLayoutProps> = ({
         variant === 'page' ? styles.page : styles.embedded,
       )}
     >
-      <aside className={joinClassNames(styles.sidebar, collapsed && styles.sidebarCollapsed)}>
-        {title || collapsible ? (
-          <div className={styles.navHeader}>
-            {!collapsed && title ? (
-              <span className={styles.brandTitle}>{title}</span>
-            ) : null}
-            {collapsible ? (
-              <Tooltip
-                title={collapsed ? t('settings.nav.expand') : t('settings.nav.collapse')}
-                placement="right"
-              >
-                <button
-                  type="button"
-                  className={styles.navCollapse}
-                  aria-label={collapsed ? t('settings.nav.expand') : t('settings.nav.collapse')}
-                  aria-expanded={!collapsed}
-                  onClick={() => setCollapsed((previous) => !previous)}
-                >
-                  {collapsed ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}
-                </button>
-              </Tooltip>
-            ) : null}
-          </div>
-        ) : null}
-
-        <nav
-          ref={navRef}
-          className={styles.nav}
-          role="tablist"
-          aria-orientation="vertical"
-          aria-label={ariaLabel}
-          onKeyDown={handleKeyDown}
-        >
-          {items.map((item) => {
-            const isActive = item.key === activeKey;
-            return (
-              <Tooltip
-                key={item.key}
-                title={collapsed ? item.label : undefined}
-                placement="right"
-              >
-                <button
-                  type="button"
-                  role="tab"
-                  id={`${idPrefix}-tab-${item.key}`}
-                  aria-selected={isActive}
-                  aria-controls={`${idPrefix}-panel`}
-                  aria-label={item.label}
-                  tabIndex={isActive ? 0 : -1}
-                  data-settings-tab-key={item.key}
-                  className={joinClassNames(styles.navItem, isActive && styles.navItemActive)}
-                  onClick={() => onChange(item.key)}
-                >
-                  <span className={styles.navIcon} aria-hidden="true">
-                    {item.icon}
-                  </span>
-                  <span className={styles.navLabel}>{item.label}</span>
-                </button>
-              </Tooltip>
-            );
-          })}
-        </nav>
-      </aside>
+      <SidebarRail
+        responsiveHorizontal
+        title={title}
+        collapsible={collapsible}
+        collapsed={effectiveCollapsed}
+        onToggleCollapsed={() => setCollapsed((previous) => !previous)}
+        className={styles.rail}
+        navRef={navRef}
+        navRole="tablist"
+        navAriaOrientation={isNarrow ? 'horizontal' : 'vertical'}
+        navAriaLabel={ariaLabel}
+        onNavKeyDown={handleKeyDown}
+      >
+        {items.map((item) => {
+          const isActive = item.key === activeKey;
+          return (
+            <SidebarRailItem
+              key={item.key}
+              role="tab"
+              id={`${idPrefix}-tab-${item.key}`}
+              aria-selected={isActive}
+              aria-controls={`${idPrefix}-panel`}
+              aria-label={item.label}
+              tabIndex={isActive ? 0 : -1}
+              data-settings-tab-key={item.key}
+              icon={item.icon}
+              label={item.label}
+              active={isActive}
+              collapsed={effectiveCollapsed}
+              onClick={() => onChange(item.key)}
+            />
+          );
+        })}
+      </SidebarRail>
 
       <div
         ref={contentRef}

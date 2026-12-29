@@ -17,6 +17,9 @@ const leftNavSidebarSource = readRepoFile(
 const leftNavSidebarStylesSource = readRepoFile(
   'web/components/layout/MainLayout/LeftNavSidebar.module.less',
 );
+const settingsSplitLayoutSource = readRepoFile(
+  'web/components/layout/SettingsSplitLayout/index.tsx',
+);
 const settingsSplitLayoutStylesSource = readRepoFile(
   'web/components/layout/SettingsSplitLayout/SettingsSplitLayout.module.less',
 );
@@ -587,20 +590,25 @@ test('LeftNavSidebar reuses top-tab icons, bottom entries and keeps the collapse
     /\.navItem \{[\s\S]*?padding: 0 12px;[\s\S]*?border: none;[\s\S]*?border-radius: 999px;[\s\S]*?background: transparent;/,
   );
   // 13px labels inside overflow: hidden need a taller line box so descenders
-  // (g/y/p/q) are not clipped in the left sidebar and Settings sidebar.
+  // (g/y/p/q) are not clipped in the left sidebar.
   assert.match(leftNavSidebarStylesSource, /\.navItem \{[^}]*?line-height: 20px;/);
   assert.doesNotMatch(leftNavSidebarStylesSource, /\.navItem \{[^}]*?line-height: 1;/);
-  assert.match(settingsSplitLayoutStylesSource, /\.navItem \{[^}]*?line-height: 20px;/);
-  assert.doesNotMatch(settingsSplitLayoutStylesSource, /\.navItem \{[^}]*?line-height: 1;/);
-  // Primary text colour keeps sidebar labels as crisp as the top tabs in both
-  // the left navigation rail and the settings sidebar.
+  // The settings rail's nav baseline (13px / 400, line-height 20px, secondary
+  // rest / primary hover / 500 active) is owned by the shared SidebarRail and
+  // locked in web/test/components/layout/SidebarRail/index.test.ts; here we
+  // only guard that SettingsSplitLayout keeps delegating to it.
+  assert.match(
+    settingsSplitLayoutSource,
+    /import SidebarRail, \{ SidebarRailItem \} from '\.\.\/SidebarRail';/,
+  );
+  assert.match(settingsSplitLayoutSource, /<SidebarRail\b/);
+  assert.match(settingsSplitLayoutSource, /<SidebarRailItem\b/);
+  assert.match(settingsSplitLayoutSource, /responsiveHorizontal/);
+  assert.doesNotMatch(settingsSplitLayoutStylesSource, /\.navItem\b/);
+  assert.doesNotMatch(settingsSplitLayoutStylesSource, /\.navItemActive\b/);
+  // Primary text colour keeps left-rail labels as crisp as the top tabs.
   assert.match(leftNavSidebarStylesSource, /\.navItem \{[^}]*?color: var\(--color-text-primary\);/);
   assert.doesNotMatch(leftNavSidebarStylesSource, /\.navItem \{[^}]*?color: var\(--color-text-secondary\);/);
-  assert.match(settingsSplitLayoutStylesSource, /\.navItem \{[^}]*?color: var\(--color-text-primary\);/);
-  assert.doesNotMatch(
-    settingsSplitLayoutStylesSource,
-    /\.navItem \{[^}]*?color: var\(--color-text-secondary\);/,
-  );
   // Light-theme active text uses the darker primary-active tone so the label
   // stays WCAG AA (4.63:1 on the selected pill); hover matches.
   assert.match(

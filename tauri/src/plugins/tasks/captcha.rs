@@ -29,7 +29,7 @@ use crate::http_client::ProxyMode;
 use crate::plugins::bun_host::redact_secrets;
 use crate::plugins::channel_usage::http::KnownSecrets;
 use crate::plugins::paths::PluginPaths;
-use crate::settings::proxy_pool::find_proxy_profile_by_id;
+use crate::settings::proxy_pool::ProxySelection;
 
 use super::types::{
     TaskCaptchaActionConfig, TaskCaptchaBalance, TaskCaptchaBodyType, TaskCaptchaKeyValue,
@@ -461,68 +461,36 @@ pub fn flaresolverr_service_preset() -> TaskCaptchaServiceRecord {
     }
 }
 
-// ---- Proxy resolution (global captcha egress proxy) -------------------------
+// ---- Connection proxy resolution --------------------------------------------
 
-/// Resolve the CF auto-solve egress proxy.
+/// Resolve the local connection proxy used to reach the solver service URL.
 ///
-/// `None` and `inherit` follow the global app proxy (custom URL only),
-/// `direct` yields no proxy, and `profile` requires an existing enabled
-/// HTTP(S) profile from the named proxy pool.
-pub async fn resolve_captcha_proxy_url(
+/// The selection uses the same semantics as a task proxy: `None` / `inherit`
+/// follows the plugin `followAppProxy` switch and then the global app proxy
+/// (only `Custom` keeps its URL), `direct` connects directly, `system` uses
+/// the OS/env system proxy, and `profile` resolves an existing enabled proxy
+/// profile (HTTP, HTTPS or SOCKS5). This proxy only carries requests from the
+/// local client to the solver service URL; it is unrelated to the `{{proxy}}`
+/// template variable (the task's own egress proxy) and never overrides a task
+/// proxy.
+async fn resolve_captcha_connection_proxy(
     db: &SqliteDbState,
-    settings: &TaskCaptchaSettingsRecord,
-) -> Result<Option<String>, String> {
-    let mode = settings
-        .proxy_selection
-        .as_ref()
-        .map(|selection| selection.mode.trim().to_ascii_lowercase())
-        .unwrap_or_default();
-    match mode.as_str() {
-        "" | "inherit" => {
-            let (proxy_mode, proxy_url) = crate::http_client::get_proxy_from_settings(db).await?;
-            if proxy_mode == ProxyMode::Custom {
-                let proxy_url = proxy_url.trim();
-                if !proxy_url.is_empty() {
-                    return Ok(Some(proxy_url.to_string()));
-                }
-            }
-            Ok(None)
-        }
-        "direct" => Ok(None),
-        "profile" => {
-            let proxy_id = settings
-                .proxy_selection
-                .as_ref()
-                .and_then(|selection| selection.proxy_id.as_deref())
-                .map(str::trim)
-                .filter(|id| !id.is_empty())
-                .ok_or_else(|| {
-                    "CF auto-solve proxy mode 'profile' requires a proxyId".to_string()
-                })?;
-            let profile = find_proxy_profile_by_id(db, proxy_id)?.ok_or_else(|| {
-                format!("Selected CF auto-solve proxy profile '{proxy_id}' was not found")
-            })?;
-            if !profile.enabled {
-                return Err(format!(
-                    "Selected CF auto-solve proxy profile '{proxy_id}' is disabled"
-                ));
-            }
-            let protocol = profile.protocol.trim().to_ascii_lowercase();
-            if !matches!(protocol.as_str(), "http" | "https") {
-                return Err(format!(
-                    "Selected CF auto-solve proxy profile '{proxy_id}' uses '{protocol}'; only HTTP and HTTPS proxies are supported (SOCKS5 cannot be used)"
-                ));
-            }
-            Ok(Some(profile.to_url()))
-        }
-        "system" => Err(
-            "CF auto-solve does not support the system proxy mode; choose inherit, direct or a proxy profile"
-                .to_string(),
-        ),
-        other => Err(format!(
-            "Invalid CF auto-solve proxy mode '{other}'; expected inherit, direct or profile"
-        )),
-    }
+    selection: Option<&ProxySelection>,
+) -> Result<(ProxyMode, String), String> {
+    let follow_app_proxy = crate::plugins::store::get_plugin_settings(db)?.follow_app_proxy;
+    super::scheduler::resolve_task_proxy(db, follow_app_proxy, selection).await
+}
+
+/// Hard upper bound (seconds) for one CF auto-solve HTTP call across every
+/// enabled service.
+pub fn max_captcha_timeout_secs(settings: &TaskCaptchaSettingsRecord) -> u32 {
+    settings
+        .services
+        .iter()
+        .filter(|service| service.enabled)
+        .map(|service| service.timeout_secs.clamp(10, 180))
+        .max()
+        .unwrap_or(60)
 }
 
 // ---- JSONPath helpers -------------------------------------------------------
@@ -1281,20 +1249,18 @@ fn normalize_proxy_url(proxy_url: &str) -> String {
 
 /// Build the HTTP client used for CF auto-solve service calls.
 ///
-/// Honors the application proxy settings like the plugin HTTP client, never
+/// `selection` picks the local connection proxy used to reach the solver
+/// service URL (see [`resolve_captcha_connection_proxy`]); `None` inherits the
+/// app proxy while the plugin `followAppProxy` switch is on. The client never
 /// follows redirects, keeps content-decompression enabled (solvers may return
 /// gzip JSON), and returns the local proxy-gateway addresses so every request
 /// can be checked for self-loop targets.
 pub async fn build_captcha_http_client(
     db: &SqliteDbState,
+    selection: Option<&ProxySelection>,
     timeout_secs: u64,
 ) -> Result<(Client, Vec<SocketAddr>), String> {
-    let follow_app_proxy = crate::plugins::store::get_plugin_settings(db)?.follow_app_proxy;
-    let (proxy_mode, proxy_url) = if follow_app_proxy {
-        crate::http_client::get_proxy_from_settings(db).await?
-    } else {
-        (ProxyMode::Direct, String::new())
-    };
+    let (proxy_mode, proxy_url) = resolve_captcha_connection_proxy(db, selection).await?;
     let mut builder = Client::builder()
         .use_rustls_tls()
         .http1_title_case_headers()
@@ -3468,6 +3434,172 @@ mod tests {
         assert_eq!(
             normalize_proxy_url("127.0.0.1:7890"),
             "http://127.0.0.1:7890"
+        );
+    }
+
+    #[tokio::test]
+    async fn captcha_connection_proxy_supports_every_selection_mode() {
+        use crate::settings::proxy_pool::{save_proxy_profile, SaveProxyProfileInput};
+        use crate::settings::store::{
+            load_settings_from_sqlite_state, save_settings_to_sqlite_state,
+        };
+
+        let db = SqliteDbState::in_memory_for_test().expect("in-memory database");
+        let save_profile = |name: &str, protocol: &str, enabled: bool| {
+            save_proxy_profile(
+                &db,
+                SaveProxyProfileInput {
+                    id: None,
+                    name: name.to_string(),
+                    protocol: protocol.to_string(),
+                    host: "proxy.captcha.test".to_string(),
+                    port: 8080,
+                    username: None,
+                    password: None,
+                    enabled: Some(enabled),
+                },
+            )
+            .expect("profile")
+        };
+        let http_profile = save_profile("HTTP", "http", true);
+        let https_profile = save_profile("HTTPS", "https", true);
+        let socks_profile = save_profile("SOCKS5", "socks5", true);
+        let disabled_profile = save_profile("Disabled", "http", false);
+
+        // Default app settings are "system" and follow_app_proxy defaults to true.
+        assert_eq!(
+            resolve_captcha_connection_proxy(&db, None).await.unwrap(),
+            (ProxyMode::System, String::new())
+        );
+        assert_eq!(
+            resolve_captcha_connection_proxy(&db, Some(&ProxySelection::inherit()))
+                .await
+                .unwrap(),
+            (ProxyMode::System, String::new())
+        );
+        assert_eq!(
+            resolve_captcha_connection_proxy(&db, Some(&ProxySelection::direct()))
+                .await
+                .unwrap(),
+            (ProxyMode::Direct, String::new())
+        );
+        assert_eq!(
+            resolve_captcha_connection_proxy(&db, Some(&ProxySelection::system()))
+                .await
+                .unwrap(),
+            (ProxyMode::System, String::new())
+        );
+
+        // Profiles resolve HTTP, HTTPS and SOCKS5 endpoints without protocol limits.
+        for (profile, expected_url) in [
+            (&http_profile, "http://proxy.captcha.test:8080"),
+            (&https_profile, "https://proxy.captcha.test:8080"),
+            (&socks_profile, "socks5://proxy.captcha.test:8080"),
+        ] {
+            let selection = ProxySelection::profile(&profile.id);
+            assert_eq!(
+                resolve_captcha_connection_proxy(&db, Some(&selection))
+                    .await
+                    .unwrap(),
+                (ProxyMode::Custom, expected_url.to_string())
+            );
+            build_captcha_http_client(&db, Some(&selection), 10)
+                .await
+                .expect("profile client builds");
+        }
+
+        // Disabled/missing profiles fail instead of silently connecting directly.
+        let disabled_selection = ProxySelection::profile(&disabled_profile.id);
+        let error = resolve_captcha_connection_proxy(&db, Some(&disabled_selection))
+            .await
+            .unwrap_err();
+        assert!(error.contains("disabled"), "{error}");
+        let error = build_captcha_http_client(&db, Some(&disabled_selection), 10)
+            .await
+            .unwrap_err();
+        assert!(error.contains("disabled"), "{error}");
+        let missing_selection = ProxySelection::profile("missing");
+        let error = resolve_captcha_connection_proxy(&db, Some(&missing_selection))
+            .await
+            .unwrap_err();
+        assert!(error.contains("not found"), "{error}");
+        let error = build_captcha_http_client(&db, Some(&missing_selection), 10)
+            .await
+            .unwrap_err();
+        assert!(error.contains("not found"), "{error}");
+
+        // inherit follows follow_app_proxy and the global app proxy.
+        let mut settings = load_settings_from_sqlite_state(&db).unwrap();
+        settings.proxy_mode = "custom".to_string();
+        settings.active_proxy_id = Some(http_profile.id.clone());
+        save_settings_to_sqlite_state(&db, &settings).unwrap();
+        assert_eq!(
+            resolve_captcha_connection_proxy(&db, None).await.unwrap(),
+            (ProxyMode::Custom, "http://proxy.captcha.test:8080".to_string())
+        );
+        let mut plugin_settings = crate::plugins::store::get_plugin_settings(&db).unwrap();
+        plugin_settings.follow_app_proxy = false;
+        crate::plugins::store::save_plugin_settings(&db, &plugin_settings).unwrap();
+        assert_eq!(
+            resolve_captcha_connection_proxy(&db, None).await.unwrap(),
+            (ProxyMode::Direct, String::new())
+        );
+        // Explicit selections win over follow_app_proxy=false.
+        assert_eq!(
+            resolve_captcha_connection_proxy(
+                &db,
+                Some(&ProxySelection::profile(&http_profile.id))
+            )
+            .await
+            .unwrap(),
+            (ProxyMode::Custom, "http://proxy.captcha.test:8080".to_string())
+        );
+        build_captcha_http_client(&db, None, 10)
+            .await
+            .expect("direct client builds");
+    }
+
+    #[tokio::test]
+    async fn captcha_http_client_uses_the_selected_connection_proxy() {
+        use crate::settings::proxy_pool::{save_proxy_profile, SaveProxyProfileInput};
+
+        let db = SqliteDbState::in_memory_for_test().expect("in-memory database");
+        let proxy_server = spawn_mock_server(|_, _| {
+            (
+                200,
+                json!({ "errorId": 0, "balance": 1.0 }).to_string(),
+            )
+        });
+        let profile = save_proxy_profile(
+            &db,
+            SaveProxyProfileInput {
+                id: None,
+                name: "Local proxy".to_string(),
+                protocol: "http".to_string(),
+                host: "127.0.0.1".to_string(),
+                port: proxy_server.address.port(),
+                username: None,
+                password: None,
+                enabled: Some(true),
+            },
+        )
+        .expect("proxy profile");
+        let selection = ProxySelection::profile(&profile.id);
+        let (client, _gateway_addrs) = build_captcha_http_client(&db, Some(&selection), 10)
+            .await
+            .expect("client");
+        let response = client
+            .get("http://captcha.invalid/balance")
+            .send()
+            .await
+            .expect("request through connection proxy");
+        assert!(response.status().is_success());
+        let requests = proxy_server.requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0].path.contains("captcha.invalid/balance"),
+            "proxy must receive the absolute request URL: {}",
+            requests[0].path
         );
     }
 

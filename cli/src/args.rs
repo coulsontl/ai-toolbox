@@ -903,11 +903,13 @@ pub enum PluginTaskNotifyCommand {
     },
 }
 
-/// Egress proxy mode for CF auto-solve. The cloud solver needs a concrete HTTP
-/// proxy URL, so the application-wide `system` mode is not offered.
+/// Connection proxy mode for CF auto-solve. This proxy only connects the local
+/// client to the solver service URL; it never overrides a task's own egress
+/// proxy or becomes the template `{{proxy}}` variable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum TaskCaptchaProxyMode {
     Inherit,
+    System,
     Direct,
     Profile,
 }
@@ -916,6 +918,7 @@ impl TaskCaptchaProxyMode {
     pub fn as_api_str(self) -> &'static str {
         match self {
             TaskCaptchaProxyMode::Inherit => "inherit",
+            TaskCaptchaProxyMode::System => "system",
             TaskCaptchaProxyMode::Direct => "direct",
             TaskCaptchaProxyMode::Profile => "profile",
         }
@@ -944,13 +947,13 @@ impl TaskCaptchaPreset {
 pub enum PluginTaskCaptchaCommand {
     /// Show CF auto-solve settings and configured services
     Get,
-    /// Update global CF auto-solve switches and proxy selection
+    /// Update global CF auto-solve switches and connection proxy selection
     Set {
         /// Enable or disable CF auto-solve
         #[arg(long, value_name = "true|false", action = clap::ArgAction::Set)]
         enabled: Option<bool>,
-        /// CF auto-solve egress proxy mode
-        #[arg(long, value_enum, value_name = "inherit|direct|profile")]
+        /// CF auto-solve connection proxy mode (for connecting to the solver service URL)
+        #[arg(long, value_enum, value_name = "inherit|system|direct|profile")]
         proxy_mode: Option<TaskCaptchaProxyMode>,
         /// Named proxy profile id from Settings -> Network Proxy
         #[arg(long, value_name = "ID")]
@@ -3582,6 +3585,30 @@ mod tests {
         assert_eq!(proxy_profile_id.as_deref(), Some("corp"));
         assert_eq!(json_body.as_deref(), Some("captcha.json"));
 
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "tasks",
+            "captcha",
+            "set",
+            "--proxy-mode",
+            "system",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Plugin {
+                command: PluginCommand::Tasks {
+                    command: PluginTasksCommand::Captcha {
+                        command: PluginTaskCaptchaCommand::Set {
+                            proxy_mode: Some(TaskCaptchaProxyMode::System),
+                            ..
+                        }
+                    }
+                }
+            }
+        ));
+
         let parsed =
             Cli::try_parse_from(["aitoolbox", "plugin", "tasks", "captcha", "set"]).unwrap();
         assert!(matches!(
@@ -3852,10 +3879,11 @@ mod tests {
         ] {
             assert!(Cli::try_parse_from(argv).is_err());
         }
-        // --proxy-mode only accepts inherit / direct / profile; `system` and
-        // the removed plaintext `--proxy <URL>` flag are rejected by clap.
+        // --proxy-mode only accepts inherit / system / direct / profile;
+        // unknown modes and the removed plaintext `--proxy <URL>` flag are
+        // rejected by clap.
         for argv in [
-            vec!["--proxy-mode", "system"],
+            vec!["--proxy-mode", "bogus"],
             vec!["--proxy", "http://127.0.0.1:7890"],
         ] {
             let mut full = vec!["aitoolbox", "plugin", "tasks", "captcha", "set"];

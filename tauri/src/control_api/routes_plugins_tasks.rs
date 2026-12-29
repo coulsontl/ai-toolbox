@@ -2068,10 +2068,10 @@ fn captcha_reorder_approval_summary(
 
 /// Validates `proxySelection` before deserialization.
 ///
-/// Only `inherit`, `direct` and `profile` are accepted: the cloud solver needs
-/// an explicit HTTP proxy URL, so the application-wide `system` mode cannot be
-/// forwarded. `profile` requires a non-empty `proxyId`, and `inherit` / `direct`
-/// reject a stray one.
+/// `proxySelection` is the local connection proxy used to reach the solver
+/// service URL, so every task proxy mode is accepted: `inherit`, `system`,
+/// `direct` and `profile`. `profile` requires a non-empty `proxyId`, and the
+/// other modes reject a stray one.
 fn validate_captcha_proxy_selection_value(value: &Value) -> ApiResult<()> {
     let object = value.as_object().ok_or_else(|| {
         ApiError::bad_request("'proxySelection' must be an object with 'mode' and optional 'proxyId'")
@@ -2084,7 +2084,7 @@ fn validate_captcha_proxy_selection_value(value: &Value) -> ApiResult<()> {
         .filter(|mode| !mode.is_empty())
         .ok_or_else(|| {
             ApiError::bad_request(
-                "'proxySelection.mode' must be a string: inherit, direct or profile",
+                "'proxySelection.mode' must be a string: inherit, system, direct or profile",
             )
         })?
         .to_ascii_lowercase();
@@ -2101,7 +2101,7 @@ fn validate_captcha_proxy_selection_value(value: &Value) -> ApiResult<()> {
         }
     };
     match mode.as_str() {
-        "inherit" | "direct" => {
+        "inherit" | "system" | "direct" => {
             if proxy_id.is_some() {
                 return Err(ApiError::bad_request(format!(
                     "'proxySelection.proxyId' is only allowed when 'mode' is 'profile', got '{mode}'"
@@ -2115,14 +2115,9 @@ fn validate_captcha_proxy_selection_value(value: &Value) -> ApiResult<()> {
                 ));
             }
         }
-        "system" => {
-            return Err(ApiError::bad_request(
-                "CF auto-solve does not support the system proxy mode; choose inherit, direct or a profile",
-            ))
-        }
         other => {
             return Err(ApiError::bad_request(format!(
-                "Invalid CF auto-solve proxy mode '{other}': expected inherit, direct or profile"
+                "Invalid CF auto-solve proxy mode '{other}': expected inherit, system, direct or profile"
             )))
         }
     }
@@ -3736,6 +3731,12 @@ mod tests {
         assert_eq!(patch.proxy_selection, Some(ProxySelection::direct()));
 
         let patch = parse_captcha_settings_patch(&json!({
+            "proxySelection": { "mode": "system" }
+        }))
+        .unwrap();
+        assert_eq!(patch.proxy_selection, Some(ProxySelection::system()));
+
+        let patch = parse_captcha_settings_patch(&json!({
             "services": [{
                 "id": "svc-1",
                 "enabled": true,
@@ -3773,12 +3774,12 @@ mod tests {
             json!({ "proxySelection": null }),
             json!({ "proxySelection": [] }),
             json!({ "proxySelection": {} }),
-            json!({ "proxySelection": { "mode": "system" } }),
             json!({ "proxySelection": { "mode": "profile" } }),
             json!({ "proxySelection": { "mode": "profile", "proxyId": "" } }),
             json!({ "proxySelection": { "mode": "profile", "proxyId": "   " } }),
             json!({ "proxySelection": { "mode": "profile", "proxyId": 1 } }),
             json!({ "proxySelection": { "mode": "inherit", "proxyId": "corp" } }),
+            json!({ "proxySelection": { "mode": "system", "proxyId": "corp" } }),
             json!({ "proxySelection": { "mode": "direct", "proxyId": "corp" } }),
             json!({ "proxySelection": { "mode": "bogus" } }),
             json!({ "proxySelection": { "mode": "profile", "proxyId": "corp", "extra": true } }),
@@ -3856,7 +3857,7 @@ mod tests {
             json!({ "serviceId": "   " }),
             json!({ "draftPatch": {} }),
             json!({ "draftPatch": [] }),
-            json!({ "draftPatch": { "proxySelection": { "mode": "system" } } }),
+            json!({ "draftPatch": { "proxySelection": { "mode": "system", "proxyId": "corp" } } }),
             json!({ "draftPatch": { "services": [{ "timeoutSecs": 5 }] } }),
         ] {
             let error = parse_captcha_test(&body).unwrap_err();

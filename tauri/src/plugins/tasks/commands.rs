@@ -270,6 +270,28 @@ pub async fn plugins_task_scripts_preview(
             (ProxyMode::Direct, String::new())
         }
     };
+    let captcha_enabled_for_preview = script.declares_captcha && captcha_settings.enabled;
+    let (captcha_client, captcha_gateway_addrs) = if captcha_enabled_for_preview {
+        let captcha_timeout_secs =
+            u64::from(captcha::max_captcha_timeout_secs(&captcha_settings)) + 5;
+        match captcha::build_captcha_http_client(
+            manager.db(),
+            captcha_settings.proxy_selection.as_ref(),
+            captcha_timeout_secs,
+        )
+        .await
+        {
+            Ok((client, gateway_addrs)) => (Some(client), gateway_addrs),
+            Err(error) => return Err(error),
+        }
+    } else {
+        (None, Vec::new())
+    };
+    let captcha_proxy_url = if captcha_enabled_for_preview {
+        scheduler::captcha_proxy_from_resolved(proxy_mode, &proxy_url)
+    } else {
+        None
+    };
     let outcome = sandbox::preview_script(SandboxInput {
         task_id: script.id.clone(),
         task_name: script.name.clone(),
@@ -296,11 +318,11 @@ pub async fn plugins_task_scripts_preview(
             settings: Some(settings),
         },
         captcha: SandboxCaptchaContext {
-            client,
+            client: captcha_client,
             paths: Some(manager.paths().clone()),
             settings: Some(captcha_settings),
-            proxy_url: None,
-            gateway_addrs: Vec::new(),
+            proxy_url: captcha_proxy_url,
+            gateway_addrs: captcha_gateway_addrs,
             task_deadline: None,
         },
         abort: Default::default(),
@@ -651,22 +673,23 @@ pub async fn plugins_task_captcha_test(
     if let Err(error) = store::validate_captcha_service(&target) {
         return Ok(failure(response_service_id, None, error));
     }
-    let proxy_url = match captcha::resolve_captcha_proxy_url(manager.db(), &record).await {
-        Ok(proxy_url) => proxy_url,
+    let timeout_secs = u64::from(target.timeout_secs.clamp(10, 180)) + 5;
+    let (client, gateway_addrs) = match captcha::build_captcha_http_client(
+        manager.db(),
+        record.proxy_selection.as_ref(),
+        timeout_secs,
+    )
+    .await
+    {
+        Ok(pair) => pair,
         Err(error) => return Ok(failure(response_service_id, None, error)),
     };
-    let timeout_secs = u64::from(target.timeout_secs.clamp(10, 180)) + 5;
-    let (client, gateway_addrs) =
-        match captcha::build_captcha_http_client(manager.db(), timeout_secs).await {
-            Ok(pair) => pair,
-            Err(error) => return Ok(failure(response_service_id, None, error)),
-        };
     let mut response = captcha::test_service(
         &client,
         &gateway_addrs,
         manager.paths(),
         &target,
-        proxy_url.as_deref(),
+        None,
     )
     .await;
     if response.service_id.as_deref().map(str::trim).unwrap_or("").is_empty() {

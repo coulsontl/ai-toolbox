@@ -1,8 +1,5 @@
 import React from 'react';
-import { Menu, Tooltip, Typography } from '@/ui';
-import { PanelLeftClose, PanelLeftOpen } from 'lucide-react';
-import { useTranslation } from 'react-i18next';
-import type { MenuProps } from '@/ui';
+import SidebarRail, { SidebarRailItem } from '../SidebarRail';
 import styles from './SectionSidebarLayout.module.less';
 
 export type SidebarSectionMarker = {
@@ -23,7 +20,7 @@ interface SectionSidebarLayoutProps {
   sections?: SidebarSectionMarker[];
   /**
    * Return an icon for a section id.
-   * If not provided, Menu items will show no icon (default antd behavior).
+   * If not provided, sidebar items show no icon.
    */
   getIcon?: (id: string) => React.ReactNode;
   /**
@@ -52,8 +49,6 @@ const SectionSidebarLayout: React.FC<SectionSidebarLayoutProps> = ({
   onSectionSelect,
   markerAttr = DEFAULT_MARKER_ATTR,
 }) => {
-  const { Text } = Typography;
-  const { t } = useTranslation();
   const contentRef = React.useRef<HTMLDivElement | null>(null);
   const scrollRetryRafRef = React.useRef<number | null>(null);
   const scrollRetryTimeoutIdsRef = React.useRef<number[]>([]);
@@ -220,20 +215,7 @@ const SectionSidebarLayout: React.FC<SectionSidebarLayoutProps> = ({
     return () => observer.disconnect();
   }, [effectiveSidebarSections, findSection]);
 
-  const menuItems = React.useMemo(() => {
-    return effectiveSidebarSections.map((section) => {
-      const icon = getIcon?.(section.id);
-      const label = section.title;
-      return {
-        key: section.id,
-        icon,
-        label,
-      };
-    });
-  }, [effectiveSidebarSections, getIcon]);
-
-  const handleMenuSelect: MenuProps['onClick'] = ({ key }) => {
-    const id = String(key);
+  const handleSectionSelect = (id: string) => {
     onSectionSelect?.(id);
     setActiveSectionId(id);
     scheduleScrollToSection(id);
@@ -242,40 +224,30 @@ const SectionSidebarLayout: React.FC<SectionSidebarLayoutProps> = ({
   return (
     <div className={styles.pageWithSidebar}>
       {!sidebarHidden && (
-        <aside className={`${styles.sidebar} ${internalSidebarCollapsed ? styles.sidebarCollapsed : ''}`}>
-          <div className="sidebarHeaderWrapper">
-            <div className={styles.sidebarHeader}>
-              {!internalSidebarCollapsed ? (
-                <Text strong className={styles.sidebarTitle}>{sidebarTitle}</Text>
-              ) : <span />}
-              <Tooltip
-                title={internalSidebarCollapsed ? t('settings.nav.expand') : t('settings.nav.collapse')}
-                placement="right"
-              >
-                <button
-                  type="button"
-                  className={styles.collapseButton}
-                  aria-label={internalSidebarCollapsed ? t('settings.nav.expand') : t('settings.nav.collapse')}
-                  aria-expanded={!internalSidebarCollapsed}
-                  onClick={() => setInternalSidebarCollapsed((value) => !value)}
-                >
-                  {internalSidebarCollapsed
-                    ? <PanelLeftOpen size={16} />
-                    : <PanelLeftClose size={16} />}
-                </button>
-              </Tooltip>
-            </div>
-          </div>
-
-          <Menu
-            mode="inline"
-            inlineIndent={10}
-            inlineCollapsed={internalSidebarCollapsed}
-            selectedKeys={activeSectionId ? [activeSectionId] : []}
-            items={menuItems}
-            onClick={handleMenuSelect}
-          />
-        </aside>
+        <SidebarRail
+          title={sidebarTitle}
+          collapsible
+          collapsed={internalSidebarCollapsed}
+          onToggleCollapsed={() => setInternalSidebarCollapsed((value) => !value)}
+          className={`${styles.rail} ${!internalSidebarCollapsed ? styles.railExpanded : ''}`}
+          navAriaLabel={typeof sidebarTitle === 'string' ? sidebarTitle : undefined}
+        >
+          {effectiveSidebarSections.map((section) => {
+            const selected = activeSectionId === section.id;
+            return (
+              <SidebarRailItem
+                key={section.id}
+                icon={getIcon?.(section.id)}
+                label={section.title}
+                active={selected}
+                collapsed={internalSidebarCollapsed}
+                aria-label={section.title}
+                aria-current={selected ? 'location' : undefined}
+                onClick={() => handleSectionSelect(section.id)}
+              />
+            );
+          })}
+        </SidebarRail>
       )}
 
       <div className={styles.content} ref={contentRef}>

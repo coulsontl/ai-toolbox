@@ -1579,7 +1579,8 @@ pub struct TaskCaptchaSettingsRecord {
     pub schema_version: u32,
     #[serde(default)]
     pub enabled: bool,
-    /// `None` means inherit the global app proxy. Only `direct` and `profile`
+    /// Connection proxy for reaching the solver service URL (`None` means
+    /// inherit the global app proxy). Only `system`, `direct` and `profile`
     /// are ever persisted; `inherit` is normalized away on save.
     #[serde(default)]
     pub proxy_selection: Option<ProxySelection>,

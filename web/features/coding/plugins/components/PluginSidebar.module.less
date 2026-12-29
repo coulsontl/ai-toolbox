@@ -1,32 +1,16 @@
-.sidebar {
-  display: flex;
-  width: 216px;
-  min-width: 0;
+.rail {
   flex: 0 0 auto;
-  flex-direction: column;
-  gap: 8px;
-  padding: 10px;
+  min-width: 0;
   overflow: hidden;
-  border: 1px solid var(--pl-border);
-  border-radius: var(--pl-radius-card);
-  background: var(--pl-surface);
-  box-shadow: var(--shadow-surface);
-  transition: width 180ms var(--pl-ease);
-
-  :global([data-theme='light']) & {
-    border-color: transparent;
-  }
 }
 
-.sidebarCollapsed {
-  width: 56px;
-  align-items: center;
-  padding: 10px 8px;
+.railExpanded {
+  width: 216px;
 }
 
 /* Narrow windows keep the rail collapsed until opened, then float it over
    the stage so the main work area never loses width. */
-.sidebarOverlay {
+.rail.railOverlay {
   position: absolute;
   top: 0;
   bottom: 0;
@@ -35,34 +19,8 @@
   box-shadow: var(--pl-shadow-card-hover);
 }
 
-.header {
-  display: flex;
-  min-width: 0;
-  min-height: 32px;
-  align-items: center;
-  gap: 8px;
-}
-
-.sidebarCollapsed .header {
-  justify-content: center;
-}
-
-/* The header toggle is a primary affordance like the nav icons; only the
-   footer refresh button stays on the secondary colour. */
-.header .iconButton {
-  color: var(--pl-text-primary);
-}
-
-.brandTitle {
-  min-width: 0;
-  flex: 1;
-  overflow: hidden;
-  color: var(--pl-text-primary);
-  font-size: 14px;
-  font-weight: 600;
-  line-height: 1.3;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.rail .nav {
+  gap: 10px;
 }
 
 .iconButton {
@@ -139,23 +97,6 @@
   border-radius: var(--pl-radius-control);
 }
 
-.nav {
-  display: flex;
-  min-width: 0;
-  min-height: 0;
-  flex: 1;
-  flex-direction: column;
-  gap: 10px;
-  overflow-x: hidden;
-  overflow-y: auto;
-  padding: 2px 0;
-}
-
-.sidebarCollapsed .nav {
-  width: 100%;
-  align-items: center;
-}
-
 .group {
   display: flex;
   min-width: 0;
@@ -163,7 +104,7 @@
   gap: 2px;
 }
 
-.sidebarCollapsed .group {
+.groupCollapsed {
   width: 100%;
   align-items: center;
 }
@@ -284,71 +225,9 @@
   background: var(--pl-divider);
 }
 
-.navItem {
-  position: relative;
-  display: flex;
-  width: 100%;
-  min-width: 0;
-  min-height: 34px;
-  align-items: center;
-  gap: 8px;
-  padding: 0 8px;
-  border: 1px solid transparent;
-  border-radius: var(--pl-radius-control);
-  background: transparent;
-  color: var(--pl-text-secondary);
-  cursor: pointer;
-  font: inherit;
-  font-size: 13px;
-  font-weight: 500;
-  text-align: left;
-  transition:
-    background-color 150ms var(--pl-ease),
-    color 150ms var(--pl-ease);
-
-  &:hover {
-    background: var(--pl-surface-hover);
-    color: var(--pl-text-primary);
-  }
-
-  &:focus-visible {
-    outline: 2px solid var(--pl-accent-border);
-    outline-offset: 2px;
-  }
-}
-
-.sidebarCollapsed .navItem {
-  width: 40px;
-  min-height: 36px;
-  justify-content: center;
-  padding: 0;
-}
-
-.navItemActive {
-  background: var(--pl-accent-bg);
-  color: var(--pl-accent-text);
-
-  &:hover {
-    background: var(--pl-accent-bg-hover);
-    color: var(--pl-accent-text);
-  }
-}
-
-.navIcon {
-  display: inline-flex;
+.navIconSlot {
   width: 24px;
   height: 24px;
-  flex: 0 0 auto;
-  align-items: center;
-  justify-content: center;
-}
-
-.navLabel {
-  min-width: 0;
-  flex: 1;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .pageDragGrip {
@@ -366,18 +245,22 @@
     color 150ms var(--pl-ease);
 }
 
-.navItem:hover .pageDragGrip,
+.sortableItem:hover .pageDragGrip {
+  color: var(--pl-text-secondary);
+  opacity: 1;
+}
+
 .navItemDragging .pageDragGrip {
   color: var(--pl-text-secondary);
   opacity: 1;
 }
 
-.navItemActive .pageDragGrip {
+.pageDragGrip.pageDragGripActive {
   color: var(--pl-accent-text);
 }
 
-.navItem.navItemDragging,
-.navItem.navItemDragging:hover {
+.rail .navItemDragging,
+.rail .navItemDragging:hover {
   position: relative;
   z-index: 2;
   background: var(--pl-surface-raised);
@@ -402,7 +285,7 @@
   line-height: 1;
 }
 
-.navItemActive .navCount {
+.navCountActive {
   background: var(--pl-accent-bg-hover);
   color: var(--pl-accent-text);
 }
@@ -417,11 +300,11 @@
   border-top: 1px solid var(--pl-divider);
 }
 
-.sidebarCollapsed .footer {
+.footerCollapsed {
   flex-direction: column;
 }
 
-.sidebarCollapsed .footer .iconButton {
+.footerCollapsed .iconButton {
   width: 36px;
   height: 32px;
 }
@@ -505,9 +388,7 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .sidebar,
   .installButton,
-  .navItem,
   .iconButton,
   .groupToggle,
   .groupDoneButton,

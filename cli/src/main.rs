@@ -1806,7 +1806,7 @@ fn validate_captcha_timeout_secs(seconds: u32) -> Result<(), Failure> {
 
 /// Validate the CF auto-solve proxy flags: `--proxy-profile-id` implies
 /// `profile` when no mode is given, `profile` requires an id, and `inherit` /
-/// `direct` reject a stray id.
+/// `system` / `direct` reject a stray id.
 fn validate_captcha_proxy_flags(
     proxy_mode: Option<TaskCaptchaProxyMode>,
     proxy_profile_id: Option<&str>,
@@ -1823,7 +1823,9 @@ fn validate_captcha_proxy_flags(
                 ));
             }
         }
-        Some(TaskCaptchaProxyMode::Inherit) | Some(TaskCaptchaProxyMode::Direct) => {
+        Some(TaskCaptchaProxyMode::Inherit)
+        | Some(TaskCaptchaProxyMode::System)
+        | Some(TaskCaptchaProxyMode::Direct) => {
             if profile_id.is_some() {
                 return Err(Failure::Usage(
                     "--proxy-profile-id is only allowed with --proxy-mode profile".to_string(),
@@ -15836,6 +15838,10 @@ mod tests {
             json!({ "proxySelection": { "mode": "inherit" } })
         );
         assert_eq!(
+            task_captcha_set_body(None, Some(TaskCaptchaProxyMode::System), None, None).unwrap(),
+            json!({ "proxySelection": { "mode": "system" } })
+        );
+        assert_eq!(
             task_captcha_set_body(None, Some(TaskCaptchaProxyMode::Direct), None, None).unwrap(),
             json!({ "proxySelection": { "mode": "direct" } })
         );
@@ -15882,6 +15888,12 @@ mod tests {
         );
         assert_eq!(
             task_captcha_set_body(None, Some(TaskCaptchaProxyMode::Direct), Some("corp"), None)
+                .unwrap_err()
+                .exit_code(),
+            2
+        );
+        assert_eq!(
+            task_captcha_set_body(None, Some(TaskCaptchaProxyMode::System), Some("corp"), None)
                 .unwrap_err()
                 .exit_code(),
             2
@@ -17649,6 +17661,25 @@ mod tests {
         assert_eq!(
             format_plugin_tasks_human(profile_settings.as_object().unwrap()).unwrap(),
             format_task_captcha_settings(profile_settings.as_object().unwrap())
+        );
+
+        let system_settings = json!({
+            "enabled": true,
+            "proxySelection": { "mode": "system" },
+            "services": []
+        });
+        assert_eq!(
+            format_task_captcha_settings(system_settings.as_object().unwrap()),
+            vec![
+                "enabled:        enabled",
+                "proxy mode:     system",
+                "proxy profile:  -",
+                "services:       (none)",
+            ]
+        );
+        assert_eq!(
+            format_plugin_tasks_human(system_settings.as_object().unwrap()).unwrap(),
+            format_task_captcha_settings(system_settings.as_object().unwrap())
         );
 
         let ok_test = json!({

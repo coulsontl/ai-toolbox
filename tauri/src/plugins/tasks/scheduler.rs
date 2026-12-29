@@ -28,8 +28,8 @@ use super::runs;
 use super::sandbox::{self, SandboxCaptchaContext, SandboxInput, SandboxNotifyContext};
 use super::store;
 use super::types::{
-    normalize_domain, ScheduledTaskRecord, TaskCaptchaSettingsRecord, TaskExecutionOutcome,
-    TaskFieldDef, TaskRunRecord, TaskRunner, TaskSource,
+    normalize_domain, ScheduledTaskRecord, TaskExecutionOutcome, TaskFieldDef, TaskRunRecord,
+    TaskRunner, TaskSource,
 };
 
 const TICK_INTERVAL: Duration = Duration::from_secs(15);
@@ -630,8 +630,8 @@ async fn resolve_host_task_proxy_url(
     crate::http_client::resolve_bun_proxy_url(proxy_mode, &resolved_proxy_url).await
 }
 
-/// Concrete egress proxy chosen for one sandbox run, plus the egress proxy (if
-/// any) handed to the CF auto-solve cloud service.
+/// Concrete egress proxy chosen for one sandbox run, plus the proxy URL (if
+/// any) handed to CF auto-solve request templates.
 #[derive(Debug)]
 struct EffectiveSandboxProxy {
     mode: ProxyMode,
@@ -639,13 +639,11 @@ struct EffectiveSandboxProxy {
     captcha_proxy_url: Option<String>,
 }
 
-fn task_has_explicit_proxy_selection(selection: Option<&ProxySelection>) -> bool {
-    selection
-        .map(|selection| selection.mode.trim().to_ascii_lowercase())
-        .is_some_and(|mode| !mode.is_empty() && mode != "inherit")
-}
-
-fn captcha_proxy_from_resolved(mode: ProxyMode, proxy_url: &str) -> Option<String> {
+/// Extract the task's own egress proxy URL for CF auto-solve templates.
+///
+/// Only a custom HTTP/HTTPS proxy is forwarded to `{{proxy}}` and the split
+/// `proxy*` variables; `direct`, `system` and SOCKS5 proxies yield `None`.
+pub(crate) fn captcha_proxy_from_resolved(mode: ProxyMode, proxy_url: &str) -> Option<String> {
     let trimmed = proxy_url.trim();
     if mode != ProxyMode::Custom || trimmed.is_empty() {
         return None;
@@ -658,95 +656,27 @@ fn captcha_proxy_from_resolved(mode: ProxyMode, proxy_url: &str) -> Option<Strin
     }
 }
 
-/// Pick the sandbox egress proxy and the CF auto-solve egress proxy.
+/// Resolve the sandbox egress proxy and the CF auto-solve template proxy.
 ///
-/// A task's own explicit selection always wins. When the task inherits (no
-/// stored override) and declares `tasks:captcha` with CF auto-solve enabled,
-/// the CF auto-solve `proxy_selection` override still applies: `direct` forces
-/// no proxy, `profile` must resolve (a disabled or missing profile fails the
-/// run), and `inherit` prefers the resolved global proxy, then falls back to
-/// the inherited task proxy. Every other task keeps the inherited proxy.
+/// The task's own resolved proxy is always the sandbox egress proxy; the CF
+/// auto-solve `proxySelection` only picks the local connection proxy to the
+/// solver service URL and never overrides it. When the task declares
+/// `tasks:captcha` and CF auto-solve is enabled, an HTTP/HTTPS task proxy is
+/// also handed to the solver templates so the solver uses the same egress.
 fn effective_sandbox_proxy(
-    task_selection: Option<&ProxySelection>,
-    declares_captcha: bool,
-    settings: &TaskCaptchaSettingsRecord,
-    inherited: (ProxyMode, String),
-    resolved: Result<Option<String>, String>,
-) -> Result<EffectiveSandboxProxy, String> {
-    if task_has_explicit_proxy_selection(task_selection) {
-        let (mode, url) = inherited;
-        let captcha_proxy_url = if declares_captcha && settings.enabled {
-            captcha_proxy_from_resolved(mode, &url)
-        } else {
-            None
-        };
-        return Ok(EffectiveSandboxProxy {
-            mode,
-            url,
-            captcha_proxy_url,
-        });
-    }
-    if !declares_captcha || !settings.enabled {
-        let (mode, url) = inherited;
-        return Ok(EffectiveSandboxProxy {
-            mode,
-            url,
-            captcha_proxy_url: None,
-        });
-    }
-    let mode = settings
-        .proxy_selection
-        .as_ref()
-        .map(|selection| selection.mode.trim().to_ascii_lowercase());
-    match mode.as_deref() {
-        Some("direct") => Ok(EffectiveSandboxProxy {
-            mode: ProxyMode::Direct,
-            url: String::new(),
-            captcha_proxy_url: None,
-        }),
-        Some("profile") => {
-            let url = match resolved {
-                Ok(Some(url)) if !url.trim().is_empty() => url,
-                Ok(_) => {
-                    return Err(
-                        "The selected CF auto-solve proxy profile could not be resolved; check the proxy settings"
-                            .to_string(),
-                    )
-                }
-                Err(error) => return Err(error),
-            };
-            let captcha_proxy_url = captcha_proxy_from_resolved(ProxyMode::Custom, &url);
-            Ok(EffectiveSandboxProxy {
-                mode: ProxyMode::Custom,
-                url,
-                captcha_proxy_url,
-            })
-        }
-        None | Some("") | Some("inherit") => {
-            if let Ok(Some(url)) = &resolved {
-                let trimmed = url.trim();
-                if !trimmed.is_empty() {
-                    let url = trimmed.to_string();
-                    let captcha_proxy_url =
-                        captcha_proxy_from_resolved(ProxyMode::Custom, &url);
-                    return Ok(EffectiveSandboxProxy {
-                        mode: ProxyMode::Custom,
-                        url,
-                        captcha_proxy_url,
-                    });
-                }
-            }
-            let (mode, url) = inherited;
-            let captcha_proxy_url = captcha_proxy_from_resolved(mode, &url);
-            Ok(EffectiveSandboxProxy {
-                mode,
-                url,
-                captcha_proxy_url,
-            })
-        }
-        Some(other) => Err(format!(
-            "Invalid CF auto-solve proxy mode '{other}'; expected inherit, direct or profile"
-        )),
+    task_proxy: (ProxyMode, String),
+    captcha_enabled: bool,
+) -> EffectiveSandboxProxy {
+    let (mode, url) = task_proxy;
+    let captcha_proxy_url = if captcha_enabled {
+        captcha_proxy_from_resolved(mode, &url)
+    } else {
+        None
+    };
+    EffectiveSandboxProxy {
+        mode,
+        url,
+        captcha_proxy_url,
     }
 }
 
@@ -1045,28 +975,6 @@ async fn dispatch_runner(
             let captcha_settings =
                 store::get_captcha_settings_record(manager.db()).unwrap_or_default();
             let client = manager.http_client().await.ok();
-            let max_captcha_timeout_secs = captcha_settings
-                .services
-                .iter()
-                .filter(|service| service.enabled)
-                .map(|service| service.timeout_secs.clamp(10, 180))
-                .max()
-                .unwrap_or(60);
-            let (captcha_client, captcha_gateway_addrs) = match captcha::build_captcha_http_client(
-                manager.db(),
-                u64::from(max_captcha_timeout_secs) + 5,
-            )
-            .await
-            {
-                Ok((client, gateway_addrs)) => (Some(client), gateway_addrs),
-                Err(error) => {
-                    log::warn!(
-                        "Failed to build CF auto-solve HTTP client for task {}: {error}",
-                        record.id
-                    );
-                    (None, Vec::new())
-                }
-            };
             let task_deadline =
                 Some(Instant::now() + Duration::from_secs(u64::from(record.timeout_secs.clamp(1, 300))));
             let follow_app_proxy = match plugin_store::get_plugin_settings(manager.db()) {
@@ -1079,7 +987,10 @@ async fn dispatch_runner(
                     true
                 }
             };
-            let inherited_proxy = match resolve_task_proxy(
+            // The task's own proxy selection always owns the sandbox egress;
+            // the CF auto-solve proxy selection is only the connection proxy
+            // to the solver service URL.
+            let task_proxy = match resolve_task_proxy(
                 manager.db(),
                 follow_app_proxy,
                 record.proxy_selection.as_ref(),
@@ -1089,30 +1000,25 @@ async fn dispatch_runner(
                 Ok(resolved) => resolved,
                 Err(error) => return failed_outcome(started, error),
             };
-            let resolved_captcha_proxy = if prep.declares_captcha
-                && captcha_settings.enabled
-                && !task_has_explicit_proxy_selection(record.proxy_selection.as_ref())
-            {
-                // Tasks with an explicit proxy selection always use their own
-                // resolved proxy (HTTP(S) only), so the CF override query is
-                // skipped entirely.
-                captcha::resolve_captcha_proxy_url(manager.db(), &captcha_settings).await
-            } else {
-                Ok(None)
-            };
+            let captcha_enabled_for_task = prep.declares_captcha && captcha_settings.enabled;
             let EffectiveSandboxProxy {
                 mode: proxy_mode,
                 url: proxy_url,
                 captcha_proxy_url,
-            } = match effective_sandbox_proxy(
-                record.proxy_selection.as_ref(),
-                prep.declares_captcha,
-                &captcha_settings,
-                inherited_proxy,
-                resolved_captcha_proxy,
-            ) {
-                Ok(proxy) => proxy,
-                Err(error) => return failed_outcome(started, error),
+            } = effective_sandbox_proxy(task_proxy, captcha_enabled_for_task);
+            let (captcha_client, captcha_gateway_addrs) = if captcha_enabled_for_task {
+                match captcha::build_captcha_http_client(
+                    manager.db(),
+                    captcha_settings.proxy_selection.as_ref(),
+                    u64::from(captcha::max_captcha_timeout_secs(&captcha_settings)) + 5,
+                )
+                .await
+                {
+                    Ok((client, gateway_addrs)) => (Some(client), gateway_addrs),
+                    Err(error) => return failed_outcome(started, error),
+                }
+            } else {
+                (None, Vec::new())
             };
             let input = SandboxInput {
                 task_id: record.id.clone(),
@@ -1347,185 +1253,110 @@ mod tests {
     }
 
     #[test]
-    fn captcha_proxy_override_applies_only_to_declaring_enabled_tasks() {
-        let profile_settings = TaskCaptchaSettingsRecord {
-            enabled: true,
-            proxy_selection: Some(ProxySelection::profile("corp")),
-            ..TaskCaptchaSettingsRecord::default()
-        };
-        let app_proxy = (
-            ProxyMode::Custom,
-            "http://app-proxy.example:7890".to_string(),
+    fn sandbox_proxy_is_task_owned_and_templates_only_get_the_task_http_proxy() {
+        let effective =
+            effective_sandbox_proxy((ProxyMode::Custom, "http://task-proxy.example:8080".to_string()), true);
+        assert_eq!(effective.mode, ProxyMode::Custom);
+        assert_eq!(effective.url, "http://task-proxy.example:8080");
+        assert_eq!(
+            effective.captcha_proxy_url.as_deref(),
+            Some("http://task-proxy.example:8080")
         );
 
-        // A task with its own explicit selection wins over both the app proxy
-        // and the CF auto-solve override; an HTTP(S) task proxy is handed to
-        // the cloud solver, while SOCKS5/direct are not.
-        let explicit_profile = ProxySelection::profile("office");
-        let explicit = effective_sandbox_proxy(
-            Some(&explicit_profile),
-            true,
-            &profile_settings,
+        let https = effective_sandbox_proxy(
             (
                 ProxyMode::Custom,
-                "http://office-proxy.example:8080".to_string(),
+                "https://task-proxy.example:8443".to_string(),
             ),
-            Ok(Some("http://captcha-proxy.example:8080".to_string())),
-        )
-        .unwrap();
-        assert_eq!(explicit.mode, ProxyMode::Custom);
-        assert_eq!(explicit.url, "http://office-proxy.example:8080");
+            true,
+        );
         assert_eq!(
-            explicit.captcha_proxy_url.as_deref(),
-            Some("http://office-proxy.example:8080")
+            https.captcha_proxy_url.as_deref(),
+            Some("https://task-proxy.example:8443")
         );
 
-        let explicit_socks = effective_sandbox_proxy(
-            Some(&explicit_profile),
-            true,
-            &profile_settings,
+        // SOCKS5, direct and system task proxies are never exposed to templates.
+        let socks = effective_sandbox_proxy(
             (
                 ProxyMode::Custom,
-                "socks5h://office-proxy.example:1080".to_string(),
+                "socks5h://task-proxy.example:1080".to_string(),
             ),
-            Ok(Some("http://captcha-proxy.example:8080".to_string())),
-        )
-        .unwrap();
-        assert_eq!(explicit_socks.mode, ProxyMode::Custom);
-        assert_eq!(explicit_socks.captcha_proxy_url, None);
-
-        let explicit_direct = effective_sandbox_proxy(
-            Some(&ProxySelection::direct()),
             true,
-            &profile_settings,
-            (ProxyMode::Direct, String::new()),
-            Ok(Some("http://captcha-proxy.example:8080".to_string())),
-        )
-        .unwrap();
-        assert_eq!(explicit_direct.mode, ProxyMode::Direct);
-        assert_eq!(explicit_direct.captcha_proxy_url, None);
-
-        // An inherited task uses the resolved CF auto-solve profile.
-        let resolved = effective_sandbox_proxy(
-            None,
-            true,
-            &profile_settings,
-            app_proxy.clone(),
-            Ok(Some("http://captcha-proxy.example:8080".to_string())),
-        )
-        .unwrap();
-        assert_eq!(resolved.mode, ProxyMode::Custom);
-        assert_eq!(resolved.url, "http://captcha-proxy.example:8080");
-        assert_eq!(
-            resolved.captcha_proxy_url.as_deref(),
-            Some("http://captcha-proxy.example:8080")
         );
-        // A profile that fails to resolve (deleted/disabled) must fail the run
-        // instead of silently going direct.
-        let error = effective_sandbox_proxy(
-            None,
-            true,
-            &profile_settings,
-            app_proxy.clone(),
-            Err("Selected CF auto-solve proxy profile 'corp' is disabled".to_string()),
-        )
-        .unwrap_err();
-        assert!(error.contains("disabled"), "{error}");
-        assert!(effective_sandbox_proxy(
-            None,
-            true,
-            &profile_settings,
-            app_proxy.clone(),
-            Ok(None),
-        )
-        .is_err());
-
-        // direct forces no proxy.
-        let direct_settings = TaskCaptchaSettingsRecord {
-            enabled: true,
-            proxy_selection: Some(ProxySelection::direct()),
-            ..TaskCaptchaSettingsRecord::default()
-        };
-        let direct =
-            effective_sandbox_proxy(None, true, &direct_settings, app_proxy.clone(), Ok(None))
-                .unwrap();
+        assert_eq!(socks.mode, ProxyMode::Custom);
+        assert_eq!(socks.url, "socks5h://task-proxy.example:1080");
+        assert_eq!(socks.captcha_proxy_url, None);
+        let direct = effective_sandbox_proxy((ProxyMode::Direct, String::new()), true);
         assert_eq!(direct.mode, ProxyMode::Direct);
-        assert_eq!(direct.url, "");
         assert_eq!(direct.captcha_proxy_url, None);
+        let system = effective_sandbox_proxy((ProxyMode::System, String::new()), true);
+        assert_eq!(system.mode, ProxyMode::System);
+        assert_eq!(system.captcha_proxy_url, None);
 
-        // inherit prefers the resolved global proxy, then the inherited proxy.
-        let inherit_settings = TaskCaptchaSettingsRecord {
-            enabled: true,
-            ..TaskCaptchaSettingsRecord::default()
-        };
-        let inherited = effective_sandbox_proxy(
-            None,
-            true,
-            &inherit_settings,
-            app_proxy.clone(),
-            Ok(Some("http://global-proxy.example:8000".to_string())),
-        )
-        .unwrap();
-        assert_eq!(inherited.mode, ProxyMode::Custom);
-        assert_eq!(inherited.url, "http://global-proxy.example:8000");
-        assert_eq!(
-            inherited.captcha_proxy_url.as_deref(),
-            Some("http://global-proxy.example:8000")
-        );
-        let fallback = effective_sandbox_proxy(
-            None,
-            true,
-            &inherit_settings,
-            app_proxy.clone(),
-            Ok(None),
-        )
-        .unwrap();
-        assert_eq!(fallback.mode, ProxyMode::Custom);
-        assert_eq!(fallback.url, app_proxy.1);
-        assert_eq!(
-            fallback.captcha_proxy_url.as_deref(),
-            Some("http://app-proxy.example:7890")
-        );
-        let fallback_error = effective_sandbox_proxy(
-            None,
-            true,
-            &inherit_settings,
-            (ProxyMode::System, String::new()),
-            Err("global proxy profile is disabled".to_string()),
-        )
-        .unwrap();
-        assert_eq!(fallback_error.mode, ProxyMode::System);
-        assert_eq!(fallback_error.url, "");
-        assert_eq!(fallback_error.captcha_proxy_url, None);
-
-        // Tasks that do not declare captcha, or have CF auto-solve disabled,
-        // keep the inherited proxy untouched.
+        // Tasks that do not declare captcha (or CF auto-solve disabled) keep
+        // their proxy but never expose it to solver templates.
         let untouched = effective_sandbox_proxy(
-            None,
+            (
+                ProxyMode::Custom,
+                "http://task-proxy.example:8080".to_string(),
+            ),
             false,
-            &profile_settings,
-            app_proxy.clone(),
-            Ok(Some("http://captcha-proxy.example:8080".to_string())),
-        )
-        .unwrap();
+        );
         assert_eq!(untouched.mode, ProxyMode::Custom);
-        assert_eq!(untouched.url, app_proxy.1);
+        assert_eq!(untouched.url, "http://task-proxy.example:8080");
         assert_eq!(untouched.captcha_proxy_url, None);
-        let disabled = TaskCaptchaSettingsRecord {
-            enabled: false,
-            ..profile_settings.clone()
+    }
+
+    #[tokio::test]
+    async fn captcha_connection_proxy_never_overrides_the_task_proxy() {
+        use crate::settings::proxy_pool::{save_proxy_profile, SaveProxyProfileInput};
+        use crate::settings::store::{load_settings_from_sqlite_state, save_settings_to_sqlite_state};
+
+        let db = SqliteDbState::in_memory_for_test().expect("in-memory database");
+        let save = |name: &str, host: &str| {
+            save_proxy_profile(
+                &db,
+                SaveProxyProfileInput {
+                    id: None,
+                    name: name.to_string(),
+                    protocol: "http".to_string(),
+                    host: host.to_string(),
+                    port: 8080,
+                    username: None,
+                    password: None,
+                    enabled: Some(true),
+                },
+            )
+            .expect("profile")
         };
-        let untouched_disabled = effective_sandbox_proxy(
-            None,
-            true,
-            &disabled,
-            app_proxy.clone(),
-            Ok(Some("http://captcha-proxy.example:8080".to_string())),
-        )
-        .unwrap();
-        assert_eq!(untouched_disabled.mode, ProxyMode::Custom);
-        assert_eq!(untouched_disabled.url, app_proxy.1);
-        assert_eq!(untouched_disabled.captcha_proxy_url, None);
+        let app_profile = save("App", "app-proxy.example");
+        let cf_profile = save("CF connection", "captcha-connection.example");
+        let mut settings = load_settings_from_sqlite_state(&db).unwrap();
+        settings.proxy_mode = "custom".to_string();
+        settings.active_proxy_id = Some(app_profile.id.clone());
+        save_settings_to_sqlite_state(&db, &settings).unwrap();
+
+        // A task with its own direct selection stays direct even though a CF
+        // connection profile exists.
+        let explicit = ProxySelection::direct();
+        let task_proxy = resolve_task_proxy(&db, true, Some(&explicit)).await.unwrap();
+        let effective = effective_sandbox_proxy(task_proxy, true);
+        assert_eq!(effective.mode, ProxyMode::Direct);
+        assert_eq!(effective.url, "");
+        assert_eq!(effective.captcha_proxy_url, None);
+
+        // An inheriting task follows the app proxy (`app_profile`), never the
+        // CF connection profile.
+        let task_proxy = resolve_task_proxy(&db, true, None).await.unwrap();
+        let effective = effective_sandbox_proxy(task_proxy, true);
+        assert_eq!(effective.mode, ProxyMode::Custom);
+        assert_eq!(effective.url, "http://app-proxy.example:8080");
+        assert_eq!(
+            effective.captcha_proxy_url.as_deref(),
+            Some("http://app-proxy.example:8080")
+        );
+        assert_ne!(effective.url, format!("http://captcha-connection.example:8080"));
+        assert!(!effective.url.contains(&cf_profile.id));
     }
 
     #[tokio::test]

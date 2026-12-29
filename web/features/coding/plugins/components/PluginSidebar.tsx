@@ -12,8 +12,6 @@ import {
   KeyRound,
   Loader2,
   PackageCheck,
-  PanelLeftClose,
-  PanelLeftOpen,
   Plus,
   RefreshCw,
   Route,
@@ -40,6 +38,7 @@ import {
 } from '@dnd-kit/sortable';
 import { restrictToVerticalAxis } from '@dnd-kit/modifiers';
 import { CSS } from '@dnd-kit/utilities';
+import SidebarRail, { SidebarRailItem } from '@/components/layout/SidebarRail';
 import type {
   BunRuntimeStatus,
   PluginListSortMode,
@@ -114,26 +113,25 @@ const SidebarPageButton: React.FC<SidebarPageItemProps> = ({
   collapsed,
   onSelect,
 }) => (
-  <Tooltip title={collapsed ? title : undefined} placement="right">
-    <button
-      type="button"
-      className={`${styles.navItem} ${selected ? styles.navItemActive : ''}`}
-      aria-label={title}
-      aria-current={selected ? 'page' : undefined}
-      onClick={onSelect}
-    >
-      <span className={styles.navIcon}>
-        <PluginPageGlyph
-          iconDataUrl={page.iconDataUrl}
-          pluginIcon={page.pluginIcon}
-          pluginName={page.pluginName || page.packageName}
-          title={title}
-          size={collapsed ? 22 : 24}
-        />
-      </span>
-      {!collapsed ? <span className={styles.navLabel}>{title}</span> : null}
-    </button>
-  </Tooltip>
+  <SidebarRailItem
+    icon={(
+      <PluginPageGlyph
+        iconDataUrl={page.iconDataUrl}
+        pluginIcon={page.pluginIcon}
+        pluginName={page.pluginName || page.packageName}
+        title={title}
+        size={collapsed ? 22 : 24}
+      />
+    )}
+    iconClassName={styles.navIconSlot}
+    label={title}
+    tooltip={title}
+    active={selected}
+    collapsed={collapsed}
+    aria-label={title}
+    aria-current={selected ? 'page' : undefined}
+    onClick={onSelect}
+  />
 );
 
 interface SortableSidebarPageItemProps extends SidebarPageItemProps {
@@ -163,28 +161,17 @@ const SortableSidebarPageItem: React.FC<SortableSidebarPageItemProps> = ({
     id: pageKey,
     disabled: { draggable: !draggable, droppable: !draggable },
   });
-  const itemClassName = [
-    styles.navItem,
-    selected ? styles.navItemActive : '',
-    isDragging ? styles.navItemDragging : '',
-  ].filter(Boolean).join(' ');
-
   return (
-    <button
+    <SidebarRailItem
       ref={setNodeRef}
-      type="button"
-      className={itemClassName}
+      className={[styles.sortableItem, isDragging ? styles.navItemDragging : '']
+        .filter(Boolean)
+        .join(' ')}
       style={{
         transform: CSS.Transform.toString(transform),
         transition,
       }}
-      aria-label={title}
-      aria-current={selected ? 'page' : undefined}
-      {...attributes}
-      {...listeners}
-      onClick={onSelect}
-    >
-      <span className={styles.navIcon}>
+      icon={(
         <PluginPageGlyph
           iconDataUrl={page.iconDataUrl}
           pluginIcon={page.pluginIcon}
@@ -192,16 +179,28 @@ const SortableSidebarPageItem: React.FC<SortableSidebarPageItemProps> = ({
           title={title}
           size={collapsed ? 22 : 24}
         />
-      </span>
-      {!collapsed ? (
-        <>
-          <span className={styles.navLabel}>{title}</span>
-          <span className={styles.pageDragGrip} title={dragLabel} aria-hidden="true">
-            <GripVertical size={12} />
-          </span>
-        </>
-      ) : null}
-    </button>
+      )}
+      iconClassName={styles.navIconSlot}
+      label={title}
+      active={selected}
+      collapsed={false}
+      trailing={(
+        <span
+          className={[styles.pageDragGrip, selected ? styles.pageDragGripActive : '']
+            .filter(Boolean)
+            .join(' ')}
+          title={dragLabel}
+          aria-hidden="true"
+        >
+          <GripVertical size={12} />
+        </span>
+      )}
+      aria-label={title}
+      aria-current={selected ? 'page' : undefined}
+      {...attributes}
+      {...listeners}
+      onClick={onSelect}
+    />
   );
 };
 
@@ -386,47 +385,90 @@ const PluginSidebar: React.FC<PluginSidebarProps> = ({
       ? t('plugins.page.bun.downloadingTooltip')
       : t('plugins.page.bun.missingTooltip');
 
-  return (
-    <aside
-      className={[
-        styles.sidebar,
-        collapsed ? styles.sidebarCollapsed : '',
-        overlay ? styles.sidebarOverlay : '',
-      ].filter(Boolean).join(' ')}
-    >
-      <div className={styles.header}>
-        {!collapsed ? (
-          <span className={styles.brandTitle}>{t('plugins.page.title')}</span>
-        ) : null}
-        <Tooltip
-          title={collapsed ? t('plugins.sidebar.expand') : t('plugins.sidebar.collapse')}
-          placement="right"
-        >
-          <button
-            type="button"
-            className={styles.iconButton}
-            aria-label={collapsed ? t('plugins.sidebar.expand') : t('plugins.sidebar.collapse')}
-            onClick={onToggleCollapsed}
-          >
-            {collapsed ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}
-          </button>
-        </Tooltip>
-      </div>
+  const installButton = (
+    <Tooltip title={collapsed ? t('plugins.page.actions.install') : undefined} placement="right">
+      <button
+        type="button"
+        className={`${styles.installButton} ${collapsed ? styles.installButtonCollapsed : ''}`}
+        aria-label={t('plugins.page.actions.install')}
+        onClick={onInstall}
+      >
+        <Plus size={15} aria-hidden="true" />
+        {!collapsed ? <span>{t('plugins.page.actions.install')}</span> : null}
+      </button>
+    </Tooltip>
+  );
 
-      <Tooltip title={collapsed ? t('plugins.page.actions.install') : undefined} placement="right">
+  const footer = (
+    <div className={[styles.footer, collapsed ? styles.footerCollapsed : ''].filter(Boolean).join(' ')}>
+      <Tooltip title={collapsed ? bunTooltip : undefined} placement="right">
         <button
           type="button"
-          className={`${styles.installButton} ${collapsed ? styles.installButtonCollapsed : ''}`}
-          aria-label={t('plugins.page.actions.install')}
-          onClick={onInstall}
+          className={`${styles.bunButton} ${collapsed ? styles.bunButtonCollapsed : ''}`}
+          aria-label={bunTooltip}
+          onClick={onBunClick}
+          disabled={bunBusy || bunPreparing || !bunStatus}
         >
-          <Plus size={15} aria-hidden="true" />
-          {!collapsed ? <span>{t('plugins.page.actions.install')}</span> : null}
+          {bunBusy || bunPreparing ? (
+            <Loader2 size={13} className={styles.spin} aria-hidden="true" />
+          ) : (
+            <span
+              className={`${styles.bunDot} ${bunAvailable ? styles.bunDotReady : styles.bunDotMissing}`}
+              aria-hidden="true"
+            />
+          )}
+          {!collapsed ? (
+            <span className={styles.bunText}>
+              {bunBusy || bunPreparing
+                ? t('plugins.page.bun.downloading')
+                : bunAvailable
+                  ? t('plugins.page.bun.ready', {
+                    version: bunStatus?.version ?? bunStatus?.expectedVersion ?? '',
+                  })
+                  : bunStatus
+                    ? t('plugins.page.bun.missing')
+                    : t('plugins.page.bun.checking')}
+            </span>
+          ) : null}
         </button>
       </Tooltip>
+      <Tooltip title={t('plugins.page.actions.refresh')} placement="right">
+        <button
+          type="button"
+          className={styles.iconButton}
+          aria-label={t('plugins.page.actions.refresh')}
+          onClick={onRefresh}
+          disabled={refreshing}
+        >
+          <RefreshCw
+            size={15}
+            className={refreshing ? styles.spin : undefined}
+            aria-hidden="true"
+          />
+        </button>
+      </Tooltip>
+    </div>
+  );
 
-      <nav className={styles.nav} aria-label={t('plugins.page.title')}>
-        <div className={styles.group}>
+  return (
+    <SidebarRail
+      title={t('plugins.page.title')}
+      collapsed={collapsed}
+      collapsible
+      onToggleCollapsed={onToggleCollapsed}
+      collapseLabel={t('plugins.sidebar.collapse')}
+      expandLabel={t('plugins.sidebar.expand')}
+      topSlot={installButton}
+      footerSlot={footer}
+      className={[
+        styles.rail,
+        !collapsed ? styles.railExpanded : '',
+        overlay ? styles.railOverlay : '',
+      ].filter(Boolean).join(' ')}
+      navClassName={styles.nav}
+      navAriaLabel={t('plugins.page.title')}
+    >
+        <div className={[styles.group, collapsed ? styles.groupCollapsed : ''].filter(Boolean).join(' ')}>
           {!collapsed ? (
             <div className={styles.groupHeader}>
               <div className={styles.groupLabel}>{t('plugins.sidebar.groups.manage')}</div>
@@ -468,34 +510,34 @@ const PluginSidebar: React.FC<PluginSidebarProps> = ({
                 : label;
               const selected = activeTab === tab.key;
               return (
-                <Tooltip
+                <SidebarRailItem
                   key={tab.key}
-                  title={collapsed ? itemLabel : undefined}
-                  placement="right"
-                >
-                  <button
-                    type="button"
-                    className={`${styles.navItem} ${selected ? styles.navItemActive : ''}`}
-                    aria-label={itemLabel}
-                    aria-current={selected ? 'page' : undefined}
-                    onClick={() => onSelectTab(tab.key)}
-                  >
-                    <span className={styles.navIcon}>{TAB_ICONS[tab.key]}</span>
-                    {!collapsed ? (
-                      <>
-                        <span className={styles.navLabel}>{label}</span>
-                        {hasCount ? <span className={styles.navCount}>{count}</span> : null}
-                      </>
-                    ) : null}
-                  </button>
-                </Tooltip>
+                  icon={TAB_ICONS[tab.key]}
+                  iconClassName={styles.navIconSlot}
+                  label={label}
+                  tooltip={itemLabel}
+                  active={selected}
+                  collapsed={collapsed}
+                  trailing={hasCount ? (
+                    <span
+                      className={[styles.navCount, selected ? styles.navCountActive : '']
+                        .filter(Boolean)
+                        .join(' ')}
+                    >
+                      {count}
+                    </span>
+                  ) : null}
+                  aria-label={itemLabel}
+                  aria-current={selected ? 'page' : undefined}
+                  onClick={() => onSelectTab(tab.key)}
+                />
               );
             })
             : null}
         </div>
 
         {pages.length > 0 ? (
-          <div className={styles.group}>
+          <div className={[styles.group, collapsed ? styles.groupCollapsed : ''].filter(Boolean).join(' ')}>
             {!collapsed ? (
               pages.length > 1 ? (
                 <div className={styles.groupHeader}>
@@ -610,57 +652,7 @@ const PluginSidebar: React.FC<PluginSidebarProps> = ({
             )}
           </div>
         ) : null}
-      </nav>
-
-      <div className={styles.footer}>
-        <Tooltip title={collapsed ? bunTooltip : undefined} placement="right">
-          <button
-            type="button"
-            className={`${styles.bunButton} ${collapsed ? styles.bunButtonCollapsed : ''}`}
-            aria-label={bunTooltip}
-            onClick={onBunClick}
-            disabled={bunBusy || bunPreparing || !bunStatus}
-          >
-            {bunBusy || bunPreparing ? (
-              <Loader2 size={13} className={styles.spin} aria-hidden="true" />
-            ) : (
-              <span
-                className={`${styles.bunDot} ${bunAvailable ? styles.bunDotReady : styles.bunDotMissing}`}
-                aria-hidden="true"
-              />
-            )}
-            {!collapsed ? (
-              <span className={styles.bunText}>
-                {bunBusy || bunPreparing
-                  ? t('plugins.page.bun.downloading')
-                  : bunAvailable
-                    ? t('plugins.page.bun.ready', {
-                      version: bunStatus?.version ?? bunStatus?.expectedVersion ?? '',
-                    })
-                    : bunStatus
-                      ? t('plugins.page.bun.missing')
-                      : t('plugins.page.bun.checking')}
-              </span>
-            ) : null}
-          </button>
-        </Tooltip>
-        <Tooltip title={t('plugins.page.actions.refresh')} placement="right">
-          <button
-            type="button"
-            className={styles.iconButton}
-            aria-label={t('plugins.page.actions.refresh')}
-            onClick={onRefresh}
-            disabled={refreshing}
-          >
-            <RefreshCw
-              size={15}
-              className={refreshing ? styles.spin : undefined}
-              aria-hidden="true"
-            />
-          </button>
-        </Tooltip>
-      </div>
-    </aside>
+    </SidebarRail>
   );
 };
 

@@ -49,7 +49,6 @@ import { useProxyProfiles } from '@/features/settings/hooks/useProxyProfiles';
 import { formatPluginError } from '../utils/pluginFormatters';
 import {
   CAPTCHA_PROXY_MODES,
-  CAPTCHA_PROXY_PROTOCOLS,
   buildCaptchaProxyPatchSelection,
   filterCaptchaProxyProfiles,
   isCaptchaProxySelectionValid,
@@ -1041,7 +1040,8 @@ interface TaskCfSolveModalProps {
  * The left pane holds the ordered priority list of solving services; the right
  * pane edits the selected service's basic fields plus per-capability request
  * templates and JSONPath parsing for Turnstile, full-page CF clearance and the
- * connection probe. The top bar keeps the global switch and outbound proxy.
+ * connection probe. The top bar keeps the global switch and the connection
+ * proxy used to reach the solving service URL.
  */
 const TaskCfSolveModal: React.FC<TaskCfSolveModalProps> = ({ open, onClose, onSaved }) => {
   const { t } = useTranslation();
@@ -1129,7 +1129,7 @@ const TaskCfSolveModal: React.FC<TaskCfSolveModalProps> = ({ open, onClose, onSa
     setSaveError(null);
   }, [settingsFeedbackKey]);
 
-  // A changed outbound proxy can change every service's test outcome.
+  // A changed connection proxy can change every service's test outcome.
   const proxyFeedbackKey = `${proxySelection.mode}:${proxySelection.proxyId ?? ''}`;
   const previousProxyFeedbackKeyRef = React.useRef(proxyFeedbackKey);
   React.useEffect(() => {
@@ -1564,7 +1564,6 @@ const TaskCfSolveModal: React.FC<TaskCfSolveModalProps> = ({ open, onClose, onSa
             profilesLoading={proxyProfilesLoading}
             profilesLoadFailed={proxyProfilesLoadFailed}
             allowedModes={CAPTCHA_PROXY_MODES}
-            allowedProtocols={CAPTCHA_PROXY_PROTOCOLS}
           />
           <span className={styles.fieldHelper}>{t('plugins.tasks.captcha.proxyHint')}</span>
         </div>

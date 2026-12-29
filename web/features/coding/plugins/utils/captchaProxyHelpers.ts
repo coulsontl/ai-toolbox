@@ -1,10 +1,12 @@
 /**
- * Pure helpers for the CF auto-solve outbound-proxy selector.
+ * Pure helpers for the CF auto-solve connection-proxy selector.
  *
- * Cloudflare clearance solving only accepts HTTP/HTTPS upstream proxies, so the
- * captcha modal offers `inherit | direct | profile` and filters the shared
- * proxy pool to enabled HTTP/HTTPS entries. Zero React/Tauri runtime
- * dependencies so the plain Node test runner can load this module directly.
+ * The proxy selected here is only used locally when connecting to the solving
+ * service URL; it never overrides a task's own network proxy and is not sent
+ * to the solving service. It supports the same modes and protocols as task
+ * proxies (`inherit | system | direct | profile` over HTTP / HTTPS / SOCKS5).
+ * Zero React/Tauri runtime dependencies so the plain Node test runner can load
+ * this module directly.
  */
 
 import type {
@@ -15,24 +17,29 @@ import type {
 } from '../../../../services/proxyPoolApi';
 import { selectEnabledProxyProfiles } from '../../../settings/utils/proxyPoolHelpers';
 
-/** Modes the captcha modal can represent; `system` is rejected by the backend. */
-export const CAPTCHA_PROXY_MODES: readonly ProxySelectionMode[] = ['inherit', 'direct', 'profile'];
+/** Modes the captcha modal can represent, matching task proxy selection. */
+export const CAPTCHA_PROXY_MODES: readonly ProxySelectionMode[] = [
+  'inherit',
+  'system',
+  'direct',
+  'profile',
+];
 
-/** The CF solver only supports HTTP/HTTPS proxies (SOCKS5 is not selectable). */
-export const CAPTCHA_PROXY_PROTOCOLS: readonly ProxyProtocol[] = ['http', 'https'];
+/** Every pool proxy protocol can be used to connect to the solving service URL. */
+export const CAPTCHA_PROXY_PROTOCOLS: readonly ProxyProtocol[] = ['http', 'https', 'socks5'];
 
-/** Enabled pool profiles usable by the CF solver (HTTP/HTTPS only). */
+/** Enabled pool profiles usable as the CF solver connection proxy. */
 export function filterCaptchaProxyProfiles(
   profiles: readonly ProxyProfile[],
 ): ProxyProfile[] {
   return selectEnabledProxyProfiles(profiles, CAPTCHA_PROXY_PROTOCOLS);
 }
 
-/** Map legacy/unsupported modes onto the three the modal supports. */
+/** Keep supported modes and drop stale `proxyId` values outside `profile` mode. */
 export function normalizeCaptchaProxySelection(
   selection?: ProxySelection | null,
 ): ProxySelection {
-  if (!selection || selection.mode === 'system') {
+  if (!selection) {
     return { mode: 'inherit', proxyId: null };
   }
   if (selection.mode === 'profile') {
@@ -41,7 +48,7 @@ export function normalizeCaptchaProxySelection(
   return { mode: selection.mode, proxyId: null };
 }
 
-/** `profile` requires an enabled HTTP/HTTPS profile from the current list. */
+/** `profile` requires an enabled profile from the current list. */
 export function isCaptchaProxySelectionValid(
   selection: ProxySelection,
   availableProfiles: readonly Pick<ProxyProfile, 'id'>[],
@@ -50,10 +57,12 @@ export function isCaptchaProxySelectionValid(
     const proxyId = selection.proxyId?.trim() ?? '';
     return Boolean(proxyId) && availableProfiles.some((profile) => profile.id === proxyId);
   }
-  return selection.mode === 'inherit' || selection.mode === 'direct';
+  return selection.mode === 'inherit'
+    || selection.mode === 'system'
+    || selection.mode === 'direct';
 }
 
-/** Patch payload shape: no stale `proxyId` for inherit/direct. */
+/** Patch payload shape: no stale `proxyId` outside `profile` mode. */
 export function buildCaptchaProxyPatchSelection(selection: ProxySelection): ProxySelection {
   if (selection.mode === 'profile') {
     return { mode: 'profile', proxyId: selection.proxyId?.trim() || null };

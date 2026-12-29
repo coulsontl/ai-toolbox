@@ -45,6 +45,7 @@ test('buildCaptchaSettingsFeedbackKey changes for global or service draft edits'
 
   const variations: CaptchaSettingsFeedbackSnapshot[] = [
     buildSnapshot({ enabled: false }),
+    buildSnapshot({ proxySelection: { mode: 'system', proxyId: null } }),
     buildSnapshot({ proxySelection: { mode: 'direct', proxyId: null } }),
     buildSnapshot({ proxySelection: { mode: 'profile', proxyId: 'proxy-1' } }),
     buildSnapshot({ services: [] }),

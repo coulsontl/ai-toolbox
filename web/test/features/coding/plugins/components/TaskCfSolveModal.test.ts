@@ -140,13 +140,18 @@ test('CF auto-solve modal API contract exposes per-service templates, parsing an
   assert.match(pluginsApiSource, /import type \{ ProxySelection \} from '\.\/proxyPoolApi';/);
 });
 
-test('CF auto-solve modal keeps the global switch and shared outbound proxy selector', () => {
+test('CF auto-solve modal keeps the global switch and shared connection proxy selector', () => {
   assert.match(modalSource, /import ChannelProxySelect from '\.\/ChannelProxySelect';/);
   assert.match(modalSource, /useProxyProfiles\(open\)/);
+  const channelProxySelectSource = modalSource.match(/<ChannelProxySelect[\s\S]*?\/>/)?.[0] ?? '';
+  assert.notEqual(channelProxySelectSource, '');
   assert.match(
-    modalSource,
-    /<ChannelProxySelect[\s\S]*?context="task-captcha"[\s\S]*?value=\{proxySelection\}[\s\S]*?onChange=\{setProxySelection\}[\s\S]*?profiles=\{proxyProfiles\}[\s\S]*?profilesLoading=\{proxyProfilesLoading\}[\s\S]*?profilesLoadFailed=\{proxyProfilesLoadFailed\}[\s\S]*?allowedModes=\{CAPTCHA_PROXY_MODES\}[\s\S]*?allowedProtocols=\{CAPTCHA_PROXY_PROTOCOLS\}/,
+    channelProxySelectSource,
+    /context="task-captcha"[\s\S]*?value=\{proxySelection\}[\s\S]*?onChange=\{setProxySelection\}[\s\S]*?profiles=\{proxyProfiles\}[\s\S]*?profilesLoading=\{proxyProfilesLoading\}[\s\S]*?profilesLoadFailed=\{proxyProfilesLoadFailed\}[\s\S]*?allowedModes=\{CAPTCHA_PROXY_MODES\}/,
   );
+  // Connection proxy supports every mode and protocol (system + SOCKS5 included).
+  assert.equal(channelProxySelectSource.includes('allowedProtocols'), false);
+  assert.equal(modalSource.includes('CAPTCHA_PROXY_PROTOCOLS'), false);
   assert.match(modalSource, /const availableProxyProfiles = React\.useMemo\(\s*\(\) => filterCaptchaProxyProfiles\(proxyProfiles\),\s*\[proxyProfiles\],\s*\);/);
   assert.match(modalSource, /proxySelection: buildCaptchaProxyPatchSelection\(proxySelection\)/);
   assert.equal(modalSource.includes('proxyPlaceholder'), false);
