@@ -2353,7 +2353,8 @@ function toolParts(out) {
 }
 
 // asksSkills says the plugin spec's package.json lists "skills:read" in
-// magpie.permissions: its tools are then told the Library skills the
+// magpie.permissions or aiToolbox.permissions (both namespaces are merged,
+// matching installer.rs): its tools are then told the Library skills the
 // calling agent is given (toolSkills). Read once a plugin.
 const skillsAsked = new Map()
 function asksSkills(spec) {
@@ -2362,8 +2363,9 @@ function asksSkills(spec) {
   let yes = false
   if (h) {
     const dir = fs.statSync(h.target, { throwIfNoEntry: false })?.isDirectory() ? h.target : path.dirname(h.target)
-    const perms = readJSON(path.join(dir, "package.json"))?.magpie?.permissions
-    yes = Array.isArray(perms) && perms.includes("skills:read")
+    const pkg = readJSON(path.join(dir, "package.json"))
+    const asks = (perms) => Array.isArray(perms) && perms.some((p) => typeof p === "string" && p.trim() === "skills:read")
+    yes = asks(pkg?.magpie?.permissions) || asks(pkg?.aiToolbox?.permissions)
   }
   skillsAsked.set(spec, yes)
   return yes

@@ -210,6 +210,64 @@
             "max": 100000000,
             "unit": "额度 = $1",
             "description": "设为 0 时自动从 /api/status 读取站点 quota_per_unit（读不到回落 500000）；手动填写正数可覆盖站点倍率"
+          },
+          {
+            "key": "challengeMode",
+            "label": "人机验证与挑战策略",
+            "type": "select",
+            "group": "advanced",
+            "defaultValue": "auto",
+            "description": "默认按站点 /api/status 与接口提示自动决定；可固定某站点只走本地 PoW、强制走 CF Turnstile、双校验或禁用自动挑战",
+            "options": [
+              { "value": "auto", "label": "自动识别（推荐）" },
+              { "value": "pow", "label": "固定使用 PoW 挑战" },
+              { "value": "turnstile", "label": "强制使用 CF Turnstile" },
+              { "value": "both", "label": "强制 Turnstile + PoW 双校验" },
+              { "value": "off", "label": "禁用自动挑战" }
+            ]
+          },
+          {
+            "key": "cfClearanceMode",
+            "label": "CF 整页挑战策略",
+            "type": "select",
+            "group": "advanced",
+            "defaultValue": "auto",
+            "description": "遇到 Cloudflare 5 秒盾时的处理方式；选择「强制预先通过」将在首次请求前主动调用 CF 自动求解获取 cf_clearance",
+            "options": [
+              { "value": "auto", "label": "拦截时自动求解（推荐）" },
+              { "value": "always", "label": "强制预先通过 CF 整页挑战" },
+              { "value": "off", "label": "禁用自动整页挑战" }
+            ]
+          },
+          {
+            "key": "turnstileSiteKey",
+            "label": "Turnstile Site Key（选填）",
+            "type": "text",
+            "group": "advanced",
+            "required": false,
+            "defaultValue": "",
+            "placeholder": "留空时自动从 /api/status 读取 turnstile_site_key",
+            "description": "站点未暴露 turnstile_site_key 或被隐藏时可手动填写，用于强制 CF Turnstile 求解"
+          },
+          {
+            "key": "powChallengePath",
+            "label": "PoW 挑战接口路径（选填）",
+            "type": "text",
+            "group": "advanced",
+            "required": false,
+            "defaultValue": "",
+            "placeholder": "/api/user/pow/challenge?action={{action}}",
+            "description": "留空使用默认 /api/user/pow/challenge（自动附带 action 参数）；自定义路径支持 {{action}} 占位符（checkin / login），不含占位符则原样请求"
+          },
+          {
+            "key": "powCustomConfig",
+            "label": "PoW 自定义协议 JSON（选填）",
+            "type": "textarea",
+            "group": "advanced",
+            "required": false,
+            "defaultValue": "",
+            "placeholder": "{\"method\":\"GET\",\"challengeIdPath\":\"data.challenge_id\",\"prefixPath\":\"data.prefix\",\"difficultyPath\":\"data.difficulty\",\"nonceFormat\":\"hex8\",\"submitIn\":\"query\"}",
+            "description": "留空使用标准 New API 协议；填写 JSON 仅需写出要覆盖的字段（支持 method/requestBody/challengeIdPath/prefixPath/difficultyPath/nonceFormat/suffix/algorithm/submitIn/challengeParam/nonceParam/hashParam/maxAttempts/maxDifficulty）"
           }
         ],
         "actions": [

@@ -3842,6 +3842,8 @@ mod tests {
             "notify: (title, body, data) => sendHostNotification(p.spec, title, body, data)",
             "notify: {\n      send: (title, body, data) => sendHostNotification(spec, title, body, data, baseCtx?.task?.id)",
             "const abort = signal ? AbortSignal.any([timeout, signal]) : timeout",
+            // skills:read is asked from both permission namespaces (installer.rs merges them).
+            "yes = asks(pkg?.magpie?.permissions) || asks(pkg?.aiToolbox?.permissions)",
         ] {
             assert!(host_js.contains(marker), "host.js missing {marker}");
         }

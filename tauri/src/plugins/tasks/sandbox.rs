@@ -996,6 +996,298 @@ fn crypto_helper(operation: &str, first: &str, second: &str) -> Result<String, S
     }
 }
 
+/// Default PoW search budget when the caller does not pass `maxAttempts`.
+pub(crate) const DEFAULT_POW_MAX_ATTEMPTS: u64 = 50_000_000;
+/// Largest `maxAttempts` representable exactly by JavaScript `Number`
+/// (`Number.MAX_SAFE_INTEGER`, i.e. `2^53 - 1`).
+const MAX_POW_SAFE_ATTEMPTS: u64 = 9_007_199_254_740_991;
+const POW_MAX_ATTEMPTS_ERROR: &str =
+    "PoW maxAttempts must be a non-negative integer (0 for unlimited)";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum PowAlgorithm {
+    #[default]
+    Sha256,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum PowNonceFormat {
+    #[default]
+    Hex8,
+    Decimal,
+    Hex,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PowSolveOptions {
+    pub algorithm: PowAlgorithm,
+    pub nonce_format: PowNonceFormat,
+    pub suffix: String,
+    /// `None` (or `Some(0)`) means unlimited attempts, bounded only by
+    /// `abort` / task timeout and the `Hex8` 32-bit nonce space.
+    pub max_attempts: Option<u64>,
+}
+
+impl Default for PowSolveOptions {
+    fn default() -> Self {
+        Self {
+            algorithm: PowAlgorithm::Sha256,
+            nonce_format: PowNonceFormat::Hex8,
+            suffix: String::new(),
+            max_attempts: Some(DEFAULT_POW_MAX_ATTEMPTS),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PowSolveOutput {
+    pub nonce: String,
+    pub attempts: u64,
+    pub hash: String,
+}
+
+const POW_HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+
+fn write_hex8_nonce(value: u32, buffer: &mut [u8; 8]) {
+    for (index, slot) in buffer.iter_mut().enumerate() {
+        let shift = 28 - index * 4;
+        *slot = POW_HEX_DIGITS[((value >> shift) & 0x0f) as usize];
+    }
+}
+
+fn write_decimal_nonce(mut value: u64, buffer: &mut [u8; 20]) -> &[u8] {
+    let mut index = buffer.len();
+    loop {
+        index -= 1;
+        buffer[index] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    &buffer[index..]
+}
+
+fn write_hex_nonce(mut value: u64, buffer: &mut [u8; 16]) -> &[u8] {
+    if value == 0 {
+        buffer[buffer.len() - 1] = b'0';
+        return &buffer[buffer.len() - 1..];
+    }
+    let mut index = buffer.len();
+    while value > 0 {
+        index -= 1;
+        buffer[index] = POW_HEX_DIGITS[(value & 0x0f) as usize];
+        value >>= 4;
+    }
+    &buffer[index..]
+}
+
+/// Search `nonce` values whose `SHA-256(prefix + nonce [+ suffix])` starts with
+/// `difficulty` zero bits (MSB first). Nonce encoding depends on `options`:
+/// `Hex8` (8 lowercase hex digits, default), `Decimal` (`0`, `1`, …) or `Hex`
+/// (variable-length lowercase hex, `0` encoded as `"0"`). All scratch buffers
+/// live on the stack. Checks `abort` every 4096 attempts so a stopped task stops
+/// hashing promptly.
+pub(crate) fn solve_pow_challenge(
+    prefix: &str,
+    difficulty: u32,
+    options: &PowSolveOptions,
+    abort: &AtomicBool,
+) -> Result<PowSolveOutput, String> {
+    if difficulty > 256 {
+        return Err("PoW difficulty must be an integer between 0 and 256".to_string());
+    }
+    let requested_limit = match options.max_attempts {
+        None | Some(0) => None,
+        Some(limit) if limit > MAX_POW_SAFE_ATTEMPTS => {
+            return Err(POW_MAX_ATTEMPTS_ERROR.to_string());
+        }
+        Some(limit) => Some(limit),
+    };
+    use sha2::{Digest, Sha256};
+    let hex8_space = u64::from(u32::MAX) + 1;
+    let effective_limit = match options.nonce_format {
+        PowNonceFormat::Hex8 => {
+            Some(requested_limit.map_or(hex8_space, |limit| limit.min(hex8_space)))
+        }
+        PowNonceFormat::Decimal | PowNonceFormat::Hex => requested_limit,
+    };
+    let hex8_space_exhausted = options.nonce_format == PowNonceFormat::Hex8
+        && effective_limit == Some(hex8_space)
+        && requested_limit.map_or(true, |limit| limit >= hex8_space);
+    let full_zero_bytes = (difficulty / 8) as usize;
+    let remaining_bits = difficulty % 8;
+    let tail_mask: u8 = if remaining_bits == 0 {
+        0
+    } else {
+        0xff << (8 - remaining_bits)
+    };
+    let base_hasher = match options.algorithm {
+        PowAlgorithm::Sha256 => {
+            let mut hasher = Sha256::new();
+            hasher.update(prefix.as_bytes());
+            hasher
+        }
+    };
+    let suffix_bytes = options.suffix.as_bytes();
+    let mut hex8_buffer = [0u8; 8];
+    let mut decimal_buffer = [0u8; 20];
+    let mut hex_buffer = [0u8; 16];
+    let mut attempt: u64 = 0;
+    while effective_limit.map_or(true, |limit| attempt < limit) {
+        if attempt & 0x0fff == 0 && abort.load(Ordering::SeqCst) {
+            return Err("The task was stopped".to_string());
+        }
+        let nonce_bytes: &[u8] = match options.nonce_format {
+            PowNonceFormat::Hex8 => {
+                write_hex8_nonce(attempt as u32, &mut hex8_buffer);
+                &hex8_buffer
+            }
+            PowNonceFormat::Decimal => write_decimal_nonce(attempt, &mut decimal_buffer),
+            PowNonceFormat::Hex => write_hex_nonce(attempt, &mut hex_buffer),
+        };
+        let mut hasher = base_hasher.clone();
+        hasher.update(nonce_bytes);
+        if !suffix_bytes.is_empty() {
+            hasher.update(suffix_bytes);
+        }
+        let digest = hasher.finalize();
+        let prefix_ok = digest[..full_zero_bytes].iter().all(|&byte| byte == 0);
+        let tail_ok = remaining_bits == 0 || digest[full_zero_bytes] & tail_mask == 0;
+        if prefix_ok && tail_ok {
+            let nonce = std::str::from_utf8(nonce_bytes)
+                .map_err(|_| "Failed to encode the PoW nonce".to_string())?
+                .to_string();
+            return Ok(PowSolveOutput {
+                nonce,
+                attempts: attempt + 1,
+                hash: hex::encode(digest),
+            });
+        }
+        if attempt == u64::MAX {
+            break;
+        }
+        attempt += 1;
+    }
+    if hex8_space_exhausted {
+        Err(format!(
+            "No nonce satisfies the PoW difficulty of {difficulty} bits within 32-bit hex8 space"
+        ))
+    } else if let Some(limit) = effective_limit {
+        Err(format!(
+            "No nonce satisfies the PoW difficulty of {difficulty} bits within {limit} attempts"
+        ))
+    } else {
+        Err(format!(
+            "No nonce satisfies the PoW difficulty of {difficulty} bits within 64-bit nonce space"
+        ))
+    }
+}
+
+fn parse_pow_solve_request(request: &Value) -> Result<(String, u32, PowSolveOptions), String> {
+    let Some(object) = request.as_object() else {
+        return Err("The PoW request must be a JSON object".to_string());
+    };
+    let prefix = object
+        .get("prefix")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "PoW prefix must be a string".to_string())?
+        .to_string();
+    let difficulty = object
+        .get("difficulty")
+        .and_then(Value::as_u64)
+        .filter(|value| *value <= 256)
+        .ok_or_else(|| "PoW difficulty must be an integer between 0 and 256".to_string())?
+        as u32;
+    let mut options = PowSolveOptions::default();
+    match object.get("options") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(options_object)) => {
+            if let Some(value) = options_object.get("algorithm") {
+                if !value.is_null() {
+                    let raw = value
+                        .as_str()
+                        .ok_or_else(|| format!("Unsupported PoW algorithm: {value}"))?;
+                    let normalized = raw.trim().to_ascii_lowercase();
+                    if !normalized.is_empty() {
+                        match normalized.as_str() {
+                            "sha256" | "sha-256" => options.algorithm = PowAlgorithm::Sha256,
+                            _ => return Err(format!("Unsupported PoW algorithm: {raw}")),
+                        }
+                    }
+                }
+            }
+            if let Some(value) = options_object.get("nonceFormat") {
+                if !value.is_null() {
+                    let raw = value
+                        .as_str()
+                        .ok_or_else(|| format!("Unsupported PoW nonceFormat: {value}"))?;
+                    let normalized = raw.trim().to_ascii_lowercase();
+                    if !normalized.is_empty() {
+                        options.nonce_format = match normalized.as_str() {
+                            "hex8" => PowNonceFormat::Hex8,
+                            "decimal" => PowNonceFormat::Decimal,
+                            "hex" => PowNonceFormat::Hex,
+                            _ => return Err(format!("Unsupported PoW nonceFormat: {raw}")),
+                        };
+                    }
+                }
+            }
+            if let Some(value) = options_object.get("suffix") {
+                if !value.is_null() {
+                    let raw = value
+                        .as_str()
+                        .ok_or_else(|| "PoW suffix must be a string".to_string())?;
+                    options.suffix = raw.to_string();
+                }
+            }
+            if let Some(value) = options_object.get("maxAttempts") {
+                if !value.is_null() {
+                    let parsed = value
+                        .as_u64()
+                        .ok_or_else(|| POW_MAX_ATTEMPTS_ERROR.to_string())?;
+                    options.max_attempts = if parsed == 0 {
+                        None
+                    } else if parsed <= MAX_POW_SAFE_ATTEMPTS {
+                        Some(parsed)
+                    } else {
+                        return Err(POW_MAX_ATTEMPTS_ERROR.to_string());
+                    };
+                }
+            }
+        }
+        Some(_) => return Err("PoW options must be an object".to_string()),
+    }
+    Ok((prefix, difficulty, options))
+}
+
+/// Shared host bridge for `ctx.crypto.solvePow` (used by both the real sandbox
+/// and the `builtin_plugins` test harness). Parses
+/// `{ "prefix", "difficulty", "options" }` and returns
+/// `{ "v": { "nonce", "attempts", "hash" } }` or `{ "__err": "..." }`.
+pub(crate) fn host_solve_pow_json(request_json: &str, abort: &AtomicBool) -> String {
+    let request: Value = match serde_json::from_str(request_json) {
+        Ok(value) => value,
+        Err(_) => return json!({ "__err": "The PoW request is not valid JSON" }).to_string(),
+    };
+    match parse_pow_solve_request(&request) {
+        Ok((prefix, difficulty, options)) => {
+            match solve_pow_challenge(&prefix, difficulty, &options, abort) {
+                Ok(output) => json!({
+                    "v": {
+                        "nonce": output.nonce,
+                        "attempts": output.attempts,
+                        "hash": output.hash,
+                    }
+                })
+                .to_string(),
+                Err(error) => json!({ "__err": error }).to_string(),
+            }
+        }
+        Err(error) => json!({ "__err": error }).to_string(),
+    }
+}
+
 const JS_BOOTSTRAP: &str = r#"
 (() => {
   const hostHttp = globalThis.__host_http;
@@ -1144,6 +1436,7 @@ const JS_BOOTSTRAP: &str = r#"
     md5: (value) => unwrapSync(hostCrypto('md5', String(value ?? ''), '')),
     sha1: (value) => unwrapSync(hostCrypto('sha1', String(value ?? ''), '')),
     sha256: (value) => unwrapSync(hostCrypto('sha256', String(value ?? ''), '')),
+    solvePow: (prefix, difficulty, options) => unwrapSync(hostCrypto('solvePow', JSON.stringify({ prefix: String(prefix ?? ''), difficulty, options: options === undefined ? null : options }), '')),
     hmacSha256: (key, message) => unwrapSync(hostCrypto('hmacSha256', String(key ?? ''), String(message ?? ''))),
     base64Encode: (value) => unwrapSync(hostCrypto('base64Encode', String(value ?? ''), '')),
     base64Decode: (value) => unwrapSync(hostCrypto('base64Decode', String(value ?? ''), '')),
@@ -1511,9 +1804,13 @@ async fn run_in_quickjs(
                 .set("__host_storage_keys", storage_keys)
                 .map_err(|error| error.to_string())?;
 
+            let crypto_host = host.clone();
             let crypto = Function::new(
                 js.clone(),
-                |operation: String, first: String, second: String| -> String {
+                move |operation: String, first: String, second: String| -> String {
+                    if operation == "solvePow" {
+                        return host_solve_pow_json(&first, &crypto_host.abort);
+                    }
                     match crypto_helper(&operation, &first, &second) {
                         Ok(value) => json!({ "v": value }).to_string(),
                         Err(error) => json!({ "__err": error }).to_string(),
@@ -1945,6 +2242,317 @@ return { message: md5 + '|' + sha256 + '|' + decoded };
                 "900150983cd24fb0d6963f7d28e17f72|\
                  ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad|hi"
             )
+        );
+    }
+
+    fn sha256_hex_of(data: &str) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(data.as_bytes());
+        hex::encode(hasher.finalize())
+    }
+
+    fn pow_digest_matches_difficulty(digest: &[u8], difficulty: u32) -> bool {
+        let full_zero_bytes = (difficulty / 8) as usize;
+        let remaining_bits = difficulty % 8;
+        if digest[..full_zero_bytes].iter().any(|&byte| byte != 0) {
+            return false;
+        }
+        if remaining_bits == 0 {
+            return true;
+        }
+        let tail_mask = 0xffu8 << (8 - remaining_bits);
+        digest[full_zero_bytes] & tail_mask == 0
+    }
+
+    fn is_lower_hex(bytes: &[u8]) -> bool {
+        bytes
+            .iter()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
+    }
+
+    #[test]
+    fn solve_pow_challenge_handles_trivial_bits_and_validates_inputs() {
+        let abort = AtomicBool::new(false);
+        let options = PowSolveOptions::default();
+        let output = solve_pow_challenge("abc", 0, &options, &abort).unwrap();
+        assert_eq!(output.nonce, "00000000");
+        assert_eq!(output.attempts, 1);
+        assert_eq!(output.hash, sha256_hex_of("abc00000000"));
+        let error = solve_pow_challenge("abc", 257, &options, &abort).unwrap_err();
+        assert!(error.contains("0 and 256"), "{error}");
+        let stopped = AtomicBool::new(true);
+        let error = solve_pow_challenge("abc", 10, &options, &stopped).unwrap_err();
+        assert!(error.contains("stopped"), "{error}");
+        let unlimited = PowSolveOptions {
+            max_attempts: Some(0),
+            ..PowSolveOptions::default()
+        };
+        let output = solve_pow_challenge("abc", 0, &unlimited, &abort).unwrap();
+        assert_eq!(output.nonce, "00000000");
+        assert_eq!(output.attempts, 1);
+        let error = solve_pow_challenge("abc", 10, &unlimited, &stopped).unwrap_err();
+        assert_eq!(error, "The task was stopped");
+        let unlimited_none = PowSolveOptions {
+            max_attempts: None,
+            ..PowSolveOptions::default()
+        };
+        let output = solve_pow_challenge("abc", 0, &unlimited_none, &abort).unwrap();
+        assert_eq!(output.nonce, "00000000");
+        let valid_large = PowSolveOptions {
+            max_attempts: Some(200_000_000),
+            ..PowSolveOptions::default()
+        };
+        let output = solve_pow_challenge("abc", 0, &valid_large, &abort).unwrap();
+        assert_eq!(output.attempts, 1);
+        let over_safe = PowSolveOptions {
+            max_attempts: Some(MAX_POW_SAFE_ATTEMPTS + 1),
+            ..PowSolveOptions::default()
+        };
+        let error = solve_pow_challenge("abc", 10, &over_safe, &abort).unwrap_err();
+        assert_eq!(error, POW_MAX_ATTEMPTS_ERROR);
+    }
+
+    #[test]
+    fn solve_pow_challenge_finds_a_nonce_matching_the_difficulty() {
+        let abort = AtomicBool::new(false);
+        let options = PowSolveOptions::default();
+        let output = solve_pow_challenge("pow-prefix-", 10, &options, &abort).unwrap();
+        assert_eq!(output.nonce.len(), 8, "{}", output.nonce);
+        assert!(is_lower_hex(output.nonce.as_bytes()), "{}", output.nonce);
+        assert_eq!(
+            output.attempts,
+            u64::from_str_radix(&output.nonce, 16).unwrap() + 1
+        );
+        assert_eq!(
+            output.hash,
+            sha256_hex_of(&format!("pow-prefix-{}", output.nonce))
+        );
+        let digest = hex::decode(&output.hash).unwrap();
+        assert!(pow_digest_matches_difficulty(&digest, 10));
+    }
+
+    #[test]
+    fn solve_pow_challenge_supports_decimal_hex_and_suffix_encodings() {
+        let abort = AtomicBool::new(false);
+        let decimal_options = PowSolveOptions {
+            nonce_format: PowNonceFormat::Decimal,
+            suffix: "-suffix".to_string(),
+            ..PowSolveOptions::default()
+        };
+        let decimal = solve_pow_challenge("decimal-prefix-", 8, &decimal_options, &abort).unwrap();
+        assert!(
+            !decimal.nonce.is_empty() && decimal.nonce.bytes().all(|byte| byte.is_ascii_digit()),
+            "{}",
+            decimal.nonce
+        );
+        assert_eq!(decimal.attempts, decimal.nonce.parse::<u64>().unwrap() + 1);
+        assert_eq!(
+            decimal.hash,
+            sha256_hex_of(&format!("decimal-prefix-{}-suffix", decimal.nonce))
+        );
+        assert!(pow_digest_matches_difficulty(
+            &hex::decode(&decimal.hash).unwrap(),
+            8
+        ));
+
+        let hex_options = PowSolveOptions {
+            nonce_format: PowNonceFormat::Hex,
+            ..PowSolveOptions::default()
+        };
+        let hex_solution = solve_pow_challenge("hex-prefix-", 8, &hex_options, &abort).unwrap();
+        assert!(!hex_solution.nonce.is_empty());
+        assert!(
+            is_lower_hex(hex_solution.nonce.as_bytes()),
+            "{}",
+            hex_solution.nonce
+        );
+        assert!(
+            !hex_solution.nonce.starts_with('0') || hex_solution.nonce == "0",
+            "variable-length hex must not be zero-padded: {}",
+            hex_solution.nonce
+        );
+        assert_eq!(
+            hex_solution.attempts,
+            u64::from_str_radix(&hex_solution.nonce, 16).unwrap() + 1
+        );
+        assert_eq!(
+            hex_solution.hash,
+            sha256_hex_of(&format!("hex-prefix-{}", hex_solution.nonce))
+        );
+        assert!(pow_digest_matches_difficulty(
+            &hex::decode(&hex_solution.hash).unwrap(),
+            8
+        ));
+
+        let hex8_options = PowSolveOptions {
+            nonce_format: PowNonceFormat::Hex8,
+            suffix: "!".to_string(),
+            ..PowSolveOptions::default()
+        };
+        let hex8 = solve_pow_challenge("hex8-prefix-", 8, &hex8_options, &abort).unwrap();
+        assert_eq!(hex8.nonce.len(), 8, "{}", hex8.nonce);
+        assert_eq!(
+            hex8.hash,
+            sha256_hex_of(&format!("hex8-prefix-{}!", hex8.nonce))
+        );
+        assert!(pow_digest_matches_difficulty(
+            &hex::decode(&hex8.hash).unwrap(),
+            8
+        ));
+    }
+
+    #[test]
+    fn solve_pow_challenge_reports_exhausted_budget_without_finding_nonce() {
+        let abort = AtomicBool::new(false);
+        let options = PowSolveOptions {
+            max_attempts: Some(2),
+            ..PowSolveOptions::default()
+        };
+        let error = solve_pow_challenge("budget-prefix-", 256, &options, &abort).unwrap_err();
+        assert_eq!(
+            error,
+            "No nonce satisfies the PoW difficulty of 256 bits within 2 attempts"
+        );
+    }
+
+    #[test]
+    fn host_solve_pow_json_parses_options_and_rejects_invalid_requests() {
+        let abort = AtomicBool::new(false);
+        let response: Value = serde_json::from_str(&host_solve_pow_json(
+            r#"{"prefix":"bridge-prefix-","difficulty":8,"options":{"algorithm":"SHA-256","nonceFormat":"decimal","suffix":"-x","maxAttempts":1000000}}"#,
+            &abort,
+        ))
+        .unwrap();
+        let value = &response["v"];
+        assert!(response.get("__err").is_none(), "{response}");
+        let nonce = value["nonce"].as_str().unwrap();
+        assert!(
+            !nonce.is_empty() && nonce.bytes().all(|byte| byte.is_ascii_digit()),
+            "{nonce}"
+        );
+        assert_eq!(
+            value["hash"].as_str().unwrap(),
+            sha256_hex_of(&format!("bridge-prefix-{nonce}-x"))
+        );
+        assert!(value["attempts"].as_u64().unwrap() >= 1);
+
+        let defaults: Value = serde_json::from_str(&host_solve_pow_json(
+            r#"{"prefix":"x","difficulty":0,"options":null}"#,
+            &abort,
+        ))
+        .unwrap();
+        assert_eq!(defaults["v"]["nonce"], "00000000");
+        assert_eq!(defaults["v"]["attempts"], 1);
+        assert_eq!(defaults["v"]["hash"], sha256_hex_of("x00000000"));
+
+        let unlimited: Value = serde_json::from_str(&host_solve_pow_json(
+            r#"{"prefix":"x","difficulty":0,"options":{"maxAttempts":0}}"#,
+            &abort,
+        ))
+        .unwrap();
+        assert_eq!(unlimited["v"]["nonce"], "00000000");
+        assert_eq!(unlimited["v"]["attempts"], 1);
+        let large_attempts: Value = serde_json::from_str(&host_solve_pow_json(
+            r#"{"prefix":"x","difficulty":0,"options":{"maxAttempts":200000000}}"#,
+            &abort,
+        ))
+        .unwrap();
+        assert_eq!(large_attempts["v"]["nonce"], "00000000");
+        assert_eq!(large_attempts["v"]["attempts"], 1);
+
+        let cases = [
+            (r#"{"prefix":"x","difficulty":-1}"#, "0 and 256"),
+            (r#"{"prefix":"x","difficulty":10.5}"#, "0 and 256"),
+            (r#"{"prefix":"x","difficulty":"10"}"#, "0 and 256"),
+            (r#"{"prefix":"x","difficulty":257}"#, "0 and 256"),
+            (r#"{"prefix":"x","difficulty":8,"options":{"algorithm":"scrypt"}}"#, "Unsupported PoW algorithm"),
+            (r#"{"prefix":"x","difficulty":8,"options":{"nonceFormat":"base64"}}"#, "Unsupported PoW nonceFormat"),
+            (r#"{"prefix":"x","difficulty":8,"options":{"maxAttempts":-1}}"#, "non-negative integer (0 for unlimited)"),
+            (r#"{"prefix":"x","difficulty":8,"options":{"maxAttempts":9007199254740992}}"#, "non-negative integer (0 for unlimited)"),
+            (r#"{"prefix":"x","difficulty":8,"options":{"maxAttempts":1.5}}"#, "non-negative integer (0 for unlimited)"),
+            (r#"{"prefix":"x","difficulty":8,"options":{"maxAttempts":"10"}}"#, "non-negative integer (0 for unlimited)"),
+            (r#"{"prefix":"x","difficulty":8,"options":{"suffix":5}}"#, "suffix"),
+            (r#"{"difficulty":8}"#, "prefix"),
+            (r#"{"prefix":"x","difficulty":8,"options":"hex"}"#, "options"),
+            (r#"not-json"#, "JSON"),
+        ];
+        for (request, needle) in cases {
+            let response: Value =
+                serde_json::from_str(&host_solve_pow_json(request, &abort)).unwrap();
+            let error = response["__err"].as_str().unwrap_or("");
+            assert!(
+                error.contains(needle),
+                "request {request} -> {response}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn crypto_solve_pow_returns_a_valid_nonce_and_attempt_count() {
+        let outcome = execute_sandbox(fast_timeout(input(
+            r#"
+const result = ctx.crypto.solvePow('abc', 10);
+return { message: result.nonce + '|' + result.attempts + '|' + result.hash };
+"#,
+        )))
+        .await;
+        assert!(outcome.success, "{:?}", outcome.error);
+        let message = outcome.message.expect("solvePow result message");
+        let mut parts = message.split('|');
+        let nonce = parts.next().expect("nonce");
+        let attempts = parts.next().expect("attempts");
+        let hash = parts.next().expect("hash");
+        assert_eq!(nonce.len(), 8, "{nonce}");
+        assert!(is_lower_hex(nonce.as_bytes()), "{nonce}");
+        let attempts: u64 = attempts.parse().expect("attempts is an integer");
+        assert_eq!(attempts, u64::from_str_radix(nonce, 16).unwrap() + 1);
+        assert_eq!(hash, sha256_hex_of(&format!("abc{nonce}")));
+        assert!(pow_digest_matches_difficulty(
+            &hex::decode(hash).unwrap(),
+            10
+        ));
+    }
+
+    #[tokio::test]
+    async fn crypto_solve_pow_accepts_options_and_surfaces_host_errors() {
+        let outcome = execute_sandbox(fast_timeout(input(
+            r#"
+const result = ctx.crypto.solvePow('js-options-', 8, {
+  algorithm: 'sha256',
+  nonceFormat: 'decimal',
+  suffix: '-tail',
+});
+let badDifficulty = '';
+try { ctx.crypto.solvePow('x', -1); } catch (error) { badDifficulty = String(error.message || error); }
+let badFormat = '';
+try { ctx.crypto.solvePow('x', 8, { nonceFormat: 'base64' }); } catch (error) { badFormat = String(error.message || error); }
+return { message: [result.nonce, result.attempts, result.hash, badDifficulty, badFormat].join('|') };
+"#,
+        )))
+        .await;
+        assert!(outcome.success, "{:?}", outcome.error);
+        let message = outcome.message.expect("solvePow options result message");
+        let mut parts = message.split('|');
+        let nonce = parts.next().expect("nonce");
+        let attempts = parts.next().expect("attempts");
+        let hash = parts.next().expect("hash");
+        let bad_difficulty = parts.next().expect("badDifficulty error");
+        let bad_format = parts.next().expect("badFormat error");
+        assert!(
+            !nonce.is_empty() && nonce.bytes().all(|byte| byte.is_ascii_digit()),
+            "{nonce}"
+        );
+        assert_eq!(attempts.parse::<u64>().unwrap(), nonce.parse::<u64>().unwrap() + 1);
+        assert_eq!(hash, sha256_hex_of(&format!("js-options-{nonce}-tail")));
+        assert!(pow_digest_matches_difficulty(
+            &hex::decode(hash).unwrap(),
+            8
+        ));
+        assert!(bad_difficulty.contains("0 and 256"), "{bad_difficulty}");
+        assert!(
+            bad_format.contains("Unsupported PoW nonceFormat"),
+            "{bad_format}"
         );
     }
 

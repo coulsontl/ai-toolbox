@@ -20,6 +20,7 @@ const DEFAULT_LOGIN_PATH = '/api/user/login?turnstile=';
 const DEFAULT_LOGOUT_PATH = '/api/user/logout';
 const DEFAULT_SELF_PATH = '/api/user/self';
 const DEFAULT_CHECKIN_PATH = '/api/user/checkin';
+const POW_CHALLENGE_PATH = '/api/user/pow/challenge';
 const VELOERA_CHECKIN_PATH = '/api/user/check_in';
 const VELOERA_STATUS_PATH = '/api/user/check_in_status';
 const ANYROUTER_SIGN_IN_PATH = '/api/user/sign_in';
@@ -83,6 +84,16 @@ function resolveConfiguredCheckinPath(ctx) {
 
 function isPreviewTrigger(ctx) { return Boolean(ctx && ctx.task && ctx.task.trigger === 'preview'); }
 function hasBaseUrl(ctx) { return Boolean(String((ctx.form && ctx.form.baseUrl) || '').trim()); }
+
+function getChallengeMode(ctx) {
+  const raw = String((ctx && ctx.form && ctx.form.challengeMode) || 'auto').trim().toLowerCase();
+  return ['auto', 'pow', 'turnstile', 'both', 'off'].includes(raw) ? raw : 'auto';
+}
+
+function getCfClearanceMode(ctx) {
+  const raw = String((ctx && ctx.form && ctx.form.cfClearanceMode) || 'auto').trim().toLowerCase();
+  return ['auto', 'always', 'off'].includes(raw) ? raw : 'auto';
+}
 
 // ---------------------------------------------------------------------------
 // Pure JS bytes / base64 / SHA-256 / SHA-1 / HMAC / Base32 / TOTP / RSA-OAEP
@@ -722,8 +733,38 @@ function isCloudflareChallengeResponse(res) {
 
 function createSiteHttp(ctx, baseUrl) {
   const siteBase = String(baseUrl || '');
+  const cfMode = getCfClearanceMode(ctx);
+  let cfClearancePrewarmed = false;
+  async function prewarmCfClearance() {
+    if (isPreviewTrigger(ctx)) {
+      throw new Error('当前站点已配置强制预先通过 CF 整页挑战，预览模式不会调用 CF 自动求解服务，请保存并启用任务后重试');
+    }
+    if (!solverIsUsable(ctx, 'solveCfClearance')) {
+      throw new Error('当前站点已配置强制预先通过 CF 整页挑战，但 CF 自动求解未启用或不可用，请在定时任务页配置并启用「CF 自动求解」后重试');
+    }
+    let solution;
+    try {
+      solution = await ctx.captcha.solveCfClearance({ url: joinUrl(siteBase, '/login') });
+    } catch (error) {
+      const reason = errorMessage(error);
+      const proxyHint = /ERROR_PROXY_REQUIRED|proxy is required/i.test(reason)
+        ? '；请在任务页「CF 自动求解」中选择可用的 HTTP 出口代理后重试'
+        : '';
+      throw new Error(`预求解 CF 整页挑战失败：${reason}${proxyHint}`);
+    }
+    await writeCfClearanceState(ctx, siteBase, solution, solution && solution.userAgent);
+    ctx.log(`CF 整页挑战预求解完成（${siteBase}）`);
+  }
   async function send(method, url, body, init) {
     await ensureCfClearanceLoaded(ctx, siteBase);
+    if (cfMode === 'always' && !cfClearancePrewarmed) {
+      if (cfClearanceState.cookie) {
+        cfClearancePrewarmed = true;
+      } else {
+        await prewarmCfClearance();
+        cfClearancePrewarmed = true;
+      }
+    }
     const requestInit = { ...(init || {}) };
     requestInit.headers = applyCfClearanceHeaders(siteBase, requestInit.headers);
     if (method === 'POST') return await ctx.http.post(url, body, requestInit);
@@ -734,6 +775,7 @@ function createSiteHttp(ctx, baseUrl) {
     if (!siteBase) return res;
     let solveCount = 0;
     while (isCloudflareChallengeResponse(res) && solveCount < 2) {
+      if (cfMode === 'off') break;
       if (cfClearanceState.cookie) await clearCfClearanceState(ctx);
       if (!solverIsUsable(ctx, 'solveCfClearance')) break;
       let solution;
@@ -771,6 +813,13 @@ function siteHttp(ctx, baseUrl) {
   return client;
 }
 
+function resolveTurnstileSiteKey(ctx, siteInfo) {
+  const configured = String((ctx && ctx.form && ctx.form.turnstileSiteKey) || '').trim();
+  if (configured) return configured;
+  const status = siteInfo && siteInfo.status ? siteInfo.status : null;
+  return status && typeof status.turnstile_site_key === 'string' ? status.turnstile_site_key.trim() : '';
+}
+
 async function solveTurnstileFor(ctx, siteInfo, purposeLabel) {
   if (isPreviewTrigger(ctx)) {
     throw new Error('预览模式不会调用 CF 自动求解服务，无法自动完成 Turnstile 人机验证；请保存并启用任务后重试，或改用「访问令牌」或「浏览器 Cookie」认证');
@@ -778,10 +827,9 @@ async function solveTurnstileFor(ctx, siteInfo, purposeLabel) {
   if (!solverIsUsable(ctx, 'solveTurnstile')) {
     throw new Error('当前无法调用 CF 自动求解服务，无法自动完成 Turnstile 人机验证（请在定时任务页配置并启用「CF 自动求解」，或改用「访问令牌」或「浏览器 Cookie」认证）');
   }
-  const status = siteInfo && siteInfo.status ? siteInfo.status : null;
-  const sitekey = status && typeof status.turnstile_site_key === 'string' ? status.turnstile_site_key.trim() : '';
+  const sitekey = resolveTurnstileSiteKey(ctx, siteInfo);
   if (!sitekey) {
-    throw new Error('站点已开启 Turnstile 人机验证，但 /api/status 未提供 turnstile_site_key，无法自动求解；请在定时任务页确认 CF 自动求解配置，或改用「访问令牌」或「浏览器 Cookie」认证');
+    throw new Error('站点已开启 Turnstile 人机验证，但缺少 Turnstile Site Key，无法自动求解；可在高级设置手动填写 Turnstile Site Key，或改用「访问令牌」或「浏览器 Cookie」认证');
   }
   let result;
   try {
@@ -981,13 +1029,20 @@ async function performLogin(ctx, siteInfo) {
     throw new Error('该站点已关闭密码登录（password_login_enabled=false），请在「认证方式」中选择「访问令牌」或「浏览器 Cookie」');
   }
   const statusTurnstile = Boolean(status && status.turnstile_check === true);
-  if (statusTurnstile) {
+  const powConfig = resolvePowConfig(ctx);
+  const plan = resolveChallengePlan(ctx, siteInfo, 'login');
+  let turnstileToken = '';
+  if (plan.needTurnstile) {
     if (isPreviewTrigger(ctx)) {
       throw new Error('预览模式不会调用 CF 自动求解服务，无法自动完成 Turnstile 人机验证；请保存并启用任务后重试，或改用「访问令牌」或「浏览器 Cookie」认证');
     }
     if (!solverIsUsable(ctx, 'solveTurnstile')) {
-      throw new Error('该站点已开启 Turnstile 人机验证，无法自动完成密码登录（请在定时任务页配置并启用「CF 自动求解」，或改用「访问令牌」或「浏览器 Cookie」认证）');
+      const reason = plan.strictTurnstile || statusTurnstile
+        ? '该站点已开启 Turnstile 人机验证，无法自动完成密码登录'
+        : '当前无法调用 CF 自动求解服务，无法自动完成 Turnstile 人机验证';
+      throw new Error(`${reason}（请在定时任务页配置并启用「CF 自动求解」，或改用「访问令牌」或「浏览器 Cookie」认证）`);
     }
+    turnstileToken = await solveTurnstileFor(ctx, siteInfo, '登录');
   }
   let payload = { username, password };
   if (status && status.password_login_encryption_enabled === true) {
@@ -996,24 +1051,79 @@ async function performLogin(ctx, siteInfo) {
     payload = { username, password_encrypted: encryptedPassword, encryption_key_id: keyInfo.kid };
     ctx.log('已使用站点公钥完成登录密码 RSA-OAEP-SHA256 加密');
   }
-  const buildLoginUrl = () => joinUrl(baseUrl, String(ctx.form.loginPath || '').trim() || DEFAULT_LOGIN_PATH);
-  let loginUrl = buildLoginUrl();
-  if (statusTurnstile) {
-    const turnstileToken = await solveTurnstileFor(ctx, siteInfo, '登录');
-    loginUrl = withQueryParam(loginUrl, 'turnstile', turnstileToken);
+  let powSolution = null;
+  if (plan.needPow) {
+    const acquired = await acquirePowSolution(ctx, siteInfo, null, 'login', powConfig);
+    if (acquired.status === 'not_found') {
+      if (plan.strictPow) throw new Error(`获取 PoW 挑战失败：${acquired.message}`);
+      ctx.log('站点未提供 PoW 挑战接口，跳过 PoW 继续登录:', acquired.message);
+    } else if (acquired.status === 'auth_required') {
+      throw new Error(`获取 PoW 挑战失败：${acquired.message}`);
+    } else {
+      powSolution = acquired;
+    }
   }
+  const baseLoginUrl = joinUrl(baseUrl, String(ctx.form.loginPath || '').trim() || DEFAULT_LOGIN_PATH);
+  const baseLoginHeaders = buildSiteHeaders(baseUrl, '/login');
+  let prepared = applyChallengeToRequest(baseLoginUrl, payload, baseLoginHeaders, turnstileToken, powSolution, powConfig);
+  let loginUrl = prepared.url;
+  let loginBody = prepared.body;
+  let loginHeaders = prepared.headers;
   ctx.log('发起登录请求:', redactUrlForLog(loginUrl));
-  let res = await siteHttp(ctx, baseUrl).post(loginUrl, payload, { headers: buildSiteHeaders(baseUrl, '/login') });
+  let res = await siteHttp(ctx, baseUrl).post(loginUrl, loginBody, { headers: loginHeaders });
   let data = parseJsonSafe(res.body);
-  if (
-    isRecord(data) && data.success !== true &&
-    isTurnstileMessage(extractApiMessage(data, res)) &&
-    solverIsUsable(ctx, 'solveTurnstile')
-  ) {
-    const retryToken = await solveTurnstileFor(ctx, siteInfo, '登录');
-    loginUrl = withQueryParam(buildLoginUrl(), 'turnstile', retryToken);
-    ctx.log('登录提示 Turnstile 校验失败，重新求解后重试:', redactUrlForLog(loginUrl));
-    res = await siteHttp(ctx, baseUrl).post(loginUrl, payload, { headers: buildSiteHeaders(baseUrl, '/login') });
+  const loginSucceeded = (response, responseBody) =>
+    Boolean(response && response.ok) && isRecord(responseBody) && responseBody.success === true;
+  let turnstileRetried = false;
+  let powRetries = 0;
+  while (!loginSucceeded(res, data)) {
+    if (getChallengeMode(ctx) === 'off') break;
+    if (!isRecord(data)) break;
+    const failureMessage = extractApiMessage(data, res);
+    const powMode = String((status && status.pow_mode) || '').trim().toLowerCase();
+    const canRetryTurnstile = isTurnstileMessage(failureMessage) && plan.allowTurnstileRetry && !turnstileRetried;
+    const solverAvailable = solverIsUsable(ctx, 'solveTurnstile');
+    const retryWithPowFromTurnstile = canRetryTurnstile && !solverAvailable &&
+      getChallengeMode(ctx) === 'auto' && Boolean(status && status.pow_enabled === true) &&
+      powMode === 'fallback' && powRetries < 2;
+    let retryLogMessage = '';
+    if (canRetryTurnstile && solverAvailable) {
+      turnstileRetried = true;
+      turnstileToken = await solveTurnstileFor(ctx, siteInfo, '登录');
+      if (powSolution || plan.needPow) {
+        const refreshed = await acquirePowSolution(ctx, siteInfo, null, 'login', powConfig);
+        if (refreshed.status !== 'ok') throw new Error(`获取 PoW 挑战失败：${refreshed.message}`);
+        powSolution = refreshed;
+      }
+      retryLogMessage = '登录提示 Turnstile 校验失败，重新求解后重试:';
+    } else if (
+      retryWithPowFromTurnstile ||
+      (!canRetryTurnstile && isPowMessage(failureMessage) && plan.allowPowRetry && powRetries < 2)
+    ) {
+      powRetries += 1;
+      if (turnstileToken) {
+        if (plan.allowTurnstileRetry && solverAvailable && !turnstileRetried) {
+          turnstileRetried = true;
+          turnstileToken = await solveTurnstileFor(ctx, siteInfo, '登录');
+        } else if (!plan.needTurnstile) {
+          turnstileToken = '';
+        } else {
+          break;
+        }
+      }
+      const refreshed = await acquirePowSolution(ctx, siteInfo, null, 'login', powConfig);
+      if (refreshed.status !== 'ok') throw new Error(`获取 PoW 挑战失败：${refreshed.message}`);
+      powSolution = refreshed;
+      retryLogMessage = '登录提示 PoW 校验失败，重新获取挑战并计算后重试:';
+    } else {
+      break;
+    }
+    prepared = applyChallengeToRequest(baseLoginUrl, payload, baseLoginHeaders, turnstileToken, powSolution, powConfig);
+    loginUrl = prepared.url;
+    loginBody = prepared.body;
+    loginHeaders = prepared.headers;
+    ctx.log(retryLogMessage, redactUrlForLog(loginUrl));
+    res = await siteHttp(ctx, baseUrl).post(loginUrl, loginBody, { headers: loginHeaders });
     data = parseJsonSafe(res.body);
   }
   if (!res.ok || !isRecord(data)) throw new Error(`登录失败：${describeFailure(classifyResponseFailure(res, data))}`);
@@ -1579,38 +1689,475 @@ async function readVeloeraCheckinStatus(ctx, baseUrl, session, siteInfo) {
 }
 
 // ---------------------------------------------------------------------------
+// PoW (Proof-of-Work) challenge support
+// ---------------------------------------------------------------------------
+
+// Match only PoW failures; the standalone word "pow" keeps unrelated messages
+// such as "insufficient power" from triggering a PoW retry.
+const POW_ERROR_HINTS = [
+  'challenge', 'nonce', 'required', 'missing', 'invalid', 'expired', 'fail', 'verify', 'verification',
+  '校验', '验证', '失败', '无效', '过期', '缺少', '必填', '错误',
+];
+
+const DEFAULT_POW_CONFIG = Object.freeze({
+  method: 'GET',
+  requestBody: null,
+  challengeIdPath: 'data.challenge_id',
+  prefixPath: 'data.prefix',
+  difficultyPath: 'data.difficulty',
+  nonceFormat: 'hex8',
+  suffix: '',
+  algorithm: 'sha256',
+  submitIn: 'query',
+  challengeParam: 'pow_challenge',
+  nonceParam: 'pow_nonce',
+  hashParam: '',
+  maxAttempts: null,
+  maxDifficulty: 28,
+});
+
+const POW_NONCE_FORMATS = ['hex8', 'decimal', 'hex'];
+const POW_SUBMIT_LOCATIONS = ['query', 'body', 'header'];
+const POW_NONCE_PATTERNS = {
+  hex8: /^[0-9a-f]{8}$/,
+  decimal: /^\d+$/,
+  hex: /^[0-9a-f]+$/,
+};
+
+function isPowMessage(message) {
+  const normalized = String(message || '').toLowerCase();
+  if (!normalized) return false;
+  const mentionsPow =
+    /(^|[^a-z])pow([^a-z]|$)/i.test(normalized) ||
+    /proof[\s_-]*of[\s_-]*work/.test(normalized) ||
+    normalized.includes('工作量证明') ||
+    normalized.includes('算力验证') ||
+    normalized.includes('算力校验');
+  if (!mentionsPow) return false;
+  return includesAnyHint(normalized, POW_ERROR_HINTS);
+}
+
+function renderTemplateValue(value, vars) {
+  if (typeof value === 'string') {
+    return value.replace(/\{\{\s*action\s*\}\}/g, String(vars && vars.action !== undefined ? vars.action : ''));
+  }
+  if (Array.isArray(value)) return value.map((item) => renderTemplateValue(item, vars));
+  if (isRecord(value)) {
+    const rendered = {};
+    for (const [key, item] of Object.entries(value)) rendered[key] = renderTemplateValue(item, vars);
+    return rendered;
+  }
+  return value;
+}
+
+function readJsonPath(root, pathExpr) {
+  const raw = String(pathExpr === undefined || pathExpr === null ? '' : pathExpr).trim();
+  if (!raw || raw === '$' || raw === '$.') return root;
+  const stripped = raw.startsWith('$.') ? raw.slice(2) : raw.startsWith('$') ? raw.slice(1) : raw;
+  if (!stripped) return root;
+  let current = root;
+  for (const segment of stripped.split('.')) {
+    if (!segment) continue;
+    if (Array.isArray(current) && /^\d+$/.test(segment)) {
+      current = current[Number(segment)];
+    } else if (isRecord(current)) {
+      current = current[segment];
+    } else {
+      return undefined;
+    }
+    if (current === undefined) return undefined;
+  }
+  return current;
+}
+
+function resolvePowConfig(ctx) {
+  const form = (ctx && ctx.form) || {};
+  const config = { ...DEFAULT_POW_CONFIG, challengePath: String(form.powChallengePath || '').trim() };
+  const raw = String(form.powCustomConfig || '').trim();
+  if (!raw) return config;
+  let parsed;
+  try { parsed = JSON.parse(raw); } catch (error) {
+    throw new Error(`PoW 自定义协议 JSON 解析失败：${errorMessage(error)}`);
+  }
+  if (!isRecord(parsed)) throw new Error('PoW 自定义协议 JSON 必须是一个对象');
+  const hasValue = (key) => hasOwn(parsed, key) && parsed[key] !== null && parsed[key] !== undefined;
+  if (hasValue('method')) {
+    if (typeof parsed.method !== 'string') throw new Error('PoW 自定义配置的 method 必须是字符串（GET 或 POST）');
+    const method = parsed.method.trim().toUpperCase();
+    if (method !== 'GET' && method !== 'POST') throw new Error('PoW 自定义配置的 method 仅支持 GET 或 POST');
+    config.method = method;
+  }
+  if (hasOwn(parsed, 'requestBody') && parsed.requestBody !== undefined) {
+    config.requestBody = parsed.requestBody;
+  }
+  if (hasValue('challengeIdPath')) {
+    if (typeof parsed.challengeIdPath !== 'string') throw new Error('PoW 自定义配置的 challengeIdPath 必须是字符串');
+    config.challengeIdPath = parsed.challengeIdPath.trim();
+  }
+  for (const key of ['prefixPath', 'difficultyPath']) {
+    if (hasValue(key)) {
+      if (typeof parsed[key] !== 'string' || !parsed[key].trim()) {
+        throw new Error(`PoW 自定义配置的 ${key} 必须是非空字符串`);
+      }
+      config[key] = parsed[key].trim();
+    }
+  }
+  if (hasValue('nonceFormat')) {
+    if (typeof parsed.nonceFormat !== 'string') throw new Error('PoW 自定义配置的 nonceFormat 必须是字符串');
+    const nonceFormat = parsed.nonceFormat.trim().toLowerCase();
+    if (!POW_NONCE_FORMATS.includes(nonceFormat)) {
+      throw new Error('PoW 自定义配置的 nonceFormat 仅支持 hex8、decimal 或 hex');
+    }
+    config.nonceFormat = nonceFormat;
+  }
+  if (hasValue('suffix')) {
+    if (typeof parsed.suffix !== 'string') throw new Error('PoW 自定义配置的 suffix 必须是字符串');
+    config.suffix = parsed.suffix;
+  }
+  if (hasValue('algorithm')) {
+    if (typeof parsed.algorithm !== 'string') throw new Error('PoW 自定义配置的 algorithm 必须是字符串');
+    const algorithm = parsed.algorithm.trim().toLowerCase();
+    if (algorithm !== 'sha256') throw new Error('PoW 自定义配置的 algorithm 仅支持 sha256');
+    config.algorithm = algorithm;
+  }
+  if (hasValue('submitIn')) {
+    if (typeof parsed.submitIn !== 'string') throw new Error('PoW 自定义配置的 submitIn 必须是字符串');
+    const submitIn = parsed.submitIn.trim().toLowerCase();
+    if (!POW_SUBMIT_LOCATIONS.includes(submitIn)) {
+      throw new Error('PoW 自定义配置的 submitIn 仅支持 query、body 或 header');
+    }
+    config.submitIn = submitIn;
+  }
+  for (const key of ['challengeParam', 'nonceParam', 'hashParam']) {
+    if (hasValue(key)) {
+      if (typeof parsed[key] !== 'string') throw new Error(`PoW 自定义配置的 ${key} 必须是字符串`);
+      config[key] = parsed[key].trim();
+    }
+  }
+  if (hasValue('maxAttempts')) {
+    const maxAttempts = parsed.maxAttempts;
+    if (
+      typeof maxAttempts !== 'number' || !Number.isInteger(maxAttempts) ||
+      maxAttempts < 0 || maxAttempts > Number.MAX_SAFE_INTEGER
+    ) {
+      throw new Error('PoW 自定义配置的 maxAttempts 必须是非负整数（0 表示不限次数）');
+    }
+    config.maxAttempts = maxAttempts;
+  }
+  if (hasValue('maxDifficulty')) {
+    const maxDifficulty = parsed.maxDifficulty;
+    if (typeof maxDifficulty !== 'number' || !Number.isInteger(maxDifficulty) || maxDifficulty < 0 || maxDifficulty > 256) {
+      throw new Error('PoW 自定义配置的 maxDifficulty 必须是 0 到 256 之间的整数');
+    }
+    config.maxDifficulty = maxDifficulty;
+  }
+  return config;
+}
+
+function resolveChallengePlan(ctx, siteInfo, purpose) {
+  const mode = getChallengeMode(ctx);
+  if (mode === 'off') {
+    return { needTurnstile: false, needPow: false, allowTurnstileRetry: false, allowPowRetry: false, strictTurnstile: false, strictPow: false };
+  }
+  if (mode === 'pow') {
+    return { needTurnstile: false, needPow: true, allowTurnstileRetry: false, allowPowRetry: true, strictTurnstile: false, strictPow: true };
+  }
+  if (mode === 'turnstile') {
+    return { needTurnstile: true, needPow: false, allowTurnstileRetry: true, allowPowRetry: false, strictTurnstile: true, strictPow: false };
+  }
+  if (mode === 'both') {
+    return { needTurnstile: true, needPow: true, allowTurnstileRetry: true, allowPowRetry: true, strictTurnstile: true, strictPow: true };
+  }
+  const status = siteInfo && isRecord(siteInfo.status) ? siteInfo.status : null;
+  const powEnabled = Boolean(status && status.pow_enabled === true);
+  const powMode = String((status && status.pow_mode) || '').trim().toLowerCase();
+  const statusTurnstile = Boolean(status && status.turnstile_check === true);
+  let needPow = false;
+  let needTurnstile = false;
+  if (powEnabled) {
+    if (powMode === 'replace') {
+      needPow = true;
+    } else if (powMode === 'fallback') {
+      if (statusTurnstile && solverIsUsable(ctx, 'solveTurnstile')) {
+        needTurnstile = purpose === 'login';
+        needPow = false;
+      } else {
+        needPow = true;
+      }
+    } else {
+      needPow = true;
+      needTurnstile = purpose === 'login' ? statusTurnstile : statusTurnstile && solverIsUsable(ctx, 'solveTurnstile');
+    }
+  } else {
+    needTurnstile = purpose === 'login' && statusTurnstile;
+  }
+  return {
+    needTurnstile,
+    needPow,
+    allowTurnstileRetry: true,
+    allowPowRetry: true,
+    strictPow: false,
+    strictTurnstile: purpose === 'login' && needTurnstile,
+  };
+}
+
+function buildPowChallengeUrl(baseUrl, action, powConfig) {
+  const challengePath = String((powConfig && powConfig.challengePath) || '').trim();
+  if (!challengePath) {
+    return withQueryParam(joinUrl(baseUrl, POW_CHALLENGE_PATH), 'action', action);
+  }
+  return joinUrl(baseUrl, renderTemplateValue(challengePath, { action }));
+}
+
+async function fetchPowChallenge(ctx, siteInfo, session, action, powConfig) {
+  const baseUrl = siteInfo.baseUrl;
+  const url = buildPowChallengeUrl(baseUrl, action, powConfig);
+  const headers = session
+    ? buildAuthHeaders(baseUrl, session, '/console')
+    : buildSiteHeaders(baseUrl, '/login');
+  let res;
+  try {
+    if (powConfig.method === 'POST') {
+      const requestBody = renderTemplateValue(
+        powConfig.requestBody === null || powConfig.requestBody === undefined ? {} : powConfig.requestBody,
+        { action },
+      );
+      res = await siteHttp(ctx, baseUrl).post(url, requestBody, { headers });
+    } else {
+      res = await siteHttp(ctx, baseUrl).get(url, { headers });
+    }
+  } catch (error) {
+    throw new Error(`获取 PoW 挑战失败：${errorMessage(error)}`);
+  }
+  const data = parseJsonSafe(res.body);
+  const nextSession = session ? await syncResponseCookies(ctx, session, res) : session;
+  const apiFailed = !res.ok || (isRecord(data) && data.success === false);
+  if (res.status === 401 || (apiFailed && classifyResponseFailure(res, data).status === 'auth_required')) {
+    return { ok: false, status: 'auth_required', httpStatus: res.status, message: extractApiMessage(data, res), session: nextSession };
+  }
+  if (res.status === 404 || res.status === 405) {
+    return { ok: false, status: 'not_found', httpStatus: res.status, message: `站点未提供挑战接口（HTTP ${res.status}）`, session: nextSession };
+  }
+  if (!isRecord(data)) {
+    throw new Error(`获取 PoW 挑战失败：响应不是有效的 JSON（HTTP ${res.status}）`);
+  }
+  if (!res.ok || data.success === false) {
+    throw new Error(`获取 PoW 挑战失败：${extractApiMessage(data, res)}`);
+  }
+  let challengeId = '';
+  if (powConfig.challengeIdPath) {
+    const rawChallengeId = readJsonPath(data, powConfig.challengeIdPath);
+    challengeId = typeof rawChallengeId === 'string'
+      ? rawChallengeId.trim()
+      : typeof rawChallengeId === 'number' && Number.isFinite(rawChallengeId)
+        ? String(rawChallengeId)
+        : '';
+    if (!challengeId) throw new Error('获取 PoW 挑战失败：响应缺少有效的 challenge_id');
+  }
+  const rawPrefix = readJsonPath(data, powConfig.prefixPath);
+  const prefix = typeof rawPrefix === 'string' ? rawPrefix : '';
+  if (!prefix.trim()) throw new Error('获取 PoW 挑战失败：响应缺少有效的 prefix');
+  const rawDifficulty = readJsonPath(data, powConfig.difficultyPath);
+  const requiredBits = typeof rawDifficulty === 'number'
+    ? rawDifficulty
+    : typeof rawDifficulty === 'string' && rawDifficulty.trim() ? Number(rawDifficulty) : NaN;
+  if (!Number.isFinite(requiredBits) || requiredBits < 0 || !Number.isInteger(requiredBits)) {
+    throw new Error('获取 PoW 挑战失败：响应缺少有效的 difficulty');
+  }
+  if (requiredBits > powConfig.maxDifficulty) {
+    throw new Error(`PoW 挑战难度（${requiredBits} bit）超过安全上限（${powConfig.maxDifficulty} bit），已拒绝计算`);
+  }
+  return { ok: true, challenge: { challengeId, prefix, difficulty: requiredBits }, session: nextSession };
+}
+
+/**
+ * Delegates the nonce search to the sandbox's native `ctx.crypto.solvePow` so
+ * the loop runs in Rust instead of crossing the QuickJS boundary per hash.
+ */
+function solvePowChallenge(ctx, prefix, difficulty, powConfig) {
+  if (!ctx || !ctx.crypto || typeof ctx.crypto.solvePow !== 'function') {
+    throw new Error('沙箱缺少 PoW 求解能力，无法完成 PoW 挑战计算');
+  }
+  const requiredBits = Math.max(0, Math.floor(Number(difficulty) || 0));
+  ctx.log(`开始计算 PoW 挑战：难度 ${requiredBits} bit`);
+  const solveOptions = {
+    algorithm: powConfig.algorithm,
+    nonceFormat: powConfig.nonceFormat,
+    suffix: powConfig.suffix,
+  };
+  if (powConfig.maxAttempts !== null) solveOptions.maxAttempts = powConfig.maxAttempts;
+  const result = ctx.crypto.solvePow(String(prefix), requiredBits, solveOptions);
+  const nonce = isRecord(result) && typeof result.nonce === 'string' ? result.nonce : '';
+  const attempts = isRecord(result) && result.attempts !== null && result.attempts !== undefined
+    ? Number(result.attempts)
+    : NaN;
+  const hash = isRecord(result) && typeof result.hash === 'string' ? result.hash : '';
+  const noncePattern = POW_NONCE_PATTERNS[powConfig.nonceFormat] || POW_NONCE_PATTERNS.hex8;
+  if (!noncePattern.test(nonce) || !Number.isFinite(attempts) || attempts < 0 || !/^[0-9a-f]{64}$/.test(hash)) {
+    throw new Error('PoW 挑战计算结果无效：沙箱未返回合法的 nonce、尝试次数或哈希');
+  }
+  ctx.log(`PoW 挑战计算完成：难度 ${requiredBits} bit，格式 ${powConfig.nonceFormat}，尝试 ${attempts} 次，nonce ${nonce}`);
+  return { nonce, attempts, hash };
+}
+
+async function acquirePowSolution(ctx, siteInfo, session, action, powConfig) {
+  const fetched = await fetchPowChallenge(ctx, siteInfo, session, action, powConfig);
+  if (!fetched.ok) {
+    return { status: fetched.status, httpStatus: fetched.httpStatus, message: fetched.message, session: fetched.session };
+  }
+  const solved = solvePowChallenge(ctx, fetched.challenge.prefix, fetched.challenge.difficulty, powConfig);
+  return {
+    status: 'ok',
+    challengeId: fetched.challenge.challengeId,
+    nonce: solved.nonce,
+    hash: solved.hash,
+    attempts: solved.attempts,
+    difficulty: fetched.challenge.difficulty,
+    session: fetched.session,
+  };
+}
+
+function applyChallengeToRequest(baseUrl, baseBody, baseHeaders, turnstileToken, powSolution, powConfig) {
+  let url = String(baseUrl || '');
+  const body = { ...(baseBody || {}) };
+  const headers = { ...(baseHeaders || {}) };
+  if (turnstileToken) url = withQueryParam(url, 'turnstile', turnstileToken);
+  if (powSolution) {
+    const submitIn = (powConfig && powConfig.submitIn) || 'query';
+    const entries = [];
+    if (powSolution.challengeId && powConfig && powConfig.challengeParam) {
+      entries.push([powConfig.challengeParam, powSolution.challengeId]);
+    }
+    if (powSolution.nonce && powConfig && powConfig.nonceParam) {
+      entries.push([powConfig.nonceParam, powSolution.nonce]);
+    }
+    if (powSolution.hash && powConfig && powConfig.hashParam) {
+      entries.push([powConfig.hashParam, powSolution.hash]);
+    }
+    for (const [name, value] of entries) {
+      if (submitIn === 'body') body[name] = value;
+      else if (submitIn === 'header') headers[name] = value;
+      else url = withQueryParam(url, name, value);
+    }
+  }
+  return { url, body, headers };
+}
+
+// ---------------------------------------------------------------------------
 // Generic check-in submitter + readback confirmation
 // ---------------------------------------------------------------------------
 
-async function submitProtocolCheckin(ctx, siteInfo, session, protocol, pathPart, extraHeaders) {
+async function submitProtocolCheckin(ctx, siteInfo, session, protocol, pathPart, extraHeaders, options = {}) {
   const baseUrl = siteInfo.baseUrl;
   const baseCheckinUrl = joinUrl(baseUrl, pathPart);
-  let url = baseCheckinUrl;
+  const powConfig = resolvePowConfig(ctx);
+  const plan = resolveChallengePlan(ctx, siteInfo, 'checkin');
+  const skipPrePow = Boolean(options && options.skipPrePow) && !plan.strictPow;
+  let activeSession = session;
+  let turnstileToken = '';
+  let powSolution = null;
+
+  if (plan.needTurnstile) {
+    if (!solverIsUsable(ctx, 'solveTurnstile')) {
+      if (plan.strictTurnstile) {
+        // Raises the preview / unavailable error with recovery hints.
+        await solveTurnstileFor(ctx, siteInfo, '签到');
+      }
+    } else {
+      turnstileToken = await solveTurnstileFor(ctx, siteInfo, '签到');
+    }
+  }
+  if (plan.needPow && !skipPrePow) {
+    const acquired = await acquirePowSolution(ctx, siteInfo, activeSession, 'checkin', powConfig);
+    if (acquired.status === 'auth_required') {
+      return { status: 'auth_required', httpStatus: acquired.httpStatus, message: acquired.message, protocol, session: acquired.session || activeSession };
+    }
+    if (acquired.status === 'not_found') {
+      if (plan.strictPow) throw new Error(`获取 PoW 挑战失败：${acquired.message}`);
+      ctx.log('站点未提供 PoW 挑战接口，跳过 PoW 直接尝试签到:', acquired.message);
+    } else {
+      powSolution = acquired;
+      activeSession = acquired.session || activeSession;
+    }
+  }
+  const buildBaseHeaders = () => ({
+    ...buildAuthHeaders(baseUrl, activeSession, '/console'),
+    ...(extraHeaders || {}),
+  });
+  const baseBody = {};
+  let prepared = applyChallengeToRequest(baseCheckinUrl, baseBody, buildBaseHeaders(), turnstileToken, powSolution, powConfig);
+  let url = prepared.url;
+  let body = prepared.body;
+  let headers = prepared.headers;
   ctx.log('请求签到接口:', redactUrlForLog(url));
-  const headers = { ...buildAuthHeaders(baseUrl, session, '/console'), ...(extraHeaders || {}) };
-  let res = await siteHttp(ctx, baseUrl).post(url, {}, { headers });
+  let res = await siteHttp(ctx, baseUrl).post(url, body, { headers });
   if (res.status === 404 || res.status === 405) return { status: 'not_found', httpStatus: res.status, protocol };
   let data = parseJsonSafe(res.body);
   const payloadSucceeded = (response, payload) =>
     Boolean(response && response.ok) && isRecord(payload) &&
     (payload.success === true || (payload.success !== false && (payload.ret === 1 || payload.code === 0)));
   let turnstileRetried = false;
-  if (
-    !payloadSucceeded(res, data) &&
-    isTurnstileMessage(extractApiMessage(data, res)) &&
-    solverIsUsable(ctx, 'solveTurnstile') &&
-    !turnstileRetried
-  ) {
-    turnstileRetried = true;
-    const retryToken = await solveTurnstileFor(ctx, siteInfo, '签到');
-    url = withQueryParam(baseCheckinUrl, 'turnstile', retryToken);
-    ctx.log('签到提示 Turnstile 校验失败，重新求解后重试:', redactUrlForLog(url));
-    res = await siteHttp(ctx, baseUrl).post(url, {}, { headers });
+  let powRetries = 0;
+  while (!payloadSucceeded(res, data)) {
+    const failureMessage = extractApiMessage(data, res);
+    const status = isRecord(siteInfo && siteInfo.status) ? siteInfo.status : null;
+    const powMode = String((status && status.pow_mode) || '').trim().toLowerCase();
+    const canRetryTurnstile = isTurnstileMessage(failureMessage) && plan.allowTurnstileRetry && !turnstileRetried;
+    const solverAvailable = solverIsUsable(ctx, 'solveTurnstile');
+    const retryWithPowFromTurnstile = canRetryTurnstile && !solverAvailable &&
+      getChallengeMode(ctx) === 'auto' && Boolean(status && status.pow_enabled === true) &&
+      powMode === 'fallback' && powRetries < 2;
+    let retryLogMessage = '';
+    if (canRetryTurnstile && solverAvailable) {
+      turnstileRetried = true;
+      turnstileToken = await solveTurnstileFor(ctx, siteInfo, '签到');
+      if (powSolution || plan.needPow) {
+        const refreshed = await acquirePowSolution(ctx, siteInfo, activeSession, 'checkin', powConfig);
+        if (refreshed.status === 'auth_required') {
+          return { status: 'auth_required', httpStatus: refreshed.httpStatus, message: refreshed.message, protocol, session: refreshed.session || activeSession };
+        }
+        if (refreshed.status === 'not_found') throw new Error(`获取 PoW 挑战失败：${refreshed.message}`);
+        powSolution = refreshed;
+        activeSession = refreshed.session || activeSession;
+      }
+      retryLogMessage = '签到提示 Turnstile 校验失败，重新求解后重试:';
+    } else if (
+      retryWithPowFromTurnstile ||
+      (!canRetryTurnstile && isPowMessage(failureMessage) && plan.allowPowRetry && powRetries < 2)
+    ) {
+      powRetries += 1;
+      if (turnstileToken) {
+        if (plan.allowTurnstileRetry && solverAvailable && !turnstileRetried) {
+          turnstileRetried = true;
+          turnstileToken = await solveTurnstileFor(ctx, siteInfo, '签到');
+        } else if (!plan.needTurnstile) {
+          turnstileToken = '';
+        } else {
+          break;
+        }
+      }
+      const refreshed = await acquirePowSolution(ctx, siteInfo, activeSession, 'checkin', powConfig);
+      if (refreshed.status === 'auth_required') {
+        return { status: 'auth_required', httpStatus: refreshed.httpStatus, message: refreshed.message, protocol, session: refreshed.session || activeSession };
+      }
+      if (refreshed.status === 'not_found') throw new Error(`获取 PoW 挑战失败：${refreshed.message}`);
+      powSolution = refreshed;
+      activeSession = refreshed.session || activeSession;
+      retryLogMessage = '签到提示 PoW 校验失败，重新获取挑战并计算后重试:';
+    } else {
+      break;
+    }
+    prepared = applyChallengeToRequest(baseCheckinUrl, baseBody, buildBaseHeaders(), turnstileToken, powSolution, powConfig);
+    url = prepared.url;
+    body = prepared.body;
+    headers = prepared.headers;
+    ctx.log(retryLogMessage, redactUrlForLog(url));
+    res = await siteHttp(ctx, baseUrl).post(url, body, { headers });
     if (res.status === 404 || res.status === 405) return { status: 'not_found', httpStatus: res.status, protocol };
     data = parseJsonSafe(res.body);
   }
-  if (!res.ok || !isRecord(data)) return { ...classifyResponseFailure(res, data), protocol };
-  const nextSession = await syncResponseCookies(ctx, session, res);
+  if (!res.ok || !isRecord(data)) return { ...classifyResponseFailure(res, data), protocol, session: activeSession };
+  const nextSession = await syncResponseCookies(ctx, activeSession, res);
   const payload = isRecord(data.data) ? data.data : {};
   const rawMessage = extractApiMessage(data, res);
   const message = rawMessage && rawMessage !== 'HTTP 200' ? rawMessage : '';
@@ -1642,8 +2189,8 @@ async function submitProtocolCheckin(ctx, siteInfo, session, protocol, pathPart,
   return { ...failure, protocol, session: nextSession };
 }
 
-async function submitWithReadback(ctx, siteInfo, session, protocol, pathPart, extraHeaders) {
-  const result = await submitProtocolCheckin(ctx, siteInfo, session, protocol, pathPart, extraHeaders);
+async function submitWithReadback(ctx, siteInfo, session, protocol, pathPart, extraHeaders, options = {}) {
+  const result = await submitProtocolCheckin(ctx, siteInfo, session, protocol, pathPart, extraHeaders, options);
   if (result.status !== 'failed' && result.status !== 'html') return result;
   ctx.log('签到接口返回异常，回读签到状态确认是否已签到...');
   const activeSession = result.session || session;
@@ -1762,12 +2309,15 @@ async function runAutoCheckinFlow(ctx, siteInfo, session) {
   const anyResult = await submitProtocolCheckin(
     ctx, siteInfo, session, 'anyrouter', ANYROUTER_SIGN_IN_PATH,
     { 'X-Requested-With': 'XMLHttpRequest' },
+    { skipPrePow: true },
   );
   if (anyResult.status !== 'not_found' && anyResult.status !== 'html') return anyResult;
 
   tried.push(VELOERA_CHECKIN_PATH);
   const veloResult = await submitWithReadback(
     ctx, siteInfo, session, 'veloera', VELOERA_CHECKIN_PATH,
+    undefined,
+    { skipPrePow: true },
   );
   if (veloResult.status !== 'not_found' && veloResult.status !== 'html') return veloResult;
 

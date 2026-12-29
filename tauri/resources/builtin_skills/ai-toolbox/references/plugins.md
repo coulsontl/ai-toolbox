@@ -20,6 +20,32 @@ AI Toolbox 的插件体系兼容 [Magpie](https://github.com/magpie-community) �
 
 纯页面、纯 panel、纯扩展插件（`aiToolbox.tabs` / `aiToolbox.gatewayWidgets` / `aiToolbox.tray` / `aiToolbox.tasks`，以及 `runtime` 为 `node` / `binary` 的 `aiToolbox.readers`）、只声明 `magpie.privacyRules` / 合法 `magpie.privacyModels` launcher 的包、`magpie.agent` CLI Agent 插件和只读 `rquickjs` 中间件不依赖 Bun。Provider 插件、异步 `magpie.hooks`、插件 `tool` 钩子与 `search` 搜索/读页源、`runtime: "bun"` 的 Reader，以及声明了 `service` 且包含宿主入口的页面才会按需启动 Bun；规则包 launcher 由数据脱敏运行时按需启动，不走 Bun。`aiToolbox.tasks` 中只有 `runner: "host"` 的任务会在到期或手动触发时按需调用 Bun；纯 `sandbox` / `event` 任务既不启动也不下载 Bun。
 
+### 1.1 包清单识别与能力发现
+
+宿主安装探测只解析 `package.json` 的 8 个顶层字段：`name`、`version`、`description`、`main`、`exports`、`keywords`、`magpie`、`aiToolbox`。其它 npm 字段不会进入插件清单（`dependencies` / `optionalDependencies` 仅在 Git 来源物化时用于决定是否执行 `bun install`；`type` 由 Bun 自身解析）。
+
+| 清单声明 | 解析规则 |
+| --- | --- |
+| `main` / `exports` | 任一非空即视为带宿主入口（Bun 宿主按 §3.10 的入口解析顺序加载） |
+| `magpie.providers` | 插件声明的 Provider ID 列表 |
+| `magpie.middleware` / `magpie.gateway` | 字符串入口、`{ entry \| path }` 对象或 `true`（仅标记存在）；入口按 `magpie.middleware` → `magpie.gateway` → 包内自动发现的第一个文件 取第一个非空值。两者任一出现都算 `hasMiddleware` |
+| `magpie.hooks` | 字符串入口、`{ entry \| path }` 对象或 `true`（自动发现第一个 `*.hooks.*`）；`magpie.hooks` 或包内 `*.hooks.*` 都算 `hasHooks` |
+| `magpie.agent` | 包内入口 JS，或单文件 `*.agent.js` / `*.agent.mjs` |
+| `magpie.page` / `magpie.pages` | 页面声明（`magpie.pages` 非空时优先于 `magpie.page`）；`file` 或 `entry` 指向插件目录内的 `.html` / `.htm` |
+| `magpie.name` | 插件展示名；缺省回退 `package.json` 的 `name` |
+| `magpie.summary` | 多语言摘要（`{ zh, en }`）；缺省回退 `description` 作为 `en` |
+| `magpie.options` | 插件级配置对象，安装时写入 `record.options` 作为初值（见下） |
+| `magpie.privacyRules` / `magpie.privacyModels` | 见 §3.9 |
+| `keywords` | 含 `magpie-page` 时，带宿主入口的页面包仍归类为 Page（否则带宿主入口的页面包归类为 Provider 或两者）；`pi-package` 用于识别 Pi 扩展包 |
+
+**包内自动发现**：`find_file_with_suffix` 按文件名排序取第一个匹配文件；中间件后缀为 `.middleware.js` / `.middleware.mjs` / `.gateway.js` / `.gateway.mjs`，异步钩子后缀为 `.hooks.js` / `.hooks.mjs` / `.hooks.ts` / `.hooks.mts`。单文件插件（直接安装 `.js`/`.mjs`/`.ts`/`.mts` 文件）只接受上述中间件、hooks 或 `*.agent.js` / `*.agent.mjs` 后缀，其它后缀拒绝安装。
+
+**插件级 options（`magpie.options`）**：`magpie.options` 是对象，安装时写入 `record.options` 作为初值。用 `aitoolbox plugin options <id>` 读取、`aitoolbox plugin options <id> --set '<JSON 对象>'` 整体替换（L1，`PUT /v1/plugins/:id/options`，body `{ options }`）；插件页面通过 `magpie.options.get()` / `magpie.options.set(obj)` 读写同一份数据（`set` 的 compact JSON ≤ 1 MiB）。Provider 插件函数第二参数 `pluginOptions` 就是这份 options（见 §3.10）；`input.magpie.option(provider, key)` / `input.magpie.options(provider)` 读的是 `auth.options` 声明的开关值（见 §3.2），两者不是同一份数据。
+
+**页面 id 规则**：`magpie.page` 省略 `id` 时为 `default`；`magpie.pages[]` 省略 `id` 时取 `title` 的 slug（小写字母/数字/`-`，其它字符折成 `-`，去首尾 `-`，≤64 字符），`title` 为空取入口文件名去扩展名，再为空取 `page`；重复 id 自动追加 `-2` / `-3`…；`icon` 无法解析时只记录 warn 并忽略图标，不阻塞安装；`magpie.page` 的 `service` 仅在包带宿主入口时解析。
+
+**Pi 扩展包**：满足以下任一条件的包按 Pi coding agent 扩展/包加载：`package.json` 含对象型 `pi` 字段、`keywords` 含 `pi-package`、`dependencies` / `peerDependencies` 含 `@earendil-works/pi-coding-agent`（或旧 scope `@mariozechner/pi-coding-agent`），或单文件入口 `import` 了 pi 包。Pi 扩展注册的 provider 会被转换为与 OpenCode 插件等价的 `auth` / `provider` / `loader` 钩子（登录态仍存 `plugin-auth.json`，OAuth 账号 `{ type: "oauth", refresh, access, expires, … }`、API Key `{ type: "api", key }`）；请求以 Anthropic Messages 进入上游、以 Anthropic 事件返回；扩展注册的其它能力（命令、工具、渲染器、事件处理器）不参与。
+
 ## 2. 安装、市场与 CLI 接入
 
 ### 2.1 安装来源
@@ -36,6 +62,7 @@ AI Toolbox 的插件体系兼容 [Magpie](https://github.com/magpie-community) �
 4. 本机插件目录：绝对路径或 `file://` URL。本机目录是原地引用，AI Toolbox 不复制、不删除源码。
 5. 单文件中间件：`*.middleware.js`、`*.middleware.mjs`、`*.gateway.js`、`*.gateway.mjs`，在网关进程内 `rquickjs` 沙箱运行。
 6. 单文件异步钩子：`*.hooks.js`、`*.hooks.mjs`、`*.hooks.ts`、`*.hooks.mts`，在 Bun 宿主内运行；后缀与中间件、`magpie.gateway` 绝不重叠。
+7. 单文件 CLI Agent：`*.agent.js`、`*.agent.mjs`，在 `rquickjs` 只读沙箱运行（见 §7.5）。
 
 插件包、dist 清单/tgz、市场 registry 与 Bun 归档都使用同一套下载策略：先请求官方直连地址，失败最多重试 3 次（间隔 500ms / 1.5s）；只有 HTTP 429/5xx 与 timeout / connect / request / body / decode 错误会重试，其它 4xx、非法 JSON、超大响应与完整性校验失败会立即结束该源的直连重试。直连最终失败且设置里配置了 `update_github_mirror` 时，改用镜像地址再试最多 2 次——即使直连返回的是非法 JSON，只要配置了镜像仍会按兜底尝试镜像一次。dist 响应会校验响应 host（固定官方 host 或配置镜像的 origin），dist tgz 必须通过 `sha512`，Bun 归档必须匹配编译期固定的 SHA-256；任何校验失败都不安装。日志与错误消息里的镜像 URL 会经 `redact_url_userinfo` 去掉 `user:pass@`，网络错误保留完整 source 链但不会包含可能带凭据的 URL。
 
@@ -255,13 +282,15 @@ export default async function plugin(input) {
 
 要点：
 
-- `auth.loader(getAuth, provider)` 返回的 `baseURL` / `apiKey` / `headers` / `fetch` 决定上游请求怎么发。
-- `provider.models(models, ctx)` 返回模型表；`api.npm` 决定目标协议。
-- `auth.methods` 的元素类型为 `api` 或 `oauth`。`api` 方法可以只用内置 Key 输入框；声明 `prompts` + `authorize` 时可以自己追问多个字段。
+- 插件函数签名为 `(input, pluginOptions)`：`input` 是 OpenCode 兼容对象（`client` / `project` / `directory` / `worktree` / `experimental_workspace` / `serverUrl` / `$` / `magpie`），`pluginOptions` 是插件级 `magpie.options`（见 §1.1）。完整说明、入口解析与 `config` / `chat.headers` 钩子见 §3.10。
+- `auth.loader(getAuth, provider)` 返回的 `baseURL` / `apiKey` / `headers` / `fetch` 决定上游请求怎么发；`auth.refresh` / `refreshLead` / `keepAlive` 决定后台续期（见 §3.11）。
+- `provider.models(models, ctx)` 返回模型表；`ctx = { auth, signal }`，`api.npm` 决定目标协议，回退约定与超时见 §3.3。
+- `auth.methods` 的元素类型为 `api` 或 `oauth`。`api` 方法可以只用内置 Key 输入框；声明 `prompts` + `authorize` 时可以自己追问多个字段；`oauth` 的 `authorize` / `callback` / `save` 规则见 §3.11。
 - `magpie.providers` 是插件声明的 provider ID 列表；`auth.provider` 是其中实际负责登录的 ID。
 - `auth.usage` 的 `windows` 只返回真实额度窗口；窗口之间的视觉分隔（模型组竖线）由宿主按实际换行绘制，不要返回 `{ name: "│" }` 之类的伪窗口——它会污染额度快照，并在 `windows` 非空时挡住基于 `balance` 的耗尽判断。
 - `windows[]` 的额度优先用结构化 `amount` / `limit` / `unit` 表达；`display` 是宿主无法格式化额度时的兜底文本，不是与结构化额度并排显示的补充文案。宿主已经有结构化额度时不会再显示 `display`，不要用 `display` 重复同一份数字。
 - 不要手工修改 `plugin-auth.json`。凭据以 `0600` 权限保存在应用数据目录，日志会自动脱敏。
+- 完整可运行的 Provider 示例（含 `prompts`、`authorize` / `callback`、`refresh`、`provider.models` 的 `ctx` 与 `fellBack`）见 §3.12。
 
 ### 3.1 `npm` 与协议映射
 
@@ -280,22 +309,24 @@ export default async function plugin(input) {
 
 ```js
 {
-  key: "fast_mode",          // [a-z0-9_-]{1,40}
-  label: "Fast mode",        // 必填
-  description: "低延迟线路",  // 可选
-  default: false,            // 可选
-  confirm: "确认文案",        // 可选
+  key: "fast_mode",          // ^[A-Za-z0-9_-]{1,40}$
+  label: "Fast mode",        // 必填，≤60 字符
+  description: "低延迟线路",  // 可选，≤300 字符
+  default: false,            // 可选，仅 === true 视为默认开启
+  confirm: "确认文案",        // 可选，≤300 字符
   labels: { "zh": "快速模式" },
   descriptions: { "zh": "使用低延迟线路" },
   confirms: { "zh": "确认文案" },
-  filtersModels: true,       // 开启时可能改变模型列表
-  placement: "top",          // 或省略，放在模型列表下方
+  filtersModels: true,       // 仅 === true 生效：开启时可能改变模型列表
+  placement: "top",          // 仅 "top" 生效（画在账号下方、Routing 上方）；其它值或省略放在模型列表下方
 }
 ```
 
-插件通过 `input.magpie.option(providerId, key)` 读取用户值。
+约束（`host.js::optionsOf`）：最多 `MAX_OPTIONS = 16` 个；`key` 必须匹配 `^[A-Za-z0-9_-]{1,40}$`，重复 key 只保留第一个；缺少 `key` 或清洗后为空的 `label` 的条目被丢弃；`labels` / `descriptions` / `confirms` 是语言代码到文案的映射（语言代码 1–16 字符、最多 16 项，值分别截断到 60 / 300 / 300 字符，空值忽略）；`default` / `filtersModels` 只在严格等于 `true` 时保留；`placement` 只接受 `"top"`。选项以 Off/On 开关显示在渠道编辑器中，用户值持久化在 provider options 中。
 
-### 3.3 模型与账号保真字段
+插件通过 `input.magpie.option(providerId, key)` 读取用户值，`input.magpie.options(providerId)` 读取该 provider 全部选项的当前值（用户未设置时取声明的 `default`）。
+
+### 3.3 模型、Provider 与账号保真字段
 
 `provider.models(models, ctx)` 返回的每个模型除了 `name` / `limit` / `capabilities`，还可以声明以下字段；宿主会透传给网关与「添加到 CLI」链路：
 
@@ -312,22 +343,66 @@ export default async function plugin(input) {
       output: ["text"],                  // 声明输出类型；不声明视为可对话
       input: { text: true, image: true },
     },
-    limit: { context: 128000, output: 8192 },
+    limit: { context: 128000, input: 128000, output: 8192 },
+    maxContext: 200000,                  // 厂商提供的最长窗口（区别于 limit.context）
   },
 }
 ```
 
-| 字段 | 含义 | 网关行为 |
+**`provider.models(models, ctx)` 钩子契约**：
+
+- `models` 是宿主已构建好的 provider 模型表副本（含默认与账号已有信息），钩子返回完整的新表；`ctx = { auth, signal }`，`auth` 是该账号凭据副本（到期时宿主已先续期），`signal` 在列表超时或调用方取消时中止。
+- 回退约定：钩子尝试请求厂商却失败、把传入的 `models` 原样返回时，宿主判定为 fallback；钩子也可以返回一张自己构建的表并给它打上 `Symbol.for("magpie.fellBack")` 为 `true` 的标记来显式声明回退（宿主保留旧列表并报告 `fellBack` / `listError`）。抛错同样按 fallback 处理；抛错带 `signIn: "expired"` 时会把账号标记为失效，`signIn` 为 `kept` / `renewed` 时只记录事件。`strict` 模式（移动校验）下抛错直接失败。
+- 模型列表超时 15 秒（`listMillis = 15000`）；超时后钩子迟到的结果不会被采用。
+- 返回表中 `status === "deprecated"` 的模型会被过滤，不进入模型列表与账号模型 id 列表。
+
+**模型元数据字段**（宿主透传到渠道列表、模型路由与「添加到 CLI」）：
+
+| 字段 | 含义 | 宿主/网关行为 |
 | --- | --- | --- |
+| `name` | 模型显示名 | 必填 |
 | `api.url` | 模型自己的 API 基址 | 优先于 provider 的 `api` 基址 |
-| `api.id` | 厂商自己的模型 id | 与公开 `id` 不同时作为真正发往上游的模型 ID（用户显式模型映射优先） |
+| `api.id` | 厂商自己的模型 id | 与公开 `id` 不同时作为真正发往上游的模型 ID（用户显式模型映射优先）；缺省等于模型 key |
 | `api.npm` | 模型使用的 AI SDK 包 | 优先于 provider 默认 npm，决定目标协议 |
+| `limit.context` / `limit.input` / `limit.output` | 上下文 / 输入 / 输出 token 上限 | `limit.input` 透传为 `input`，未声明为 0 |
+| `maxContext` | 厂商提供的最长窗口（正整数） | 区别于 `limit.context`，透传为 `maxContext` |
+| `capabilities.reasoning` | 推理模型 | 透传为 `reasoning` |
+| `capabilities.tool_call` | 工具调用 | 归一化到 `capabilities.toolcall` |
+| `capabilities.input.image` | 是否接受图片输入 | 透传 `image`，并用 `imageSaid` 标记是否显式声明 |
+| `capabilities.input` / `capabilities.output` | 输入/输出模态（`modalities` 或 `{ text, image, audio, video, … }` 布尔对象） | 归一化为 `inputs` / `inputsSaid` / `outputs` / `outputsSaid`；非对话能力优先按声明判定（见下） |
+| `capabilities.temperature` / `temperature` | 是否接受 temperature/top_p | `temperature` 透传为布尔（未声明不发送） |
 | `capabilities.output` / `outputsSaid` | 模型输出类型 | 未声明时视为可对话；声明后必须包含 `text` 才会出现在聊天 CLI 的模型列表。非对话能力优先按声明判定：`outputsSaid` 为真时含 `image` 可生图/改图、含 `video` 可生成视频、唯一输出为 `audio` 才是语音合成、纯检索模型声明空输出（`{ text: false }`）；未声明时才按模型名推断 |
 | `decides`（模型级） | 模型是决策模型（回答 System One） | System One / Decisions 路由要求模型 `decides: true` 且 provider 配置 `decide: true`；模型标了而 provider 未声明时请求返回 400 `invalid_request` 并提示补 provider 的 `decide: true` |
+| `searches` | 模型自己能联网搜索（纯文本提问） | 仅 `=== true` 透传为 `searches` |
+| `searchTool` | 上游在该模型上支持客户端提供的搜索工具（Anthropic / Responses API） | 仅 `=== true` 透传为 `searchTool` |
+| `tag` | 模型标签（同 `input.magpie.tag` 清洗规则，≤16 字符） | 透传为 `tag` |
+| `former` | 旧模型 id 列表（声明 variants 前身） | 过滤空串与自身 id 后透传为 `former` |
+| `also` | 厂商同时提供的其它 AI SDK 包（字符串数组） | 过滤空串后透传为 `also` |
+| `variants` | 模型变体表 | 宿主只透传键名列表 `variants: string[]` |
+| `cost` | 模型价格对象 | 原样透传 |
+| `free` | 是否免费 | 仅 `=== true` 透传为 `free` |
+| `rate` / `rateWas` | 每次请求消耗的额度倍率（数字或 `"x0.03"` / `"0.5×"` 形式） | 解析为正数透传，读不出或 ≤0 为 0 |
+| `fast` | 请求 `service_tier=priority` 时是否走快速通道 | 仅 `=== true` 透传为 `fast` |
+| `serviceTiers` | 厂商支持的 service tier（`["priority"]` 或 `[{ id }]`） | 去重后透传为 `serviceTiers` |
+| `release_date` | 发布日期 | 透传为 `released` |
+| `status` | 模型状态 | `"deprecated"` 的模型被过滤 |
 | `accounts[].models` | 每个账号可用的模型 | `Single` 策略下按固定账号的列表收窄 |
+
+**Provider 与账号字段**（`auth` 钩子与 provider 配置，不是模型字段）：
+
+| 字段 | 含义 | 宿主/网关行为 |
+| --- | --- | --- |
 | `auth.single` | 渠道只允许一个账号 | 界面禁用再次登录 |
-| `auth.keepAlive` / `refreshLead` | 后台续期与提前量 | 宿主报告 `renews` / `renewLead`，后台调度按提前量续期；缺失时按 15 分钟 |
+| `auth.keepAlive` / `auth.refreshLead` | 后台续期开关与提前量（ms，默认 5 分钟，上限 24 小时） | 宿主报告 `renews` / `renewLead`，后台调度按提前量续期；`keepAlive: false` 关闭后台续期（见 §3.11） |
 | `auth.rotating` | refresh token 一次性 | 不跨机器复制登录态 |
+| `auth.maxConcurrency` / `magpie.maxConcurrency` | 每个账号的并发请求数（正整数，≤1000） | 宿主报告 `maxConcurrency`；用户设置优先 |
+| `auth.maxAccounts` / `magpie.maxAccounts` | 同时服务的账号数（正整数，≤1000） | 宿主报告 `maxAccounts`；用户设置优先 |
+| `auth.icon` / `magpie.icon` | 渠道图标（`https://` 或 `data:image/`，≤ 1.5 MiB） | `auth.icon` 优先于 `magpie.icon`；`package.json` 相对图片路径由安装探测转 `data:` URL |
+| `auth.import` / `auth.importFrom` / `auth.importFroms` | 从文件导入账号 | 见 §3.11 |
+| `auth.cli` | 厂商 CLI 的检测与安装 | 见 §3.11 |
+| `auth.calls` | 查询厂商侧在应用外产生的调用 | 见 §3.11 |
+| `auth.usageCmdOnly` | 用量读取是否支持 `usageCmdOnly` | 宿主报告 `usageCmdOnly` |
+| provider 配置 `decide: true` | 插件真实提供 `POST {baseURL}/systemone` | 写在 `config` 钩子返回的 provider 配置里（`cfg.provider[providerId].decide = true`） |
 
 `outputsSaid` 是宿主根据插件是否真的声明了 `capabilities.output` 生成的布尔值。**非对话模型不会静默消失**：它们在插件的模型列表里仍可见，只是不会进入聊天 CLI 的模型下拉。Provider 的 `decide: true` 写在插件配置钩子返回的 provider 配置里（`cfg.provider[providerId].decide = true`），表示插件真实提供 `POST {baseURL}/systemone`；模型级 `decides: true` 只声明这是一个决策模型。网关按照这两个字段做非对话能力判定，模型输出类型优先于名字推断；`@ai-sdk/google` 的图像模型按 Gemini `generateContent` 生图/改图，其余插件模型走标准 OpenAI 兼容非对话路径。插件请求由 Bun 宿主注入账号凭据，网关不向插件转发 API Key，仅转发 `Content-Type`、`Accept`、会话头与 caller 头。
 
@@ -396,10 +471,36 @@ export default async function plugin() {
 
 `auth.usage(getAuth, provider, options?)` 与 `auth.checkin(getAuth, provider)`（Magpie 兼容扩展）：
 
-- `options` 是可选对象，宿主按需传入 `signal`、`printOnly`（用户主动刷新/打印视图，不是自动读取）、`asked`（用户主动询问）、`usageCmdOnly`（该请求应通过厂商自己的用量命令读取；仅在插件声明 `auth.usageCmdOnly` 时渠道自动读取会跳过会触发命令的逻辑，或据此调整行为）。`plugins_account_usage_with_options` / `aitoolbox` 调用方可用这些开关；普通自动读取不传 flags。
+- `options` 是可选对象，宿主按需传入 `signal`、`printOnly`（用户主动刷新/打印视图，不是自动读取）、`asked`（用户主动询问）、`usageCmdOnly`（该请求应通过厂商自己的用量命令读取；仅在插件声明 `auth.usageCmdOnly` 时渠道自动读取会跳过会触发命令的逻辑，或据此调整行为）。`plugins_account_usage_with_options` / `aitoolbox` 调用方可用这些开关；普通自动读取不传 flags（此时 `options` 为 `undefined`）。
 - `usage()` 可以返回 `{ notRead: true }` 表示宿主/插件**暂时无法读取**额度（例如需要用户先执行动作或命令输出不可得）：这不是错误，不写入 `error`，不会覆盖已持久化的额度快照；`error` 字段同样不会被当作有效快照落盘（`usage_snapshot_has_meaningful_data` 跳过 `error` 与 `notRead`）。只有含真实内容（窗口/余额/plan/until 等）的结果才更新 `AccountMeta.quota`。
-- 返回对象还支持 `until`（ISO 时间）、`renew`（`auto` / `off`）、`balance`、`user`、`signIn`（`expired` / `kept` / `renewed`）、`resets`、`windows[]` 的扩展字段（`outlasts` / `free` / `credits` / `balance` / `balanceText` / `marker` / `runsOutAt` 等）与 `actions`；`resets.each[]` 可带 `id`。
-- `auth.checkin` 的 `outcome` 只能是 `claimed` / `done` / `ineligible` / `inactive` / `captcha` / `action_required` / `failed`（未知值归一为 `failed`）。`action_required` 表示有待用户到厂商页面完成的动作，`message`（≤300 字符）说明做什么/去哪里；宿主与 `captcha` 一样不会自动重试，并让该状态保持到北京时间次日零点（若插件给了合法 `until` 则按 `until`），直到用户手动点击「立即签到」。前端账号卡与签到结果展示对应徽标。
+- `auth.usage` 返回字段（宿主归一化后的类型与语义）：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `notRead` | `true` | 暂时无法读取；不写 `error`，不覆盖已有快照 |
+| `plan` | `string` | 套餐名 |
+| `until` | ISO 时间或 epoch 毫秒（< 1e11 的数字按秒） | 套餐/周期到期时间；归一化为 ISO 字符串，读不出为空串 |
+| `renew` | `"auto"` \| `"off"` | 是否自动续订；其它值归一为空串 |
+| `balance` | `string` | 余额文本（如 `"12.50 USD"`）；仅用于展示与耗尽判断 |
+| `error` | `string` | 读取失败原因；不写入额度快照 |
+| `user` | `string` | 账号在服务侧的标识 |
+| `signIn` | `"expired"` \| `"kept"` \| `"renewed"` | 本次读取对登录态的含义（与模型请求的 `X-Magpie-Sign-In` 同义）；缺省时，报错要求重新登录会标记账号、正常读取会清除标记 |
+| `resets` | 对象或 `null` | 账号可用的限流重置次数：`{ count, until?, byWindow?, fiveHour?, weekly?, team?, each?: [{ id?, until?, window?: "fiveHour" \| "weekly" }] }`；`team` 表示团队套餐而非个人；`each` 是尚未使用的每次重置，无 `until` 表示永不过期；`id` ≤200 字符，超长丢弃 |
+| `windows[]` | 数组 | 额度窗口；`name`、`used`（0–100 百分比，可超过 100；**未提供时归一为 `null`**，表示插件没说，不是 0%）、`resetsAt`（ISO）、`resetSecs`（取整 ≥0）、`display`（无法结构化时的兜底文本）、`amount` / `limit` / `unit`（结构化额度，≥0）、`span`（窗口时长秒数）、`model`（只在模型 id 含该词时计数）、`models` / `notModels`（计数模型 id 列表；裸 id 与 `id@size` 视为同一模型）、`family`（模型自有窗口所属家族，如 `"Gemini"`）、`pool`（共享同一额度的模型组，如 `"Gemini"` / `"Claude & GPT"`；组自身窗口无 `family`，各模型窗口带 `pool`）、`aside`（用尽不阻断账号）、`runsOutAt`（ISO，额度最早丢失时间，区别于窗口重置）、`runsOut`（届时丢失的数量）、`outlasts`、`credits`（用尽后仍可透支额度）、`free`、`balance`（预付费钱包剩余，无总量时只给 `balance` 不给 `used`；路由会优先选同单位余额最多的账号）、`balanceText`、`marker`（0–100 的标记位置） |
+| `actions[]` | 数组 | 账号卡片动作，仅在插件导出 `auth.action` 时保留（见 §3.7） |
+
+- `auth.checkin` 返回字段（宿主归一化后）：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `outcome` | `"claimed"` \| `"done"` \| `"ineligible"` \| `"inactive"` \| `"captcha"` \| `"action_required"` \| `"failed"` | 必填；缺失或未知值归一为 `failed`，`message` 变为 `the plugin answered <值>: <message>` 或 `the plugin answered <值>` |
+| `credit` | `number` | 本次签到所得（非负数，缺失为 0） |
+| `streak` | `number` | 连续签到天数（取整） |
+| `message` | `string` | 展示给用户的说明，截断到 300 字符 |
+| `until` | RFC 3339 时间或 epoch 毫秒 | 厂商自然日切换时间（如 Qoder 每日额度在 UTC+8 10:00 开放）；归一化为 ISO，非法值丢弃 |
+| `signIn` | `"expired"` \| `"kept"` \| `"renewed"` | 可选；与 `usage` 同义，宿主记录 `signIn` 事件 |
+
+- `action_required` 表示有待用户到厂商页面完成的动作，`message` 说明做什么/去哪里；宿主与 `captcha` 一样不会自动重试，并让该状态保持到北京时间次日零点（若插件给了合法 `until` 则按 `until`），直到用户手动点击「立即签到」。前端账号卡与签到结果展示对应徽标。
 
 ### 3.9 隐私规则包（`magpie.privacyRules`）
 
@@ -431,6 +532,392 @@ Provider / 扩展插件可以在 `package.json` 的 `magpie.privacyRules` 声明
 - 运行时：分类全满的完整开关 id 为 `plugin:<package>:<categoryId>`（`<package>` 为合法 npm 包名，否则为路径哈希 `path-<16 hex>`）；设置保存在 `PrivacySettings.plugin_rule_categories`（缺失键用声明的 `on` 默认值）。每次请求只为启用的规则包构建检测源，且**只有至少一个分类开启时才会启动/调用 launcher**；全部分类关闭不会启动进程。重复的 pack id（两个安装记录同一包身份）在目录中只列一次并 fail-closed。
 - 启动协议与隐私模型相同：首行 JSON hello（`device` 非空且无 `error` 才算加载成功），随后 little-endian `pf-serve` 二进制帧批量扫描；规则包无权重路径参数，单 span 只接受声明的 `label`，`min_score` 固定 0.5 门槛。缺失 launcher / 加载 / 推理 / 超时 / 截断等模型失败仍按数据脱敏的严格失败语义阻断实时请求（`privacy_model_failed: <code>`）。
 - 前端「Gateway → 设置 → 数据脱敏」的规则包分区按分类渲染开关，分类默认值来自插件声明；`PrivacyModelCatalog.rulePacks` 返回已启用插件声明的规则包与分类信息。
+
+**`pf-serve` launcher 协议（规则包与 `magpie.privacyModels` 共用）**：
+
+1. 宿主不经 shell 启动 `command` + `args`，cwd 为插件目录：规则包的 `command` 必须是插件目录内真实存在的相对路径（解析后仍须在插件目录内，不追加参数）；`privacyModels` 的 `command` 为裸命令名时走 `PATH`，绝对路径原样使用，含 `/` 或 `\` 的相对路径相对插件目录解析并限制在目录内，模型权重路径总是追加为最后一个参数。`privacyModels` 的模型列表来自插件级 options 的 `models[]`（每项 `{ id, name, path（绝对路径）, revision?, minScore? }`，`minScore` 缺省或 0 取 0.5，显式值须在 `[0.5, 1)`）。
+2. 加载超时 180 秒、空闲 10 分钟回收、失败后冷却 30 秒。
+3. 子进程加载完成后在 **stdout 第一行**输出一行 JSON hello：`{ "device": "<非空>", "gpu"?, "ms"?, "gpuError"?, "error"? }`；`device` 非空且 `error` 缺失或为空才算加载成功。stderr 只保留末尾 8 KiB 且不记录、不返回。
+4. 之后宿主向 stdin 写请求帧、从 stdout 读响应帧，所有整数均为 little-endian：
+   - 请求帧：`u32 count`（文本条数），随后每条文本 `u32 len` + UTF-8 字节。
+   - 响应帧：`u32 status`（`0` 成功；`1` 失败，随后 `u32 len` + 错误消息字节，消息上限 64 KiB）；成功时随后每条文本：`u32 span_count`，每个 span 为 `i32 start`（字节偏移）、`i32 end`、`f32 score`、`u8 label_len` + label 字节。
+   - 单条文本上限 512 KiB（超限按截断失败处理、fail-closed）；一帧最多 128 条文本；单帧最多 10000 个 span；span 必须满足 `0 <= start <= end <= text.len()`。
+5. 规则包的 label 只接受已声明分类的 `label`（大小写不敏感匹配，其它 label 被丢弃），`score` 低于 `minScore`（规则包固定 0.5）的 span 被丢弃；`privacyModels` 的 label 走内置类型映射。
+
+最小可运行的规则包 launcher（`package.json` 声明 `command: "bin/detect.mjs"`、`args: []`）：
+
+```js
+#!/usr/bin/env node
+import process from "node:process";
+
+// 第一行 JSON hello；device 非空且没有 error 才算加载成功。
+process.stdout.write(JSON.stringify({ device: "cpu" }) + "\n");
+
+let buffer = Buffer.alloc(0);
+process.stdin.on("data", (chunk) => {
+  buffer = Buffer.concat([buffer, chunk]);
+  for (;;) {
+    const frame = readFrame(buffer);
+    if (!frame) return; // 帧不完整，等下一块数据
+    buffer = frame.rest;
+    writeResponse(frame.texts);
+  }
+});
+
+function readFrame(buf) {
+  if (buf.length < 4) return null;
+  const count = buf.readUInt32LE(0);
+  let offset = 4;
+  const texts = [];
+  for (let i = 0; i < count; i++) {
+    if (buf.length < offset + 4) return null;
+    const len = buf.readUInt32LE(offset);
+    offset += 4;
+    if (buf.length < offset + len) return null;
+    texts.push(buf.subarray(offset, offset + len).toString("utf8"));
+    offset += len;
+  }
+  return { texts, rest: buf.subarray(offset) };
+}
+
+function writeResponse(texts) {
+  const parts = [u32(0)]; // status = 0（成功）
+  for (const text of texts) {
+    const spans = detect(text);
+    parts.push(u32(spans.length));
+    for (const span of spans) {
+      const meta = Buffer.alloc(13);
+      meta.writeInt32LE(span.start, 0);
+      meta.writeInt32LE(span.end, 4);
+      meta.writeFloatLE(span.score, 8);
+      meta.writeUInt8(Buffer.byteLength(span.label), 12);
+      parts.push(meta, Buffer.from(span.label, "utf8"));
+    }
+  }
+  process.stdout.write(Buffer.concat(parts));
+}
+
+function u32(value) {
+  const out = Buffer.alloc(4);
+  out.writeUInt32LE(value, 0);
+  return out;
+}
+
+function detect(text) {
+  const match = /[0-9A-HJ-NPQRTUWXY]{2}\d{6}[0-9A-HJ-NPQRTUWXY]{10}/.exec(text);
+  return match ? [{ start: match.index, end: match.index + match[0].length, score: 0.9, label: "USCC" }] : [];
+}
+```
+
+### 3.10 插件入口、`input` 与 `config` / `chat.headers` 钩子
+
+**入口解析（`host.js::entries`）**：单文件插件就是该文件；包目录按以下顺序收集入口文件并去重，依次尝试 `import`，直到某个模块导出可用的插件函数（同时收集模块导出的 `tasks`）：
+
+1. `exports["./server"]`（字符串或 `{ import | default }`）
+2. `main`
+3. `exports["."]`
+4. `exports` 为字符串时本身
+5. 包内 `index.ts` / `index.tsx` / `index.js` / `index.mjs` / `index.cjs`（存在才加入）
+
+一个入口都没找到时加载报错 `isn't an OpenCode or magpie plugin: its package names no file to load (no main or exports in package.json, no index file)`；只有 `bin` 的包会额外提示「如果是 MCP server 请放到 Library › MCP servers」。只声明 `magpie.hooks`（或 Pi 扩展）的包可以不提供 OpenCode 入口；只导出 `tasks` 的纯任务包也可以没有插件函数。
+
+**模块导出形态（`host.js::servers`）**：`default` 是对象且含 `server` / `id` / `tui` 时只取 `default.server`（OpenCode v1 插件）；否则取模块所有导出值中的函数（每个只取一次），以及 `{ server }` 对象里的 `server` 函数。每个函数以 `await fn(pluginInput, pluginOptions)` 调用，返回值合并进 hooks；`pluginOptions` 是插件级 `record.options`（`magpie.options` 初值，见 §1.1）。单插件加载（import + 插件函数）预算默认 20 秒（宿主可通过 `loadMillis` 调整）。
+
+**`input` 对象成员**：
+
+| 成员 | 说明 |
+| --- | --- |
+| `client.auth.set({ path: { id }, body })`（也接受 `{ id, auth }`） | 把登录态写入当前请求对应的账号（`id` 是 provider id 或账号 key）；`body` 为 `{ type: "oauth", refresh, access, expires, … }` 或 `{ type: "api", key, metadata? }`。账号在钩子运行期间被登出时不会写回；保存后触发 `auth` 事件并清空该账号的 loader 缓存 |
+| `client.auth.remove({ path: { id } })` | 删除当前请求账号的登录态 |
+| `client.tui.showToast({ title, message, variant? })` | 向界面发送 toast（`variant` 默认 `"info"`） |
+| `client.app.log({ level?, service?, message })` | 写一条日志（`level` 默认 `"info"`，消息格式 `[service] message`） |
+| `client.config.get()` | 返回当前 `config`（含各插件 `config` 钩子的结果） |
+| `client.*` 其它方法 | 未实现的方法返回一个可调用、可继续取属性的 stub（Proxy），不会抛错 |
+| `project` | `{ id: "magpie", worktree: directory, vcs: undefined, time: { created } }` |
+| `directory` / `worktree` | 插件目录（两者为同一个值） |
+| `experimental_workspace` | `{ register() {} }` |
+| `serverUrl` | `new URL("http://127.0.0.1:4096")` |
+| `$` | `Bun.$` |
+| `magpie` | `option(provider, key)` / `options(provider)` / `load(provider, loads)` / `tag(provider, tags)` / `usage(provider, call)` / `account(provider)` / `notify(title, body, data?)` 与能力位（恒 `true`）：`cardActions`、`askedOnlySearches`、`chatSearches`、`searchCards`、`checkinActionRequired`（见 §3.6） |
+
+**`config(config)` 钩子**：导出 `config` 函数的插件在全部插件加载完成后按插件顺序依次调用（前一个的改动是后一个的输入）；`config` 是 `{ provider: { ... } }` 的深拷贝。若插件 `auth.provider` 签入了某个 provider id，宿主在调用前会先把 `config.provider[id]` 重置为该插件自己上次的结果（或用户原值），避免多个签入同一 provider 的插件互相污染；调用后宿主记录该插件对该 provider 的配置，真正服务该 provider 的插件的配置优先。钩子抛错只记日志（`<spec>: config hook: ...`），不影响其它插件；单次调用受 20 秒加载预算约束。
+
+```js
+export default async function plugin(input) {
+  return {
+    config(cfg) {
+      cfg.provider["my-provider"] = {
+        ...(cfg.provider["my-provider"] ?? {}),
+        npm: "@ai-sdk/openai-compatible",
+        models: {},
+        decide: false, // 插件提供 POST {baseURL}/systemone 时设为 true
+      };
+    },
+  };
+}
+```
+
+**`chat.headers(input, output)` 钩子**：每次发往上游的插件请求在 loader 之后调用，所有导出该钩子的插件按顺序执行。`input = { sessionID, agent: "build", caller?, model, provider: { source: "custom", info, options }, message: { id: "", sessionID, role: "user", time: { created }, agent: "build", model: { providerID, modelID } } }`；`output = { headers: {} }`，钩子往 `output.headers` 写字符串键值。`model` 是该模型在 `info` 中的条目；`provider.info` 是宿主为该账号构建的 provider 对象（与 `provider.models` 看到的一致），`provider.options` 是 loader 返回的 options。`caller` 仅在入站带 `x-magpie-caller-agent` 时存在（`{ agent, name, via[] }`，已百分号解码）。钩子抛错只记日志并继续。
+
+最终上游请求头的合并顺序（后者覆盖前者）：AI SDK 认证头（按 `npm`：`@ai-sdk/anthropic` → `x-api-key`，`@ai-sdk/google` → `x-goog-api-key`，其它 → `authorization: Bearer <apiKey>`）→ `loader` 返回的 `headers` → 网关转发的入站头（`Content-Type`、`Accept`、会话头、caller 头等）→ `chat.headers` 输出。
+
+### 3.11 `auth` 钩子完整参考
+
+`auth.methods[]` 元素：
+
+```js
+{
+  type: "api" | "oauth",     // 必填
+  label: "API Key",          // 必填
+  labels: { zh: "API Key" }, // 可选，多语言（语言码 ≤16 字符、最多 16 项、值 ≤300 字符）
+  // 仅 api：
+  placeholder: "sk-...",     // 可选，≤200 字符
+  keyless: true,             // 仅当同时导出 authorize 时保留：不弹内置 Key 输入框
+  // 可选：追问字段（OpenCode prompts 格式）
+  prompts: [
+    {
+      type: "text" | "password" | "select",
+      key: "endpoint",
+      message: "API 基址",
+      messages: { zh: "API 基址" },
+      placeholder: "https://...",
+      options: [{ label: "A", value: "a", hint: "", labels: {}, hints: {} }], // select 用
+      when: { key: "mode", value: "custom", op: "eq" | "ne" }, // 或 condition(inputs) => boolean
+      validate: (value) => (value ? null : "不能为空"),         // 返回错误文本或 null
+    },
+  ],
+  ask: async (inputs) => nextQuestionOrNull, // 自定义提问（优先于 prompts）
+  authorize(inputs, { signal }) { /* 见下 */ },
+  callback(code, { signal }) { /* 仅 oauth，见下 */ },
+}
+```
+
+- **`keyAsked`**（宿主推导）：`api` 方法同时有非空 `prompts` 与 `authorize` 时，宿主报告 `keyAsked: true` 并且不再额外显示内置 Key 输入框（问题里已经问了 Key）。
+- **`prompts` / `ask` 时序**：宿主按声明顺序返回第一个尚未回答且条件成立的问题；`when.key` 未出现在已给答案中时条件不成立；`ask(inputs)` 返回下一个问题或 `null` 表示问完。`select` 的答案会被记入 API 登录保存的 `metadata`。
+- **`authorize(inputs, { signal })`**（`oauth`）：返回 `{ url?, method?: "code" | "auto", instructions?, opened?, callback(code, { signal })? }`，或 `{ type: "failed", error }`（`error` 截断到 500 字符）。`method: "code"` 时前端展示输入框，把用户粘贴的 code 传给 `callback(code, { signal })`；`method: "auto"` 时宿主打开 `url` 并等待 `callback(undefined, { signal })`；`opened: true` 表示插件已自行打开浏览器，宿主不再打开。`inputs` 只在方法声明了 `prompts`（或 `ask`）时传入，否则为 `undefined`；`signal` 在用户取消/超时后 abort，`authorize` 与 `callback` 都在该账号的代理作用域内运行。
+- **`authorize(inputs, { signal })`**（`api`）：可省略（此时使用内置 Key 输入框，`inputs` 作为 `metadata` 保存）；声明时返回 `{ type: "success", key?, refresh?, access?, expires?, metadata?, ... }` 或 `{ type: "failed", error }`。成功结果至少要能保留：结果含 `key` / `refresh` 或用户输入的 Key 之一，否则失败 `... gave no key`。
+- **`callback(code, { signal })`**：返回 `{ type: "success", ... }` 或 `{ type: "failed", error }`。成功结果保存规则（`keptAs`）：含 `refresh` 或 `key` 时原样保存；只有非空 `access` 时补 `refresh: ""` 保存；什么都没有视为失败。OAuth 保存为 `{ type: "oauth", refresh, access, expires, ...其余字段 }`（`type` / `provider` 被剔除）；结果带 `provider` 字段且不是当前 provider 时，会在那个 provider 下新建账号。
+- **API 保存**：`{ type: "api", key, metadata? }`，`metadata` = `select` 类问题的答案 + 结果里的 `metadata`。
+
+**`auth.import` / `importFrom` / `importFroms`**（Magpie 扩展）：
+
+- `auth.import(texts, { signal })`：`texts` 是用户选中文件的文本内容数组（空串过滤），返回登录结果数组或单个结果（与 `callback` / `api authorize` 的 `{ type: "success", ... }` 同形，或 `{ type: "failed", error, accountId? }`），最多取前 100 条。每条成功结果按登录保存（新账号或覆盖已有账号），返回 `{ results: [{ status: "added" | "updated" | "failed", user?, error?, provider?, account? }] }`；`user` 取结果里的账号标识（≤200 字符）。整个导入在该账号的代理作用域内运行。
+- `auth.importFrom`（一句话说明要选什么文件，≤300 字符）与 `auth.importFroms`（多语言映射）用于界面提示；仅当 `auth.import` 是函数时宿主报告 `importable: true`、`importFrom`、`importFroms`。
+
+**`auth.cli`**（Magpie 扩展）：`{ name, installed(), install({ signal }), manual? }`。`name` 必填（≤80 字符，用于「Installing {name}…」）；`installed()` 返回 Promise<boolean>；`install({ signal })` 在该账号的代理作用域内安装并 resolve 表示已就绪（可取消）；`manual` 是安装失败时展示的手动安装说明（≤300 字符）。缺少 `name` / `installed` / `install` 时宿主不报告 CLI。
+
+**`auth.icon` / `maxConcurrency` / `maxAccounts`**（Magpie 扩展）：
+
+- `auth.icon` 优先于 `package.json` 的 `magpie.icon`：必须是 `https://` URL 或 `data:image/` URI，长度 ≤ 1.5 MiB（`3 << 19` 字符）；宿主只校验并保存，不抓取。
+- `auth.maxConcurrency` / `auth.maxAccounts`（或 `package.json` 的 `magpie.maxConcurrency` / `magpie.maxAccounts`）：正整数，上限 1000（超出截到 1000），非法或 ≤0 视为未声明（0）；用户在该 provider 上的设置优先。
+
+**`auth.calls`**（Magpie 扩展）：`auth.calls(getAuth, provider, { since, signal })` → `{ calls: [{ rid, t, model, in, out, cache_read, cache_write, cost?, session? }] }`。`since` 是起始 epoch 毫秒（0 表示不限）；`rid` 是厂商的调用 id（宿主据此去重），`t` 是 epoch 毫秒；缺少 `rid` 或 `t` 的条目被丢弃；`in` / `out` / `cache_read` / `cache_write` 取整为非负，`cost` 仅接受 ≥0 的有限数字（否则 `null`）。钩子抛错让本次读取失败（宿主下次从同一时间重试）。
+
+**`auth.loader` 返回与 `fetch`**：`auth.loader(getAuth, provider)` 每个账号每次登录态只运行一次（结果缓存；续期或重新登录后失效）。返回 `{ baseURL?, apiKey?, headers?, fetch? }`：
+
+- 存储的登录态是 `api` 且返回对象没有 `apiKey` 时，宿主自动补 `apiKey: stored.key`；
+- `headers` 的值经 `String()` 后合并进上游请求头（顺序见 §3.10）；
+- `fetch(url, init)` 若提供则替代全局 `fetch` 发上游请求：`init = { method, headers: Headers, body, signal }`，返回标准 `Response`；宿主逐块读取 `res.body` 并流式转发（带背压与取消）；
+- 上游返回 401 且响应没有 `x-magpie-sign-in` 头时：若请求开始时存储的 access token 未变且尚未到期，宿主把该账号的 `expires` 置 1（标记为到期、保持登录）并返回 `x-magpie-sign-in: kept`，让下一次请求触发续期；其它 401 按 §3.5 处理；
+- `loader` / `fetch` 抛出的错误带 `signIn: "expired" | "kept" | "renewed"` 时，宿主记录 `signIn` 事件。
+
+**`auth.refresh` / `auth.refreshLead` / `auth.keepAlive`**（Magpie 扩展）：
+
+- `auth.refresh(auth, provider)`：`auth` 是旧登录态副本；返回要覆盖旧登录态的字段（`{ access?, refresh?, expires?, ... }`），没有可续期内容时返回 `undefined` / `null`（按本次续期失败处理但不立即重试）。抛错即失败：`e.signIn === "expired"` 表示厂商永久拒绝（账号被标记失效并发送 `signIn: "expired"` 事件）；其它错误按退避重试（首次 30 秒，每次翻倍，最多 30 分钟）。成功后合并为 `{ ...旧值, ...返回字段, type: "oauth" }`（返回里的 `type` 被忽略），并发送 `auth` 与 `signIn: "renewed"` 事件。
+- `auth.refreshLead`：到期前多久（毫秒）开始续期，缺省 **5 分钟**（`RENEW_LEAD = 300000`），有效值 clamp 到 `0..=24 小时`，非法值回退 5 分钟。宿主在 provider 行报告 `renews` / `renewLead`（`renewLead` 仅在 `renews` 为真时非 0）。
+- `auth.keepAlive: false`：关闭后台保活（网关不会在账号无人使用时主动续期，账号可自然过期；有请求、模型列表或用量读取发现到期时仍会先续期）。宿主报告 `renews: false`、`renewLead: 0`。
+- 续期时机：`loader`、`provider.models`、`usage`、`checkin`、`calls` 与 `search` 运行前，若登录态到期会先等待续期（最多等 15 秒，超时后继续用旧凭据）；同一账号同一时刻只运行一次续期（请求与后台保活共用）；多个宿主进程通过锁互斥，另一进程已续期时保留新值。
+- 只有 `stored.type === "oauth"` 且 `expires` 为有效正数、且插件导出了 `auth.refresh` 时才会自动续期。
+
+### 3.12 完整 Provider 示例
+
+`package.json`：
+
+```json
+{
+  "name": "example-provider",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "index.js",
+  "magpie": {
+    "name": "Example",
+    "providers": ["example"],
+    "icon": "openai",
+    "summary": { "zh": "完整 Provider 示例", "en": "Complete provider example" },
+    "options": { "endpoint": "https://api.example.com/v1" }
+  }
+}
+```
+
+`index.js`：
+
+```js
+// 完整 Provider 示例：API Key（prompts 追问）+ OAuth（authorize/callback）
+// + 自动续期（refresh/refreshLead）+ 模型列表（ctx.auth 与 fellBack 回退）。
+export default async function plugin(input, pluginOptions) {
+  const baseURL = pluginOptions.endpoint || "https://api.example.com/v1";
+  const bearer = (auth) => `Bearer ${auth.access ?? auth.key}`;
+
+  return {
+    // config 钩子：为 provider 声明默认协议与配置
+    config(cfg) {
+      cfg.provider["example"] = {
+        ...(cfg.provider["example"] ?? {}),
+        name: "Example",
+        npm: "@ai-sdk/openai-compatible",
+        api: baseURL,
+        models: {},
+      };
+    },
+
+    // chat.headers 钩子：给每个上游请求追加头
+    "chat.headers"(ctx, output) {
+      output.headers["x-example-client"] = "ai-toolbox";
+    },
+
+    auth: {
+      provider: "example",
+      refreshLead: 10 * 60 * 1000, // 到期前 10 分钟续期（缺省 5 分钟）
+      keepAlive: true,
+
+      methods: [
+        {
+          type: "api",
+          label: "API Key",
+          // 有 prompts + authorize：宿主不再额外弹内置 Key 输入框
+          prompts: [
+            { type: "text", key: "endpoint", message: "API 基址（可选）", placeholder: baseURL },
+            { type: "password", key: "key", message: "API Key", validate: (v) => (v ? null : "不能为空") },
+          ],
+          async authorize(inputs, { signal }) {
+            const res = await fetch(`${inputs.endpoint || baseURL}/me`, {
+              headers: { authorization: `Bearer ${inputs.key}` },
+              signal,
+            });
+            if (!res.ok) return { type: "failed", error: `API Key 无效（HTTP ${res.status}）` };
+            const me = await res.json();
+            return { type: "success", key: inputs.key, metadata: { user: me.email ?? "" } };
+          },
+        },
+        {
+          type: "oauth",
+          label: "浏览器登录",
+          authorize() {
+            return {
+              url: "https://example.com/oauth/authorize?client_id=...",
+              method: "code",
+              instructions: "登录后把回调地址中的 code 粘贴回来。",
+              async callback(code, { signal }) {
+                const res = await fetch("https://example.com/oauth/token", {
+                  method: "POST",
+                  headers: { "content-type": "application/json" },
+                  body: JSON.stringify({ code }),
+                  signal,
+                });
+                if (!res.ok) return { type: "failed", error: `换取 token 失败（HTTP ${res.status}）` };
+                const token = await res.json();
+                return {
+                  type: "success",
+                  access: token.access_token,
+                  refresh: token.refresh_token,
+                  expires: Date.now() + token.expires_in * 1000,
+                };
+              },
+            };
+          },
+        },
+      ],
+
+      // 后台续期：返回要覆盖旧登录态的字段；永久失效时抛 signIn: "expired"
+      async refresh(auth) {
+        if (!auth.refresh) return undefined;
+        const res = await fetch("https://example.com/oauth/token", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ grant_type: "refresh_token", refresh_token: auth.refresh }),
+        });
+        if (res.status === 400 || res.status === 401) {
+          const error = new Error("refresh token 已失效");
+          error.signIn = "expired";
+          throw error;
+        }
+        if (!res.ok) throw new Error(`续期失败（HTTP ${res.status}）`);
+        const token = await res.json();
+        return {
+          access: token.access_token,
+          refresh: token.refresh_token ?? auth.refresh,
+          expires: Date.now() + token.expires_in * 1000,
+        };
+      },
+
+      async loader(getAuth) {
+        const auth = await getAuth();
+        return {
+          baseURL,
+          apiKey: auth.type === "api" ? auth.key : auth.access,
+          headers: { "x-example-version": "1" },
+        };
+      },
+
+      options: [
+        { key: "fast_mode", label: "Fast mode", description: "使用低延迟线路", default: false },
+      ],
+
+      async usage(getAuth, provider, options) {
+        const auth = await getAuth();
+        const res = await fetch(`${baseURL}/usage`, {
+          headers: { authorization: bearer(auth) },
+          signal: options?.signal,
+        });
+        if (!res.ok) return { error: `HTTP ${res.status}` };
+        const u = await res.json();
+        return {
+          plan: u.plan,
+          until: u.period_end,
+          windows: [{ name: "Weekly", used: u.used_percent, resetsAt: u.resets_at }],
+        };
+      },
+
+      async checkin(getAuth) {
+        const auth = await getAuth();
+        const res = await fetch(`${baseURL}/checkin`, {
+          method: "POST",
+          headers: { authorization: bearer(auth) },
+        });
+        if (!res.ok) return { outcome: "failed", message: `HTTP ${res.status}` };
+        return { outcome: "claimed", credit: 10, message: "签到成功" };
+      },
+    },
+
+    provider: {
+      id: "example",
+      async models(models, ctx) {
+        try {
+          const res = await fetch(`${baseURL}/models`, {
+            headers: { authorization: bearer(ctx.auth) },
+            signal: ctx.signal,
+          });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const list = await res.json();
+          const out = {};
+          for (const m of list.data) {
+            out[m.id] = {
+              name: m.id,
+              api: { npm: "@ai-sdk/openai-compatible" },
+              limit: { context: m.context ?? 128000, output: m.output ?? 8192 },
+            };
+          }
+          return out;
+        } catch (e) {
+          if (e?.name === "AbortError") throw e;
+          // 显式声明回退：宿主保留旧列表，并把 listError 显示给用户
+          return Object.assign(models, { [Symbol.for("magpie.fellBack")]: true });
+        }
+      },
+    },
+  };
+}
+```
 
 ## 4. 编写 Gateway 中间件插件
 
@@ -519,7 +1006,7 @@ export function onUsage(usage, ctx) {
 - **禁止篡改顶层 `stream` 字段**。`onRequest` / `onProvider` 新增或修改 `stream` 会被回滚并计入失败；`onProvider` 输入与输出都是客户端原生协议 body，`stream` 同样受保护。
 - 除显式 `ctx.reject(status, message)` 外，抛错、超时或非法返回值都 fail-open，请求继续发往上游。
 - 沙箱内没有 `node_modules` 解析和网络 IO，只允许包内相对 import。需要第三方库时先用 esbuild / bun build 打包进入口文件。Web 全局对象与 JSON 大整数保护见 §4.9。
-- 沙箱提供限流的 `console.log` / `info` / `warn` / `error` / `debug`。每次调用最多 20 行、每行截断到 2000 字符，写入前自动脱敏；「诊断日志」页每分钟最多展示 60 行。
+- 沙箱提供限流的 `console.log` / `info` / `warn` / `error` / `debug`。每次钩子调用最多 60 行（`CONSOLE_LINE_LIMIT = 60`）、每行截断到 2000 字符，写入前自动脱敏；同一中间件全局每 60 秒最多 60 行（共享节流），写入「插件中心 → 诊断日志」页。
 
 ### 4.2 请求头读取与改写（`ctx.headers` / `ctx.setHeader` / `ctx.deleteHeader`）
 
@@ -592,7 +1079,8 @@ export function onResponse(reply, ctx) {
 - Rust 侧还会兜底回滚被改写的顶层 `stream`；`tools` / `tool_choice` / `function_call` / `functions` / `toolConfig` / `model` 的改动会被宿主拒绝并计为失败。
 - 同时最多 128 个 run，闲置 15 分钟回收；`GatewayHookRun` 的 Drop 会兜底 `close`，早退出不会泄漏 run。
 - `ctx.report(code, bytes?)` 只接受固定诊断码（`ready` / `empty` / `unbound` / `unauthorized` / `unavailable` / `invalid` / `skipped`）和 ≤32 KiB 的字节数；异常文本、查询、凭据不会进入诊断。
-- 渠道账号返回 `401` 且带 `x-magpie-sign-in: expired` 时，网关按「provider + account」去重触发一次 `onSignIn({ provider, providerName, account, state: "signed-out" })`；同一账号在后续请求成功前不会重复通知。事件只含标识，不含 token。
+- 渠道账号返回 `401` 且带 `x-magpie-sign-in: expired` 时，网关按「provider + account」去重触发一次 `onSignIn({ provider, providerName, account, state: "signed-out" })`；同一账号在后续请求成功前不会重复通知。事件只含标识，不含 token。`onSignIn(event, ctx)` 的 `ctx = { options, signal }`（`options` 是插件级配置副本，`signal` 在该钩子超时或整链预算耗尽时 abort）；超时或抛错只记 warn 日志，不影响其它钩子。
+- 模块导出的 `events` 数组只对 `onEvent` 生效：缺省（或不是数组）表示处理全部事件；数组只保留字符串项（非字符串忽略）；空数组表示不处理任何事件。
 - `gatewayStates` 由宿主提供，`aitoolbox plugin hooks` 读取 `calls` / `failures` / `avgMillis` / `lastOutcome` / `lastBytes`。Bun 未运行时返回空表，不会为了诊断启动 Bun。
 - `ctx.origin` 取值为 `local`（回环直连且无转发头）、`magpie-key`（本机内部宿主令牌，如页面服务回连）、`gateway-key`（配置的插件 API 密钥认证通过，或回环请求携带了密钥但未通过认证）或 `remote`（非本机来源）；同时在合法 API 密钥认证时 `ctx.key` 为 `{ id, name }`（绝不含密钥明文），其它 origin 省略。
 - `begin` 回复可能带 `quiet: true`（整条钩子链没有任何插件声明 `onResponse`，网关不保留/聚合响应正文用于回调）或 `unchanged: true`（所有 `onRequest` 输出与原请求等价，宿主不回传整个 body）；两者都是性能优化，插件无需感知。
@@ -603,8 +1091,11 @@ export function onResponse(reply, ctx) {
 - **执行顺序**：网关中间件按已安装插件的 `sortOrder` 升序执行；没有显式排序的插件排在已排序插件之后，并保持安装顺序。可在「插件中心 → 运行环境」拖拽，或运行 `aitoolbox plugin reorder <id>...`（`#1` 最先执行）。调整后立即重载中间件运行时，新顺序对后续请求生效。
 - **热重载**：本地目录插件的入口与相对 import 文件会每秒最多一次比对 mtime/size，检测到变化后在约 1 秒内自动重载，无需手工 `plugin reload`。`package.json` 的清单/权限/Provider 列表变化仍建议显式 reload。
 - **模块状态**：`onRequest` / `onProvider` / `onEvent` / `onResponse` 使用常驻 worker 运行时，模块顶层变量在同一次运行期间跨请求保留（滑动窗口、计数器、缓存可用）。`onUsage` 也常驻单 Runtime，专门保留模块顶层状态；只有超时让运行时不可用时才重建。`plugin reload` 会保留仍然存在的插件的历史统计。
-- **日志**：中间件里的 `console.*` 会写入「插件中心 → 诊断日志」页（自动脱敏、单次 20 行、每分钟 60 行），诊断时先看这里和 `aitoolbox plugin logs`。
-- **用量行**：`onUsage(row, options)` 的 `row` 使用 Magpie 字段，包含真实的 `rejected`、`providerAccount`、`cost`，以及 `provider` / `agent` / `model` / `requested` / `served` / token 用量 / `ms` / `ttftMs` / `status` / `errType` / `tries`。
+- **日志**：中间件里的 `console.*` 会写入「插件中心 → 诊断日志」页（自动脱敏；每次调用最多 60 行、每行 2000 字符，同一中间件全局每 60 秒最多 60 行），诊断时先看这里和 `aitoolbox plugin logs`。
+- **用量行**：`onUsage(row, options)` 的 `row` 是宿主白名单后的请求事实（不含请求体、响应体、请求头或凭据），`options` 是该中间件的持久化配置对象。`row` 字段：
+  - Magpie 词表字段：`time`（epoch 毫秒）、`operation`（route name）、`agent`（CLI key，空串表示无）、`provider`、`providerAccount`（插件渠道账号 key，未命中为空串）、`model`（实际发往上游的模型 id，缺失回退 `requested`）、`requested`、`served`、`input` / `output` / `cacheRead` / `cacheWrite` / `reasoning`（当前恒 0）、`ms`、`ttftMs`（首个 token 毫秒，非流式为 0）、`status`（HTTP 状态码）、`errType`（错误分类，如 `middleware_rejected`）、`kind`（辅助任务类型，可为 `null`）、`rejected`（是否被中间件 `ctx.reject` 拒绝）、`tries`（尝试次数）、`cost`（美元费用或 `null`）。
+  - 网关原生 camelCase 别名：`cliKey`、`route`、`path`（不含 query 的请求路径）、`providerId`、`providerName`、`requestedModel`、`upstreamModel`、`stream`、`success`、`durationMs`、`inputTokens`、`outputTokens`、`cacheReadTokens`、`cacheCreationTokens`、`cacheCreation1hTokens`、`totalTokens`（后五个 token 字段在未采集时为 `null`）。
+  - `onUsage` 异步执行，不阻塞主链路，单次超时 1 秒；常驻 runtime 保留模块顶层状态。
 
 ### 4.7 网关请求明细里的插件改写
 
@@ -693,8 +1184,9 @@ export const strategies = {
 
 页面字段：
 
-- `file` 必填，必须是插件根目录内的 `.html` / `.htm`，禁止绝对路径和 `..`。
-- `icon` 支持 `.svg` / `.png` / `.jpg` / `.jpeg` / `.webp` / `.ico`，最大 `256 KiB`。
+- `file`（或别名 `entry`）必填，必须是插件根目录内的 `.html` / `.htm`，禁止绝对路径和 `..`。
+- `id` / `title` / `titles`：页面 id 规则见 §1.1；`title` / `titles` 是页面标题与多语言标题。
+- `icon` 支持 `.svg` / `.png` / `.jpg` / `.jpeg` / `.webp` / `.ico`，最大 `256 KiB`；无法解析时只记 warn 并忽略图标。
 - `keepAlive` 默认 `false`，离开后闲置 10 分钟回收；设为 `true` 时持续保活。
 - `service` 可声明 `{ "port": 18080, "option": "port" }`。声明后 CSP 会放行对应 `127.0.0.1` 的 HTTP / WebSocket。页面服务通过宿主环境里的 `MAGPIE_ADDR` 定位本机网关；只有声明了 `service` 的启用插件会在网关端口变化时触发 Bun 宿主重启，详见 §5.10。
 - 静态资源根目录严格限制在入口 HTML 的父目录内。
@@ -744,28 +1236,64 @@ export const strategies = {
 | `magpie.theme` | 当前主题快照（含 `wall`：宿主是否绘制壁纸/透明底） |
 | `magpie.onTheme(fn)` | 主题、语言或 `wall` 变化 |
 | `magpie.visible` / `magpie.onVisibility(fn)` | 页面是否在前台 |
-| `magpie.context` | `{ pluginId, pageId }` |
+| `magpie.context` | 按页面形态不同：普通页面 `{ pluginId, pageId }`（由 `magpie.actions` 菜单动作打开且带 provider 时额外带 `provider`）；扩展 Tab `{ pluginId, tabId }`（没有 `pageId`）；内嵌面板 `{ pluginId, panelId, slot, ...contextExtra }`；网关组件 `gatewayWidget` 为 `{ pluginId, widgetId, slot: "gateway", kind: "gateway_widget" }`，`gatewayPanel` 为 `{ pluginId, panelId, widgetId, slot: "usage", kind: "gateway_panel" }` |
 | `magpie.service` | 有本地服务时为 URL，否则为空字符串 |
-| `magpie.options.get()` / `options.set(obj)` | 当前插件的持久化配置；`set` 的 compact JSON 超过 1 MiB 时拒绝，错误前缀 `options_too_large:`，前端 Promise reject 的 `Error` 带 `code = "options_too_large"` |
-| `magpie.read(scope, params?)` | 读取宿主数据，需要声明权限 |
+| `magpie.options.get()` / `options.set(obj)` | 当前插件的持久化配置（即 §1.1 的插件级 `record.options`）；`set` 的 compact JSON 超过 1 MiB 时拒绝，错误前缀 `options_too_large:`，前端 Promise reject 的 `Error` 带 `code = "options_too_large"` |
+| `magpie.read(scope, params?)` | 读取宿主数据，需要声明权限（见 §5.4） |
 | `magpie.copy(text)` / `magpie.text.copy(text)` | 把纯文本写入系统剪贴板（`text.copy` Bridge，UTF-8 ≤ 2 MiB；非字符串或超限返回错误） |
 | `magpie.busy(active)` | 告诉宿主页面正在工作（发送 `{ event: "busy", data: { busy } }` 或兼容上游的 `method: "busy"`）；页面隐藏时宿主保留非 `keepAlive` 页面不回收，并在页头显示运行态指示，工作结束传 `false` |
-| `magpie.image.copy(png)` | 写系统剪贴板，PNG 最大 20 MiB |
-| `magpie.image.save(png, filename?)` | 保存到下载目录，返回 `{ path }` |
-| `magpie.storage.get/set/delete/list/clear` | 插件私有 KV，需要 `storage:kv` |
-| `magpie.files.readText/writeText/readBytes/writeBytes/list/stat/delete` | 插件私有文件树，需要 `storage:files` |
+| `magpie.image.copy(png)` | 写系统剪贴板，PNG 最大 20 MiB 且宽高均 ≤ 8192 px（解码前先校验尺寸）；返回 `undefined` |
+| `magpie.image.save(png, filename?)` | 保存到下载目录，返回 `{ path }`；同样限制 20 MiB、≤ 8192×8192 |
+| `magpie.storage.get(key)` | `async` → 任意 JSON 值（不存在为 `null`）；插件私有 KV，需要 `storage:kv`；`key` 1–256 字符 |
+| `magpie.storage.set(key, value)` | `async` → `{ ok: true }`；`value` 任意可 JSON 序列化值，单个值 ≤ 1 MiB |
+| `magpie.storage.delete(key)` | `async` → `boolean`（是否确实删除） |
+| `magpie.storage.list(prefix?)` | `async` → `string[]`（按前缀过滤、排序后的 key 列表） |
+| `magpie.storage.clear()` | `async` → `{ ok: true }` |
+| `magpie.files.readText(path)` | `async` → `string`（UTF-8 文本；非 UTF-8 报错）；插件私有文件树，需要 `storage:files` |
+| `magpie.files.writeText(path, content)` | `async` → `{ size }` |
+| `magpie.files.readBytes(path)` | `async` → base64 `string`（整文件读取；底层另有 `size` 字段但 Bridge 只返回 `base64` 字符串） |
+| `magpie.files.writeBytes(path, base64)` | `async` → `{ size }`；base64 非法报错 |
+| `magpie.files.list(path?)` | `async` → `Array<{ name, path, isDir, size, modifiedAt }>`（`path` 相对插件文件根；省略/空串表示根目录；按名称排序；目录 `size` 为 0） |
+| `magpie.files.stat(path)` | `async` → `{ exists, isDir, size, modifiedAt }`（不存在时 `exists: false`、`modifiedAt: null`） |
+| `magpie.files.delete(path)` | `async` → `boolean`（目录递归删除） |
 | `magpie.openPlugin(packageName)` | 打开安装弹窗并预填包名，仍需用户确认 |
 | `magpie.onAction(fn)` | 接收 `magpie.actions` 菜单动作：`{ id, provider }` 或 `{ id, agent: { id, name } }`；页面握手完成后才派发 |
 | `magpie.notify.send(title, body, data?)` | 通过用户配置的桌面通知与启用渠道发送通知，需要声明 `tasks:notify`；`window.magpie` 与 `window.aiToolbox` 指向同一对象，详见 §8.4.8 |
 | `magpie.error(err)` | 上报致命错误，触发错误边界与「重试」 |
 
+**Bridge 调用超时**（`page_bridge.js::call`，默认 15 秒，超时 Promise reject `The AI Toolbox host did not answer <method>`）：
+
+| 方法 | 超时 |
+| --- | --- |
+| `magpie.ready`（hello 握手） | 10 s |
+| `magpie.read` / `options.get/set` / `storage.*` / `files.*` / `text.copy` / `image.copy/save` / `plugin.open` / `error` | 15 s |
+| `magpie.tasks.runNow` | 330 s |
+| `magpie.fs.pickDirectory` / `pickFile`、`magpie.process.launch` / `exec` | 120 s |
+| `magpie.fs.list` / `readText` / `readBytes` / `writeText` / `writeBytes` / `remove`、`magpie.sqlite.query` | 60 s |
+| `magpie.fs.stat` / `mkdir` / `rename` / `requestRoot`、`magpie.sqlite.tables` / `schema`、`magpie.tasks.getRuns` | 30 s |
+| `magpie.net.fetch` | `timeoutMs + 5 s`（`timeoutMs` clamp 1–120 s，默认 30 s） |
+| `magpie.webview.mount` / `navigate` / `reload` / `openWindow`、`magpie.tasks.register`、`magpie.notify.send` | 20 s |
+| 其余 `fs` / `process` / `tray` / `webview` / `tasks` / `channels` / `gateway` 方法 | 15 s |
+
+**各页面形态可用 Bridge 能力矩阵**（未列出的 `extension.*` 方法调用会返回 `unknown bridge method`）：
+
+| 形态 | 可用能力 |
+| --- | --- |
+| 扩展 Tab（`aiToolbox.tabs`，`ExtensionTabFrame`） | 全部 `window.aiToolbox` 命名空间：`fs` / `sqlite` / `net` / `process` / `tray` / `webview` / `tasks` / `channels` / `gateway` / `notify`，以及 `storage` / `files` / `image` / `text` / `options` / `read` |
+| 普通 `magpie.page` 页面（`PluginPageFrame`，非 `service` 模式） | `storage` / `files` / `image` / `text` / `options` / `read`；`tasks`（`window.aiToolbox.tasks.*`）；`channels`；`gateway`；`notify`。**不提供** `fs` / `sqlite` / `net` / `process` / `tray` / `webview` |
+| 普通 `magpie.page` 页面（`page.service` 模式） | 只有 `storage` / `files` / `image` / `text` / `options` / `read` 与 Magpie 兼容根路由；`extension.tasks` / `extension.channels` / `extension.gateway` / `extension.notify` 也**不提供**（`page.service` 页面只面向 Magpie 兼容根路由） |
+| 内嵌面板（`magpie.panels`，`PluginPanelSlot`） | `storage` / `files` / `image` / `text` / `options` / `read`；`channels` / `gateway` / `notify`。不提供 `tasks` 与其它 `extension.*` |
+| 网关组件（`aiToolbox.gatewayWidgets`，`GatewayPluginWidgetFrame`） | `gateway`（需 `gateway:stats:read`）/ `channels` / `notify` 与 `options` / `read` 等基础 Bridge；不提供 `tasks` 与其它 `extension.*` |
+
+无头 / Docker 模式下，`webview.*` 与 `tray.setItems` / `tray.getItems` 返回 `unsupported_in_headless` 错误（`tray.clear()` 为 no-op），详见 §8.4.4 / §8.5 与 `references/docker.md` §6。
+
 ### 5.4 只读权限
 
-| Permission | 返回 |
-| --- | --- |
-| `usage:summary` | `{ requests, input, output, cacheRead, cacheWrite, totalTokens, cost, days }` |
-| `usage:day` | `{ date, requests, input, output, cacheRead, cacheWrite, totalTokens, cost, byModel, byProvider }` |
-| `providers:list` | `Array<{ id, name, cliKey, enabled }>`，只返回非敏感摘要 |
+| Permission | 入参 | 返回 |
+| --- | --- | --- |
+| `usage:summary` | `{ days?: 1..=365 }` 或 `{ period?: "today" \| "7d" \| "30d" }`（`days` 优先；都不传为 `today`；`days` 非法报错 `days must be a number between 1 and 365`，未知 `period` 报错 `No period '<x>': today, 7d or 30d`） | `{ period, since, calls, errors, input, output, cacheRead, cacheWrite, cost, models: [{ model, calls, input, output, cost }]（按 calls 降序，最多 20 条）, requests, totalTokens }`（`requests` = `calls`、`totalTokens` 为旧网关页面保留的别名；**没有** `days` 字段） |
+| `usage:day` | `{ date?: "YYYY-MM-DD", from?: "YYYY-MM-DD" \| "all", tz? }`（`date` 缺省为今天且不能晚于今天；`from` 缺省等于 `date`，`all` 表示从最早记录日；`tz` 仅为兼容接受、不生效，按本机本地日分组） | `{ from, date, today, calls, errors, input, output, cacheRead, cacheWrite, reasoning, cost, unpriced, cacheUnknown, agents: [{ id, name, icon, calls, errors, input, output, cacheRead, cacheWrite, reasoning, cost, unpriced, cacheUnknown, models: [{ model, provider, providerName, icon, calls, errors, input, output, cacheRead, cacheWrite, reasoning, cost, unpriced, cacheUnknown }]（最多 12 条，超出时带 moreModels）, moreModels? }]（按 token 总量降序，最多 12 个 agent，超出时顶层带 moreAgents）, days: [{ date, calls, tokens, cost }]（截至 `date` 的 53 周热力图，只含 calls > 0 的日期）, icons, currency: "USD", rate: 1, requests, totalTokens, moreAgents? }`（**没有**顶层 `byModel` / `byProvider`；按模型拆分在 `agents[].models[]` 内） |
+| `providers:list` | 无 | `Array<{ id, name, cliKey, enabled }>`，只返回非敏感摘要 |
 
 `providers:list` 永远不会返回 API Key、Token、Header 或账号凭据。
 
@@ -803,21 +1331,30 @@ export const strategies = {
 
 ### 5.6 主题变量
 
-Bridge 会自动设置：
+Bridge 会自动设置全部 16 个 CSS 变量（`--magpie-<key>`）：
 
 ```css
 :root {
-  --magpie-bg: ...;
-  --magpie-fg: ...;
-  --magpie-card: ...;
-  --magpie-line: ...;
-  --magpie-muted: ...;
-  --magpie-accent: ...;
-  --magpie-font: ...;
+  --magpie-bg: ...;            /* 页面背景 */
+  --magpie-card: ...;          /* 卡片/控件底色 */
+  --magpie-pane: ...;          /* 工具栏/面板表面（当前与 card 同源） */
+  --magpie-fg: ...;            /* 主文本 */
+  --magpie-fg-2: ...;          /* 次级文本 */
+  --magpie-muted: ...;         /* 弱化文本 */
+  --magpie-faint: ...;         /* 极弱文本（当前与 muted 同源） */
+  --magpie-line: ...;          /* 边框/分隔线 */
+  --magpie-accent: ...;        /* 主强调色 */
+  --magpie-accent-soft: ...;   /* 强调色浅底（选中态） */
+  --magpie-green: ...;         /* 成功色 */
+  --magpie-red: ...;           /* 错误色 */
+  --magpie-amber: ...;         /* 警告色 */
+  --magpie-accent-fg: ...;     /* 强调色上的文字（亮色主题白、暗色主题近白） */
+  --magpie-font: ...;          /* 正文字体栈 */
+  --magpie-code: ...;          /* 等宽字体栈 */
 }
 ```
 
-同时设置 `document.documentElement.dataset.theme` 为 `light` / `dark`，并注入低优先级基础样式。页面应优先使用这些变量，不要硬编码亮色或暗色。
+同时设置 `document.documentElement.dataset.theme` 为 `light` / `dark`，并注入低优先级基础样式（`<style data-magpie="base">`，全部规则用 `:where()` 零权重）。页面应优先使用这些变量，不要硬编码亮色或暗色。
 
 当宿主启用了壁纸/透明背景时，主题对象带 `wall: true`，Bridge 给 `<html>` 设置 `data-magpie-wall` 属性并注入 `html[data-magpie-wall], html[data-magpie-wall] > body { background: transparent; }`；页面应避免铺满不透明背景（或使用 `--magpie-bg` 的透明/半透明色）以露出宿主壁纸，并可通过 `onTheme` 响应 `wall` 变化。
 
@@ -952,11 +1489,12 @@ export default async function plugin(input) {
 
 - `tool` 的名字必须匹配 `^[A-Za-z0-9_-]{1,48}$`；只有 `execute` 是函数的条目会被发布。
 - `args` 可以是 zod shape、zod object 或 JSON Schema；zod v3/v4 会被转换成 JSON Schema，读不出的部分降级为 `{}`。
+- **`execute(args, ctx)` 的 `ctx`**：`{ sessionID: "", messageID: "", callID: "", agent, directory, worktree, abort, metadata(), ...skills }`。`agent` 是调用方 CLI key（缺省空串）；`directory` / `worktree` 是插件目录；`abort` 是 `AbortSignal`，在 10 分钟工具超时或调用方取消时中止；`metadata()` 当前为空操作；声明 `skills:read` 时附加 `skills` / `skillsError` / `readSkill`（见下）。
 - 宿主为每个工具生成 MCP 名 `<插件短名>_<工具名>`：
   - 短名取包名去掉 scope/版本/git ref，去掉 `middleware-` / `opencode-` / `tools-` / `page-` / `agent-` 前缀和 `-auth` 后缀，清洗到 `[A-Za-z0-9_-]`，最多 24 字节，空则 `plugin`。
   - 全名最多 64 字节，按 UTF-8 字符边界截断；重名追加 `_2` / `_3`。
 - **多模态工具结果**：`execute(args, ctx)` 可以返回字符串、普通对象（JSON 序列化）、`{ output, content? }`，或 OpenCode 风格的 `{ attachments: [{ url }] }`。`content` 数组的每个元素必须是合法 MCP content part：`{ type: "text", text }`、`{ type: "image" | "audio", data (base64), mimeType }`、`resource`、`resource_link`；`text` 块会合并成工具的纯文本字段。`attachments` 中 `data:image/...;base64,...` 或 `data:audio/...;base64,...` 的 URL 会转成 image/audio part，其它忽略。`tools/call` 的 MCP 结果在有非空 content 数组时原样返回 `{ content, isError }`，否则回退为单个 text 块。因此插件可以把截图、音频等直接返回给 MCP 客户端（图片/音频只做透传，不在宿主侧再编码）。
-- **`skills:read` 权限**：在 `package.json` 的 `magpie.permissions`（或 `aiToolbox.permissions`，两者合并）声明 `"skills:read"` 后，宿主 `init` 会为该插件的工具标记 `readsSkills: true`；执行 `tools/call` 时向宿主请求中央 Skills 仓库中**已启用** skill 的只读列表（仅列出中央仓库内真实存在的 `SKILL.md`，条目 `{ name, description, source, manual, file }`），传给插件工具的 `ctx.skills`（冻结的摘要数组：`{ name, description, source, manual }`）与 `ctx.skillsError`（列表读取失败时的原因）。同时提供 `await ctx.readSkill(name)`：只接受列表中的 `name`，按名称打开对应 `SKILL.md` 并返回 UTF-8 文本，单文件上限 1 MiB（超限报错）；无法按路径读取其它文件。未声明 `skills:read` 的工具拿不到 `ctx.skills` / `ctx.readSkill`。工具中心「MCP 工具」页对这类插件显示 `skills:read` 标记。
+- **`skills:read` 权限**：在 `package.json` 的 `magpie.permissions` 或 `aiToolbox.permissions` 任一数组声明 `"skills:read"`（两个命名空间都会合并，元素先 trim）后，宿主 `init` 会为该插件的工具标记 `readsSkills: true`。执行 `tools/call` 时宿主向 Rust 请求中央 Skills 仓库中**已启用** skill 的只读列表（仅列出中央仓库内真实存在 `SKILL.md` 的条目；宿主内部条目带 `file` 路径，但该路径不会交给插件），传给插件工具的 `ctx.skills`：列表读取成功时是冻结的摘要数组 `{ name, description, source, manual }[]`（`manual` 为布尔），读取失败时 `ctx.skills` 为 `null` 且 `ctx.skillsError` 给出原因（成功时 `ctx.skillsError` 为 `""`）。同时提供 `await ctx.readSkill(name)`：只接受列表中的 `name`，由宿主按内部 `file` 路径打开对应 `SKILL.md` 并返回 UTF-8 文本，单文件上限 1 MiB（超限报错）；列表读取失败或名称不在列表内时抛错；无法按路径读取其它文件。未声明 `skills:read` 的工具拿不到 `ctx.skills` / `ctx.skillsError` / `ctx.readSkill`。工具中心「MCP 工具」页对这类插件显示 `skills:read` 标记。
 - MCP 端点：`http://127.0.0.1:<gateway_port>/mcp/plugins`，兼容别名 `/mcp/magpie/tools`。支持 `initialize` / `ping` / `tools/list` / `tools/call`；无 `id` 的 notification 返回 202；`DELETE` 返回 204；其它方法 405；请求体上限 4 MiB。
 - 这两个端点只接受本机 loopback 连接：即使网关监听 `0.0.0.0`，局域网请求也返回 `403 {"error":"loopback_only"}`；工具在 Bun 宿主内拥有本机完整能力，不能暴露给局域网。
 - `tools/call` 在 Bun 宿主里执行，超时 **10 分钟（`TOOL_TIMEOUT_MS = 600000`）**（长耗时工具、图片/音频生成可用），结果包装为 MCP `content` + `isError`（多模态见上）。这条路径不经过 provider，不计 token，也不触发网关的模型路由。
@@ -964,6 +1502,40 @@ export default async function plugin(input) {
 - `aitoolbox plugin sync-tools-mcp`（L1）与工具中心的「同步到 MCP」会在中央 MCP 管理里创建/刷新 `ai-toolbox-plugins` HTTP server 并触发 `mcp_sync_all`（同步到全部支持 MCP 的 CLI）；网关端口变化后重新执行或重新点击同步。
 - 工具在 Bun 宿主内拥有完整 Node 能力（与 Provider 插件相同），只安装可信插件。
 - **内置搜索工具**：启用插件提供搜索源（源条目带 `execute`，即 `searches: true`）或带 `read` 的读页源时，`/mcp/plugins` 的 `tools/list` 还会追加内置工具 `web_search`（有启用的可搜索源时）与 `web_fetch`（有启用的读页源时）；纯读页源（仅 `read`，如内置 SearchX 的 GitHub 抓取）不会暴露或接受 `web_search`。如果某个插件工具已经占了同名 MCP 名，则插件工具优先、不追加内置项。两者与工具中心的运行走同一搜索聚合引擎（见 §6.1），并应用 MCP 输出预算（裁剪每条结果/页面内容、从尾部丢弃结果或按页数分摊上限）；仍超出 `mcpMaxResponseChars` 时返回工具错误而不是超长结果。`web_search` 的 `queries` 数量受 `mcpMaxQueries`（默认 3）限制，默认 limit 为 `mcpDefaultLimit`（默认 8，`fast` 串行模式受 `fastLimit` 限制）；`no_cache: true` 跳过查询缓存；同一次调用的多条 `queries` 并发执行，响应顺序与请求一致。
+
+**带 `skills:read` 与多模态返回的最小工具示例**（`package.json` 的 `magpie.permissions` 或 `aiToolbox.permissions` 含 `"skills:read"`）：
+
+```js
+const PNG_1X1 =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+export default async function plugin(input) {
+  return {
+    tool: {
+      summarize_skill: {
+        description: "读取指定 skill 的 SKILL.md，并返回文本摘要与一张示例图片",
+        args: {
+          type: "object",
+          properties: { skill: { type: "string", description: "要读取的 skill 名称" } },
+          required: ["skill"],
+        },
+        async execute(args, ctx) {
+          if (!ctx.skills) throw new Error(`Skills 列表不可用：${ctx.skillsError}`);
+          const text = await ctx.readSkill(args.skill); // 只接受 ctx.skills 中列出的 name
+          const summary = `已读取 ${args.skill}（${text.length} 字符）`;
+          return {
+            output: summary,
+            content: [
+              { type: "text", text: summary },
+              { type: "image", data: PNG_1X1, mimeType: "image/png" },
+            ],
+          };
+        },
+      },
+    },
+  };
+}
+```
 
 ### 6.1 搜索 / 读页 hooks、聚合引擎与工具中心
 
@@ -1000,6 +1572,8 @@ export default async function plugin(input) {
 - 声明由宿主 `host.js` 校验：`id` 匹配 `^[a-z0-9][a-z0-9-]{0,31}$`，必须有 `execute` 或 `read` 函数；`name` 缺省用 `id`；`keysURL` 仅保留 `http(s)://`；`url: true` 在列表中显示为 `needUrl`（需要用户提供 API 基址）；导出 `execute` 则 `searches: true`（参与 web 搜索），导出 `read` 函数则 `reads: true`（读页能力）。纯读页源（只有 `read`，如内置 SearchX 的 `github`）的 `searches` 为 `false`，不参与任何模式的 `web_search`，即使被显式 `channels` 指定也会被忽略。
 - 可选的源默认值：`defaultModes: ["full"]`（只参与指定模式；缺省/无合法项时为全部三种模式）、`defaultFallbackOnly: true`（未保存用户覆盖前默认仅兜底）、`readPriority: true`（未显式写入 `fetchOrder` 时读页排序排在通用 fetch 顺序前面；写入 `fetchOrder` 后尊重显式位置）。用户保存的 `PluginSearchSourceConfig` 覆盖仍然优先。
 - 运行超时：每个搜索/读页调用默认 `60 s`（宿主或路由传入 `ms <= 0` 时按 60 秒），超时以错误结束（`no answer in time`）。
+- **钩子 `ctx`**：`execute({ query, count, key, url }, ctx)` 与 `read({ url, key, base }, ctx)` 的 `ctx = { directory, worktree, abort }`；声明 `auth: "<provider>"` 的源额外提供 `ctx.getAuth()`（返回当前账号凭据副本，必要时先续期，续期等待计入本次超时）。`abort` 在本次调用超时（默认 60 秒）时中止。
+- **读页正文截断**：读页源返回的单页正文超过 8000 字符会被截断（`ROUTER_MAX_CONTENT_CHARS = 8_000`）后参与融合与返回；单条查询超过 4000 字符（`MAX_QUERY_CHARS`）按校验拒绝。
 - **上游拒绝语义**：`execute`/`read` 抛出带十进制整数 `status`（`300 <= status < 600`，如 401/402/403/429）的异常表示该 API 拒绝了当前 key/账号：宿主返回 `{ status, error, retryAfter }`（`retryAfter` 取异常上的 `retryAfter` 字符串化）而不是普通失败；路由把它记为该通道错误（错误文本带 HTTP 状态与 retry-after）。其它异常是普通通道失败。
 - **`auth: "<provider id>"` 账号模式**：该 `provider` 必须由**同一插件**的 `auth` hook 签入；该搜索源不使用 key，而是使用该 provider 已启用账号列表中的账号（由宿主按搜索源的首个启用账号选择，一轮只用一个账号，不会自动切换其他账号）。`ctx.getAuth()` 返回该账号凭据副本（必要时先续期）；续期等待计入本次搜索超时。拒绝只记在搜索侧，不影响该账号用于模型请求。
 - 聚合配置保存在 `PluginSettings.search_config`（只由 `store::save_search_config` / 命令 `plugins_save_search_config` 写入，通用 `save_plugin_settings` 保留），保存时 `normalize_search_config` 校验并 clamp 数值，变更路由/缓存配置会清空进程内查询缓存。默认值：`defaultMode: "balanced"`、`defaultLimit: 20`、`fastLimit: 10`、`fastTimeoutSecs: 5`、`cacheEnabled: true`、`cacheTtlSecs: 300`、`cacheMaxEntries: 500`、`mcpMaxResponseChars: 50_000`、`mcpMaxContentChars: 1_500`、`mcpMaxFetchContentChars: 10_000`、`mcpMaxQueries: 3`、`mcpDefaultLimit: 8`、`fetchOrder: []`、`sources: []`。每个新发现的源默认启用、`order` 追加在当前最大 order 之后、超时 `15 s`；`fallbackOnly` 取插件的 `defaultFallbackOnly`、`modes` 取插件 `defaultModes` 过滤合法值（无合法值时全部三种模式）；`sourceKey` 格式为 `<pluginId>:<searchId>`（插件显示 id + search id），用户覆盖按 `sourceKey` 存于 `sources[]`（`enabled` / `fallbackOnly` / `order` / `timeoutSecs` / `modes`；`timeoutSecs` clamp 1–120，`modes` 只能含 `fast` / `balanced` / `full`，重复 sourceKey 或非法 mode 报错）。`PluginSearchSourceView` 含 `searches`（默认 `true` 以兼容旧数据）与 `readPriority`。
@@ -1229,7 +1803,7 @@ function readFile(id, params) {
 
 ### 7.4 自动路由、探测与运行边界
 
-- **插件启用状态是唯一开关**：启用插件的 reader 在其 `supports[].tools` 中精确声明的每个 `(toolKey, sourceKind)` 自动生效，无需也不存在单独的绑定记录。桌面「插件中心 → 运行环境 → 数据源读取器」只读展示每个 reader 的插件启用状态、运行时可用性与精确目标状态（生效 / 冲突 / 未启用 / 不支持）；CLI 用 `reader list` 查看同样的状态，`reader probe` 做一次只读握手与抽样发现。
+- **插件启用状态是唯一开关**：启用插件的 reader 在其 `supports[].tools` 中精确声明的每个 `(toolKey, sourceKind)` 自动生效，无需也不存在单独的绑定记录。桌面「插件中心 → 运行环境 → 数据源读取器」只读展示每个 reader 的插件启用状态、运行时可用性与精确目标状态（生效 / 冲突 / 未启用 / 不支持）；CLI 用 `reader list` 查看同样的状态，`reader probe` 做一次只读握手与抽样发现（`aitoolbox reader probe --plugin-id <ID> --reader-id <ID> [--tool <TOOL_KEY> --source-kind <KIND>] [--limit <N>]`，`--limit` 是抽样发现的条目上限，默认 20，clamp 到 1–200）。
 - 自动路由顺序按已安装插件的显示顺序（`sortOrder`，未设置时按安装时间）；同一目标被多个启用插件精确声明时，第一个生效，后面的标记为 `shadowed` 并给出 `shadowedByPluginId`。通配声明（`*` / `agent:*`）和空 `tools` 既不会自动接管，也不能作为 `reader probe` 的探测目标。
 - 禁用插件即恢复宿主内置读取器。生效 reader 启动失败时，导入、费用核查与重建按失败处理并计入错误，**绝不回退到宿主进程读取**。
 - `transcript` 是普通会话转录树，宿主按工具规则（扩展名、文件名、SHA-256 与用量解析）继续处理文件内容；reader 只负责枚举和按字节读取。当前宿主支持矩阵：
@@ -1661,6 +2235,36 @@ export function collectSessionUsage({ cursor, pageSize, sinceMs }) {
 
 示例假设 `~/.my-cli/sessions/*.jsonl` 是扁平目录，每条消息/用量行是一个 JSON 对象，用量行带 `type: "usage"`。真实实现还应处理嵌套目录（`listFiles` 原生不递归；`listFilesPage` 默认递归，可用 `recursive:false` 只取直接子项）、跨切片的不完整行、解析失败的行，以及用量记录的稳定 `recordId`。
 
+#### 7.5.8 `agent` 清单完整字段参考
+
+`agent` 对象除 `id` / `name` / `config` / `files` / `sessions` 外还支持以下字段（全部可选，缺省值见括号）：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `id` | `string` | 必填，`^[a-z0-9][a-z0-9_-]{0,39}$`；运行时 CLI 键为 `agent:<id>` |
+| `name` / `description` | `string` 或 `{ zh, en }` | 展示名与描述（本地化对象按当前语言取，缺省回退 `id` / 空串） |
+| `icon` / `notice` / `version` | `string` | 图标名、提示文案与版本；`version` 取 `package.json` 的 `version`（单文件 agent 为空串） |
+| `config` | `string` | 单个配置文件路径（展开 `~` / 环境变量，必须在用户 home 内）；等价于 `files = [{ id: "config", path, format, primary: true }]` |
+| `files[]` | 数组 | `{ id?（默认 file1…）, path（必填）, format?（json / jsonc / toml / yaml / env，缺省按扩展名推断）, primary?（布尔；首个 primary 或下标 0 为主文件） }`；id 必须唯一 |
+| `model` | `string` | 选中的模型写入主配置文件的点分路径（如 `"model"`），即 `AgentManifest.modelKey` |
+| `prefix` | `string` | 模型 id 前需要拼接的前缀（Magpie 的 `prefix`，如 `"openai/"`） |
+| `ui` | 对象 | `{ cardStyle: "claude" \| "opencode" \| "codex"（其它值归一为 codex）, supportsModelCatalog（默认 true）, supportsModelFetch（默认 false）, supportsFailover（默认 false）, showTab?（缺省：有 files 时显示顶部 Tab；纯用量采集器隐藏；显式 false 始终隐藏） }` |
+| `gateway` | 对象 | `{ protocol: "chat" \| "responses" \| "anthropic" \| "gemini"（默认 chat）, modelRouting: "passthrough" \| "mapped"（默认 passthrough）, usageGroup?（Gateway 统计里的分组名） }` |
+| `storage` | 对象 | `{ kind: "file" \| "rootDir"（默认 file）, rootDir?（支持 ~ / $VAR / %VAR%）, rootDirEnv?（非空时覆盖 rootDir 的环境变量名）, providerScope? / promptScope?（共享 scope，缺省 `agent:<id>`，裸 id 自动补 `agent:` 前缀）, takeoverScope? / officialAccountScope?（共享 scope，缺省 `<id>`，纯 id） }` |
+| `providers` | 对象 | `{ mode: "gateway_only" \| "single_active" \| "multi_catalog"（默认 gateway_only） }` |
+| `probes[]` | 数组 | `{ id?（默认 probeN）, kind: "file" \| "env", path?（file 必填，支持 ~ / 环境变量）, names?（env 必填，环境变量名数组） }`；宿主自行求值，插件看不到文件内容或环境变量值 |
+| `library` | 对象 | `{ instructions?（全局提示词文件）, mcp?（MCP 声明文件）, mcpFormat?, skills?（Skills 目录）, mcpField?（MCP server map 字段名，非 mcpServers 时用）, skillsForceCopy?（复制而非链接 skill 目录）, detectDir?（已安装探测目录）, instructionTargets?（多全局规则文件，非空时替换 instructions）, extraRuleGlobs?（只读 glob，仅展示） }` |
+| `capabilities` | 对象 | `{ docsUrl?, sessionTool?（会话管理器 provider id，需为解析该 agent 存储布局的共享工具）, previewConfig?（默认 false）, customizeConfig?, commonConfig?, prompt?（全局提示词预设开关）, officialAccounts?（见下）, providerList?（{ batchTest, dragSort, detailPanel, connectivityStatus }）, models?（{ management: "provider" \| "full" }） }` |
+| `capabilities.officialAccounts` | 对象 | `{ mode: "none" \| "detect" \| "managed"（默认 none）, tool?（当前仅 `"antigravity"` 支持）, credentials?（凭据文件路径数组，只做存在性检查）, storage?（{ kind: "file" \| "keyring", file?, service?, account?, target? }；声明 `file` 时由宿主逐字节快照凭据文件，优先于 `tool`）, conflictWithGateway?（默认 true） }` |
+| `sync` | 对象 | `{ backupMode: "none" \| "optional" \| "always"（默认 optional）, files?: [{ id, path, isDirectory?, isMcp?, sensitive?, excludeFromSync? }] }`；当前宿主只记录该声明，接管引擎尚未消费 |
+
+**`inspectAccount({ raw })`**（可选导出）：`officialAccounts.storage.kind === "file"` 时，宿主把凭据文件的原始内容作为 `raw` 传给该函数，返回值只用于账号列表展示 `{ name, email, planType, subject }`；凭据的切换与快照始终按原始字节搬运，不依赖此函数的返回值。
+
+**提示词预设与系统托盘门控**：
+
+- 全局提示词预设需要 `capabilities.prompt: true` **且** `library.instructions` 指向可写目标文件（`instructionTargets` 非空时作为目标列表）；两者缺一时提示词相关命令直接报错 `Agent CLI '<id>' does not declare prompt management (capabilities.prompt and library.instructions are both required)`，页面也不渲染提示词分区。预设保存在 `cli_config` 的动态 scope `agent:<id>`（或 `storage.promptScope`）。
+- 系统托盘菜单按 `storage.providerScope` 读取供应商列表、按 `storage.promptScope` 读取提示词预设，复用与页面相同的核心命令；纯会话用量采集器（没有 `config` / `files` 且 `showTab` 未开启）不会出现在「将渠道添加到 CLI」弹窗与系统托盘。
+
 ## 8. 编写扩展插件（`aiToolbox.tabs` / `aiToolbox.gatewayWidgets` / `aiToolbox.readers` / `aiToolbox.tray` / `aiToolbox.tasks`）
 
 扩展插件（`kind: "extension"`）把「自定义顶栏工作台 Tab」「网关首页自定义画布组件」「只读数据源读取器」「系统托盘快捷菜单」与「插件定时任务」统一到同一插件类型：`aiToolbox.tabs` 注册全屏工作台页面，`aiToolbox.gatewayWidgets` 注册可嵌入网关首页自定义画布的 HTML 组件（§8.4.7），`aiToolbox.readers` 声明可选的只读 sidecar 读取器（协议见 §7），`aiToolbox.tray` 在系统托盘挂一个插件自己的快捷菜单，`aiToolbox.tasks` 声明由宿主调度的定时/手动任务（§8.8）。Tab 与组件页面由宿主本机静态服务托管在沙箱 iframe 中，通过 `window.aiToolbox` Bridge 使用宿主能力；它不能直接访问文件系统、数据库或网络。
@@ -1819,7 +2423,7 @@ export function collectSessionUsage({ cursor, pageSize, sinceMs }) {
 | `channels:quota:read` | `window.aiToolbox.channels.listQuotas()` 读取已登录插件账号与自定义渠道的额度快照 | 只读；插件必须已启用；只返回脱敏快照，不含插件账号凭据或自定义渠道 Key |
 | `channels:quota:write` | `window.aiToolbox.channels.reportQuota(channelId, payload)` 写入本插件上报的自定义渠道额度快照 | 写操作；插件必须已启用；目标自定义渠道必须存在；`source` 固定为 `plugin` + 本插件 id；payload ≤ 256 KiB、最多 64 条 item；沙箱任务需额外声明该权限 |
 | `gateway:stats:read` | `window.aiToolbox.gateway` 的只读网关统计方法（`getSummary` / `getTrends` / `getProviderStats` / `getModelStats` / `getProjectStats` / `getSummaryByCli` / `getTools`） | 只读；插件必须已启用；与网关首页统计使用同一套 SQLite 统计口径；不返回凭据、请求明细或配置；`onFilterChange` / `resize` 不需要额外权限 |
-| `skills:read` | 插件 `tool` 钩子执行时的 `ctx.skills`（中央 Skills 只读摘要列表）与 `ctx.readSkill(name)`（读取列表中 skill 的 `SKILL.md`） | 只读；仅列出中央仓库中已启用且 `SKILL.md` 真实存在的 skill；`readSkill` 只能打开列表内名称对应的 `SKILL.md`，单文件 ≤ 1 MiB；可写在 `magpie.permissions` 或 `aiToolbox.permissions` |
+| `skills:read` | 插件 `tool` 钩子执行时的 `ctx.skills`（中央 Skills 只读摘要列表，条目 `{ name, description, source, manual }`，读取失败时为 `null` 且 `ctx.skillsError` 给出原因）与 `ctx.readSkill(name)`（按内部 `file` 路径读取列表中 skill 的 `SKILL.md`，路径不交给插件） | 只读；仅列出中央仓库中已启用且 `SKILL.md` 真实存在的 skill；`readSkill` 只能打开列表内名称对应的 `SKILL.md`，单文件 ≤ 1 MiB；可写在 `magpie.permissions` 或 `aiToolbox.permissions`（两个命名空间合并，见 §6） |
 
 `storage:*`、`usage:*`、`providers:list`、`channels:quota:*` 与 `gateway:stats:read` 沿用普通页面 Bridge；Tab 页面、网关组件页面和普通页面使用同一套权限校验。
 
@@ -1890,10 +2494,10 @@ Tab 页面先加载宿主注入的 Bridge，再等待握手完成：
 | `pickDirectory(opts)` | `{ mode: "read"\|"readwrite", label?, title? }` | 用户选择后的 `ExtensionFsGrant` |
 | `pickFile(opts)` | 同上 | 用户选择后的 `ExtensionFsGrant` |
 | `revokeGrant(grantId)` | grant id | `boolean` |
-| `list(grantId, relPath?, opts?)` | `opts = { recursive?, limit?, cursor? }` | `{ entries, total, truncated, nextCursor }` |
+| `list(grantId, relPath?, opts?)` | `opts = { recursive?, limit?, cursor? }` | `{ entries, total, truncated, nextCursor }`；每个 entry 为 `{ relPath, name, isDir, size, modifiedMs }`（`relPath` 相对 grant 根，用 `/` 分隔；目录 `size` 为 0） |
 | `stat(grantId, relPath?)` | 相对 grant 根的路径 | `{ exists, isDir, size, modifiedMs }` |
 | `readText(grantId, relPath, opts?)` | `opts = { offset?, maxBytes? }` | `{ content, offset, bytesRead, nextOffset, totalSize, eof, truncated }` |
-| `readBytes(grantId, relPath)` | 相对路径 | `{ base64, size }`；整文件读取 |
+| `readBytes(grantId, relPath, opts?)` | 相对路径 | `{ base64, size }`；整文件读取（Bridge 会透传 `opts.offset` / `opts.maxBytes`，但后端忽略这两个字段，始终整文件读取） |
 | `writeText(grantId, relPath, content)` | UTF-8 文本 | `{ size }` |
 | `writeBytes(grantId, relPath, base64)` | base64 | `{ size }` |
 | `mkdir(grantId, relPath)` | 目录 grant 内的相对路径 | `{ ok: true }` |
@@ -1982,6 +2586,7 @@ await view.unmount();
 - 每个插件 + profile 使用独立数据目录 `<app_data>/plugins/webview-profiles/<plugin sha8>/<profile>/`，不同插件/ profile 的 Cookie、缓存与存储互不共享。
 - 原生子 Webview 浮在宿主页面之上，不参与 iframe 的裁剪与滚动。宿主在 Tab 不可见、打开授权/选择对话框或其他遮罩层时会自动隐藏该 Tab 的原生 Webview；页面无需为切 Tab 自行处理，临时隐藏单个嵌入时用 `setVisible(false)`，销毁用 `unmount`。页面可通过 `magpie.visible` / `magpie.onVisibility` 暂停自己的轮询或动画。
 - 插件禁用、卸载或重载时，宿主自动销毁该插件的全部嵌入与独立 Webview；不要假设跨插件生命周期的 Webview 会保留。
+- 无头 / Docker 模式下没有原生 Webview：所有 `aiToolbox.webview.*` 调用（`mount` / `setBounds` / `setVisible` / `navigate` / `reload` / `unmount` / `openWindow`）返回 `unsupported_in_headless` 错误（`plugin extension native webviews are not available in headless mode`）；页面应捕获该错误并降级。
 
 #### 8.4.5 本机进程 API（`aiToolbox.process`）
 
@@ -2128,12 +2733,12 @@ await aiToolbox.channels.reportQuota("custom-1234", {
 | `getSummary(params?)` | `gateway:stats:read` | 可选 `{ cliKey?, startDate?, endDate? }`（日期为 Unix 秒；`cliKey` 为内置工具 key 或精确的 `agent:<id>`） | 与 `proxy_gateway_usage_summary` 相同的 `GatewayUsageSummary`（`total_requests` / `total_cost_usd` / `total_tokens` / `success_rate` 等） |
 | `getTrends(params?)` | `gateway:stats:read` | 同上 | `GatewayUsageTrendPoint[]`，按时间桶升序；口径同 `proxy_gateway_usage_trends` |
 | `getProviderStats(params?)` | `gateway:stats:read` | 同上 | `GatewayProviderStats[]`；口径同 `proxy_gateway_provider_stats` |
-| `getModelStats(params?)` | `gateway:stats:read` | 同上 | `GatewayModelStats[]`；口径同 `proxy_gateway_model_stats` |
+| `getModelStats(params?)` | `gateway:stats:read` | 同上，另支持 `groupBy?: "requested" \| "upstream"`（默认 `upstream`；也可写 `group_by`） | `GatewayModelStats[]`；口径同 `proxy_gateway_model_stats` |
 | `getProjectStats(params?)` | `gateway:stats:read` | 同上 | `GatewayProjectStats[]`；口径同 `proxy_gateway_project_stats`（仅本地会话用量带项目路径） |
 | `getSummaryByCli(params?)` | `gateway:stats:read` | 可选 `{ startDate?, endDate? }` | `GatewayUsageSummaryByCli[]`；口径同 `proxy_gateway_usage_summary_by_cli` |
 | `getTools()` | `gateway:stats:read` | — | `{ builtIn: string[], dynamic: GatewayDynamicUsageTool[] }`：`builtIn` 为全部内置用量工具 key（含 `agent` 汇总桶），`dynamic` 为已安装/有历史的动态插件 CLI（`key` 为 `agent:<id>`，附 `agent_id` / `name` / `zh_name` / `en_name` / `installed` / `has_usage`） |
 | `onFilterChange(fn)` | — | 回调 `fn({ cliKey, preset, startDate, endDate, refreshSeq })` | 无返回值；监听父窗口推送的 `gatewayFilter` 事件。宿主记住最近一次 filter，若 `onFilterChange` 晚于事件注册会立即补发一次 |
-| `resize(height)` | — | 目标高度（CSS 像素） | 无返回值；向父窗口发送 `{ magpie: 1, event: "size", data: { height } }`，让网关组件框架按内容自适应高度 |
+| `resize(height)` | — | 目标高度（CSS 像素，向上取整，非正数忽略，上限 10000） | 无返回值；向父窗口发送 `{ magpie: 1, event: "size", data: { height } }`，让网关组件框架按内容自适应高度 |
 
 ```js
 await aiToolbox.ready;
@@ -2149,7 +2754,7 @@ aiToolbox.gateway.onFilterChange(({ cliKey, startDate, endDate, refreshSeq }) =>
 aiToolbox.gateway.resize(280);
 ```
 
-- `params` 可直接传 `{ cliKey, startDate, endDate }` 或省略/null；`cliKey` 非法时 Promise 以 `Error` reject。
+- `params` 可直接传 `{ cliKey, startDate, endDate, groupBy? }` 或省略/null（`groupBy` 仅 `getModelStats` 使用）；同时接受 snake_case 别名 `cli_key` / `start_date` / `end_date` / `group_by`；`cliKey` 或 `groupBy` 非法时 Promise 以 `Error` reject。
 - 这些方法与宿主命令 `plugins_page_bridge_gateway_stats` 对应（`action` 分别为 `summary` / `trends` / `providerStats` / `modelStats` / `projectStats` / `summaryByCli` / `tools`）；组件列表与会话由 `plugins_list_gateway_widgets` / `plugins_open_gateway_widget` / `plugins_close_gateway_widget` 提供。
 - 插件组件页面不直接访问 SQLite 或网络，同样只能通过 `window.aiToolbox` 调用宿主能力；`gateway:stats:read` 只读，不返回请求正文、凭据或渠道密钥。
 
@@ -2257,6 +2862,8 @@ aiToolbox.gateway.resize(280);
 | `getItems()` | — | `{ source: "dynamic" \| "manifest" \| "none", title, titles, items }` |
 | `onClick(fn)` | 点击回调 | `void`；回调参数见上面的 payload。注册前的点击会缓冲，注册后按顺序补发 |
 
+- 无头 / Docker 模式下没有系统托盘：`setItems` / `getItems` 返回 `unsupported_in_headless` 错误（`system tray menus are not available in headless mode`），`clear()` 为 no-op；静态 `aiToolbox.tray` 清单不会渲染，`onClick` 也不会收到事件。页面应捕获该错误并降级。
+
 ```js
 await aiToolbox.ready;
 
@@ -2348,6 +2955,79 @@ console.log(await aiToolbox.tray.getItems());
 </body>
 </html>
 ```
+
+**B. `aiToolbox.gatewayWidgets` 最小包**
+
+`package.json`：
+
+```json
+{
+  "name": "my-gateway-widget",
+  "version": "0.1.0",
+  "aiToolbox": {
+    "permissions": ["gateway:stats:read"],
+    "gatewayWidgets": [
+      {
+        "id": "today-cost",
+        "title": "今日费用",
+        "titles": { "zh": "今日费用" },
+        "entry": "widget.html",
+        "defaultSpan": "half",
+        "defaultHeight": 220
+      }
+    ]
+  }
+}
+```
+
+`widget.html`：
+
+```html
+<!doctype html>
+<html lang="zh">
+  <head>
+    <meta charset="utf-8" />
+    <script src="_magpie/bridge.js"></script>
+    <style>
+      body { margin: 0; padding: 16px; font: 13px/1.5 var(--magpie-font); color: var(--magpie-fg); background: transparent; }
+      .value { font-size: 28px; font-weight: 600; color: var(--magpie-accent); }
+      .muted { color: var(--magpie-muted); }
+    </style>
+  </head>
+  <body>
+    <div>今日请求费用（USD）</div>
+    <div class="value" id="cost">—</div>
+    <div id="meta" class="muted"></div>
+    <script>
+      (async () => {
+        await aiToolbox.ready;
+        const cost = document.querySelector("#cost");
+        const meta = document.querySelector("#meta");
+
+        async function refresh(filter) {
+          const summary = await aiToolbox.gateway.getSummary({
+            cliKey: filter?.cliKey || undefined,
+            startDate: filter?.startDate,
+            endDate: filter?.endDate,
+          });
+          cost.textContent = summary.total_cost_usd ?? "0";
+          meta.textContent = `请求 ${summary.total_requests ?? 0} 次`;
+          aiToolbox.gateway.resize(document.documentElement.scrollHeight);
+        }
+
+        aiToolbox.gateway.onFilterChange((filter) => { void refresh(filter); });
+        await refresh();
+        new ResizeObserver(() => aiToolbox.gateway.resize(document.documentElement.scrollHeight))
+          .observe(document.body);
+      })().catch((error) => {
+        document.querySelector("#cost").textContent = String(error);
+      });
+    </script>
+  </body>
+</html>
+```
+
+组件页面可用的 Bridge 只有 `gateway` / `channels` / `notify` 与基础 `options` / `read`（见 §5.3 能力矩阵）；`getSummary` 返回 `GatewayUsageSummary`（`total_requests` / `total_cost_usd` / `total_tokens` / `success_rate` 等，字段名以 `proxy_gateway_usage_summary` 为准）。
 
 ### 8.7 安全模型与验收清单
 
@@ -2446,7 +3126,15 @@ console.log(await aiToolbox.tray.getItems());
 
 #### 8.8.3 表单字段、动作与状态字段
 
-`fields[].type` 只接受 8 种值：
+同一套 `fields[]` / `actions[]` / `statusFields[]` 形状有三种声明来源，校验严格度不同：
+
+| 来源 | 在哪里声明 | 校验方式 | 上限（fields / actions / statusFields / domains） |
+| --- | --- | --- | --- |
+| `.task.js` 脚本 | 头部 JSON 注释块（见 §8.8.9） | `validate_and_normalize_script` 严格校验：非法值直接报错（`group` / `variant` / `placement` / `cooldownSeconds` / `label` 等可归一字段除外） | 64 / 16 / 16 / 32 |
+| 清单任务 | `package.json` 的 `aiToolbox.tasks[]` | `parse_task` 只做轻量归一化：超限报错；`fields` / `actions` / `statusFields` 仅清洗 `key` / `id` 与 `label`、`password` 强制 `secret=true`、`secret` 清 `defaultValue`、丢弃空键与重复键；**不校验** `type` / `options` / `when` / `variant` / `placement` / `attachToField` / `cooldownSeconds` | 64 / 16 / 16 / 64 |
+| 动态任务 | 页面调用 `window.aiToolbox.tasks.register(spec)`（见 §8.8.7） | 注册输入**没有** `fields` / `actions` / `statusFields`；`name` / `description` 保存时 trim 截断（`name` 为空报错）；`domains` 还必须被插件 `aiToolbox.net.allowHosts` 覆盖且插件声明 `net:fetch`；每插件最多 32 条动态任务 | — / — / — / 受 `net.allowHosts` 限制 |
+
+`fields[].type` 只接受 8 种值（脚本严格校验；清单任务不会拒绝未知 `type`，但界面按未知类型回退文本控件）：
 
 | `type` | 说明 |
 | --- | --- |
@@ -2461,24 +3149,26 @@ console.log(await aiToolbox.tray.getItems());
 
 字段通用属性：`key`、`label`、`placeholder`、`description`、`required`、`secret`、`group`、`defaultValue`、`min`、`max`、`unit`、`options`、`when`。
 
-- `key` 必须以字母或 `_` 开头，只含字母、数字、`_`、`-`，最长 64；保留字 `__proto__` / `prototype` / `constructor` / `signal` 会被拒绝，重复 key 也拒绝。
+脚本严格校验（`validate_and_normalize_script`）下的字段约束：
+
+- `key` 必须以字母或 `_` 开头，只含字母、数字、`_`、`-`，最长 64；保留字 `__proto__` / `prototype` / `constructor` / `signal` 会被拒绝，重复 key 也拒绝；`label` trim 截断到 80 字符，为空回退 `key`。
 - `group` 只认 `basic`（默认）与 `advanced`；其它值归一为 `basic`。`advanced` 在表单里默认折叠。
-- `options` 是 `[{ "value": "...", "label": "..." }]`；`value` 非空且不重复，`label` 为空时回退 `value`。
+- `options` 是 `[{ "value": "...", "label": "..." }]`；`select` / `segmented` / `multiselect` 至少要有一项，`value` 非空且不重复，`label` 为空时回退 `value`。
 - `when` 是单条件联动 `{ "key": "<另一个字段>", "equals": "<值>" }`，`key` 必须引用已声明字段。
 - `secret` 字段的值只以 AES-256-GCM 密文落盘，视图只返回 `savedSecrets[key] = true`；`ctx.form` 里是解密后的明文。
 
-`actions[]`：
+`actions[]`（脚本严格校验；清单任务只做 `id` trim、`label` trim 截断到 60 且空回退 `id`、去空去重）：
 
 | 字段 | 约束 |
 | --- | --- |
-| `id` / `label` | `id` 必填且唯一（标识符规则同字段 key）；`label` 为空时回退 `id` |
+| `id` / `label` | `id` 必填且唯一（标识符规则同字段 key）；`label` trim 截断到 60 字符，为空时回退 `id` |
 | `variant` | `default` / `outline` / `destructive`；省略或未知值归一为 `outline` |
 | `placement` | `footer`（默认）/ `inline`；其它值归一为 `footer` |
 | `attachToField` | 仅 `placement = "inline"` 时生效，必须是已声明字段；未知字段会退回 `footer` |
 | `confirm` | 可选二次确认文案 |
 | `cooldownSeconds` | 可选防连点秒数，超过 3600 会截到 3600 |
 
-`statusFields[]` 只声明状态摘要的键与展示名（`key` / `label`，最多 16 条）；任务返回的 `status` / `statusPatch` 里同名键会显示在任务卡片上。
+`statusFields[]` 只声明状态摘要的键与展示名（`key` / `label`，最多 16 条）；脚本严格校验要求 `key` 为合法标识符且唯一、`label` trim 截断到 40 字符且空回退 `key`，清单任务只做 `key` trim、`label` 截断到 40 且空回退 `key`、去空去重。任务返回的 `status` / `statusPatch` 里同名键会显示在任务卡片上。
 
 #### 8.8.4 runner 语义
 
@@ -2542,6 +3232,7 @@ console.log(await aiToolbox.tray.getItems());
 | `ctx.crypto.base64Encode(value)` | `string` | Base64 编码 |
 | `ctx.crypto.base64Decode(value)` | `string` | Base64 解码；非法输入抛错 |
 | `ctx.crypto.randomHex(length?)` | `string` | 随机十六进制；`length` 1–64，默认 16 |
+| `ctx.crypto.solvePow(prefix, difficulty, options?)` | `{ nonce, attempts, hash }` | 同步原生 PoW 求解：使 `SHA-256(prefix + nonce [+ suffix])` 的前 `difficulty` 个 bit（MSB 优先）全为 0；`difficulty` 0–256；`options` 可选：`algorithm`（仅 `"sha256"`）、`nonceFormat`（`"hex8"` 默认 8 位零填充小写十六进制 / `"decimal"` 十进制 / `"hex"` 不定长小写十六进制）、`suffix`（默认空串，拼接在 nonce 后）、`maxAttempts`（默认 50000000，支持任意非负整数，`0` 表示不限次数，仅受任务 `timeoutSecs` 与停止信号 `abort` 兜底；`hex8` 仍受 32 位 nonce 空间约束）；返回 `nonce`、`attempts`（实际尝试次数，从 1 开始）与 `hash`（SHA-256 十六进制）；任务停止/超时中断、次数耗尽或参数非法时抛错 |
 | `ctx.sleep(ms)` | `async` → `void` | 单次最多 30 秒；任务被停止时立即抛错 |
 | `ctx.log(...args)` | `void` | 追加一行 `[log] ...` 到运行输出；参数非字符串会安全序列化 |
 | `console.log/info/warn/error(...args)` | `void` | 与 `ctx.log` 同一输出缓冲 |
@@ -2632,7 +3323,7 @@ CF 自动求解（`ctx.captcha`）：
 | `unregister(taskId)` | `tasks:manage` | 只允许删除 `source = "dynamic"` 的任务；先停止运行中的实例 |
 | `runNow(taskId)` | `tasks:manage` | 立即运行一次，返回 `{ outcome, task }`；`event` 任务会等待页面回传或超时；页面侧调用超时 330 秒 |
 | `stop(taskId)` | `tasks:manage` | 停止运行中的任务；空闲任务同样成功 |
-| `onTrigger(fn)` | — | 接收 `event` runner 的 `taskTrigger`；注册前的触发会缓冲 |
+| `onTrigger(fn)` | — | 接收 `event` runner 的 `taskTrigger`；注册前的触发会缓冲（最多 32 条，30 秒 TTL） |
 | `onStatusChange(fn)` | — | 接收本插件任务的 `taskStatusChange` |
 
 `register(spec)` 的字段：
@@ -2793,6 +3484,7 @@ export async function onSchedule(ctx) {
 - 头部标记同时接受 `@ai-toolbox-task-plugin` 与 `@agent2api-task-plugin`，导出时统一写前者。
 - 头部必须是文件中的 `/* ... */` 块；JSON 字符串里出现 `*/`（例如 `*/15 * * * *`）时解析器会继续尝试后续 `*/`，直到 JSON 解析成功，所以不必手工转义 cron。
 - 头部字段：`id`（slug）、`name`（必需）、`version`（默认 `0.1.0`）、`description`、`icon`、`defaultSchedule`、`defaultTimeoutSecs`、`permissions.domains`、`permissions.notify`、`permissions.captcha`（布尔，默认 `false`；等价于插件级 `tasks:captcha`）、`fields`、`actions`、`statusFields`。导出时 `serialize` 会写出 `permissions.captcha`。
+- 头部校验与限额（`validate_and_normalize_script`）：`id` 转小写后必须匹配 `^[a-z][a-z0-9-]{0,63}$`（小写字母开头，只含小写字母、数字、`-`，1–64 字符；清单任务 id 则允许数字开头与 `_`，上限 40）；`name` trim 截断到 100 字符且不能为空；`description` ≤ 2000；`version` ≤ 40（空回退 `0.1.0`）；`defaultSchedule` 需通过 `normalize_schedule`；`defaultTimeoutSecs` 必须在 `1..=300`，越界直接报错（清单任务的 `timeoutSecs` 则是 `0 → 60` 后 clamp 到 `1..=300`）；脚本正文 ≤ 256 KiB；`permissions.domains` ≤ 32 条（`aiToolbox.tasks` 清单任务为 64 条），每条经 `normalize_domain`（转小写、去 `http(s)://`、路径与端口，支持 `*` 与 `*.example.com`）并去重；`fields` ≤ 64、`actions` ≤ 16、`statusFields` ≤ 16，字段/动作/状态键的标识符校验（字母或 `_` 开头、只含字母数字 `_` `-`、≤ 64、拒绝 `__proto__` / `prototype` / `constructor` / `signal`）与 `when` 引用校验见 §8.8.3。
 - 兼容旧格式：`defaultCron` / `defaultTimezone` / `defaultTimeout`，以及顶层 `domains` / `declaresNotify` / `declaresCaptcha`（解析时与 `permissions.captcha` 兼容）。
 - 正文可导出 `onSchedule(ctx)` / `onAction(action, ctx)`，也可以直接写顶层语句；`export` 前缀会被剥离后执行。
 - 导出 `.task.js` 时只写声明形状，**不会**包含任何实例表单值、密钥或运行状态；导入会重新校验并保存为新的任务脚本，不会自动创建实例（编辑器里可勾选「保存后同步创建一条默认定时任务」）。
@@ -2985,7 +3677,7 @@ export async function onAction(action, ctx) {
 - 实际触发时间与 cron 表达式不完全一致：检查任务 `jitterMinutes`（`0..=60`，默认 `0`）；`> 0` 时每次定时触发会在计划时间前后随机偏移 ±N 分钟，需要准点执行时设为 `0`。
 - 企业微信/钉钉纯文本仍出现 Markdown 符号：确认渠道 `messageFormat` 为 `text` 且 `stripMarkdown` 未被设为 `false`（默认 `true` 会清理 Markdown 与 `<font>` 标签）。
 - 卸载/删除边界：卸载插件默认保留任务日志与任务存储，只有「清除数据」才删除；删除任务脚本则总是级联删除实例、运行记录与任务存储。
-- **内置任务插件 `builtin:newapi-checkin`（「New API 登录保活与签到」）**：零 Bun 依赖的内置任务插件。支持账号密码、TOTP 2FA、RSA-OAEP 加密登录与 Dashboard Auth 刷新、访问令牌、浏览器 Cookie 登录；覆盖 New API / Veloera / AnyRouter / WONG 多协议「先查后签」与退出重登兜底；支持复制任务实例管理多个站点。已接入 CF 自动求解（清单声明 `tasks:captcha`）：登录页 Turnstile 自动调用 `ctx.captcha.solveTurnstile` 并带 `?turnstile=<token>` 提交；访问令牌模式或接口协议签到仅在服务端返回明确的 Turnstile / 人机验证拒绝时才被动调用 `ctx.captcha.solveTurnstile` 并携带 `?turnstile=<token>` 重试一次（所有协议的签到 `POST` 一律先直接发送，不因 `/api/status` 的 `turnstile_check` 提前求解）；整页 Cloudflare 挑战自动调用 `ctx.captcha.solveCfClearance` 并复用返回的 `cf_clearance` 与 `User-Agent`（Turnstile 组合返回的 `cfClearance` 也会缓存复用），非预览模式下 `cf_clearance` + `userAgent` 会持久化到任务 storage 复用（24 小时有效期，遇挑战页失效或 `clear_session` 时自动清理）；未启用、预览模式或旧版本宿主未注入 `ctx.captcha` 时保留原有错误提示并引导到「CF 自动求解」配置。
+- **内置任务插件 `builtin:newapi-checkin`（「New API 登录保活与签到」）**：零 Bun 依赖的内置任务插件。支持账号密码（RSA-OAEP 加密登录，绝不降级明文）、TOTP 2FA、Dashboard Auth 刷新、访问令牌、浏览器 Cookie 登录；覆盖 New API / Veloera / AnyRouter / WONG 多协议「先查后签」与退出重登兜底；支持复制任务实例管理多个站点。已接入原生 PoW 挑战（`/api/user/pow/challenge`，支持 `action=login` 与 `action=checkin`，覆盖 `/api/status` 的 `pow_mode`：`replace` / `fallback` / `supplement`；兼容英文 `pow` / `proof of work` 与中文「工作量证明 / 算力验证 / 算力校验」错误提示自动重试；挑战接口返回 401 时密码模式自动退出重登并重新挑战；远端难度超过安全上限（默认 28 bit，可在 `powCustomConfig.maxDifficulty` 调整到 0–256）时拒绝计算；`pow_mode=fallback` 在无可用 CF 求解器时自动降级使用 PoW；求解顺序始终先 Turnstile 后 PoW，Turnstile 重试后会重新获取并计算新鲜 PoW 解）。已接入 CF 自动求解（清单声明 `tasks:captcha`）：默认 `auto` 模式下常规站点签到仍先发送请求，仅在服务端明确返回 Turnstile / 人机验证拒绝时被动调用 `ctx.captcha.solveTurnstile` 并携带 `?turnstile=<token>` 重试一次，同时会按 `/api/status` 的 `pow_mode` 与高级挑战策略在首次请求前预求解 Turnstile / PoW（自动模式探测未知签到端点时会跳过预求 PoW；登录页 Turnstile 在需要时先求解）；整页 Cloudflare 挑战自动调用 `ctx.captcha.solveCfClearance` 并复用返回的 `cf_clearance` 与 `User-Agent`（Turnstile 组合返回的 `cfClearance` 也会缓存复用），非预览模式下 `cf_clearance` + `userAgent` 会持久化到任务 storage 复用（24 小时有效期，遇挑战页失效或 `clear_session` 时自动清理）；`cfClearanceMode=always` 会在首次请求前主动预求解 `cf_clearance`，`off` 则不再自动求解整页挑战。未启用、预览模式或旧版本宿主未注入 `ctx.captcha` 时保留原有错误提示并引导到「CF 自动求解」配置。高级设置新增 5 个字段：`challengeMode`（`auto` 自动按 `/api/status` 与接口提示决定 / `pow` 固定使用 PoW / `turnstile` 强制 CF Turnstile / `both` 强制 Turnstile + PoW 双校验 / `off` 禁用自动挑战）、`cfClearanceMode`（`auto` 拦截时自动求解 / `always` 首次请求前强制预先通过 CF 整页挑战 / `off` 禁用自动整页挑战）、`turnstileSiteKey`（手动覆盖 Turnstile site key，留空读取 `/api/status` 的 `turnstile_site_key`）、`powChallengePath`（自定义挑战接口路径，支持 `{{action}}` 占位符，默认 `/api/user/pow/challenge` 并自动附带 `action` 参数）、`powCustomConfig`（JSON 覆盖自定义协议字段：`method` / `requestBody` / `challengeIdPath` / `prefixPath` / `difficultyPath` / `nonceFormat` / `suffix` / `algorithm` / `submitIn` / `challengeParam` / `nonceParam` / `hashParam` / `maxAttempts` / `maxDifficulty`，其中 `method` 支持 GET/POST、`nonceFormat` 支持 `hex8` / `decimal` / `hex`、`submitIn` 支持 `query` / `body` / `header`、`maxAttempts` 为非负整数（`0` 表示不限次数，默认 50000000）、`maxDifficulty` 为 0–256 的整数、`challengeIdPath` 可留空以兼容无状态 PoW）。
 
 ## 9. 本地调试闭环（Agent 优先用 `aitoolbox`）
 

@@ -10,9 +10,12 @@
   - `/usr/local/bin/ai-toolbox-server`：零 GUI 依赖的无头服务端，单进程提供面板静态站点、受保护 RPC/SSE、面板管理员认证与单端口反向代理网关，并执行优雅停机。
   - `/usr/local/bin/aitoolbox`：与桌面端同源的 CLI 客户端，在容器内操作本机 Control API。
   - `/usr/local/bin/bun`：固定版本 `1.4.2`，构建时强制校验 SHA-256（`amd64` 为 `bun-linux-x64-baseline.zip`，`arm64` 为 `bun-linux-aarch64.zip`）；插件宿主识别为系统 Bun，不联网下载。
+  - `/usr/local/bin/node` / `npm` / `npx`：固定版本 `Node.js 24.24.0`（来自 `node:24.24.0-trixie-slim`，与 `debian:13-slim` 同 glibc）；镜像设置 `NPM_CONFIG_CACHE=/data/cache/npm` 与 `NPM_CONFIG_UPDATE_NOTIFIER=false`。
+  - 系统 `python3` + `python3-venv`（提供 `/usr/local/bin/python` 软链）：插件与 MCP server 的真实系统 Python 与虚拟环境，避免首次运行下载解释器。
+  - `/usr/local/bin/uv` 与 `/usr/local/bin/uvx`：固定版本 `0.13.7`（来自 `ghcr.io/astral-sh/uv:0.13.7`），用于 Python 工具链。
   - 系统 `git` 与 `openssh-client`：支持 Git / monorepo 子目录插件安装、`git ls-remote` 更新检查与源码刷新、Skills 的 Git 拉取，以及 `git+ssh://` / SSH 同步所需的 OpenSSH 客户端。
   - `/app/ui`：浏览器面板静态资源；`/app/LICENSE`、`/app/NOTICE`、`/app/licenses`。
-- 多阶段构建：`node:22-bookworm-slim` 构建前端（corepack + pnpm），`rust:1-bookworm` 构建服务端与 CLI（`amd64 → arm64` 使用 aarch64 交叉工具链，不经 QEMU），`debian:13-slim` 拉取并校验 Bun。bookworm（glibc 2.36）构建的二进制在 debian:13（glibc 2.41）上向前兼容。
+- 多阶段构建：`node:22-bookworm-slim` 构建前端（corepack + pnpm），`rust:1-bookworm` 构建服务端与 CLI（`amd64 → arm64` 使用 aarch64 交叉工具链，不经 QEMU），`debian:13-slim` 拉取并校验 Bun，`node:24.24.0-trixie-slim` 提供运行期 `node` / `npm` / `npx`，`ghcr.io/astral-sh/uv:0.13.7` 提供运行期 `uv` / `uvx`，运行期 `debian:13-slim` 安装系统 `python3` + `python3-venv`。bookworm（glibc 2.36）构建的二进制在 debian:13（glibc 2.41）上向前兼容。
 - 所有持久状态都在 `/data`：SQLite 主库、日志、插件包与运行态、凭据、网关数据、Skills 中央仓库、缓存、`HOME` 等。
 - **Git 来源的凭据与主机校验**：容器以 `nonroot` 运行（`HOME=/data/home`）。HTTP(S) 与 `git+http(s)://` URL 禁止嵌入用户名、密码或 Token，需使用系统 git credential helper 或 SSH key；`git+http://` 明文传输仅限可信内网。使用 `git+ssh://` 时需预先在 `/data/home/.ssh/known_hosts` 配置已知主机指纹——Git 非交互运行默认带 `GIT_SSH_COMMAND="ssh -o BatchMode=yes"` 严格校验主机指纹，不会弹出交互确认；相关私钥与 `known_hosts` 建议放在 `/data/home/.ssh/`（位于 `/data` 卷内，注意归属 `65532:65532` 且私钥权限收紧）。
 
@@ -177,6 +180,7 @@ services:
 - 任何页面策略变更（`plugin page-policy set`）都会立即吊销该插件全部旧页面 token，下次打开页面按新 CSP / sandbox 重签；插件启停、重载或入口/服务端口/CSP/策略变化同样会撤销旧 token。
 - 独立插件监听端口只挂载 `/_plugin/*`，不暴露 `/_rpc`、`/api/panel`、静态面板或网关路由；它仍使用同一套页面 token 校验（128 位 HMAC），不要把面板端口直接当作插件端口使用。
 - 统一通知的内部通道 `POST /v1/magpie/notify` 只在网关主端口提供，且仅限本机回环 + `X-AI-Toolbox-Host-Token`（Bun 宿主注入），普通 API Key、远程连接与反代外部请求不可用，也不写请求日志/统计。
+- 普通 `magpie.page` 页面进入 `page.service` 模式后不提供 `extension.tasks` / `extension.channels` / `extension.gateway` / `extension.notify` Bridge（`page.service` 页面只面向 Magpie 兼容根路由）；`fs` / `sqlite` / `net` / `process` / `tray` / `webview` 等扩展 Bridge 仅在扩展 Tab（`aiToolbox.tabs`）可用。
 
 ## 5. 容器内操作 `aitoolbox`
 
@@ -199,6 +203,7 @@ docker exec ai-toolbox aitoolbox --help
 - **远程 OAuth**：浏览器运行在用户自己的电脑上，授权后跳转的 `http://localhost:<port>/...` 指向浏览器本机而非服务器。请复制浏览器地址栏中的完整回调 URL，提交到「设置 → 通用设置 → 管理员账号与安全」中的「远程 OAuth 回调助手」（Codex 浏览器 OAuth 弹窗与插件登录弹窗内也有同样入口）。只接受 `http://localhost:<port>/...` 或 `http://127.0.0.1:<port>/...`，拒绝用户名/密码、片段、反斜杠、NUL、`..` 路径段与保留端口（面板/网关/Control API），禁止重定向，超时 15 秒，响应体最多保留 64 KB；等待中的回调流程 15 分钟内有效。支持 Codex 浏览器 OAuth、Gemini CLI、Antigravity 以及插件托管的 OAuth 登录。
 - **导出与本地备份**：无头环境没有原生保存对话框，服务端将导出文件暂存到 `/data/tmp/exports`（通过 `capabilities.exportStagingDir` 暴露给前端），由浏览器通过 `/_rpc/download` 下载。`/_rpc/download` 与 `/_rpc/asset` 只允许读取数据目录白名单子目录（`tmp/uploads`、`tmp/exports`、`image`、`image-studio/assets`、`backups`、`skills` 以及 `home/skill-group-*.json`），不会提供 `plugins/keys/`、`ai-toolbox.db`、`credentials.enc` 等敏感文件（返回 403）；作为 asset 返回的 `.html`/`.htm`/`.svg` 会附带 `Content-Security-Policy: sandbox`；上传文件名中的 `:`、`<`、`>`、`"`、`\`、`|`、`?`、`*` 等 Windows 非法字符会被替换为 `_`。备份加密密码也保存在 `/data/plugins/keys/credentials.enc`，请连同主密钥一起安全保存。
 - **其他桌面能力**：无托盘、自动启动、保持唤醒、迷你浏览器、原生目录/文件对话框与本机 CLI 接管；`supportsDesktopUpdater=false`，面板不提供进程内自动更新。
+- **无头下不可用的插件扩展能力**：系统托盘菜单（`aiToolbox.tray` 与 `window.aiToolbox.tray.setItems` / `getItems`）与隔离原生 Webview（`window.aiToolbox.webview.*`）在无头/Docker 模式返回 `unsupported_in_headless` 错误（`tray.clear()` 为 no-op）；插件页面应捕获该错误并降级，不要依赖这两类能力。
 
 ## 7. 优雅停机、升级与排障
 

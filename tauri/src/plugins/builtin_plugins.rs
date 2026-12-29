@@ -451,7 +451,7 @@ mod tests {
         assert_eq!(task["domains"], json!(["*"]));
 
         let fields = task["fields"].as_array().unwrap();
-        assert_eq!(fields.len(), 18);
+        assert_eq!(fields.len(), 23);
         let keys: Vec<&str> = fields.iter().map(|field| field["key"].as_str().unwrap()).collect();
         assert_eq!(
             keys,
@@ -459,7 +459,8 @@ mod tests {
                 "baseUrl", "authType", "username", "password", "totpSecret", "accessToken",
                 "userId", "cookie", "cookieUserId", "mode", "notifyPolicy", "siteProtocol",
                 "forceRelogin", "loginPath", "logoutPath", "selfPath", "checkinPath",
-                "quotaPerUnit"
+                "quotaPerUnit", "challengeMode", "cfClearanceMode", "turnstileSiteKey",
+                "powChallengePath", "powCustomConfig"
             ]
         );
         let allowed_types = [
@@ -518,12 +519,95 @@ mod tests {
         assert_eq!(fields[17]["min"], 0);
         assert_eq!(fields[17]["max"], 100000000);
         assert_eq!(fields[17]["unit"], "额度 = $1");
+        assert_eq!(fields[18]["key"], "challengeMode");
+        assert_eq!(fields[18]["type"], "select");
+        assert_eq!(fields[18]["group"], "advanced");
+        assert_eq!(fields[18]["defaultValue"], "auto");
+        assert_eq!(fields[18]["label"], "人机验证与挑战策略");
+        assert!(
+            fields[18]["description"]
+                .as_str()
+                .is_some_and(|text| !text.is_empty())
+        );
+        assert_eq!(
+            fields[18]["options"],
+            json!([
+                {"value": "auto", "label": "自动识别（推荐）"},
+                {"value": "pow", "label": "固定使用 PoW 挑战"},
+                {"value": "turnstile", "label": "强制使用 CF Turnstile"},
+                {"value": "both", "label": "强制 Turnstile + PoW 双校验"},
+                {"value": "off", "label": "禁用自动挑战"}
+            ])
+        );
+        assert_eq!(fields[19]["key"], "cfClearanceMode");
+        assert_eq!(fields[19]["type"], "select");
+        assert_eq!(fields[19]["group"], "advanced");
+        assert_eq!(fields[19]["defaultValue"], "auto");
+        assert_eq!(fields[19]["label"], "CF 整页挑战策略");
+        assert!(
+            fields[19]["description"]
+                .as_str()
+                .is_some_and(|text| !text.is_empty())
+        );
+        assert_eq!(
+            fields[19]["options"],
+            json!([
+                {"value": "auto", "label": "拦截时自动求解（推荐）"},
+                {"value": "always", "label": "强制预先通过 CF 整页挑战"},
+                {"value": "off", "label": "禁用自动整页挑战"}
+            ])
+        );
+        assert_eq!(fields[20]["key"], "turnstileSiteKey");
+        assert_eq!(fields[20]["type"], "text");
+        assert_eq!(fields[20]["group"], "advanced");
+        assert_eq!(fields[20]["required"], false);
+        assert_eq!(fields[20]["defaultValue"], "");
+        assert_eq!(fields[20]["label"], "Turnstile Site Key（选填）");
+        assert_eq!(
+            fields[20]["placeholder"],
+            "留空时自动从 /api/status 读取 turnstile_site_key"
+        );
+        assert!(
+            fields[20]["description"]
+                .as_str()
+                .is_some_and(|text| !text.is_empty())
+        );
+        assert_eq!(fields[21]["key"], "powChallengePath");
+        assert_eq!(fields[21]["type"], "text");
+        assert_eq!(fields[21]["group"], "advanced");
+        assert_eq!(fields[21]["required"], false);
+        assert_eq!(fields[21]["defaultValue"], "");
+        assert_eq!(fields[21]["label"], "PoW 挑战接口路径（选填）");
+        assert_eq!(
+            fields[21]["placeholder"],
+            "/api/user/pow/challenge?action={{action}}"
+        );
+        assert!(
+            fields[21]["description"]
+                .as_str()
+                .is_some_and(|text| !text.is_empty())
+        );
+        assert_eq!(fields[22]["key"], "powCustomConfig");
+        assert_eq!(fields[22]["type"], "textarea");
+        assert_eq!(fields[22]["group"], "advanced");
+        assert_eq!(fields[22]["required"], false);
+        assert_eq!(fields[22]["defaultValue"], "");
+        assert_eq!(fields[22]["label"], "PoW 自定义协议 JSON（选填）");
+        assert_eq!(
+            fields[22]["placeholder"],
+            r#"{"method":"GET","challengeIdPath":"data.challenge_id","prefixPath":"data.prefix","difficultyPath":"data.difficulty","nonceFormat":"hex8","submitIn":"query"}"#
+        );
+        assert!(
+            fields[22]["description"]
+                .as_str()
+                .is_some_and(|text| !text.is_empty())
+        );
         assert_eq!(
             fields
                 .iter()
                 .filter(|field| field.get("group").and_then(Value::as_str) == Some("advanced"))
                 .count(),
-            7
+            12
         );
 
         let actions = task["actions"].as_array().unwrap();
@@ -568,7 +652,7 @@ mod tests {
         assert_eq!(task.entry, "task.js");
         assert_eq!(task.timeout_secs, 180);
         assert!(!task.default_enabled);
-        assert_eq!(task.fields.len(), 18);
+        assert_eq!(task.fields.len(), 23);
         assert_eq!(task.actions.len(), 4);
         assert_eq!(task.status_fields.len(), 3);
         assert_eq!(
@@ -893,6 +977,60 @@ mod tests {
         None
     }
 
+    fn pow_nonce_format_ok(nonce: &str, nonce_format: &str) -> bool {
+        if nonce.is_empty() {
+            return false;
+        }
+        match nonce_format {
+            "decimal" => nonce.bytes().all(|byte| byte.is_ascii_digit()),
+            "hex" => nonce
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+            _ => {
+                nonce.len() == 8
+                    && nonce
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            }
+        }
+    }
+
+    fn pow_hash_for(prefix: &str, nonce: &str, suffix: &str) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(format!("{prefix}{nonce}{suffix}").as_bytes());
+        hex::encode(hasher.finalize())
+    }
+
+    fn pow_digest_meets_difficulty(digest: &[u8], difficulty: usize) -> bool {
+        let full_zero_bytes = difficulty / 8;
+        let remaining_bits = difficulty % 8;
+        if digest[..full_zero_bytes].iter().any(|&byte| byte != 0) {
+            return false;
+        }
+        if remaining_bits == 0 {
+            return true;
+        }
+        let tail_mask = 0xffu8 << (8 - remaining_bits);
+        digest[full_zero_bytes] & tail_mask == 0
+    }
+
+    fn pow_nonce_matches_difficulty(prefix: &str, nonce: &str, difficulty: usize) -> bool {
+        pow_nonce_format_ok(nonce, "hex8")
+            && pow_hash_matches_difficulty(prefix, nonce, "", difficulty)
+    }
+
+    fn pow_hash_matches_difficulty(
+        prefix: &str,
+        nonce: &str,
+        suffix: &str,
+        difficulty: usize,
+    ) -> bool {
+        let hash = pow_hash_for(prefix, nonce, suffix);
+        let digest = hex::decode(hash).unwrap();
+        pow_digest_meets_difficulty(&digest, difficulty)
+    }
+
     fn base_form(auth_type: &str) -> Value {
         json!({
             "baseUrl": "https://site.example",
@@ -1026,6 +1164,7 @@ mod tests {
     md5: (value) => unwrap(hostCrypto('md5', String(value ?? ''), '')),
     sha1: (value) => unwrap(hostCrypto('sha1', String(value ?? ''), '')),
     sha256: (value) => unwrap(hostCrypto('sha256', String(value ?? ''), '')),
+    solvePow: (prefix, difficulty, options) => unwrap(hostCrypto('solvePow', JSON.stringify({ prefix: String(prefix ?? ''), difficulty, options: options === undefined ? null : options }), '')),
     hmacSha256: (key, message) => unwrap(hostCrypto('hmacSha256', String(key ?? ''), String(message ?? ''))),
     base64Encode: (value) => unwrap(hostCrypto('base64Encode', String(value ?? ''), '')),
     base64Decode: (value) => unwrap(hostCrypto('base64Decode', String(value ?? ''), '')),
@@ -1212,6 +1351,12 @@ mod tests {
                 let crypto = Function::new(
                     js.clone(),
                     |operation: String, first: String, second: String| -> String {
+                        if operation == "solvePow" {
+                            return crate::plugins::tasks::sandbox::host_solve_pow_json(
+                                &first,
+                                &AtomicBool::new(false),
+                            );
+                        }
                         match mock_crypto(&operation, &first, &second) {
                             Ok(value) => json!({ "v": value }).to_string(),
                             Err(error) => json!({ "__err": error }).to_string(),
@@ -4940,5 +5085,1898 @@ mod tests {
                 .any(|line| line.contains("clear-me") || line.contains("Clear-UA")),
             "{logs:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn token_mode_pow_checkin_solves_native_challenge_and_succeeds() {
+        let violations = new_violations();
+        let quota = Arc::new(Mutex::new(1_000_000i64));
+        let prefix = "pow-fixed-prefix-";
+        let host = MockHost::new({
+            let violations = violations.clone();
+            let quota = quota.clone();
+            move |request| match (request.method.as_str(), request.path_without_query().as_str()) {
+                ("GET", "/api/status") => MockResponse::ok(json!({
+                    "success": true,
+                    "data": {
+                        "checkin_enabled": true,
+                        "pow_enabled": true,
+                        "pow_mode": "replace",
+                        "turnstile_check": true,
+                        "quota_per_unit": 500000
+                    }
+                })),
+                ("GET", "/api/user/self") => {
+                    expect_header(&violations, request, "authorization", "Bearer token-pow");
+                    expect_header(&violations, request, "new-api-user", "7");
+                    let current_quota = *quota.lock().unwrap();
+                    MockResponse::ok(json!({
+                        "success": true,
+                        "data": {"id": 7, "username": "alice", "quota": current_quota, "used_quota": 0}
+                    }))
+                }
+                ("GET", "/api/user/checkin") => {
+                    expect_eq(
+                        &violations,
+                        "checkin pre-read carries month query",
+                        request.path().contains("month="),
+                        true,
+                    );
+                    MockResponse::ok(json!({
+                        "success": true,
+                        "data": {"enabled": true, "stats": {"checked_in_today": false, "records": []}}
+                    }))
+                }
+                ("GET", "/api/user/pow/challenge") => {
+                    expect_header(&violations, request, "authorization", "Bearer token-pow");
+                    expect_eq(
+                        &violations,
+                        "pow challenge request asks for checkin action",
+                        mock_query_param(request, "action").as_deref(),
+                        Some("checkin"),
+                    );
+                    MockResponse::ok(json!({
+                        "success": true,
+                        "data": {"challenge_id": "cid-1", "prefix": prefix, "difficulty": 10}
+                    }))
+                }
+                ("POST", "/api/user/checkin") => {
+                    expect_header(&violations, request, "authorization", "Bearer token-pow");
+                    let challenge_id = mock_query_param(request, "pow_challenge");
+                    let nonce = mock_query_param(request, "pow_nonce");
+                    let valid_nonce = nonce
+                        .as_deref()
+                        .map(|value| pow_nonce_matches_difficulty(prefix, value, 10))
+                        .unwrap_or(false);
+                    if challenge_id.as_deref() == Some("cid-1") && valid_nonce {
+                        *quota.lock().unwrap() += 5000;
+                        MockResponse::ok(json!({
+                            "success": true,
+                            "message": "签到成功",
+                            "data": {"quota_awarded": 5000}
+                        }))
+                    } else {
+                        record_violation(
+                            &violations,
+                            format!(
+                                "checkin post pow params invalid: challenge={challenge_id:?}, nonce={nonce:?}"
+                            ),
+                        );
+                        MockResponse::ok(json!({
+                            "success": false,
+                            "message": "PoW challenge and nonce are required"
+                        }))
+                    }
+                }
+                other => {
+                    record_violation(&violations, format!("unexpected {other:?} {}", request.url));
+                    MockResponse::text(404, "not found")
+                }
+            }
+        });
+        let mut form = base_form("token");
+        form["accessToken"] = json!("token-pow");
+        form["userId"] = json!("7");
+
+        let result = run_task_js(host.clone(), form, "schedule", None, None)
+            .await
+            .expect("pow checkin succeeds with native solver");
+        expect_no_violations(&violations);
+        assert_eq!(result["level"], "success");
+        assert!(result["message"].as_str().unwrap().contains("签到成功"));
+        assert_eq!(result["status"]["todayCheckin"], "签到 +$0.01");
+        assert_eq!(result["status"]["quota"], "$2.01 (+$0.01)");
+        let challenge_requests = host.requests_matching("GET", "/api/user/pow/challenge");
+        assert_eq!(challenge_requests.len(), 1, "{challenge_requests:?}");
+        let checkin_posts = host.requests_matching("POST", "/api/user/checkin");
+        assert_eq!(checkin_posts.len(), 1);
+        assert_eq!(
+            mock_query_param(&checkin_posts[0], "pow_challenge").as_deref(),
+            Some("cid-1")
+        );
+        assert_eq!(
+            mock_query_param(&checkin_posts[0], "turnstile"),
+            None,
+            "replace-mode pow checkin must not send turnstile"
+        );
+        let nonce = mock_query_param(&checkin_posts[0], "pow_nonce").expect("pow_nonce query param");
+        assert_eq!(nonce.len(), 8, "{nonce}");
+        assert!(
+            nonce
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+            "{nonce}"
+        );
+        assert!(
+            pow_nonce_matches_difficulty(prefix, &nonce, 10),
+            "nonce {nonce} must satisfy the 10-bit difficulty"
+        );
+        let logs = host.logs.lock().unwrap().clone();
+        assert!(
+            logs.iter().any(|line| line.contains("PoW 挑战计算完成")),
+            "{logs:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn token_mode_pow_checkin_retries_after_expired_challenge() {
+        let violations = new_violations();
+        let quota = Arc::new(Mutex::new(1_000_000i64));
+        let challenge_seq = Arc::new(AtomicUsize::new(0));
+        let post_count = Arc::new(AtomicUsize::new(0));
+        let host = MockHost::new({
+            let violations = violations.clone();
+            let quota = quota.clone();
+            let challenge_seq = challenge_seq.clone();
+            let post_count = post_count.clone();
+            move |request| match (request.method.as_str(), request.path_without_query().as_str()) {
+                ("GET", "/api/status") => MockResponse::ok(json!({
+                    "success": true,
+                    "data": {
+                        "checkin_enabled": true,
+                        "pow_enabled": true,
+                        "pow_mode": "replace",
+                        "turnstile_check": true,
+                        "quota_per_unit": 500000
+                    }
+                })),
+                ("GET", "/api/user/self") => {
+                    let current_quota = *quota.lock().unwrap();
+                    MockResponse::ok(json!({
+                        "success": true,
+                        "data": {"id": 7, "username": "alice", "quota": current_quota, "used_quota": 0}
+                    }))
+                }
+                ("GET", "/api/user/checkin") => MockResponse::ok(json!({
+                    "success": true,
+                    "data": {"enabled": true, "stats": {"checked_in_today": false, "records": []}}
+                })),
+                ("GET", "/api/user/pow/challenge") => {
+                    expect_eq(
+                        &violations,
+                        "pow challenge request asks for checkin action",
+                        mock_query_param(request, "action").as_deref(),
+                        Some("checkin"),
+                    );
+                    let index = challenge_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                    MockResponse::ok(json!({
+                        "success": true,
+                        "data": {
+                            "challenge_id": format!("cid-{index}"),
+                            "prefix": format!("retry-prefix-{index}-"),
+                            "difficulty": 10
+                        }
+                    }))
+                }
+                ("POST", "/api/user/checkin") => {
+                    let post_index = post_count.fetch_add(1, Ordering::SeqCst);
+                    let challenge_id = mock_query_param(request, "pow_challenge").unwrap_or_default();
+                    let nonce = mock_query_param(request, "pow_nonce").unwrap_or_default();
+                    if post_index == 0 {
+                        expect_eq(
+                            &violations,
+                            "first post uses the first challenge",
+                            challenge_id.as_str(),
+                            "cid-1",
+                        );
+                        expect_eq(
+                            &violations,
+                            "first post nonce satisfies the difficulty",
+                            pow_nonce_matches_difficulty("retry-prefix-1-", &nonce, 10),
+                            true,
+                        );
+                        return MockResponse::ok(json!({
+                            "success": false,
+                            "message": "PoW challenge expired"
+                        }));
+                    }
+                    if challenge_id == "cid-2"
+                        && pow_nonce_matches_difficulty("retry-prefix-2-", &nonce, 10)
+                    {
+                        *quota.lock().unwrap() += 5000;
+                        MockResponse::ok(json!({
+                            "success": true,
+                            "message": "签到成功",
+                            "data": {"quota_awarded": 5000}
+                        }))
+                    } else {
+                        record_violation(
+                            &violations,
+                            format!(
+                                "retry post pow params invalid: challenge={challenge_id}, nonce={nonce}"
+                            ),
+                        );
+                        MockResponse::ok(json!({
+                            "success": false,
+                            "message": "PoW challenge and nonce are required"
+                        }))
+                    }
+                }
+                other => {
+                    record_violation(&violations, format!("unexpected {other:?} {}", request.url));
+                    MockResponse::text(404, "not found")
+                }
+            }
+        });
+        let mut form = base_form("token");
+        form["accessToken"] = json!("token-pow");
+        form["userId"] = json!("7");
+
+        let result = run_task_js(host.clone(), form, "schedule", None, None)
+            .await
+            .expect("expired pow challenge retried with a fresh challenge");
+        expect_no_violations(&violations);
+        assert_eq!(result["level"], "success");
+        assert_eq!(result["status"]["todayCheckin"], "签到 +$0.01");
+        assert_eq!(result["status"]["quota"], "$2.01 (+$0.01)");
+        let challenge_requests = host.requests_matching("GET", "/api/user/pow/challenge");
+        assert_eq!(challenge_requests.len(), 2, "{challenge_requests:?}");
+        let checkin_posts = host.requests_matching("POST", "/api/user/checkin");
+        assert_eq!(checkin_posts.len(), 2);
+        assert_eq!(
+            mock_query_param(&checkin_posts[0], "pow_challenge").as_deref(),
+            Some("cid-1")
+        );
+        assert_eq!(
+            mock_query_param(&checkin_posts[1], "pow_challenge").as_deref(),
+            Some("cid-2")
+        );
+        let retry_nonce =
+            mock_query_param(&checkin_posts[1], "pow_nonce").expect("retry pow_nonce query param");
+        assert!(
+            pow_nonce_matches_difficulty("retry-prefix-2-", &retry_nonce, 10),
+            "retry nonce {retry_nonce} must satisfy the 10-bit difficulty"
+        );
+        let logs = host.logs.lock().unwrap().clone();
+        assert!(
+            logs.iter()
+                .any(|line| line.contains("签到提示 PoW 校验失败，重新获取挑战并计算后重试")),
+            "{logs:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_fallback_pow_degrades_to_pow_when_turnstile_solver_is_unavailable() {
+        let violations = new_violations();
+        let quota = Arc::new(Mutex::new(1_000_000i64));
+        let prefix = "fallback-prefix-";
+        let host = MockHost::new({
+            let violations = violations.clone();
+            let quota = quota.clone();
+            move |request| match (request.method.as_str(), request.path_without_query().as_str()) {
+                ("GET", "/api/status") => MockResponse::ok(json!({
+                    "success": true,
+                    "data": {
+                        "system_name": "New API",
+                        "quota_per_unit": 500000,
+                        "checkin_enabled": true,
+                        "pow_enabled": true,
+                        "pow_mode": "fallback",
+                        "turnstile_check": true,
+                        "turnstile_site_key": "site-key"
+                    }
+                })),
+                ("GET", "/api/user/self") => {
+                    expect_header(&violations, request, "authorization", "Bearer token-fallback");
+                    let current_quota = *quota.lock().unwrap();
+                    MockResponse::ok(json!({
+                        "success": true,
+                        "data": {"id": 7, "username": "alice", "quota": current_quota, "used_quota": 0}
+                    }))
+                }
+                ("GET", "/api/user/checkin") => MockResponse::ok(json!({
+                    "success": true,
+                    "data": {"enabled": true, "stats": {"checked_in_today": false, "records": []}}
+                })),
+                ("GET", "/api/user/pow/challenge") => {
+                    expect_eq(
+                        &violations,
+                        "fallback checkin requests the checkin action",
+                        mock_query_param(request, "action").as_deref(),
+                        Some("checkin"),
+                    );
+                    expect_header(&violations, request, "authorization", "Bearer token-fallback");
+                    MockResponse::ok(json!({
+                        "success": true,
+                        "data": {"challenge_id": "cid-fb", "prefix": prefix, "difficulty": 8}
+                    }))
+                }
+                ("POST", "/api/user/checkin") => {
+                    expect_eq(
+                        &violations,
+                        "fallback turnstile must not be sent",
+                        mock_query_param(request, "turnstile"),
+                        None,
+                    );
+                    let challenge_id = mock_query_param(request, "pow_challenge");
+                    let nonce = mock_query_param(request, "pow_nonce");
+                    if challenge_id.as_deref() == Some("cid-fb")
+                        && nonce
+                            .as_deref()
+                            .is_some_and(|value| pow_nonce_matches_difficulty(prefix, value, 8))
+                    {
+                        *quota.lock().unwrap() += 5000;
+                        MockResponse::ok(json!({
+                            "success": true,
+                            "message": "签到成功",
+                            "data": {"quota_awarded": 5000}
+                        }))
+                    } else {
+                        record_violation(
+                            &violations,
+                            format!(
+                                "fallback pow params invalid: challenge={challenge_id:?}, nonce={nonce:?}"
+                            ),
+                        );
+                        MockResponse::ok(json!({
+                            "success": false,
+                            "message": "PoW challenge required"
+                        }))
+                    }
+                }
+                other => {
+                    record_violation(&violations, format!("unexpected {other:?} {}", request.url));
+                    MockResponse::text(404, "not found")
+                }
+            }
+        });
+        let mut form = base_form("token");
+        form["accessToken"] = json!("token-fallback");
+        form["userId"] = json!("7");
+
+        let result = run_task_js(host.clone(), form, "schedule", None, None)
+            .await
+            .expect("fallback without turnstile solver degrades to pow");
+        expect_no_violations(&violations);
+        assert_eq!(result["level"], "success");
+        assert!(result["message"].as_str().unwrap().contains("签到成功"));
+        assert_eq!(host.requests_matching("GET", "/api/user/pow/challenge").len(), 1);
+        assert_eq!(host.requests_matching("POST", "/api/user/checkin").len(), 1);
+        assert!(host.captcha_requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn both_challenge_mode_solves_turnstile_then_pow_and_refreshes_pow_after_retry() {
+        let violations = new_violations();
+        let quota = Arc::new(Mutex::new(1_000_000i64));
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let challenge_seq = Arc::new(AtomicUsize::new(0));
+        let post_seq = Arc::new(AtomicUsize::new(0));
+        let host = MockHost::new({
+            let violations = violations.clone();
+            let quota = quota.clone();
+            let events = events.clone();
+            let challenge_seq = challenge_seq.clone();
+            let post_seq = post_seq.clone();
+            move |request| match (request.method.as_str(), request.path_without_query().as_str()) {
+                ("GET", "/api/status") => MockResponse::ok(json!({
+                    "success": true,
+                    "data": {
+                        "system_name": "New API",
+                        "quota_per_unit": 500000,
+                        "checkin_enabled": true,
+                        "pow_enabled": true,
+                        "pow_mode": "supplement",
+                        "turnstile_check": true,
+                        "turnstile_site_key": "site-key"
+                    }
+                })),
+                ("GET", "/api/user/self") => {
+                    let current_quota = *quota.lock().unwrap();
+                    MockResponse::ok(json!({
+                        "success": true,
+                        "data": {"id": 7, "username": "alice", "quota": current_quota, "used_quota": 0}
+                    }))
+                }
+                ("GET", "/api/user/checkin") => MockResponse::ok(json!({
+                    "success": true,
+                    "data": {"enabled": true, "stats": {"checked_in_today": false, "records": []}}
+                })),
+                ("GET", "/api/user/pow/challenge") => {
+                    let index = challenge_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                    events.lock().unwrap().push(format!("pow:{index}"));
+                    MockResponse::ok(json!({
+                        "success": true,
+                        "data": {
+                            "challenge_id": format!("cid-{index}"),
+                            "prefix": format!("both-prefix-{index}-"),
+                            "difficulty": 8
+                        }
+                    }))
+                }
+                ("POST", "/api/user/checkin") => {
+                    let is_first = post_seq.fetch_add(1, Ordering::SeqCst) == 0;
+                    let turnstile = mock_query_param(request, "turnstile");
+                    let challenge_id = mock_query_param(request, "pow_challenge");
+                    let nonce = mock_query_param(request, "pow_nonce").unwrap_or_default();
+                    if is_first {
+                        expect_eq(&violations, "first turnstile token", turnstile.as_deref(), Some("tok-1"));
+                        expect_eq(&violations, "first pow challenge", challenge_id.as_deref(), Some("cid-1"));
+                        expect_eq(
+                            &violations,
+                            "first pow nonce matches first prefix",
+                            pow_nonce_matches_difficulty("both-prefix-1-", &nonce, 8),
+                            true,
+                        );
+                        MockResponse::ok(json!({
+                            "success": false,
+                            "message": "Turnstile token 校验失败"
+                        }))
+                    } else {
+                        expect_eq(&violations, "retry turnstile token", turnstile.as_deref(), Some("tok-2"));
+                        expect_eq(&violations, "retry pow challenge", challenge_id.as_deref(), Some("cid-2"));
+                        let valid = challenge_id.as_deref() == Some("cid-2")
+                            && pow_nonce_matches_difficulty("both-prefix-2-", &nonce, 8);
+                        expect_eq(&violations, "retry pow nonce matches fresh prefix", valid, true);
+                        if valid {
+                            *quota.lock().unwrap() += 5000;
+                            MockResponse::ok(json!({
+                                "success": true,
+                                "message": "签到成功",
+                                "data": {"quota_awarded": 5000}
+                            }))
+                        } else {
+                            MockResponse::ok(json!({"success": false, "message": "PoW nonce invalid"}))
+                        }
+                    }
+                }
+                other => {
+                    record_violation(&violations, format!("unexpected {other:?} {}", request.url));
+                    MockResponse::text(404, "not found")
+                }
+            }
+        });
+        let captcha_solve_seq = Arc::new(AtomicUsize::new(0));
+        host.set_captcha_route({
+            let events = events.clone();
+            let captcha_solve_seq = captcha_solve_seq.clone();
+            move |payload| {
+                assert_eq!(payload["kind"], "turnstile");
+                let index = captcha_solve_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                events.lock().unwrap().push(format!("turnstile:{index}"));
+                Ok(json!({
+                    "token": format!("tok-{index}"),
+                    "userAgent": null,
+                    "cfClearance": null
+                }))
+            }
+        });
+        let mut form = base_form("token");
+        form["accessToken"] = json!("token-both");
+        form["userId"] = json!("7");
+        form["challengeMode"] = json!("both");
+
+        let result = run_task_js_with_captcha(host.clone(), form, "schedule", None, None)
+            .await
+            .expect("both challenge mode refreshes pow after turnstile retry");
+        expect_no_violations(&violations);
+        assert_eq!(result["level"], "success");
+        assert!(result["message"].as_str().unwrap().contains("签到成功"));
+        assert_eq!(
+            events.lock().unwrap().clone(),
+            vec![
+                "turnstile:1".to_string(),
+                "pow:1".to_string(),
+                "turnstile:2".to_string(),
+                "pow:2".to_string()
+            ]
+        );
+        assert_eq!(host.captcha_requests().len(), 2);
+        assert_eq!(host.requests_matching("POST", "/api/user/checkin").len(), 2);
+    }
+
+    #[tokio::test]
+    async fn password_login_with_pow_replace_uses_login_action_and_completes_checkin() {
+        let violations = new_violations();
+        let quota = Arc::new(Mutex::new(1_000_000i64));
+        let actions = Arc::new(Mutex::new(Vec::<String>::new()));
+        let host = MockHost::new({
+            let violations = violations.clone();
+            let quota = quota.clone();
+            let actions = actions.clone();
+            move |request| match (request.method.as_str(), request.path_without_query().as_str()) {
+                ("GET", "/api/status") => MockResponse::ok(json!({
+                    "success": true,
+                    "data": {
+                        "system_name": "New API",
+                        "quota_per_unit": 500000,
+                        "password_login_enabled": true,
+                        "password_login_encryption_enabled": false,
+                        "turnstile_check": true,
+                        "turnstile_site_key": "site-key",
+                        "checkin_enabled": true,
+                        "pow_enabled": true,
+                        "pow_mode": "replace"
+                    }
+                })),
+                ("GET", "/api/user/pow/challenge") => {
+                    let action = mock_query_param(request, "action").unwrap_or_default();
+                    actions.lock().unwrap().push(action.clone());
+                    if action == "login" {
+                        expect_no_header(&violations, request, "cookie");
+                        expect_no_header(&violations, request, "authorization");
+                    } else {
+                        expect_header_contains(&violations, request, "cookie", "session=login-pow");
+                    }
+                    MockResponse::ok(json!({
+                        "success": true,
+                        "data": {
+                            "challenge_id": format!("cid-{action}"),
+                            "prefix": format!("login-pow-{action}-"),
+                            "difficulty": 8
+                        }
+                    }))
+                }
+                ("POST", "/api/user/login") => {
+                    expect_eq(
+                        &violations,
+                        "replace mode login must not send a turnstile token",
+                        mock_query_param(request, "turnstile").unwrap_or_default(),
+                        String::new(),
+                    );
+                    expect_eq(
+                        &violations,
+                        "login username",
+                        request.json()["username"].as_str(),
+                        Some("alice"),
+                    );
+                    expect_eq(
+                        &violations,
+                        "login password",
+                        request.json()["password"].as_str(),
+                        Some("alice-pass"),
+                    );
+                    expect_eq(
+                        &violations,
+                        "login pow challenge id",
+                        mock_query_param(request, "pow_challenge").as_deref(),
+                        Some("cid-login"),
+                    );
+                    let nonce = mock_query_param(request, "pow_nonce").unwrap_or_default();
+                    if pow_nonce_matches_difficulty("login-pow-login-", &nonce, 8) {
+                        MockResponse::ok(json!({"success": true, "data": {"id": 7, "username": "alice"}}))
+                            .cookie("session=login-pow; Path=/")
+                    } else {
+                        record_violation(&violations, format!("login pow nonce invalid: {nonce}"));
+                        MockResponse::ok(json!({"success": false, "message": "PoW nonce invalid"}))
+                    }
+                }
+                ("GET", "/api/user/self") => {
+                    expect_header_contains(&violations, request, "cookie", "session=login-pow");
+                    let current_quota = *quota.lock().unwrap();
+                    MockResponse::ok(json!({
+                        "success": true,
+                        "data": {"id": 7, "username": "alice", "quota": current_quota, "used_quota": 0}
+                    }))
+                }
+                ("GET", "/api/user/checkin") => {
+                    expect_header_contains(&violations, request, "cookie", "session=login-pow");
+                    MockResponse::ok(json!({
+                        "success": true,
+                        "data": {"enabled": true, "stats": {"checked_in_today": false, "records": []}}
+                    }))
+                }
+                ("POST", "/api/user/checkin") => {
+                    expect_header_contains(&violations, request, "cookie", "session=login-pow");
+                    expect_eq(
+                        &violations,
+                        "checkin pow challenge id",
+                        mock_query_param(request, "pow_challenge").as_deref(),
+                        Some("cid-checkin"),
+                    );
+                    let nonce = mock_query_param(request, "pow_nonce").unwrap_or_default();
+                    if pow_nonce_matches_difficulty("login-pow-checkin-", &nonce, 8) {
+                        *quota.lock().unwrap() += 5000;
+                        MockResponse::ok(json!({
+                            "success": true,
+                            "message": "签到成功",
+                            "data": {"quota_awarded": 5000}
+                        }))
+                    } else {
+                        record_violation(&violations, format!("checkin pow nonce invalid: {nonce}"));
+                        MockResponse::ok(json!({"success": false, "message": "PoW nonce invalid"}))
+                    }
+                }
+                other => {
+                    record_violation(&violations, format!("unexpected {other:?} {}", request.url));
+                    MockResponse::text(404, "not found")
+                }
+            }
+        });
+
+        let result = run_task_js(host.clone(), password_form(), "schedule", None, None)
+            .await
+            .expect("password login with pow replace completes checkin");
+        expect_no_violations(&violations);
+        assert_eq!(result["level"], "success");
+        assert!(result["message"].as_str().unwrap().contains("签到成功"));
+        assert_eq!(
+            actions.lock().unwrap().clone(),
+            vec!["login".to_string(), "checkin".to_string()]
+        );
+        assert_eq!(host.requests_matching("POST", "/api/user/login").len(), 1);
+        assert_eq!(host.requests_matching("POST", "/api/user/checkin").len(), 1);
+        assert!(host.captcha_requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn challenge_mode_pow_forces_pow_without_status_flag() {
+        let violations = new_violations();
+        let quota = Arc::new(Mutex::new(1_000_000i64));
+        let prefix = "fixed-pow-prefix-";
+        let host = MockHost::new({
+            let violations = violations.clone();
+            let quota = quota.clone();
+            move |request| match (request.method.as_str(), request.path_without_query().as_str()) {
+                ("GET", "/api/status") => MockResponse::ok(json!({
+                    "success": true,
+                    "data": {
+                        "system_name": "New API",
+                        "quota_per_unit": 500000,
+                        "checkin_enabled": true,
+                        "turnstile_check": false
+                    }
+                })),
+                ("GET", "/api/user/self") => {
+                    let current_quota = *quota.lock().unwrap();
+                    MockResponse::ok(json!({
+                        "success": true,
+                        "data": {"id": 7, "username": "alice", "quota": current_quota, "used_quota": 0}
+                    }))
+                }
+                ("GET", "/api/user/checkin") => MockResponse::ok(json!({
+                    "success": true,
+                    "data": {"enabled": true, "stats": {"checked_in_today": false, "records": []}}
+                })),
+                ("GET", "/api/user/pow/challenge") => MockResponse::ok(json!({
+                    "success": true,
+                    "data": {"challenge_id": "cid-fixed", "prefix": prefix, "difficulty": 8}
+                })),
+                ("POST", "/api/user/checkin") => {
+                    let nonce = mock_query_param(request, "pow_nonce").unwrap_or_default();
+                    if mock_query_param(request, "pow_challenge").as_deref() == Some("cid-fixed")
+                        && pow_nonce_matches_difficulty(prefix, &nonce, 8)
+                    {
+                        *quota.lock().unwrap() += 5000;
+                        MockResponse::ok(json!({
+                            "success": true,
+                            "message": "签到成功",
+                            "data": {"quota_awarded": 5000}
+                        }))
+                    } else {
+                        record_violation(&violations, format!("forced pow params invalid: nonce={nonce}"));
+                        MockResponse::ok(json!({"success": false, "message": "PoW challenge required"}))
+                    }
+                }
+                other => {
+                    record_violation(&violations, format!("unexpected {other:?} {}", request.url));
+                    MockResponse::text(404, "not found")
+                }
+            }
+        });
+        let mut form = base_form("token");
+        form["accessToken"] = json!("token-fixed");
+        form["userId"] = json!("7");
+        form["challengeMode"] = json!("pow");
+        let result = run_task_js(host.clone(), form, "schedule", None, None)
+            .await
+            .expect("challengeMode pow always solves pow");
+        expect_no_violations(&violations);
+        assert_eq!(result["level"], "success");
+        assert_eq!(host.requests_matching("GET", "/api/user/pow/challenge").len(), 1);
+        assert_eq!(host.requests_matching("POST", "/api/user/checkin").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn challenge_mode_turnstile_uses_manual_site_key_and_requires_solver() {
+        let violations = new_violations();
+        let quota = Arc::new(Mutex::new(1_000_000i64));
+        let host = MockHost::new({
+            let violations = violations.clone();
+            let quota = quota.clone();
+            move |request| match (request.method.as_str(), request.path_without_query().as_str()) {
+                ("GET", "/api/status") => MockResponse::ok(json!({
+                    "success": true,
+                    "data": {
+                        "system_name": "New API",
+                        "quota_per_unit": 500000,
+                        "checkin_enabled": true,
+                        "turnstile_check": false
+                    }
+                })),
+                ("GET", "/api/user/self") => {
+                    let current_quota = *quota.lock().unwrap();
+                    MockResponse::ok(json!({
+                        "success": true,
+                        "data": {"id": 7, "username": "alice", "quota": current_quota, "used_quota": 0}
+                    }))
+                }
+                ("GET", "/api/user/checkin") => MockResponse::ok(json!({
+                    "success": true,
+                    "data": {"enabled": true, "stats": {"checked_in_today": false, "records": []}}
+                })),
+                ("POST", "/api/user/checkin") => {
+                    let turnstile = mock_query_param(request, "turnstile");
+                    if turnstile.as_deref() == Some("tok-1") {
+                        expect_eq(
+                            &violations,
+                            "turnstile mode must not request pow",
+                            mock_query_param(request, "pow_challenge"),
+                            None,
+                        );
+                        *quota.lock().unwrap() += 5000;
+                        MockResponse::ok(json!({
+                            "success": true,
+                            "message": "签到成功",
+                            "data": {"quota_awarded": 5000}
+                        }))
+                    } else {
+                        record_violation(&violations, format!("turnstile token missing: {turnstile:?}"));
+                        MockResponse::ok(json!({"success": false, "message": "Turnstile token 为空"}))
+                    }
+                }
+                other => {
+                    record_violation(&violations, format!("unexpected {other:?} {}", request.url));
+                    MockResponse::text(404, "not found")
+                }
+            }
+        });
+        host.set_captcha_route(|payload| {
+            assert_eq!(payload["kind"], "turnstile");
+            assert_eq!(payload["sitekey"], "manual-key");
+            assert_eq!(payload["url"], "https://site.example/login");
+            Ok(json!({"token": "tok-1", "userAgent": null, "cfClearance": null}))
+        });
+        let mut form = base_form("token");
+        form["accessToken"] = json!("token-turnstile");
+        form["userId"] = json!("7");
+        form["challengeMode"] = json!("turnstile");
+        form["turnstileSiteKey"] = json!("manual-key");
+        let result = run_task_js_with_captcha(host.clone(), form.clone(), "schedule", None, None)
+            .await
+            .expect("turnstile mode with manual site key");
+        expect_no_violations(&violations);
+        assert_eq!(result["level"], "success");
+        let captcha_requests = host.captcha_requests();
+        assert_eq!(captcha_requests.len(), 1, "{captcha_requests:?}");
+        assert_eq!(captcha_requests[0]["sitekey"], "manual-key");
+
+        let no_solver_host = MockHost::new({
+            let violations = violations.clone();
+            let quota = quota.clone();
+            move |request| match (request.method.as_str(), request.path_without_query().as_str()) {
+                ("GET", "/api/status") => MockResponse::ok(json!({
+                    "success": true,
+                    "data": {
+                        "system_name": "New API",
+                        "quota_per_unit": 500000,
+                        "checkin_enabled": true,
+                        "turnstile_check": false
+                    }
+                })),
+                ("GET", "/api/user/self") => {
+                    let current_quota = *quota.lock().unwrap();
+                    MockResponse::ok(json!({
+                        "success": true,
+                        "data": {"id": 7, "username": "alice", "quota": current_quota, "used_quota": 0}
+                    }))
+                }
+                ("GET", "/api/user/checkin") => MockResponse::ok(json!({
+                    "success": true,
+                    "data": {"enabled": true, "stats": {"checked_in_today": false, "records": []}}
+                })),
+                other => {
+                    record_violation(&violations, format!("unexpected {other:?} {}", request.url));
+                    MockResponse::text(404, "not found")
+                }
+            }
+        });
+        let error = run_task_js(no_solver_host.clone(), form, "schedule", None, None)
+            .await
+            .expect_err("strict turnstile requires a usable solver");
+        expect_no_violations(&violations);
+        assert!(
+            error.contains("Turnstile")
+                && error.contains("CF 自动求解")
+                && error.contains("CF 自动求解服务"),
+            "{error}"
+        );
+        assert!(no_solver_host
+            .requests_matching("POST", "/api/user/checkin")
+            .is_empty());
+        assert!(no_solver_host.captcha_requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn challenge_mode_off_skips_all_pow_and_turnstile_challenges() {
+        let violations = new_violations();
+        let quota = Arc::new(Mutex::new(1_000_000i64));
+        let host = MockHost::new({
+            let violations = violations.clone();
+            let quota = quota.clone();
+            move |request| match (request.method.as_str(), request.path_without_query().as_str()) {
+                ("GET", "/api/status") => MockResponse::ok(json!({
+                    "success": true,
+                    "data": {
+                        "system_name": "New API",
+                        "quota_per_unit": 500000,
+                        "checkin_enabled": true,
+                        "pow_enabled": true,
+                        "pow_mode": "replace",
+                        "turnstile_check": true,
+                        "turnstile_site_key": "site-key"
+                    }
+                })),
+                ("GET", "/api/user/self") => {
+                    let current_quota = *quota.lock().unwrap();
+                    MockResponse::ok(json!({
+                        "success": true,
+                        "data": {"id": 7, "username": "alice", "quota": current_quota, "used_quota": 0}
+                    }))
+                }
+                ("GET", "/api/user/checkin") => MockResponse::ok(json!({
+                    "success": true,
+                    "data": {"enabled": true, "stats": {"checked_in_today": false, "records": []}}
+                })),
+                ("POST", "/api/user/checkin") => {
+                    expect_eq(
+                        &violations,
+                        "off mode sends no turnstile",
+                        mock_query_param(request, "turnstile"),
+                        None,
+                    );
+                    expect_eq(
+                        &violations,
+                        "off mode sends no pow challenge",
+                        mock_query_param(request, "pow_challenge"),
+                        None,
+                    );
+                    expect_eq(
+                        &violations,
+                        "off mode sends no pow nonce",
+                        mock_query_param(request, "pow_nonce"),
+                        None,
+                    );
+                    *quota.lock().unwrap() += 5000;
+                    MockResponse::ok(json!({
+                        "success": true,
+                        "message": "签到成功",
+                        "data": {"quota_awarded": 5000}
+                    }))
+                }
+                other => {
+                    record_violation(&violations, format!("unexpected {other:?} {}", request.url));
+                    MockResponse::text(404, "not found")
+                }
+            }
+        });
+        host.set_captcha_route(|_payload| {
+            Err("off mode must not call the captcha solver".to_string())
+        });
+        let mut form = base_form("token");
+        form["accessToken"] = json!("token-off");
+        form["userId"] = json!("7");
+        form["challengeMode"] = json!("off");
+
+        let result = run_task_js_with_captcha(host.clone(), form, "schedule", None, None)
+            .await
+            .expect("challengeMode off never solves challenges");
+        expect_no_violations(&violations);
+        assert_eq!(result["level"], "success");
+        assert!(host.requests_matching("GET", "/api/user/pow/challenge").is_empty());
+        assert!(host.captcha_requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cf_clearance_mode_always_prewarms_before_first_request() {
+        let violations = new_violations();
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let host = MockHost::new({
+            let violations = violations.clone();
+            let events = events.clone();
+            move |request| {
+                events
+                    .lock()
+                    .unwrap()
+                    .push(format!("{} {}", request.method, request.path_without_query()));
+                match (request.method.as_str(), request.path_without_query().as_str()) {
+                    ("GET", "/api/status") => {
+                        expect_header_contains(&violations, request, "cookie", "cf_clearance=forced-1");
+                        expect_header(&violations, request, "user-agent", "Force-UA");
+                        MockResponse::ok(json!({
+                            "success": true,
+                            "data": {
+                                "system_name": "New API",
+                                "quota_per_unit": 500000,
+                                "checkin_enabled": true
+                            }
+                        }))
+                    }
+                    ("GET", "/api/user/self") => {
+                        expect_header_contains(&violations, request, "cookie", "session=prewarm");
+                        expect_header_contains(&violations, request, "cookie", "cf_clearance=forced-1");
+                        expect_header(&violations, request, "user-agent", "Force-UA");
+                        MockResponse::ok(json!({
+                            "success": true,
+                            "data": {"id": 7, "username": "prewarm", "quota": 1000000, "used_quota": 0}
+                        }))
+                    }
+                    other => {
+                        record_violation(&violations, format!("unexpected {other:?} {}", request.url));
+                        MockResponse::text(404, "not found")
+                    }
+                }
+            }
+        });
+        host.set_captcha_route({
+            let events = events.clone();
+            move |payload| {
+                assert_eq!(payload["kind"], "cf_clearance");
+                assert_eq!(payload["url"], "https://site.example/login");
+                events.lock().unwrap().push("cf_clearance".to_string());
+                Ok(json!({
+                    "cookie": "cf_clearance=forced-1",
+                    "name": "cf_clearance",
+                    "value": "forced-1",
+                    "userAgent": "Force-UA"
+                }))
+            }
+        });
+        let mut form = base_form("cookie");
+        form["cookie"] = json!("session=prewarm");
+        form["cookieUserId"] = json!("7");
+        form["mode"] = json!("login_keepalive");
+        form["cfClearanceMode"] = json!("always");
+        let result = run_task_js_with_captcha(host.clone(), form, "schedule", None, None)
+            .await
+            .expect("cfClearanceMode always pre-solves cf_clearance");
+        expect_no_violations(&violations);
+        assert_eq!(result["level"], "success");
+        assert!(result["message"].as_str().unwrap().contains("保活成功"));
+        let events = events.lock().unwrap().clone();
+        assert_eq!(
+            events.first().map(String::as_str),
+            Some("cf_clearance"),
+            "{events:?}"
+        );
+        assert_eq!(
+            events.get(1).map(String::as_str),
+            Some("GET /api/status"),
+            "{events:?}"
+        );
+        let captcha_requests = host.captcha_requests();
+        assert_eq!(captcha_requests.len(), 1, "{captcha_requests:?}");
+        assert_eq!(captcha_requests[0]["kind"], "cf_clearance");
+        let stored: Value = serde_json::from_str(
+            &host
+                .storage_map()
+                .get("newapi_cf_clearance_v1")
+                .expect("prewarm clearance persisted")
+                .clone(),
+        )
+        .unwrap();
+        assert_eq!(stored["cookie"], "cf_clearance=forced-1");
+    }
+
+    #[tokio::test]
+    async fn cf_clearance_mode_off_does_not_call_solver_on_challenge_html() {
+        let challenge_html = r#"<!doctype html><html><head><title>Just a moment...</title><script src="https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1"></script></head><body>Checking your browser before accessing</body></html>"#;
+        let host = MockHost::new({
+            let challenge_html = challenge_html.to_string();
+            move |request| match (request.method.as_str(), request.path_without_query().as_str()) {
+                ("GET", "/api/status") => MockResponse::ok(json!({
+                    "success": true,
+                    "data": {"system_name": "New API", "quota_per_unit": 500000}
+                })),
+                ("GET", "/api/user/self") => MockResponse::text(403, &challenge_html),
+                other => {
+                    let _ = other;
+                    MockResponse::text(404, "not found")
+                }
+            }
+        });
+        host.set_captcha_route(|_payload| {
+            Err("cfClearanceMode off must not call the solver".to_string())
+        });
+        let mut form = base_form("cookie");
+        form["cookie"] = json!("session=off");
+        form["cookieUserId"] = json!("7");
+        form["mode"] = json!("login_keepalive");
+        form["cfClearanceMode"] = json!("off");
+
+        let error = run_task_js_with_captcha(host.clone(), form, "schedule", None, None)
+            .await
+            .expect_err("challenge html is surfaced without solving");
+        assert!(
+            error.contains("站点返回网页内容") && error.contains("HTTP 403"),
+            "{error}"
+        );
+        assert!(host.captcha_requests().is_empty());
+        assert_eq!(host.requests_matching("GET", "/api/user/self").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn cf_clearance_mode_always_reports_preview_and_missing_solver_errors() {
+        let host = MockHost::new(|_request| MockResponse::text(404, "not found"));
+        host.set_captcha_route(|_payload| Err("preview must not solve".to_string()));
+        let mut preview_form = base_form("cookie");
+        preview_form["cookie"] = json!("session=preview");
+        preview_form["cfClearanceMode"] = json!("always");
+        let error = run_task_js_with_captcha(
+            host.clone(),
+            preview_form,
+            "preview",
+            Some("check_status"),
+            None,
+        )
+        .await
+        .expect_err("preview must reject forced cf_clearance");
+        assert!(
+            error.contains("当前站点已配置强制预先通过 CF 整页挑战")
+                && error.contains("预览模式不会调用 CF 自动求解服务"),
+            "{error}"
+        );
+        assert!(host.requests().is_empty());
+        assert!(host.captcha_requests().is_empty());
+
+        let no_solver_host = MockHost::new(|_request| MockResponse::text(404, "not found"));
+        let mut form = base_form("cookie");
+        form["cookie"] = json!("session=no-solver");
+        form["cfClearanceMode"] = json!("always");
+        let error = run_task_js(
+            no_solver_host.clone(),
+            form,
+            "action",
+            Some("check_status"),
+            None,
+        )
+        .await
+        .expect_err("missing solver must reject forced cf_clearance");
+        assert!(
+            error.contains("当前站点已配置强制预先通过 CF 整页挑战")
+                && error.contains("CF 自动求解未启用或不可用"),
+            "{error}"
+        );
+        assert!(no_solver_host.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn custom_pow_path_placeholder_and_decimal_suffix_body_config() {
+        let violations = new_violations();
+        let quota = Arc::new(Mutex::new(1_000_000i64));
+        let host = MockHost::new({
+            let violations = violations.clone();
+            let quota = quota.clone();
+            move |request| match (request.method.as_str(), request.path_without_query().as_str()) {
+                ("GET", "/api/status") => MockResponse::ok(json!({
+                    "success": true,
+                    "data": {
+                        "system_name": "New API",
+                        "quota_per_unit": 500000,
+                        "checkin_enabled": true,
+                        "pow_enabled": true,
+                        "pow_mode": "replace"
+                    }
+                })),
+                ("GET", "/api/user/self") => {
+                    let current_quota = *quota.lock().unwrap();
+                    MockResponse::ok(json!({
+                        "success": true,
+                        "data": {"id": 7, "username": "alice", "quota": current_quota, "used_quota": 0}
+                    }))
+                }
+                ("GET", "/api/user/checkin") => MockResponse::ok(json!({
+                    "success": true,
+                    "data": {"enabled": true, "stats": {"checked_in_today": false, "records": []}}
+                })),
+                ("GET", "/custom/pow/checkin/challenge") => {
+                    expect_eq(
+                        &violations,
+                        "placeholder path must not append action query",
+                        mock_query_param(request, "action"),
+                        None,
+                    );
+                    MockResponse::ok(json!({
+                        "success": true,
+                        "data": {
+                            "challenge": {
+                                "id": "cid-custom",
+                                "token_prefix": "custom-prefix-",
+                                "bits": 8
+                            }
+                        }
+                    }))
+                }
+                ("POST", "/api/user/checkin") => {
+                    expect_eq(
+                        &violations,
+                        "custom body submit keeps pow out of query",
+                        mock_query_param(request, "pow_challenge"),
+                        None,
+                    );
+                    let body = request.json();
+                    expect_eq(
+                        &violations,
+                        "custom body challenge id",
+                        body["pow_challenge"].as_str(),
+                        Some("cid-custom"),
+                    );
+                    let nonce = body["pow_nonce"].as_str().unwrap_or("");
+                    expect_eq(
+                        &violations,
+                        "decimal nonce format",
+                        !nonce.is_empty() && nonce.bytes().all(|byte| byte.is_ascii_digit()),
+                        true,
+                    );
+                    let hash = body["pow_hash"].as_str().unwrap_or("");
+                    expect_eq(
+                        &violations,
+                        "custom hash field matches hash with suffix",
+                        hash,
+                        pow_hash_for("custom-prefix-", nonce, "-suffix").as_str(),
+                    );
+                    expect_eq(
+                        &violations,
+                        "custom decimal nonce satisfies 8-bit difficulty with suffix",
+                        pow_hash_matches_difficulty("custom-prefix-", nonce, "-suffix", 8),
+                        true,
+                    );
+                    if body["pow_challenge"].as_str() == Some("cid-custom")
+                        && pow_hash_matches_difficulty("custom-prefix-", nonce, "-suffix", 8)
+                    {
+                        *quota.lock().unwrap() += 5000;
+                        MockResponse::ok(json!({
+                            "success": true,
+                            "message": "签到成功",
+                            "data": {"quota_awarded": 5000}
+                        }))
+                    } else {
+                        MockResponse::ok(json!({"success": false, "message": "PoW challenge required"}))
+                    }
+                }
+                other => {
+                    record_violation(&violations, format!("unexpected {other:?} {}", request.url));
+                    MockResponse::text(404, "not found")
+                }
+            }
+        });
+        let mut form = base_form("token");
+        form["accessToken"] = json!("token-custom");
+        form["userId"] = json!("7");
+        form["powChallengePath"] = json!("/custom/pow/{{action}}/challenge");
+        form["powCustomConfig"] = json!(json!({
+            "challengeIdPath": "$.data.challenge.id",
+            "prefixPath": "data.challenge.token_prefix",
+            "difficultyPath": "data.challenge.bits",
+            "nonceFormat": "decimal",
+            "suffix": "-suffix",
+            "submitIn": "body",
+            "hashParam": "pow_hash"
+        })
+        .to_string());
+
+        let result = run_task_js(host.clone(), form, "schedule", None, None)
+            .await
+            .expect("custom placeholder pow path and body submit");
+        expect_no_violations(&violations);
+        assert_eq!(result["level"], "success");
+        assert_eq!(
+            host.requests_matching("GET", "/custom/pow/checkin/challenge").len(),
+            1
+        );
+        assert_eq!(host.requests_matching("POST", "/api/user/checkin").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn custom_pow_post_template_and_header_submit_config() {
+        let violations = new_violations();
+        let quota = Arc::new(Mutex::new(1_000_000i64));
+        let expected_request_body = json!({
+            "action": "checkin",
+            "meta": {"source": "toolbox", "nested": ["checkin", 7]}
+        });
+        let host = MockHost::new({
+            let violations = violations.clone();
+            let quota = quota.clone();
+            let expected_request_body = expected_request_body.clone();
+            move |request| match (request.method.as_str(), request.path_without_query().as_str()) {
+                ("GET", "/api/status") => MockResponse::ok(json!({
+                    "success": true,
+                    "data": {
+                        "system_name": "New API",
+                        "quota_per_unit": 500000,
+                        "checkin_enabled": true,
+                        "pow_enabled": true,
+                        "pow_mode": "replace"
+                    }
+                })),
+                ("GET", "/api/user/self") => {
+                    let current_quota = *quota.lock().unwrap();
+                    MockResponse::ok(json!({
+                        "success": true,
+                        "data": {"id": 7, "username": "alice", "quota": current_quota, "used_quota": 0}
+                    }))
+                }
+                ("GET", "/api/user/checkin") => MockResponse::ok(json!({
+                    "success": true,
+                    "data": {"enabled": true, "stats": {"checked_in_today": false, "records": []}}
+                })),
+                ("POST", "/api/custom/pow") => {
+                    expect_eq(
+                        &violations,
+                        "custom path without placeholder keeps no action query",
+                        mock_query_param(request, "action"),
+                        None,
+                    );
+                    expect_eq(
+                        &violations,
+                        "pow challenge POST template body",
+                        request.json(),
+                        expected_request_body.clone(),
+                    );
+                    MockResponse::ok(json!({
+                        "success": true,
+                        "result": {"id": "cid-header", "prefix": "hdr-prefix-", "difficulty": 8}
+                    }))
+                }
+                ("POST", "/api/user/checkin") => {
+                    expect_eq(
+                        &violations,
+                        "header submit keeps pow out of query",
+                        mock_query_param(request, "pow_challenge"),
+                        None,
+                    );
+                    expect_header(&violations, request, "x-pow-challenge", "cid-header");
+                    let nonce = request.header("x-pow-nonce").unwrap_or("").to_string();
+                    expect_eq(
+                        &violations,
+                        "hex nonce format",
+                        pow_nonce_format_ok(&nonce, "hex"),
+                        true,
+                    );
+                    expect_eq(
+                        &violations,
+                        "header hash matches",
+                        request.header("x-pow-hash").unwrap_or(""),
+                        pow_hash_for("hdr-prefix-", &nonce, "").as_str(),
+                    );
+                    if pow_hash_matches_difficulty("hdr-prefix-", &nonce, "", 8) {
+                        *quota.lock().unwrap() += 5000;
+                        MockResponse::ok(json!({
+                            "success": true,
+                            "message": "签到成功",
+                            "data": {"quota_awarded": 5000}
+                        }))
+                    } else {
+                        record_violation(&violations, format!("header pow nonce invalid: {nonce}"));
+                        MockResponse::ok(json!({"success": false, "message": "PoW challenge required"}))
+                    }
+                }
+                other => {
+                    record_violation(&violations, format!("unexpected {other:?} {}", request.url));
+                    MockResponse::text(404, "not found")
+                }
+            }
+        });
+        let mut form = base_form("token");
+        form["accessToken"] = json!("token-header");
+        form["userId"] = json!("7");
+        form["powChallengePath"] = json!("/api/custom/pow");
+        form["powCustomConfig"] = json!(json!({
+            "method": "POST",
+            "requestBody": {
+                "action": "{{action}}",
+                "meta": {"source": "toolbox", "nested": ["{{action}}", 7]}
+            },
+            "challengeIdPath": "result.id",
+            "prefixPath": "result.prefix",
+            "difficultyPath": "result.difficulty",
+            "nonceFormat": "hex",
+            "submitIn": "header",
+            "challengeParam": "X-Pow-Challenge",
+            "nonceParam": "X-Pow-Nonce",
+            "hashParam": "X-Pow-Hash"
+        })
+        .to_string());
+
+        let result = run_task_js(host.clone(), form, "schedule", None, None)
+            .await
+            .expect("custom POST pow challenge with header submit");
+        expect_no_violations(&violations);
+        assert_eq!(result["level"], "success");
+        assert_eq!(host.requests_matching("POST", "/api/custom/pow").len(), 1);
+        assert_eq!(host.requests_matching("POST", "/api/user/checkin").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn pow_challenge_401_in_password_mode_relogs_and_completes_checkin() {
+        let violations = new_violations();
+        let quota = Arc::new(Mutex::new(1_000_000i64));
+        let host = MockHost::new({
+            let violations = violations.clone();
+            let quota = quota.clone();
+            move |request| match (request.method.as_str(), request.path_without_query().as_str()) {
+                ("GET", "/api/status") => MockResponse::ok(json!({
+                    "success": true,
+                    "data": {
+                        "system_name": "New API",
+                        "quota_per_unit": 500000,
+                        "password_login_enabled": true,
+                        "password_login_encryption_enabled": false,
+                        "turnstile_check": false,
+                        "checkin_enabled": true,
+                        "pow_enabled": true,
+                        "pow_mode": "replace"
+                    }
+                })),
+                ("GET", "/api/user/self") => {
+                    let current_quota = *quota.lock().unwrap();
+                    MockResponse::ok(json!({
+                        "success": true,
+                        "data": {"id": 7, "username": "alice", "quota": current_quota, "used_quota": 0}
+                    }))
+                }
+                ("GET", "/api/user/logout") => MockResponse::ok(json!({
+                    "success": true,
+                    "message": "已退出"
+                })),
+                ("GET", "/api/user/checkin") => MockResponse::ok(json!({
+                    "success": true,
+                    "data": {"enabled": true, "stats": {"checked_in_today": false, "records": []}}
+                })),
+                ("GET", "/api/user/pow/challenge") => {
+                    let action = mock_query_param(request, "action").unwrap_or_default();
+                    let cookie = request.header("cookie").unwrap_or("").to_string();
+                    if action == "checkin" && cookie.contains("session=old") {
+                        return MockResponse::json(401, json!({
+                            "success": false,
+                            "message": "未登录"
+                        }));
+                    }
+                    let (id, prefix) = if action == "login" {
+                        ("cid-login", "relogin-login-")
+                    } else {
+                        expect_header_contains(&violations, request, "cookie", "session=relogin");
+                        ("cid-checkin", "relogin-checkin-")
+                    };
+                    MockResponse::ok(json!({
+                        "success": true,
+                        "data": {"challenge_id": id, "prefix": prefix, "difficulty": 8}
+                    }))
+                }
+                ("POST", "/api/user/login") => {
+                    expect_eq(
+                        &violations,
+                        "login username",
+                        request.json()["username"].as_str(),
+                        Some("alice"),
+                    );
+                    expect_eq(
+                        &violations,
+                        "login pow challenge",
+                        mock_query_param(request, "pow_challenge").as_deref(),
+                        Some("cid-login"),
+                    );
+                    let nonce = mock_query_param(request, "pow_nonce").unwrap_or_default();
+                    if pow_nonce_matches_difficulty("relogin-login-", &nonce, 8) {
+                        MockResponse::ok(json!({"success": true, "data": {"id": 7, "username": "alice"}}))
+                            .cookie("session=relogin; Path=/")
+                    } else {
+                        record_violation(&violations, format!("login pow nonce invalid: {nonce}"));
+                        MockResponse::ok(json!({"success": false, "message": "PoW nonce invalid"}))
+                    }
+                }
+                ("POST", "/api/user/checkin") => {
+                    expect_header_contains(&violations, request, "cookie", "session=relogin");
+                    expect_eq(
+                        &violations,
+                        "checkin pow challenge",
+                        mock_query_param(request, "pow_challenge").as_deref(),
+                        Some("cid-checkin"),
+                    );
+                    let nonce = mock_query_param(request, "pow_nonce").unwrap_or_default();
+                    if pow_nonce_matches_difficulty("relogin-checkin-", &nonce, 8) {
+                        *quota.lock().unwrap() += 5000;
+                        MockResponse::ok(json!({
+                            "success": true,
+                            "message": "签到成功",
+                            "data": {"quota_awarded": 5000}
+                        }))
+                    } else {
+                        record_violation(&violations, format!("checkin pow nonce invalid: {nonce}"));
+                        MockResponse::ok(json!({"success": false, "message": "PoW nonce invalid"}))
+                    }
+                }
+                other => {
+                    record_violation(&violations, format!("unexpected {other:?} {}", request.url));
+                    MockResponse::text(404, "not found")
+                }
+            }
+        });
+        host.storage.lock().unwrap().insert(
+            "newapi_session_v1".to_string(),
+            json!({
+                "authType": "password",
+                "mode": "cookie",
+                "baseUrl": "https://site.example",
+                "cookie": "session=old",
+                "userId": "7",
+                "username": "alice",
+                "updatedAt": 1
+            })
+            .to_string(),
+        );
+
+        let result = run_task_js(host.clone(), password_form(), "schedule", None, None)
+            .await
+            .expect("401 pow challenge triggers relogin and checkin retry");
+        expect_no_violations(&violations);
+        assert_eq!(result["level"], "success");
+        assert!(result["message"].as_str().unwrap().contains("签到成功"));
+        assert_eq!(host.requests_matching("POST", "/api/user/login").len(), 1);
+        assert_eq!(host.requests_matching("POST", "/api/user/checkin").len(), 1);
+        assert_eq!(host.requests_matching("GET", "/api/user/logout").len(), 1);
+        let challenge_requests = host.requests_matching("GET", "/api/user/pow/challenge");
+        let checkin_challenges = challenge_requests
+            .iter()
+            .filter(|request| mock_query_param(request, "action").as_deref() == Some("checkin"))
+            .count();
+        assert_eq!(checkin_challenges, 2, "{challenge_requests:?}");
+        let login_challenges = challenge_requests
+            .iter()
+            .filter(|request| mock_query_param(request, "action").as_deref() == Some("login"))
+            .count();
+        assert_eq!(login_challenges, 1, "{challenge_requests:?}");
+        assert!(
+            stored_session(&host)["cookie"]
+                .as_str()
+                .unwrap_or("")
+                .contains("session=relogin"),
+            "{:?}",
+            stored_session(&host)
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_pow_difficulty_above_safety_cap_is_rejected_without_solving() {
+        let host = MockHost::new(|request| match (request.method.as_str(), request.path_without_query().as_str()) {
+            ("GET", "/api/status") => MockResponse::ok(json!({
+                "success": true,
+                "data": {
+                    "system_name": "New API",
+                    "quota_per_unit": 500000,
+                    "checkin_enabled": true,
+                    "pow_enabled": true,
+                    "pow_mode": "replace"
+                }
+            })),
+            ("GET", "/api/user/self") => MockResponse::ok(json!({
+                "success": true,
+                "data": {"id": 7, "username": "alice", "quota": 1000000, "used_quota": 0}
+            })),
+            ("GET", "/api/user/checkin") => MockResponse::ok(json!({
+                "success": true,
+                "data": {"enabled": true, "stats": {"checked_in_today": false, "records": []}}
+            })),
+            ("GET", "/api/user/pow/challenge") => MockResponse::ok(json!({
+                "success": true,
+                "data": {"challenge_id": "cid-hard", "prefix": "hard-prefix-", "difficulty": 40}
+            })),
+            other => {
+                let _ = other;
+                MockResponse::text(404, "not found")
+            }
+        });
+        let mut form = base_form("token");
+        form["accessToken"] = json!("token-hard");
+        form["userId"] = json!("7");
+
+        let error = run_task_js(host.clone(), form, "schedule", None, None)
+            .await
+            .expect_err("excessive remote difficulty must be rejected");
+        assert!(
+            error.contains("PoW 挑战难度（40 bit）超过安全上限（28 bit），已拒绝计算"),
+            "{error}"
+        );
+        assert!(host.requests_matching("POST", "/api/user/checkin").is_empty());
+        let logs = host.logs.lock().unwrap().clone();
+        assert!(
+            !logs.iter().any(|line| line.contains("开始计算 PoW 挑战")),
+            "{logs:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn chinese_pow_error_hint_triggers_automatic_retry() {
+        let violations = new_violations();
+        let quota = Arc::new(Mutex::new(1_000_000i64));
+        let challenge_seq = Arc::new(AtomicUsize::new(0));
+        let post_seq = Arc::new(AtomicUsize::new(0));
+        let host = MockHost::new({
+            let violations = violations.clone();
+            let quota = quota.clone();
+            let challenge_seq = challenge_seq.clone();
+            let post_seq = post_seq.clone();
+            move |request| match (request.method.as_str(), request.path_without_query().as_str()) {
+                ("GET", "/api/status") => MockResponse::ok(json!({
+                    "success": true,
+                    "data": {
+                        "system_name": "New API",
+                        "quota_per_unit": 500000,
+                        "checkin_enabled": true,
+                        "pow_enabled": true,
+                        "pow_mode": "replace"
+                    }
+                })),
+                ("GET", "/api/user/self") => {
+                    let current_quota = *quota.lock().unwrap();
+                    MockResponse::ok(json!({
+                        "success": true,
+                        "data": {"id": 7, "username": "alice", "quota": current_quota, "used_quota": 0}
+                    }))
+                }
+                ("GET", "/api/user/checkin") => MockResponse::ok(json!({
+                    "success": true,
+                    "data": {"enabled": true, "stats": {"checked_in_today": false, "records": []}}
+                })),
+                ("GET", "/api/user/pow/challenge") => {
+                    let index = challenge_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                    MockResponse::ok(json!({
+                        "success": true,
+                        "data": {
+                            "challenge_id": format!("cid-{index}"),
+                            "prefix": format!("cn-prefix-{index}-"),
+                            "difficulty": 8
+                        }
+                    }))
+                }
+                ("POST", "/api/user/checkin") => {
+                    let post_index = post_seq.fetch_add(1, Ordering::SeqCst);
+                    let challenge_id = mock_query_param(request, "pow_challenge").unwrap_or_default();
+                    let nonce = mock_query_param(request, "pow_nonce").unwrap_or_default();
+                    if post_index == 0 {
+                        expect_eq(
+                            &violations,
+                            "first post uses first challenge",
+                            challenge_id.as_str(),
+                            "cid-1",
+                        );
+                        expect_eq(
+                            &violations,
+                            "first post nonce valid",
+                            pow_nonce_matches_difficulty("cn-prefix-1-", &nonce, 8),
+                            true,
+                        );
+                        return MockResponse::ok(json!({
+                            "success": false,
+                            "message": "工作量证明已过期"
+                        }));
+                    }
+                    if challenge_id == "cid-2" && pow_nonce_matches_difficulty("cn-prefix-2-", &nonce, 8) {
+                        *quota.lock().unwrap() += 5000;
+                        MockResponse::ok(json!({
+                            "success": true,
+                            "message": "签到成功",
+                            "data": {"quota_awarded": 5000}
+                        }))
+                    } else {
+                        record_violation(
+                            &violations,
+                            format!("chinese pow retry invalid: challenge={challenge_id}, nonce={nonce}"),
+                        );
+                        MockResponse::ok(json!({"success": false, "message": "PoW nonce invalid"}))
+                    }
+                }
+                other => {
+                    record_violation(&violations, format!("unexpected {other:?} {}", request.url));
+                    MockResponse::text(404, "not found")
+                }
+            }
+        });
+        let mut form = base_form("token");
+        form["accessToken"] = json!("token-cn");
+        form["userId"] = json!("7");
+
+        let result = run_task_js(host.clone(), form, "schedule", None, None)
+            .await
+            .expect("chinese pow expired message retries automatically");
+        expect_no_violations(&violations);
+        assert_eq!(result["level"], "success");
+        assert!(result["message"].as_str().unwrap().contains("签到成功"));
+        assert_eq!(host.requests_matching("GET", "/api/user/pow/challenge").len(), 2);
+        assert_eq!(host.requests_matching("POST", "/api/user/checkin").len(), 2);
+    }
+
+    #[tokio::test]
+    async fn custom_pow_challenge_without_success_field_accepts_numeric_challenge_id() {
+        let violations = new_violations();
+        let quota = Arc::new(Mutex::new(1_000_000i64));
+        let prefix = "numeric-prefix-";
+        let host = MockHost::new({
+            let violations = violations.clone();
+            let quota = quota.clone();
+            move |request| match (request.method.as_str(), request.path_without_query().as_str()) {
+                ("GET", "/api/status") => MockResponse::ok(json!({
+                    "success": true,
+                    "data": {
+                        "system_name": "New API",
+                        "quota_per_unit": 500000,
+                        "checkin_enabled": true,
+                        "pow_enabled": true,
+                        "pow_mode": "replace"
+                    }
+                })),
+                ("GET", "/api/user/self") => {
+                    let current_quota = *quota.lock().unwrap();
+                    MockResponse::ok(json!({
+                        "success": true,
+                        "data": {"id": 7, "username": "alice", "quota": current_quota, "used_quota": 0}
+                    }))
+                }
+                ("GET", "/api/user/checkin") => MockResponse::ok(json!({
+                    "success": true,
+                    "data": {"enabled": true, "stats": {"checked_in_today": false, "records": []}}
+                })),
+                ("GET", "/api/custom/pow") => MockResponse::ok(json!({
+                    "id": 42,
+                    "salt": prefix,
+                    "bits": 8
+                })),
+                ("POST", "/api/user/checkin") => {
+                    expect_eq(
+                        &violations,
+                        "numeric challenge id is stringified",
+                        mock_query_param(request, "pow_challenge").as_deref(),
+                        Some("42"),
+                    );
+                    let nonce = mock_query_param(request, "pow_nonce").unwrap_or_default();
+                    if mock_query_param(request, "pow_challenge").as_deref() == Some("42")
+                        && pow_nonce_matches_difficulty(prefix, &nonce, 8)
+                    {
+                        *quota.lock().unwrap() += 5000;
+                        MockResponse::ok(json!({
+                            "success": true,
+                            "message": "签到成功",
+                            "data": {"quota_awarded": 5000}
+                        }))
+                    } else {
+                        record_violation(&violations, format!("custom numeric pow invalid: nonce={nonce}"));
+                        MockResponse::ok(json!({"success": false, "message": "PoW challenge required"}))
+                    }
+                }
+                other => {
+                    record_violation(&violations, format!("unexpected {other:?} {}", request.url));
+                    MockResponse::text(404, "not found")
+                }
+            }
+        });
+        let mut form = base_form("token");
+        form["accessToken"] = json!("token-numeric");
+        form["userId"] = json!("7");
+        form["powChallengePath"] = json!("/api/custom/pow");
+        form["powCustomConfig"] = json!(json!({
+            "challengeIdPath": "id",
+            "prefixPath": "salt",
+            "difficultyPath": "bits"
+        })
+        .to_string());
+
+        let result = run_task_js(host.clone(), form, "schedule", None, None)
+            .await
+            .expect("custom pow challenge without success field and with numeric id");
+        expect_no_violations(&violations);
+        assert_eq!(result["level"], "success");
+        assert_eq!(host.requests_matching("GET", "/api/custom/pow").len(), 1);
+        assert_eq!(host.requests_matching("POST", "/api/user/checkin").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn custom_pow_config_max_attempts_zero_solves_unlimited() {
+        let violations = new_violations();
+        let quota = Arc::new(Mutex::new(1_000_000i64));
+        let prefix = "unlimited-prefix-";
+        let host = MockHost::new({
+            let violations = violations.clone();
+            let quota = quota.clone();
+            move |request| match (request.method.as_str(), request.path_without_query().as_str()) {
+                ("GET", "/api/status") => MockResponse::ok(json!({
+                    "success": true,
+                    "data": {
+                        "system_name": "New API",
+                        "quota_per_unit": 500000,
+                        "checkin_enabled": true,
+                        "pow_enabled": true,
+                        "pow_mode": "replace"
+                    }
+                })),
+                ("GET", "/api/user/self") => {
+                    let current_quota = *quota.lock().unwrap();
+                    MockResponse::ok(json!({
+                        "success": true,
+                        "data": {"id": 7, "username": "alice", "quota": current_quota, "used_quota": 0}
+                    }))
+                }
+                ("GET", "/api/user/checkin") => MockResponse::ok(json!({
+                    "success": true,
+                    "data": {"enabled": true, "stats": {"checked_in_today": false, "records": []}}
+                })),
+                ("GET", "/api/user/pow/challenge") => MockResponse::ok(json!({
+                    "success": true,
+                    "data": {"challenge_id": "cid-unlimited", "prefix": prefix, "difficulty": 8}
+                })),
+                ("POST", "/api/user/checkin") => {
+                    let nonce = mock_query_param(request, "pow_nonce").unwrap_or_default();
+                    if mock_query_param(request, "pow_challenge").as_deref() == Some("cid-unlimited")
+                        && pow_nonce_matches_difficulty(prefix, &nonce, 8)
+                    {
+                        *quota.lock().unwrap() += 5000;
+                        MockResponse::ok(json!({
+                            "success": true,
+                            "message": "签到成功",
+                            "data": {"quota_awarded": 5000}
+                        }))
+                    } else {
+                        record_violation(&violations, format!("unlimited pow params invalid: nonce={nonce}"));
+                        MockResponse::ok(json!({"success": false, "message": "PoW challenge required"}))
+                    }
+                }
+                other => {
+                    record_violation(&violations, format!("unexpected {other:?} {}", request.url));
+                    MockResponse::text(404, "not found")
+                }
+            }
+        });
+        let mut form = base_form("token");
+        form["accessToken"] = json!("token-unlimited");
+        form["userId"] = json!("7");
+        form["powCustomConfig"] = json!(r#"{"maxAttempts":0}"#);
+
+        let result = run_task_js(host.clone(), form, "schedule", None, None)
+            .await
+            .expect("maxAttempts 0 means unlimited and still solves");
+        expect_no_violations(&violations);
+        assert_eq!(result["level"], "success");
+        assert_eq!(host.requests_matching("GET", "/api/user/pow/challenge").len(), 1);
+        assert_eq!(host.requests_matching("POST", "/api/user/checkin").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn custom_pow_config_small_max_attempts_reports_exhausted_limit() {
+        let host = MockHost::new(|request| match (request.method.as_str(), request.path_without_query().as_str()) {
+            ("GET", "/api/status") => MockResponse::ok(json!({
+                "success": true,
+                "data": {
+                    "system_name": "New API",
+                    "quota_per_unit": 500000,
+                    "checkin_enabled": true,
+                    "pow_enabled": true,
+                    "pow_mode": "replace"
+                }
+            })),
+            ("GET", "/api/user/self") => MockResponse::ok(json!({
+                "success": true,
+                "data": {"id": 7, "username": "alice", "quota": 1000000, "used_quota": 0}
+            })),
+            ("GET", "/api/user/checkin") => MockResponse::ok(json!({
+                "success": true,
+                "data": {"enabled": true, "stats": {"checked_in_today": false, "records": []}}
+            })),
+            ("GET", "/api/user/pow/challenge") => MockResponse::ok(json!({
+                "success": true,
+                "data": {
+                    "challenge_id": "cid-small",
+                    "prefix": "small-budget-prefix-",
+                    "difficulty": 20
+                }
+            })),
+            other => {
+                let _ = other;
+                MockResponse::text(404, "not found")
+            }
+        });
+        let mut form = base_form("token");
+        form["accessToken"] = json!("token-small");
+        form["userId"] = json!("7");
+        form["powCustomConfig"] = json!(r#"{"maxAttempts":10}"#);
+
+        let error = run_task_js(host.clone(), form, "schedule", None, None)
+            .await
+            .expect_err("small maxAttempts must hit the configured limit");
+        assert!(
+            error.contains("No nonce satisfies the PoW difficulty of 20 bits within 10 attempts"),
+            "{error}"
+        );
+        assert_eq!(host.requests_matching("GET", "/api/user/pow/challenge").len(), 1);
+        assert!(host.requests_matching("POST", "/api/user/checkin").is_empty());
+    }
+
+    #[tokio::test]
+    async fn custom_pow_config_max_difficulty_accepts_40_bits() {
+        let violations = new_violations();
+        let quota = Arc::new(Mutex::new(1_000_000i64));
+        let prefix = "maxdiff40-prefix-";
+        let host = MockHost::new({
+            let violations = violations.clone();
+            let quota = quota.clone();
+            move |request| match (request.method.as_str(), request.path_without_query().as_str()) {
+                ("GET", "/api/status") => MockResponse::ok(json!({
+                    "success": true,
+                    "data": {
+                        "system_name": "New API",
+                        "quota_per_unit": 500000,
+                        "checkin_enabled": true,
+                        "pow_enabled": true,
+                        "pow_mode": "replace"
+                    }
+                })),
+                ("GET", "/api/user/self") => {
+                    let current_quota = *quota.lock().unwrap();
+                    MockResponse::ok(json!({
+                        "success": true,
+                        "data": {"id": 7, "username": "alice", "quota": current_quota, "used_quota": 0}
+                    }))
+                }
+                ("GET", "/api/user/checkin") => MockResponse::ok(json!({
+                    "success": true,
+                    "data": {"enabled": true, "stats": {"checked_in_today": false, "records": []}}
+                })),
+                ("GET", "/api/user/pow/challenge") => MockResponse::ok(json!({
+                    "success": true,
+                    "data": {"challenge_id": "cid-md40", "prefix": prefix, "difficulty": 8}
+                })),
+                ("POST", "/api/user/checkin") => {
+                    let nonce = mock_query_param(request, "pow_nonce").unwrap_or_default();
+                    if mock_query_param(request, "pow_challenge").as_deref() == Some("cid-md40")
+                        && pow_nonce_matches_difficulty(prefix, &nonce, 8)
+                    {
+                        *quota.lock().unwrap() += 5000;
+                        MockResponse::ok(json!({
+                            "success": true,
+                            "message": "签到成功",
+                            "data": {"quota_awarded": 5000}
+                        }))
+                    } else {
+                        record_violation(&violations, format!("maxDifficulty 40 pow params invalid: nonce={nonce}"));
+                        MockResponse::ok(json!({"success": false, "message": "PoW challenge required"}))
+                    }
+                }
+                other => {
+                    record_violation(&violations, format!("unexpected {other:?} {}", request.url));
+                    MockResponse::text(404, "not found")
+                }
+            }
+        });
+        let mut form = base_form("token");
+        form["accessToken"] = json!("token-md40");
+        form["userId"] = json!("7");
+        form["powCustomConfig"] = json!(r#"{"maxDifficulty":40}"#);
+
+        let result = run_task_js(host.clone(), form, "schedule", None, None)
+            .await
+            .expect("maxDifficulty 40 must be accepted by powCustomConfig");
+        expect_no_violations(&violations);
+        assert_eq!(result["level"], "success");
+        assert_eq!(host.requests_matching("GET", "/api/user/pow/challenge").len(), 1);
+        assert_eq!(host.requests_matching("POST", "/api/user/checkin").len(), 1);
     }
 }
