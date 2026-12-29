@@ -10,7 +10,8 @@
 //! rotation, plugin account routing, health registry, observability and
 //! Magpie root-route conventions.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine as _;
@@ -19,6 +20,7 @@ use futures_util::StreamExt;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::{json, Map, Value};
 
+use super::channel_rate_limit;
 use super::content_encoding::{
     get_content_encoding_from_pairs, maybe_decompress_encoded_body, strip_decoded_entity_headers,
     MAX_DECOMPRESSED_BODY_BYTES,
@@ -59,6 +61,9 @@ use crate::coding::proxy_gateway::types::{
 use crate::coding::proxy_gateway::usage_parser::{from_non_chat_response_body, TokenUsage};
 use crate::db::SqliteDbState;
 use crate::plugins::api_keys::runtime::AuthenticatedApiKey;
+use crate::plugins::channel_rate_limit::{
+    ChannelRateLimitConfig, ChannelRateLimitEvaluation, RateLimitRejection,
+};
 use crate::plugins::custom_channels::{
     self, ChannelEndpointFormat, CustomChannelEndpointResolveError,
     CustomChannelRequestEndpoint, GatewayRequestType, PROTOCOL_GEMINI_EMBEDDINGS,
@@ -2525,7 +2530,12 @@ async fn send_non_chat_upstream_request(
     accept_header: &str,
     body: Option<&[u8]>,
     stream_requested: bool,
-) -> Result<(reqwest::Response, Vec<(String, String)>), GatewayForwardError> {
+    initial_key: Option<&str>,
+    rate_limit_session: Option<&channel_rate_limit::CustomRateLimitSession>,
+) -> Result<
+    Result<(reqwest::Response, Vec<(String, String)>), RateLimitRejection>,
+    GatewayForwardError,
+> {
     let settings = context.settings_snapshot();
     let app_config = effective_app_config_for_route(&settings, route);
     let client = if stream_requested {
@@ -2549,17 +2559,19 @@ async fn send_non_chat_upstream_request(
     let session_key = model_router::extract_session_key(&request.headers, &request.body);
     let keys = &endpoint.api_keys;
     let multi_key = keys.len() > 1;
-    let mut current_key = if multi_key {
-        custom_channels::select_custom_channel_key(
-            &endpoint.provider_id,
-            &endpoint.key_strategy,
-            session_key.as_deref(),
-            keys,
-        )
-        .unwrap_or_else(|| endpoint.api_key.clone())
-    } else {
-        endpoint.api_key.clone()
-    };
+    let mut current_key = initial_key.map(str::to_string).unwrap_or_else(|| {
+        if multi_key {
+            custom_channels::select_custom_channel_key(
+                &endpoint.provider_id,
+                &endpoint.key_strategy,
+                session_key.as_deref(),
+                keys,
+            )
+            .unwrap_or_else(|| endpoint.api_key.clone())
+        } else {
+            endpoint.api_key.clone()
+        }
+    });
     let mut key_switches_left = if multi_key {
         keys.len().min(MAX_CUSTOM_CHANNEL_KEY_SWITCHES)
     } else {
@@ -2606,13 +2618,43 @@ async fn send_non_chat_upstream_request(
                 cooldown,
             );
             tried_keys.insert(current_key.clone());
-            let next = custom_channels::select_custom_channel_key(
-                &endpoint.provider_id,
-                &endpoint.key_strategy,
-                session_key.as_deref(),
-                keys,
-            )
-            .filter(|next| !tried_keys.contains(next));
+            let next = if let Some(session) = rate_limit_session
+                .filter(|session| session.effective_has_per_credential())
+            {
+                session.clear_lease();
+                let scheduled = custom_channels::select_custom_channel_key(
+                    &endpoint.provider_id,
+                    &endpoint.key_strategy,
+                    session_key.as_deref(),
+                    keys,
+                )
+                .filter(|next| !tried_keys.contains(next));
+                let mut ordered = Vec::new();
+                if let Some(scheduled) = scheduled {
+                    ordered.push(scheduled);
+                }
+                for key in keys {
+                    if !tried_keys.contains(key) && !ordered.contains(key) {
+                        ordered.push(key.clone());
+                    }
+                }
+                match channel_rate_limit::admit_custom_key(session, &ordered).await {
+                    Ok(next) => Some(next),
+                    Err(rejection) => {
+                        drop(response);
+                        session.clear_lease();
+                        return Ok(Err(rejection));
+                    }
+                }
+            } else {
+                custom_channels::select_custom_channel_key(
+                    &endpoint.provider_id,
+                    &endpoint.key_strategy,
+                    session_key.as_deref(),
+                    keys,
+                )
+                .filter(|next| !tried_keys.contains(next))
+            };
             if let Some(next) = next {
                 key_switches_left -= 1;
                 current_key = next;
@@ -2628,12 +2670,13 @@ async fn send_non_chat_upstream_request(
                 &current_key,
             );
         }
-        return Ok((response, sent_headers));
+        return Ok(Ok((response, sent_headers)));
     }
 }
 
 // ---- Non-chat endpoint routing types ---------------------------------------
 
+#[derive(Clone)]
 struct PluginNonChatEndpoint {
     target: PluginNonChatTarget,
     base_url: String,
@@ -3276,9 +3319,68 @@ async fn execute_non_chat_endpoint(
     inbound: &InboundNonChatRequest,
     prepared: &PreparedNonChatUpstream,
     upstream_model_id: &str,
+    rate_limit_models: &[String],
+    rate_limit_enabled: bool,
 ) -> Result<DebugHttpResponse, GatewayForwardError> {
-    match endpoint {
+    let lease_slot: Arc<Mutex<Option<channel_rate_limit::ChannelRateLimitLease>>> =
+        Arc::new(Mutex::new(None));
+    let result = match endpoint {
         NonChatEndpoint::Custom(custom_endpoint) => {
+            let identity = NonChatEndpointIdentity::from_custom(custom_endpoint);
+            let session_key =
+                model_router::extract_session_key(&request.headers, &request.body);
+            let preferred_key = if custom_endpoint.api_keys.len() > 1 {
+                custom_channels::select_custom_channel_key(
+                    &custom_endpoint.provider_id,
+                    &custom_endpoint.key_strategy,
+                    session_key.as_deref(),
+                    &custom_endpoint.api_keys,
+                )
+                .unwrap_or_else(|| custom_endpoint.api_key.clone())
+            } else {
+                custom_endpoint.api_key.clone()
+            };
+            let mut selected_key = preferred_key.clone();
+            let mut rate_limit_session: Option<channel_rate_limit::CustomRateLimitSession> = None;
+            if rate_limit_enabled {
+                if let (Some(config), Some(manager)) = (
+                    custom_endpoint
+                        .rate_limit
+                        .clone()
+                        .filter(ChannelRateLimitConfig::is_active),
+                    manager,
+                ) {
+                    let session = channel_rate_limit::CustomRateLimitSession::new(
+                        Arc::clone(manager.rate_limiter()),
+                        custom_endpoint.provider_id.clone(),
+                        config,
+                        rate_limit_models.to_vec(),
+                        Arc::clone(&lease_slot),
+                    );
+                    let ordered = channel_rate_limit::ordered_custom_key_candidates(
+                        &preferred_key,
+                        &custom_endpoint.api_keys,
+                        &HashSet::new(),
+                    );
+                    match channel_rate_limit::admit_custom_key(&session, &ordered).await {
+                        Ok(key) => {
+                            selected_key = key;
+                            rate_limit_session = Some(session);
+                        }
+                        Err(rejection) => {
+                            let mut response = channel_rate_limit::local_rate_limit_response(
+                                route,
+                                &rejection,
+                                Some(&identity.provider_id),
+                                Some(&identity.provider_name),
+                            );
+                            response.requested_model = Some(inbound.requested_model.clone());
+                            response.upstream_model_id = Some(upstream_model_id.to_string());
+                            return Ok(response);
+                        }
+                    }
+                }
+            }
             execute_custom_non_chat_endpoint(
                 context,
                 request,
@@ -3289,6 +3391,8 @@ async fn execute_non_chat_endpoint(
                 &prepared.body,
                 prepared.response_bridge.as_ref(),
                 upstream_model_id,
+                Some(&selected_key),
+                rate_limit_session.as_ref(),
             )
             .await
         }
@@ -3299,18 +3403,92 @@ async fn execute_non_chat_endpoint(
                     GatewayFailureKind::Connection,
                 ));
             };
+            let identity = NonChatEndpointIdentity::from_plugin(&plugin_endpoint.target);
+            let mut effective_endpoint = plugin_endpoint.clone();
+            let mut rate_limit_session: Option<Arc<channel_rate_limit::PluginRateLimitSession>> =
+                None;
+            if rate_limit_enabled {
+                if let Some(config) = channel_rate_limit::provider_rate_limit_config(
+                    db,
+                    &plugin_endpoint.reference.provider_id,
+                ) {
+                    let session = Arc::new(channel_rate_limit::PluginRateLimitSession::new(
+                        Arc::clone(manager.rate_limiter()),
+                        plugin_endpoint.reference.provider_id.clone(),
+                        config,
+                        rate_limit_models.to_vec(),
+                        Arc::clone(&lease_slot),
+                    ));
+                    let candidate_accounts = gateway_bridge::enabled_accounts(
+                        manager,
+                        &plugin_endpoint.reference.provider_id,
+                    )
+                    .unwrap_or_default();
+                    match channel_rate_limit::select_and_admit_plugin_account(
+                        &session,
+                        plugin_endpoint.reference.account_strategy,
+                        &plugin_endpoint.initial_account,
+                        &candidate_accounts,
+                    )
+                    .await
+                    {
+                        Ok(selected_account) => {
+                            if selected_account != plugin_endpoint.initial_account {
+                                effective_endpoint.initial_account = selected_account.clone();
+                                if let Ok(resolved) =
+                                    gateway_bridge::resolve_plugin_provider_endpoint_for_account(
+                                        manager,
+                                        Some(&plugin_endpoint.reference.plugin_spec),
+                                        &plugin_endpoint.reference.provider_id,
+                                        upstream_model_id,
+                                        AiProtocol::OpenAiChat,
+                                        Some(&selected_account),
+                                    )
+                                    .await
+                                {
+                                    effective_endpoint.base_url = resolved.base_url;
+                                    effective_endpoint.npm = resolved.npm;
+                                }
+                            }
+                            rate_limit_session = Some(session);
+                        }
+                        Err(rejection) => {
+                            let mut response = channel_rate_limit::local_rate_limit_response(
+                                route,
+                                &rejection,
+                                Some(&identity.provider_id),
+                                Some(&identity.provider_name),
+                            );
+                            response.requested_model = Some(inbound.requested_model.clone());
+                            response.upstream_model_id = Some(upstream_model_id.to_string());
+                            return Ok(response);
+                        }
+                    }
+                }
+            }
             execute_plugin_non_chat_endpoint(
                 context,
                 manager,
                 request,
                 route,
-                plugin_endpoint,
+                &effective_endpoint,
                 inbound,
                 prepared,
                 upstream_model_id,
+                rate_limit_session,
             )
             .await
         }
+    };
+    match result {
+        Ok(mut response) => {
+            if response.rate_limit_rejection.is_none() {
+                let lease = lease_slot.lock().ok().and_then(|mut slot| slot.take());
+                channel_rate_limit::attach_rate_limit_lease(&mut response, lease);
+            }
+            Ok(response)
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -3325,6 +3503,8 @@ async fn execute_custom_non_chat_endpoint(
     prepared_body: &PreparedRequestBody,
     response_bridge: Option<&NonChatResponseBridge>,
     upstream_model_id: &str,
+    initial_key: Option<&str>,
+    rate_limit_session: Option<&channel_rate_limit::CustomRateLimitSession>,
 ) -> Result<DebugHttpResponse, GatewayForwardError> {
     let settings = context.settings_snapshot();
     let stream_requested = inbound.stream_requested;
@@ -3368,7 +3548,7 @@ async fn execute_custom_non_chat_endpoint(
         }
     };
 
-    let (http_response, sent_headers) = send_non_chat_upstream_request(
+    let (http_response, sent_headers) = match send_non_chat_upstream_request(
         context,
         request,
         db,
@@ -3380,8 +3560,25 @@ async fn execute_custom_non_chat_endpoint(
         accept_header,
         Some(&body_bytes),
         stream_requested,
+        initial_key,
+        rate_limit_session,
     )
-    .await?;
+    .await
+    {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(rejection)) => {
+            let mut response = channel_rate_limit::local_rate_limit_response(
+                route,
+                &rejection,
+                Some(&identity.provider_id),
+                Some(&identity.provider_name),
+            );
+            response.requested_model = Some(inbound.requested_model.clone());
+            response.upstream_model_id = Some(upstream_model_id.to_string());
+            return Ok(response);
+        }
+        Err(error) => return Err(error),
+    };
 
     let status = http_response.status().as_u16();
     let is_success_status = (200..400).contains(&status);
@@ -3464,6 +3661,7 @@ async fn execute_plugin_non_chat_endpoint(
     inbound: &InboundNonChatRequest,
     prepared: &PreparedNonChatUpstream,
     upstream_model_id: &str,
+    rate_limit_session: Option<Arc<channel_rate_limit::PluginRateLimitSession>>,
 ) -> Result<DebugHttpResponse, GatewayForwardError> {
     match endpoint.target.transport {
         PluginNonChatTransport::GeminiGenerateContentImage => {
@@ -3475,6 +3673,7 @@ async fn execute_plugin_non_chat_endpoint(
                 endpoint,
                 inbound,
                 upstream_model_id,
+                rate_limit_session,
             )
             .await;
         }
@@ -3530,7 +3729,18 @@ async fn execute_plugin_non_chat_endpoint(
         &endpoint.initial_account,
         session_key.as_deref(),
         None,
-        |_account| std::future::ready(true),
+        {
+            let rate_limit_session = rate_limit_session.clone();
+            move |next_account| {
+                let rate_limit_session = rate_limit_session.clone();
+                async move {
+                    match rate_limit_session {
+                        Some(session) => session.admit_account(&next_account).await.is_ok(),
+                        None => true,
+                    }
+                }
+            }
+        },
     )
     .await
     .map_err(|message| {
@@ -3588,6 +3798,7 @@ async fn execute_plugin_gemini_image_endpoint(
     endpoint: &PluginNonChatEndpoint,
     inbound: &InboundNonChatRequest,
     upstream_model_id: &str,
+    rate_limit_session: Option<Arc<channel_rate_limit::PluginRateLimitSession>>,
 ) -> Result<DebugHttpResponse, GatewayForwardError> {
     if inbound.stream_requested {
         return Ok(bad_request_response(
@@ -3659,7 +3870,18 @@ async fn execute_plugin_gemini_image_endpoint(
             &current_account,
             session_key.as_deref(),
             None,
-            |_account| std::future::ready(true),
+            {
+                let rate_limit_session = rate_limit_session.clone();
+                move |next_account| {
+                    let rate_limit_session = rate_limit_session.clone();
+                    async move {
+                        match rate_limit_session {
+                            Some(session) => session.admit_account(&next_account).await.is_ok(),
+                            None => true,
+                        }
+                    }
+                }
+            },
         )
         .await
         .map_err(|message| {
@@ -4142,10 +4364,23 @@ async fn route_video_task_request(
             "application/json",
             None,
             false,
+            None,
+            None,
         )
         .await
         {
-            Ok(pair) => pair,
+            Ok(Ok(pair)) => pair,
+            Ok(Err(rejection)) => {
+                let mut response = channel_rate_limit::local_rate_limit_response(
+                    route,
+                    &rejection,
+                    Some(&identity.provider_id),
+                    Some(&identity.provider_name),
+                );
+                response.requested_model = Some(task.requested_model.clone());
+                response.upstream_model_id = Some(task.upstream_model.clone());
+                return response;
+            }
             Err(error) => {
                 let category = model_health::classify_failure(error.kind).category;
                 let message = sanitize_attempt_error_text(context, &error.message);
@@ -4441,6 +4676,7 @@ pub(super) async fn route_plugin_non_chat_request(
         )
         .await;
     }
+    let rate_limit_enabled = !channel_rate_limit::request_is_rate_limit_exempt(request, options);
     let manager = context.plugin_manager.as_ref();
     let endpoint: NonChatEndpoint;
     if custom_channels::is_custom_provider(&plugin_route.provider_id, None) {
@@ -4579,6 +4815,10 @@ pub(super) async fn route_plugin_non_chat_request(
         Err(message) => return bad_request_response(route, &message),
     };
     let identity = endpoint.identity();
+    let rate_limit_models = channel_rate_limit::rate_limit_candidate_models(&[
+        upstream_model_id.as_str(),
+        inbound.requested_model.as_str(),
+    ]);
     match execute_non_chat_endpoint(
         context,
         manager,
@@ -4589,6 +4829,8 @@ pub(super) async fn route_plugin_non_chat_request(
         &inbound,
         &prepared,
         &upstream_model_id,
+        &rate_limit_models,
+        rate_limit_enabled,
     )
     .await
     {
@@ -4775,21 +5017,53 @@ async fn forward_non_chat_model_router(
                 None => true,
             }
     });
-    let targets = manager.model_router().select_targets_matching_with_meta(
-        &route_record,
-        &policy,
-        session_key.as_deref(),
-        |target| {
-            auth_key.map_or(true, |key| key.allows_channel(&target.provider_id))
-                && match condition_context.as_mut() {
-                    Some(eval_context) => {
-                        model_router::matches_target_when(target.when.as_ref(), eval_context)
-                    }
-                    None => true,
-                }
-        },
-        |target| !is_model_available(context, &model_router_health_key(route, target)),
+    let rate_limit_enabled = channel_rate_limit::gateway_request_rate_limit_enabled(
+        request,
+        options.provider_override_id.is_some(),
+        options.disable_health_mutation,
     );
+    let rate_limit_evaluations: HashMap<String, ChannelRateLimitEvaluation> =
+        if rate_limit_enabled {
+            route_record
+                .targets
+                .iter()
+                .filter(|target| target.enabled)
+                .filter_map(|target| {
+                    channel_rate_limit::evaluate_channel_rate_limit(
+                        context,
+                        db,
+                        &target.provider_id,
+                        &[target.target_model.as_str(), requested_model.as_str()],
+                    )
+                    .map(|evaluation| (target.id.clone(), evaluation))
+                })
+                .collect()
+        } else {
+            HashMap::new()
+        };
+    let targets = manager
+        .model_router()
+        .select_targets_matching_with_meta_and_rate_limit(
+            &route_record,
+            &policy,
+            session_key.as_deref(),
+            |target| {
+                auth_key.map_or(true, |key| key.allows_channel(&target.provider_id))
+                    && match condition_context.as_mut() {
+                        Some(eval_context) => {
+                            model_router::matches_target_when(target.when.as_ref(), eval_context)
+                        }
+                        None => true,
+                    }
+            },
+            |target| !is_model_available(context, &model_router_health_key(route, target)),
+            |target| {
+                rate_limit_evaluations
+                    .get(&target.id)
+                    .map(|evaluation| (evaluation.exhausted, evaluation.max_ratio))
+                    .unwrap_or((false, 0.0))
+            },
+        );
     if targets.is_empty() {
         if any_enabled_matches_conditions && auth_key.is_some() {
             return plugin_failure_response(
@@ -4810,6 +5084,8 @@ async fn forward_non_chat_model_router(
         return model_router_not_found_response(route, &requested_model);
     }
     let mut skipped_by_health: Vec<String> = Vec::new();
+    let mut skipped_by_rate_limit: Vec<String> = Vec::new();
+    let mut best_rate_limit_rejection: Option<RateLimitRejection> = None;
     let mut targets = targets;
     if !options.disable_health_mutation {
         targets.retain(|selected| {
@@ -4819,6 +5095,26 @@ async fn forward_non_chat_model_router(
                 skipped_by_health.push(selected.target.provider_id.clone());
             }
             available
+        });
+    }
+    if rate_limit_enabled {
+        targets.retain(|selected| {
+            let Some(evaluation) = rate_limit_evaluations.get(&selected.target.id) else {
+                return true;
+            };
+            if !evaluation.exhausted {
+                return true;
+            }
+            if !skipped_by_rate_limit.contains(&selected.target.provider_id) {
+                skipped_by_rate_limit.push(selected.target.provider_id.clone());
+            }
+            if let Some(rejection) = evaluation.rejection.as_ref() {
+                channel_rate_limit::update_best_rejection(
+                    &mut best_rate_limit_rejection,
+                    rejection,
+                );
+            }
+            false
         });
     }
 
@@ -5111,6 +5407,11 @@ async fn forward_non_chat_model_router(
             }
         };
         let identity = endpoint.identity();
+        let rate_limit_models = channel_rate_limit::rate_limit_candidate_models(&[
+            upstream_model_id.as_str(),
+            inbound.requested_model.as_str(),
+            target.target_model.as_str(),
+        ]);
 
         total_attempt_count = total_attempt_count.saturating_add(1);
         let attempt_number = total_attempt_count;
@@ -5128,6 +5429,8 @@ async fn forward_non_chat_model_router(
             inbound,
             &prepared,
             &upstream_model_id,
+            &rate_limit_models,
+            rate_limit_enabled,
         )
         .await
         {
@@ -5136,6 +5439,34 @@ async fn forward_non_chat_model_router(
                 response.upstream_model_id = Some(upstream_model_id.clone());
                 response.attempt_count = attempt_number;
                 response.provider_attempt_count = 1;
+                if let Some(rejection) = response.rate_limit_rejection.clone() {
+                    response.error_category = Some(rejection.error_code().to_string());
+                    channel_rate_limit::update_best_rejection(
+                        &mut best_rate_limit_rejection,
+                        &rejection,
+                    );
+                    response.failover = !provider_attempts.is_empty();
+                    let entry = non_chat_attempt_entry(
+                        &response,
+                        context,
+                        started_at,
+                        started,
+                        sticky_hit,
+                    );
+                    log::warn!(
+                        "Model route '{}' target '{}' (channel '{}' / '{}', model '{}') locally rate limited ({}): {}",
+                        route_record.model_id,
+                        target.id,
+                        identity.provider_id,
+                        identity.provider_name,
+                        upstream_model_id,
+                        rejection.error_code(),
+                        rejection.message,
+                    );
+                    provider_attempts.push(entry);
+                    last_failure_response = Some(response);
+                    continue;
+                }
                 if let Some(failure_kind) = non_chat_response_failure_kind(&response) {
                     if !options.disable_health_mutation {
                         manager.model_router().record_failure(&target.id);
@@ -5241,6 +5572,23 @@ async fn forward_non_chat_model_router(
         && unsupported_endpoint.is_none()
         && local_bad_request.is_none()
         && provider_attempts.is_empty()
+        && !skipped_by_rate_limit.is_empty()
+    {
+        if let Some(rejection) = best_rate_limit_rejection.as_ref() {
+            let mut response =
+                channel_rate_limit::local_rate_limit_response(route, rejection, None, None);
+            response.requested_model = Some(requested_model);
+            response.attempt_count = total_attempt_count;
+            response.provider_attempt_count = 1;
+            response.failover = false;
+            response.provider_attempts = provider_attempts;
+            return response;
+        }
+    }
+    if last_failure_response.is_none()
+        && unsupported_endpoint.is_none()
+        && local_bad_request.is_none()
+        && provider_attempts.is_empty()
         && !skipped_by_health.is_empty()
     {
         let mut response = json_response(
@@ -5261,6 +5609,11 @@ async fn forward_non_chat_model_router(
         return response;
     }
     if let Some(mut response) = last_failure_response {
+        if response.rate_limit_rejection.is_some() {
+            if let Some(rejection) = best_rate_limit_rejection.as_ref() {
+                channel_rate_limit::apply_local_rate_limit_rejection(&mut response, rejection);
+            }
+        }
         response.requested_model = Some(requested_model);
         response.attempt_count = total_attempt_count;
         if response.provider_attempt_count == 0 {

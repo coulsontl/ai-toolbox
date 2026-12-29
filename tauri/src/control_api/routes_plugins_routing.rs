@@ -844,6 +844,10 @@ pub fn public_custom_channel_value(view: CustomChannelView) -> ApiResult<Value> 
         }
         None => None,
     };
+    let rate_limit = match view.rate_limit.as_ref() {
+        Some(rate_limit) => Some(serde_json::to_value(rate_limit)?),
+        None => None,
+    };
     let mut payload = json!({
         "id": view.id,
         "name": view.name,
@@ -871,6 +875,9 @@ pub fn public_custom_channel_value(view: CustomChannelView) -> ApiResult<Value> 
     });
     if let Some(usage_query) = usage_query {
         payload["usageQuery"] = usage_query;
+    }
+    if let Some(rate_limit) = rate_limit {
+        payload["rateLimit"] = rate_limit;
     }
     Ok(redacted(payload))
 }
@@ -938,7 +945,37 @@ const CUSTOM_CHANNEL_EDITABLE_FIELDS: &[&str] = &[
     "models",
     "enabled",
     "remark",
+    "rateLimit",
 ];
+
+/// Validates and normalizes the optional `rateLimit` field with the same
+/// strict parser as `/v1/plugins/rate-limits/:channelId`. `null` means
+/// "omitted" (keep the stored config on update); `{}` clears it.
+fn normalize_custom_channel_rate_limit_field(
+    object: &Map<String, Value>,
+    value: &mut Value,
+) -> ApiResult<()> {
+    let Some(rate_limit) = object.get("rateLimit") else {
+        return Ok(());
+    };
+    match rate_limit {
+        Value::Null => Ok(()),
+        Value::Object(fields) => {
+            let normalized =
+                super::routes_plugins_rate_limits::parse_rate_limit_config_object(fields)?;
+            value["rateLimit"] = match normalized {
+                Some(config) => serde_json::to_value(config)?,
+                // An all-empty object normalizes to None; serde needs
+                // `Some(default)` on update to clear the stored value.
+                None => json!({}),
+            };
+            Ok(())
+        }
+        _ => Err(ApiError::bad_request(
+            "'rateLimit' must be a JSON object or null",
+        )),
+    }
+}
 
 fn parse_custom_channel_create(body: &Value) -> ApiResult<CustomChannelCreateInput> {
     let object = body
@@ -951,6 +988,7 @@ fn parse_custom_channel_create(body: &Value) -> ApiResult<CustomChannelCreateInp
         Some(_) => return Err(ApiError::bad_request("'apiKey' must be a string")),
     }
     let mut value = body.clone();
+    normalize_custom_channel_rate_limit_field(object, &mut value)?;
     let has_api_key = object
         .get("apiKey")
         .and_then(Value::as_str)
@@ -1010,6 +1048,7 @@ fn parse_custom_channel_update(body: &Value, id: &str) -> ApiResult<CustomChanne
     reject_masked_custom_channel_body(object)?;
     let tags = optional_channel_tags(object)?;
     let mut value = body.clone();
+    normalize_custom_channel_rate_limit_field(object, &mut value)?;
     value["id"] = Value::String(id.to_string());
     let mut input: CustomChannelUpdateInput = serde_json::from_value(value)
         .map_err(|error| ApiError::bad_request(format!("Invalid custom channel payload: {error}")))?;
@@ -1578,6 +1617,7 @@ mod tests {
             enabled: true,
             remark: "demo".to_string(),
             proxy: None,
+            rate_limit: None,
             referenced_route_count: 1,
             created_at: "2026-01-01T00:00:00Z".to_string(),
             updated_at: "2026-01-01T00:00:00Z".to_string(),
@@ -2051,6 +2091,197 @@ mod tests {
         let input = parse_custom_channel_update(&json!({"name": "Renamed"}), "custom-1").unwrap();
         assert_eq!(input.id, "custom-1");
         assert_eq!(input.name.as_deref(), Some("Renamed"));
+    }
+
+    #[test]
+    fn custom_channel_rate_limit_field_is_strictly_validated_and_round_trips() {
+        let base = json!({
+            "name": "Demo",
+            "protocol": "openai-chat",
+            "baseUrl": "https://api.example.com",
+            "apiKey": "sk-test",
+        });
+
+        let mut create_body = base.clone();
+        create_body["rateLimit"] = json!({
+            "scope": "per_credential",
+            "windowMode": "sliding",
+            "rpm": 12,
+            "tpm": 5000,
+            "maxConcurrent": 2,
+            "queueSize": 4,
+            "queueTimeoutMs": 1500,
+        });
+        let input = parse_custom_channel_create(&create_body).unwrap();
+        let config = input.rate_limit.expect("rateLimit parsed");
+        assert_eq!(config.scope, crate::plugins::channel_rate_limit::RateLimitScope::PerCredential);
+        assert_eq!(
+            config.window_mode,
+            crate::plugins::channel_rate_limit::RateLimitWindowMode::Sliding
+        );
+        assert_eq!(config.rpm, Some(12));
+        assert_eq!(config.tpm, Some(5000));
+        assert_eq!(config.max_concurrent, Some(2));
+        assert_eq!(config.queue_size, Some(4));
+        assert_eq!(config.queue_timeout_ms, Some(1500));
+
+        let mut layered_create = base.clone();
+        layered_create["rateLimit"] = json!({
+            "rpm": 100,
+            "modelRules": [
+                {
+                    "modelId": " gpt-4 ",
+                    "scope": "per_credential",
+                    "windowMode": "sliding",
+                    "rpm": 5,
+                },
+                {
+                    "modelId": "claude",
+                    "rph": 20,
+                    "maxConcurrent": 1,
+                    "queueSize": 2,
+                },
+            ],
+        });
+        let input = parse_custom_channel_create(&layered_create).unwrap();
+        let config = input.rate_limit.expect("layered rateLimit parsed");
+        assert_eq!(config.rpm, Some(100));
+        assert_eq!(config.model_rules.len(), 2);
+        assert_eq!(config.model_rules[0].model_id, "gpt-4");
+        assert_eq!(
+            config.model_rules[0].scope,
+            crate::plugins::channel_rate_limit::RateLimitScope::PerCredential
+        );
+        assert_eq!(
+            config.model_rules[0].window_mode,
+            crate::plugins::channel_rate_limit::RateLimitWindowMode::Sliding
+        );
+        assert_eq!(config.model_rules[0].rpm, Some(5));
+        assert_eq!(config.model_rules[1].model_id, "claude");
+        assert_eq!(config.model_rules[1].rph, Some(20));
+        assert_eq!(config.model_rules[1].max_concurrent, Some(1));
+        assert_eq!(config.model_rules[1].queue_size, Some(2));
+
+        // `rateLimit: null` means omitted on create.
+        let mut null_create = base.clone();
+        null_create["rateLimit"] = Value::Null;
+        assert!(parse_custom_channel_create(&null_create).unwrap().rate_limit.is_none());
+
+        // `rateLimit` is editable on its own.
+        let input =
+            parse_custom_channel_update(&json!({"rateLimit": {"rpm": 30}}), "custom-1").unwrap();
+        let config = input.rate_limit.expect("rateLimit parsed");
+        assert_eq!(config.rpm, Some(30));
+        // `{}` normalizes to None but stays a present `Some(default)` so the
+        // backend clears the stored config instead of keeping it.
+        let input = parse_custom_channel_update(&json!({"rateLimit": {}}), "custom-1").unwrap();
+        assert_eq!(input.rate_limit, Some(Default::default()));
+        // `null` keeps the stored config (serde treats it as omitted).
+        let input = parse_custom_channel_update(&json!({"rateLimit": null}), "custom-1").unwrap();
+        assert_eq!(input.rate_limit, None);
+
+        for rate_limit in [
+            json!({"rps": 10}),
+            json!({"unknown": 1}),
+            json!({"rpm": -1}),
+            json!({"rpm": 1.5}),
+            json!({"rpm": "10"}),
+            json!({"scope": "global"}),
+            json!({"windowMode": "rolling"}),
+            json!({"queueSize": 5}),
+            json!({"queueTimeoutMs": 1000}),
+            json!({"modelRules": {"modelId": "gpt-4", "rpm": 5}}),
+            json!({"modelRules": [{"modelId": "gpt-4", "rps": 5}]}),
+            json!({"modelRules": [{"modelId": "", "rpm": 5}]}),
+            json!({"modelRules": [{"modelId": "gpt-4", "queueSize": 1}]}),
+            json!({"modelRules": [{"modelId": "gpt-4"}]}),
+            json!({"modelRules": [{"modelId": "GPT-4", "rpm": 1}, {"modelId": "gpt-4", "rpm": 2}]}),
+            json!([]),
+            json!("rpm=10"),
+            json!(10),
+        ] {
+            let mut create_body = base.clone();
+            create_body["rateLimit"] = rate_limit.clone();
+            let error = parse_custom_channel_create(&create_body).unwrap_err();
+            assert_eq!(error.status, 400, "create rateLimit={rate_limit}");
+
+            let error =
+                parse_custom_channel_update(&json!({ "rateLimit": rate_limit }), "custom-1")
+                    .unwrap_err();
+            assert_eq!(error.status, 400, "update rateLimit={rate_limit}");
+        }
+    }
+
+    #[test]
+    fn custom_channel_rate_limit_persists_and_clears_through_parsed_inputs() {
+        let db = crate::db::SqliteDbState::in_memory_for_test().expect("in-memory database");
+        let input = parse_custom_channel_create(&json!({
+            "name": "Demo",
+            "protocol": "openai-chat",
+            "baseUrl": "https://api.example.com",
+            "apiKey": "sk-test",
+            "rateLimit": {
+                "scope": "per_credential",
+                "rpm": 12,
+                "maxConcurrent": 2,
+                "queueSize": 4
+            }
+        }))
+        .unwrap();
+        let created = custom_channels::create_custom_channel(&db, input).unwrap();
+        let created_id = created.id.clone();
+        assert_eq!(created.rate_limit.as_ref().unwrap().rpm, Some(12));
+        let value = public_custom_channel_value(created).unwrap();
+        assert_eq!(value["rateLimit"]["scope"], "per_credential");
+        assert_eq!(value["rateLimit"]["rpm"], 12);
+        assert_eq!(value["rateLimit"]["maxConcurrent"], 2);
+        assert_eq!(value["rateLimit"]["queueSize"], 4);
+
+        let input =
+            parse_custom_channel_update(&json!({"rateLimit": {"rpm": 30}}), &created_id).unwrap();
+        let updated = custom_channels::update_custom_channel(&db, input).unwrap();
+        assert_eq!(updated.rate_limit.as_ref().unwrap().rpm, Some(30));
+        let value = public_custom_channel_value(updated).unwrap();
+        assert_eq!(value["rateLimit"]["rpm"], 30);
+        assert!(value["rateLimit"]["maxConcurrent"].is_null());
+
+        let input = parse_custom_channel_update(
+            &json!({
+                "rateLimit": {
+                    "modelRules": [
+                        {"modelId": "gpt-4", "rpm": 5},
+                        {"modelId": "claude", "scope": "per_credential", "rpd": 50},
+                    ],
+                },
+            }),
+            &created_id,
+        )
+        .unwrap();
+        let updated = custom_channels::update_custom_channel(&db, input).unwrap();
+        let updated_config = updated.rate_limit.as_ref().expect("model rules stored");
+        assert!(updated_config.rpm.is_none());
+        assert_eq!(updated_config.model_rules.len(), 2);
+        assert_eq!(updated_config.model_rules[0].model_id, "gpt-4");
+        assert_eq!(updated_config.model_rules[0].rpm, Some(5));
+        assert_eq!(
+            updated_config.model_rules[1].scope,
+            crate::plugins::channel_rate_limit::RateLimitScope::PerCredential
+        );
+        assert_eq!(updated_config.model_rules[1].rpd, Some(50));
+        let value = public_custom_channel_value(updated).unwrap();
+        assert!(value["rateLimit"]["rpm"].is_null());
+        assert_eq!(value["rateLimit"]["modelRules"][0]["modelId"], "gpt-4");
+        assert_eq!(value["rateLimit"]["modelRules"][0]["rpm"], 5);
+        assert_eq!(
+            value["rateLimit"]["modelRules"][1]["scope"],
+            "per_credential"
+        );
+
+        let input = parse_custom_channel_update(&json!({"rateLimit": {}}), &created_id).unwrap();
+        let cleared = custom_channels::update_custom_channel(&db, input).unwrap();
+        assert!(cleared.rate_limit.is_none());
+        let value = public_custom_channel_value(cleared).unwrap();
+        assert!(value.get("rateLimit").is_none());
     }
 
     #[test]
@@ -3079,6 +3310,7 @@ mod tests {
                 enabled: Some(true),
                 remark: None,
                 proxy: None,
+                rate_limit: None,
             },
         )
         .expect("create custom channel");

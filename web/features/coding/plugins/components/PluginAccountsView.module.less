@@ -750,13 +750,25 @@
 }
 
 .channelCell {
+  display: flex;
   min-width: 0;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+}
+
+// Badge sits on its own line under the channel name so it never squeezes the
+// name/base URL out of the fixed-width channel column.
+.channelRateLimitRow {
+  display: flex;
+  min-width: 0;
+  padding-left: 38px;
 }
 
 .channelOpenButton {
   display: flex;
-  width: 100%;
   min-width: 0;
+  flex: 1 1 auto;
   align-items: center;
   gap: 10px;
   padding: 0;
@@ -772,6 +784,64 @@
     outline-offset: 2px;
     border-radius: 6px;
   }
+}
+
+.rateLimitBadge {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 3px;
+  height: 20px;
+  padding: 0 6px;
+  border: 1px solid var(--pl-accent-border);
+  border-radius: 999px;
+  background: var(--pl-accent-bg);
+  color: var(--pl-accent-text);
+  cursor: pointer;
+  font: inherit;
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  line-height: 16px;
+  white-space: nowrap;
+  transition:
+    border-color 150ms var(--pl-ease),
+    background-color 150ms var(--pl-ease);
+
+  &:hover {
+    border-color: var(--pl-accent);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--pl-accent-border);
+    outline-offset: 2px;
+  }
+}
+
+.rateLimitBadgeWarning {
+  border-color: var(--pl-warning-border);
+  background: var(--pl-warning-bg);
+  color: var(--pl-warning);
+
+  &:hover {
+    border-color: var(--pl-warning);
+  }
+}
+
+.rateLimitBadgeExhausted {
+  border-color: var(--pl-error-border);
+  background: var(--pl-error-bg);
+  color: var(--pl-error);
+
+  &:hover {
+    border-color: var(--pl-error);
+  }
+}
+
+.rateLimitBadgeText {
+  overflow: hidden;
+  max-width: 96px;
+  text-overflow: ellipsis;
 }
 
 .channelText {
@@ -1139,6 +1209,57 @@
   min-width: 0;
   width: 100%;
   flex: 1 1 auto;
+}
+
+.rateLimitRowBody {
+  display: flex;
+  min-width: 0;
+  flex: 1 1 auto;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.rateLimitChipRow {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.rateLimitChip {
+  display: inline-flex;
+  min-height: 20px;
+  align-items: center;
+  padding: 0 7px;
+  border: 1px solid var(--pl-border);
+  border-radius: 999px;
+  background: var(--pl-surface-raised);
+  color: var(--pl-text-secondary);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+.rateLimitChipWarning {
+  border-color: var(--pl-warning-border);
+  background: var(--pl-warning-bg);
+  color: var(--pl-warning);
+}
+
+.rateLimitChipExhausted {
+  border-color: var(--pl-error-border);
+  background: var(--pl-error-bg);
+  color: var(--pl-error);
+}
+
+.rateLimitUnconfigured {
+  color: var(--pl-text-muted);
+  font-size: 11px;
+  line-height: 16px;
 }
 
 .autoCheckinControl {

@@ -397,6 +397,13 @@ pub(super) struct DebugHttpResponse {
     /// Generated plugin API key that authenticated the request, if any. Only
     /// `/plugin/...` inference routes ever set it.
     pub(super) api_key_id: Option<String>,
+    /// Concurrency permit held for this request until completion. Streaming
+    /// responses move it into the body stream wrapper instead.
+    pub(super) rate_limit_lease: Option<super::channel_rate_limit::ChannelRateLimitLease>,
+    /// Token recorder for TPM write-back once response usage is known.
+    pub(super) rate_limit_recorder: Option<super::channel_rate_limit::RateLimitTokenRecorder>,
+    /// Present when this is a locally generated channel rate-limit 429.
+    pub(super) rate_limit_rejection: Option<crate::plugins::channel_rate_limit::RateLimitRejection>,
 }
 
 impl DebugHttpResponse {
@@ -749,6 +756,9 @@ pub(super) fn json_response(
         observations: Default::default(),
         live_request: None,
         api_key_id: None,
+        rate_limit_lease: None,
+        rate_limit_recorder: None,
+        rate_limit_rejection: None,
     }
 }
 
@@ -813,6 +823,9 @@ pub(super) fn empty_response(
         observations: Default::default(),
         live_request: None,
         api_key_id: None,
+        rate_limit_lease: None,
+        rate_limit_recorder: None,
+        rate_limit_rejection: None,
     }
 }
 
@@ -1160,6 +1173,7 @@ async fn write_streaming_body(
             response.token_usage = usage_collector.finish(cli_key);
         }
     }
+    super::channel_rate_limit::record_response_rate_limit_tokens(response);
     let gemini_protocol_stream = response.source_protocol == Some(AiProtocol::GeminiNative)
         && is_sse
         && !content_encoded
@@ -1907,6 +1921,9 @@ mod tests {
             observations: Default::default(),
             live_request: None,
             api_key_id: None,
+            rate_limit_lease: None,
+            rate_limit_recorder: None,
+            rate_limit_rejection: None,
             note: "streaming forwarded to provider id=provider-1 name=Provider One".to_string(),
         }
     }

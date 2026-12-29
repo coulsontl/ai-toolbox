@@ -12,6 +12,9 @@ use super::background_tasks;
 use super::bun_host::auth::{self, PluginAccountSummary};
 use super::bun_host::{BunHostStatus, RuntimeLogEntry};
 use super::bun_runtime::{BunPathProbe, BunRuntimeStatus};
+use super::channel_rate_limit::{
+    account_subject_key, credential_subject_key, ChannelRateLimitConfig, ChannelRateLimitStatus,
+};
 use super::credential_schedule::{schedule_strategy_or_default, DEFAULT_SCHEDULE_STRATEGY};
 use super::dist;
 use super::extension_fs::{self, ExtensionFsRequest, ExtensionSqliteRequest};
@@ -105,6 +108,7 @@ fn attach_provider_settings(db: &SqliteDbState, listing: Value) -> Result<Value,
     let strategies = settings.provider_account_strategy;
     let provider_tags = settings.provider_tags;
     let provider_proxies = settings.provider_proxies;
+    let provider_rate_limits = settings.provider_rate_limits;
     let Some(rows) = listing.as_array() else {
         return Ok(listing);
     };
@@ -143,6 +147,11 @@ fn attach_provider_settings(db: &SqliteDbState, listing: Value) -> Result<Value,
                     .and_then(|selection| serde_json::to_value(selection).ok())
                     .unwrap_or(Value::Null);
                 object.insert("proxy".to_string(), proxy);
+                let rate_limit = provider_rate_limits
+                    .get(&provider_id)
+                    .and_then(|config| serde_json::to_value(config).ok())
+                    .unwrap_or(Value::Null);
+                object.insert("rateLimit".to_string(), rate_limit);
             }
             row
         })
@@ -2992,6 +3001,201 @@ pub fn plugins_bulk_manage_channel_tags(
     Ok(result)
 }
 
+fn normalized_rate_limit_channel_id(channel_id: &str) -> Result<String, String> {
+    let trimmed = channel_id.trim();
+    if trimmed.is_empty() {
+        return Err("Channel id cannot be empty".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn custom_channel_rate_limit_subjects(
+    record: &super::custom_channels::CustomChannelRecord,
+) -> Vec<(String, Option<String>)> {
+    record
+        .active_api_keys()
+        .into_iter()
+        .map(|key| {
+            let label = super::custom_channels::api_key_preview(&key);
+            (credential_subject_key(&key), Some(label))
+        })
+        .collect()
+}
+
+fn plugin_provider_rate_limit_subjects_from_accounts(
+    accounts: &[PluginAccountSummary],
+    provider_id: &str,
+) -> Vec<(String, Option<String>)> {
+    accounts
+        .iter()
+        .filter(|account| account.provider == provider_id && account.enabled)
+        .map(|account| {
+            let label = if account.display_name.trim().is_empty() {
+                account.account.clone()
+            } else {
+                account.display_name.trim().to_string()
+            };
+            (account_subject_key(&account.account), Some(label))
+        })
+        .collect()
+}
+
+fn plugin_provider_rate_limit_subjects(
+    db: &SqliteDbState,
+    manager: &PluginManagerState,
+    provider_id: &str,
+) -> Result<Vec<(String, Option<String>)>, String> {
+    let accounts = auth::list_accounts(db, manager.paths())?;
+    Ok(plugin_provider_rate_limit_subjects_from_accounts(
+        &accounts,
+        provider_id,
+    ))
+}
+
+fn custom_channel_rate_limit_status(
+    manager: &PluginManagerState,
+    record: &super::custom_channels::CustomChannelRecord,
+) -> ChannelRateLimitStatus {
+    let active_config = record.rate_limit.as_ref().filter(|config| config.is_active());
+    let subjects = match active_config {
+        Some(config) if config.needs_credential_subjects() => {
+            custom_channel_rate_limit_subjects(record)
+        }
+        _ => Vec::new(),
+    };
+    manager
+        .rate_limiter()
+        .get_channel_status(&record.id, active_config, &subjects)
+}
+
+fn plugin_provider_rate_limit_status(
+    db: &SqliteDbState,
+    manager: &PluginManagerState,
+    provider_id: &str,
+    config: Option<ChannelRateLimitConfig>,
+) -> Result<ChannelRateLimitStatus, String> {
+    let active_config = config.filter(|config| config.is_active());
+    let subjects = match active_config.as_ref() {
+        Some(config) if config.needs_credential_subjects() => {
+            plugin_provider_rate_limit_subjects(db, manager, provider_id)?
+        }
+        _ => Vec::new(),
+    };
+    Ok(manager
+        .rate_limiter()
+        .get_channel_status(provider_id, active_config.as_ref(), &subjects))
+}
+
+/// Persist one channel's rate limit configuration (custom channel or plugin
+/// provider) and sync the runtime concurrency limiters.
+#[ai_toolbox_rpc_macros::command]
+pub fn plugins_set_channel_rate_limit(
+    app: AppHandle,
+    db: State<'_, SqliteDbState>,
+    manager: State<'_, PluginManagerState>,
+    channel_id: String,
+    rate_limit: Option<ChannelRateLimitConfig>,
+) -> Result<Option<ChannelRateLimitConfig>, String> {
+    let channel_id = normalized_rate_limit_channel_id(&channel_id)?;
+    let is_custom = super::custom_channels::is_custom_provider(&channel_id, None);
+    let saved = if is_custom {
+        super::custom_channels::set_custom_channel_rate_limit(db.inner(), &channel_id, rate_limit)?
+    } else {
+        store::set_provider_rate_limit(db.inner(), &channel_id, rate_limit)?
+    };
+    manager
+        .rate_limiter()
+        .sync_channel_config(&channel_id, saved.as_ref());
+    if is_custom {
+        let _ = app.emit("config-changed", "window");
+        let _ = app.emit("config-changed", "custom-channels");
+    } else {
+        manager.gateway().clear_provider_cache();
+    }
+    Ok(saved)
+}
+
+/// Return the live rate limit status of one channel.
+#[ai_toolbox_rpc_macros::command]
+pub fn plugins_get_channel_rate_limit_status(
+    db: State<'_, SqliteDbState>,
+    manager: State<'_, PluginManagerState>,
+    channel_id: String,
+) -> Result<ChannelRateLimitStatus, String> {
+    let channel_id = normalized_rate_limit_channel_id(&channel_id)?;
+    if super::custom_channels::is_custom_provider(&channel_id, None) {
+        let record = super::custom_channels::get_custom_channel_record(db.inner(), &channel_id)?
+            .ok_or_else(|| format!("Custom channel '{channel_id}' was not found"))?;
+        Ok(custom_channel_rate_limit_status(manager.inner(), &record))
+    } else {
+        let config = store::get_provider_rate_limit(db.inner(), &channel_id)?;
+        plugin_provider_rate_limit_status(db.inner(), manager.inner(), &channel_id, config)
+    }
+}
+
+/// Return live rate limit statuses for every channel with rate limits
+/// configured (custom channels and plugin providers).
+#[ai_toolbox_rpc_macros::command]
+pub fn plugins_list_channel_rate_limit_statuses(
+    db: State<'_, SqliteDbState>,
+    manager: State<'_, PluginManagerState>,
+) -> Result<HashMap<String, ChannelRateLimitStatus>, String> {
+    let mut statuses = HashMap::new();
+    for record in super::custom_channels::list_custom_channel_records(db.inner())? {
+        if record
+            .rate_limit
+            .as_ref()
+            .is_some_and(|config| config.is_active())
+        {
+            let status = custom_channel_rate_limit_status(manager.inner(), &record);
+            statuses.insert(record.id.clone(), status);
+        }
+    }
+    let settings = store::get_plugin_settings(db.inner())?;
+    let plugin_configs: Vec<(String, ChannelRateLimitConfig)> = settings
+        .provider_rate_limits
+        .into_iter()
+        .filter(|(_, config)| config.is_active())
+        .collect();
+    if !plugin_configs.is_empty() {
+        let needs_accounts = plugin_configs
+            .iter()
+            .any(|(_, config)| config.needs_credential_subjects());
+        let accounts = if needs_accounts {
+            auth::list_accounts(db.inner(), manager.paths())?
+        } else {
+            Vec::new()
+        };
+        for (provider_id, config) in plugin_configs {
+            let subjects = if config.needs_credential_subjects() {
+                plugin_provider_rate_limit_subjects_from_accounts(&accounts, &provider_id)
+            } else {
+                Vec::new()
+            };
+            let status = manager.rate_limiter().get_channel_status(
+                &provider_id,
+                Some(&config),
+                &subjects,
+            );
+            statuses.insert(provider_id, status);
+        }
+    }
+    Ok(statuses)
+}
+
+/// Clear rate limit counters for one channel (or one subject) and flush them.
+#[ai_toolbox_rpc_macros::command]
+pub fn plugins_reset_channel_rate_limit(
+    manager: State<'_, PluginManagerState>,
+    channel_id: String,
+    subject_key: Option<String>,
+) -> Result<(), String> {
+    let channel_id = normalized_rate_limit_channel_id(&channel_id)?;
+    manager
+        .rate_limiter()
+        .reset_channel(&channel_id, subject_key.as_deref())
+}
+
 /// Persist the display order of one provider's accounts.
 ///
 /// `account_keys` is the user's order. Keys that do not belong to this
@@ -3709,6 +3913,81 @@ mod tests {
         assert_eq!(rows[0]["tags"], json!(["vip", "fast"]));
         assert_eq!(rows[1]["tags"], json!([]));
         assert_eq!(rows[2], json!("not-an-object"));
+    }
+
+    #[test]
+    fn provider_listing_carries_channel_rate_limits() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        store::set_provider_rate_limit(
+            &db,
+            "demo",
+            Some(ChannelRateLimitConfig {
+                rpm: Some(10),
+                max_concurrent: Some(2),
+                ..ChannelRateLimitConfig::default()
+            }),
+        )
+        .unwrap();
+
+        let listing = json!([
+            {"id": "demo", "name": "Demo"},
+            {"id": "unknown", "name": "Unknown"},
+        ]);
+        let merged = attach_provider_settings(&db, listing).unwrap();
+        let rows = merged.as_array().unwrap();
+        assert_eq!(rows[0]["rateLimit"]["rpm"], 10);
+        assert_eq!(rows[0]["rateLimit"]["maxConcurrent"], 2);
+        assert_eq!(rows[0]["rateLimit"]["scope"], "channel");
+        assert_eq!(rows[1]["rateLimit"], Value::Null);
+    }
+
+    #[test]
+    fn rate_limit_subjects_never_expose_plaintext_credentials() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let input: crate::plugins::custom_channels::CustomChannelCreateInput =
+            serde_json::from_value(json!({
+                "name": "Custom",
+                "protocol": "openai-chat",
+                "baseUrl": "https://api.example.com",
+                "apiKey": "sk-secret-1234567890, sk-second-9876543210",
+            }))
+            .unwrap();
+        let view = crate::plugins::custom_channels::create_custom_channel(&db, input).unwrap();
+        let record = crate::plugins::custom_channels::get_custom_channel_record(&db, &view.id)
+            .unwrap()
+            .unwrap();
+        let subjects = custom_channel_rate_limit_subjects(&record);
+        assert_eq!(subjects.len(), 2);
+        for (subject_key, label) in &subjects {
+            assert!(subject_key.starts_with("key:"));
+            assert_eq!(subject_key.len(), 4 + 16);
+            assert!(!subject_key.contains("sk-secret"));
+            let label = label.as_deref().unwrap();
+            assert!(!label.contains("1234567890"));
+            assert!(!label.contains("9876543210"));
+        }
+
+        let account = PluginAccountSummary {
+            account: "demo#2".to_string(),
+            provider: "demo".to_string(),
+            enabled: true,
+            display_name: " Work ".to_string(),
+            ..PluginAccountSummary::default()
+        };
+        let disabled = PluginAccountSummary {
+            account: "demo#3".to_string(),
+            provider: "demo".to_string(),
+            enabled: false,
+            ..PluginAccountSummary::default()
+        };
+        let subjects = plugin_provider_rate_limit_subjects_from_accounts(
+            &[account, disabled],
+            "demo",
+        );
+        assert_eq!(
+            subjects,
+            vec![("acct:demo#2".to_string(), Some("Work".to_string()))]
+        );
     }
 
     #[test]

@@ -77,8 +77,9 @@ pub async fn dispatch(
 ) -> ApiResult<Value> {
     // Reserved namespaces (`personas`, `persona-settings`, `model-routes`,
     // `model-router`, `custom-channels`, `readers`, `tasks`, `api-keys`,
-    // `checkin`, `search`) must be dispatched before every plugin `:id` arm;
-    // otherwise `GET /v1/plugins/api-keys` would be read as a plugin id.
+    // `checkin`, `search`, `rate-limits`) must be dispatched before every
+    // plugin `:id` arm; otherwise `GET /v1/plugins/api-keys` would be read as a
+    // plugin id.
     if super::routes_plugins_personas::is_persona_route(segments) {
         return super::routes_plugins_personas::dispatch(context, method, segments, &body).await;
     }
@@ -103,6 +104,9 @@ pub async fn dispatch(
     }
     if super::routes_plugins_search::is_search_route(segments) {
         return super::routes_plugins_search::dispatch(context, method, segments, &body).await;
+    }
+    if super::routes_plugins_rate_limits::is_rate_limit_route(segments) {
+        return super::routes_plugins_rate_limits::dispatch(context, method, segments, &body).await;
     }
     // `channel-sort` / `page-sort` are fixed collection routes: they must be
     // intercepted before the plugin `:id` arms so `DELETE` is a 405 instead of

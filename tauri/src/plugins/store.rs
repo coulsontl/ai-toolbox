@@ -23,6 +23,7 @@ use super::market::{
     is_builtin_market_id, BUILTIN_MARKET_ID, BUILTIN_MARKET_NAME, BUILTIN_MARKET_URL,
     GITHUB_DISCOVER_MARKET_ID, GITHUB_DISCOVER_MARKET_NAME, GITHUB_DISCOVER_MARKET_URL,
 };
+use super::channel_rate_limit::{normalize_rate_limit_config, ChannelRateLimitConfig};
 use super::paths::PluginPaths;
 use super::search_hub::types::{normalize_search_config, PluginSearchConfig};
 use super::types::{
@@ -380,6 +381,9 @@ pub fn save_plugin_settings(
         // Channel proxies are written by `set_provider_proxy`; a full settings
         // save must never clear the stored proxy map.
         next.provider_proxies = existing.provider_proxies;
+        // Channel rate limits are written by `set_provider_rate_limit`; a full
+        // settings save must never clear the stored map.
+        next.provider_rate_limits = existing.provider_rate_limits;
         // The update timestamp is backend-owned. Preserve it even when the caller
         // sends a stale value, so a full save can never roll back a fresher check.
         next.last_auto_update_check_at = existing.last_auto_update_check_at;
@@ -831,6 +835,58 @@ pub fn set_provider_proxy(
             &value,
         )
     })
+}
+
+/// Persist one plugin provider's rate limit configuration and return the
+/// normalized value. `None` (or a configuration with no active limit) removes
+/// the entry.
+///
+/// This is the only writer of `PluginSettings.provider_rate_limits` entries;
+/// `save_plugin_settings` preserves whatever is stored here.
+pub fn set_provider_rate_limit(
+    db: &SqliteDbState,
+    provider_id: &str,
+    rate_limit: Option<ChannelRateLimitConfig>,
+) -> Result<Option<ChannelRateLimitConfig>, String> {
+    let provider_id = provider_id.trim();
+    if provider_id.is_empty() {
+        return Err("Provider id cannot be empty".to_string());
+    }
+    let normalized = normalize_rate_limit_config(rate_limit)?;
+    db.with_conn(|conn| {
+        let mut settings = read_plugin_settings_from_conn(conn)?;
+        match normalized.as_ref() {
+            Some(config) => {
+                settings
+                    .provider_rate_limits
+                    .insert(provider_id.to_string(), config.clone());
+            }
+            None => {
+                settings.provider_rate_limits.remove(provider_id);
+            }
+        }
+        let value = record_to_value(&settings)?;
+        db_put(
+            conn,
+            table(PluginEntityKind::Settings),
+            SETTINGS_RECORD_ID,
+            &value,
+        )
+    })?;
+    Ok(normalized)
+}
+
+/// Read one plugin provider's stored rate limit configuration.
+pub fn get_provider_rate_limit(
+    db: &SqliteDbState,
+    provider_id: &str,
+) -> Result<Option<ChannelRateLimitConfig>, String> {
+    let provider_id = provider_id.trim();
+    if provider_id.is_empty() {
+        return Ok(None);
+    }
+    let settings = get_plugin_settings(db)?;
+    Ok(settings.provider_rate_limits.get(provider_id).cloned())
 }
 
 /// Persist one account-level proxy selection override.
@@ -1828,6 +1884,102 @@ mod tests {
             .unwrap()
             .provider_tags
             .contains_key("demo"));
+    }
+
+    #[test]
+    fn provider_rate_limits_persist_normalize_and_survive_generic_saves() {
+        use crate::plugins::channel_rate_limit::{RateLimitScope, RateLimitWindowMode};
+        let db = test_db();
+        let config = ChannelRateLimitConfig {
+            scope: RateLimitScope::PerCredential,
+            window_mode: RateLimitWindowMode::Sliding,
+            rpm: Some(10),
+            rph: Some(100),
+            rpd: Some(1000),
+            tpm: Some(5000),
+            max_concurrent: Some(2),
+            queue_size: Some(3),
+            queue_timeout_ms: Some(1500),
+            model_rules: Vec::new(),
+        };
+        let saved = set_provider_rate_limit(&db, " demo ", Some(config.clone())).unwrap();
+        assert_eq!(saved, Some(config.clone()));
+        assert_eq!(
+            get_plugin_settings(&db)
+                .unwrap()
+                .provider_rate_limits
+                .get("demo"),
+            Some(&config)
+        );
+        assert_eq!(
+            get_provider_rate_limit(&db, " demo ").unwrap(),
+            Some(config.clone())
+        );
+        assert_eq!(get_provider_rate_limit(&db, "missing").unwrap(), None);
+        assert_eq!(get_provider_rate_limit(&db, "  ").unwrap(), None);
+
+        // Zero values normalize to unset and an all-empty config removes the entry.
+        let cleared = set_provider_rate_limit(
+            &db,
+            "demo",
+            Some(ChannelRateLimitConfig {
+                rpm: Some(0),
+                max_concurrent: Some(0),
+                ..ChannelRateLimitConfig::default()
+            }),
+        )
+        .unwrap();
+        assert_eq!(cleared, None);
+        assert!(!get_plugin_settings(&db)
+            .unwrap()
+            .provider_rate_limits
+            .contains_key("demo"));
+
+        // Queue options without maxConcurrent are rejected and leave storage untouched.
+        let error = set_provider_rate_limit(
+            &db,
+            "demo",
+            Some(ChannelRateLimitConfig {
+                queue_size: Some(2),
+                ..ChannelRateLimitConfig::default()
+            }),
+        )
+        .unwrap_err();
+        assert!(error.contains("maxConcurrent"), "{error}");
+        assert!(set_provider_rate_limit(&db, "  ", Some(config.clone())).is_err());
+        assert!(!get_plugin_settings(&db)
+            .unwrap()
+            .provider_rate_limits
+            .contains_key("demo"));
+
+        set_provider_rate_limit(&db, "demo", Some(config.clone())).unwrap();
+        set_provider_rate_limit(
+            &db,
+            "other",
+            Some(ChannelRateLimitConfig {
+                rpm: Some(5),
+                ..ChannelRateLimitConfig::default()
+            }),
+        )
+        .unwrap();
+
+        // The runtime settings form must not clear the rate limit map.
+        let mut stale = get_plugin_settings(&db).unwrap();
+        stale.provider_rate_limits.clear();
+        stale.npm_registry = "https://registry.npmmirror.com".to_string();
+        let saved = save_plugin_settings(&db, &stale).unwrap();
+        assert_eq!(
+            saved.provider_rate_limits.get("demo"),
+            Some(&config)
+        );
+        assert_eq!(
+            saved.provider_rate_limits.get("other"),
+            Some(&ChannelRateLimitConfig {
+                rpm: Some(5),
+                ..ChannelRateLimitConfig::default()
+            })
+        );
+        assert_eq!(saved.npm_registry, "https://registry.npmmirror.com");
     }
 
     #[test]

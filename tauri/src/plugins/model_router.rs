@@ -95,6 +95,10 @@ const ERROR_AWARE_BASE_SCORE: f64 = 200.0;
 const ERROR_AWARE_FAILURE_PENALTY: f64 = 30.0;
 const ERROR_AWARE_LAST_FAILURE_PENALTY: f64 = 40.0;
 const WEIGHT_ROUND_ROBIN_SCALE: f64 = 150.0;
+/// Maximum adaptive score penalty for a channel whose rate limit is fully
+/// loaded (`load_ratio == 1.0`). Coordinated with `ERROR_AWARE_BASE_SCORE` so
+/// a loaded channel still loses to an idle one of the same weight.
+const RATE_LIMIT_LOAD_PENALTY: f64 = 100.0;
 
 fn default_target_weight() -> u32 {
     DEFAULT_TARGET_WEIGHT
@@ -1495,21 +1499,67 @@ impl ModelRouterRuntime {
         route: &PluginModelRouteRecord,
         policy: &ModelRouterPolicy,
         session_key: Option<&str>,
-        mut target_matcher: M,
+        target_matcher: M,
         cooldown_checker: F,
     ) -> Vec<SelectedModelRouteTarget>
     where
         M: FnMut(&ModelRouteTarget) -> bool,
         F: Fn(&ModelRouteTarget) -> bool,
     {
-        let candidates: Vec<ModelRouteTarget> = route
+        self.select_targets_matching_with_meta_and_rate_limit(
+            route,
+            policy,
+            session_key,
+            target_matcher,
+            cooldown_checker,
+            |_| (false, 0.0),
+        )
+    }
+
+    /// Same as [`Self::select_targets_matching_with_meta`], additionally
+    /// accepting a channel rate-limit evaluator returning
+    /// `(exhausted, load_ratio)`.
+    ///
+    /// Exhausted targets are treated as unavailable: they never take part in
+    /// sticky promotion and are appended after every healthy / cooling
+    /// candidate. `load_ratio` (clamped to `0.0..=1.0`) becomes a smooth score
+    /// penalty in the adaptive strategy so channels with more remaining quota
+    /// are preferred.
+    pub fn select_targets_matching_with_meta_and_rate_limit<M, F, R>(
+        &self,
+        route: &PluginModelRouteRecord,
+        policy: &ModelRouterPolicy,
+        session_key: Option<&str>,
+        mut target_matcher: M,
+        cooldown_checker: F,
+        rate_limit_evaluator: R,
+    ) -> Vec<SelectedModelRouteTarget>
+    where
+        M: FnMut(&ModelRouteTarget) -> bool,
+        F: Fn(&ModelRouteTarget) -> bool,
+        R: Fn(&ModelRouteTarget) -> (bool, f64),
+    {
+        let matched: Vec<ModelRouteTarget> = route
             .targets
             .iter()
             .filter(|target| target.enabled && target_matcher(target))
             .cloned()
             .collect();
-        if candidates.is_empty() {
+        if matched.is_empty() {
             return Vec::new();
+        }
+
+        let mut candidates = Vec::new();
+        let mut exhausted_targets = Vec::new();
+        let mut load_ratios: HashMap<String, f64> = HashMap::new();
+        for target in matched {
+            let (exhausted, load_ratio) = rate_limit_evaluator(&target);
+            load_ratios.insert(target.id.clone(), load_ratio.clamp(0.0, 1.0));
+            if exhausted {
+                exhausted_targets.push(target);
+            } else {
+                candidates.push(target);
+            }
         }
 
         let mut state = self.lock();
@@ -1583,12 +1633,20 @@ impl ModelRouterRuntime {
                 }
             }
             ordered.extend(
-                order_group(&mut state, &route.id, priority, false, strategy, healthy)
-                    .into_iter()
-                    .map(|target| SelectedModelRouteTarget {
-                        target,
-                        sticky_hit: false,
-                    }),
+                order_group(
+                    &mut state,
+                    &route.id,
+                    priority,
+                    false,
+                    strategy,
+                    healthy,
+                    &load_ratios,
+                )
+                .into_iter()
+                .map(|target| SelectedModelRouteTarget {
+                    target,
+                    sticky_hit: false,
+                }),
             );
             cooling_layers.push((priority, cooling));
         }
@@ -1597,13 +1655,47 @@ impl ModelRouterRuntime {
         // higher-priority one.
         for (priority, cooling) in cooling_layers {
             ordered.extend(
-                order_group(&mut state, &route.id, priority, true, strategy, cooling)
+                order_group(
+                    &mut state,
+                    &route.id,
+                    priority,
+                    true,
+                    strategy,
+                    cooling,
+                    &load_ratios,
+                )
+                .into_iter()
+                .map(|target| SelectedModelRouteTarget {
+                    target,
+                    sticky_hit: false,
+                }),
+            );
+        }
+        // Rate-limit exhausted targets are unavailable for sticky promotion
+        // and follow every healthy / cooling candidate as the last resort.
+        if !exhausted_targets.is_empty() {
+            let mut exhausted_layers: BTreeMap<i32, Vec<ModelRouteTarget>> = BTreeMap::new();
+            for target in exhausted_targets {
+                exhausted_layers.entry(target.priority).or_default().push(target);
+            }
+            for (priority, group) in exhausted_layers {
+                ordered.extend(
+                    order_group(
+                        &mut state,
+                        &route.id,
+                        priority,
+                        true,
+                        strategy,
+                        group,
+                        &load_ratios,
+                    )
                     .into_iter()
                     .map(|target| SelectedModelRouteTarget {
                         target,
                         sticky_hit: false,
                     }),
-            );
+                );
+            }
         }
         ordered
     }
@@ -1627,17 +1719,18 @@ fn order_group(
     is_cooling: bool,
     strategy: &str,
     group: Vec<ModelRouteTarget>,
+    load_ratios: &HashMap<String, f64>,
 ) -> Vec<ModelRouteTarget> {
     match strategy {
         "weighted_round_robin" => {
             order_weighted_round_robin(state, route_id, priority, is_cooling, group)
         }
         "failover" => order_by_weight(group),
-        "adaptive" => order_adaptive(state, group),
+        "adaptive" => order_adaptive(state, group, load_ratios),
         custom if is_custom_strategy_id(custom) => {
             order_by_middleware_strategy(route_id, is_cooling, custom, group)
         }
-        _ => order_adaptive(state, group),
+        _ => order_adaptive(state, group, load_ratios),
     }
 }
 
@@ -1749,6 +1842,7 @@ fn order_weighted_round_robin(
 fn order_adaptive(
     state: &mut ModelRouterState,
     group: Vec<ModelRouteTarget>,
+    load_ratios: &HashMap<String, f64>,
 ) -> Vec<ModelRouteTarget> {
     let now = Instant::now();
     let mut scored: Vec<(f64, ModelRouteTarget)> = Vec::with_capacity(group.len());
@@ -1757,7 +1851,8 @@ fn order_adaptive(
         stats
             .recent_attempts
             .retain(|attempted_at| now.duration_since(*attempted_at) <= ADAPTIVE_WINDOW);
-        let score = adaptive_score(&target, stats, now);
+        let load_ratio = load_ratios.get(&target.id).copied().unwrap_or(0.0);
+        let score = adaptive_score(&target, stats, now, load_ratio);
         scored.push((score, target));
     }
     // `sort_by` is stable: equal scores keep the configured order.
@@ -1770,7 +1865,12 @@ fn order_adaptive(
     scored.into_iter().map(|(_, target)| target).collect()
 }
 
-fn adaptive_score(target: &ModelRouteTarget, stats: &TargetRuntimeStats, now: Instant) -> f64 {
+fn adaptive_score(
+    target: &ModelRouteTarget,
+    stats: &TargetRuntimeStats,
+    now: Instant,
+    load_ratio: f64,
+) -> f64 {
     let weight = f64::from(effective_weight(target));
     let recent_count = stats.recent_attempts.len() as f64;
     let weight_round_robin_score =
@@ -1787,6 +1887,7 @@ fn adaptive_score(target: &ModelRouteTarget, stats: &TargetRuntimeStats, now: In
         _ => ERROR_AWARE_BASE_SCORE,
     };
     error_aware_score + weight_round_robin_score
+        - RATE_LIMIT_LOAD_PENALTY * load_ratio.clamp(0.0, 1.0)
 }
 
 /// The session identity a request belongs to.
@@ -2679,6 +2780,7 @@ mod tests {
                 enabled: Some(true),
                 remark: None,
                 proxy: None,
+                rate_limit: None,
             },
         )
         .expect("create custom channel")
@@ -2725,6 +2827,7 @@ mod tests {
                 enabled: None,
                 remark: None,
                 proxy: None,
+                rate_limit: None,
             },
         )
         .expect("update custom channel models");
@@ -2768,6 +2871,7 @@ mod tests {
                 enabled: Some(enabled),
                 remark: None,
                 proxy: None,
+                rate_limit: None,
             },
         )
         .expect("update custom channel");
@@ -3259,6 +3363,92 @@ mod tests {
             selected_ids(&selected),
             vec![("backup", false), ("primary", false)],
             "a healthy lower-priority channel must beat a cooling higher-priority one"
+        );
+    }
+
+    #[test]
+    fn rate_limit_exhausted_targets_are_not_sticky_pinned_and_sort_last() {
+        let runtime = ModelRouterRuntime::new();
+        let route = stored_route(
+            "rate-limit-exhausted",
+            vec![
+                stored_target("primary", "channel-primary", 100, 0),
+                stored_target("backup", "channel-backup", 100, 1),
+            ],
+        );
+        let policy = ModelRouterPolicy {
+            load_balancer_strategy: "failover".to_string(),
+            sticky_mode: "prefer_previous_channel".to_string(),
+            sticky_ttl_secs: 1800,
+        };
+        runtime.record_success(
+            Some("session"),
+            &route.model_id,
+            "primary",
+            policy.sticky_ttl(),
+        );
+        let selected = runtime.select_targets_matching_with_meta_and_rate_limit(
+            &route,
+            &policy,
+            Some("session"),
+            |_| true,
+            |_| false,
+            |target| (target.id == "primary", 0.0),
+        );
+        assert_eq!(
+            selected_ids(&selected),
+            vec![("backup", false), ("primary", false)],
+            "an exhausted sticky target is neither promoted nor dropped"
+        );
+    }
+
+    #[test]
+    fn adaptive_rate_limit_load_ratio_prefers_idle_channel() {
+        let runtime = ModelRouterRuntime::new();
+        let route = stored_route(
+            "adaptive-load-ratio",
+            vec![
+                stored_target("busy", "channel-busy", 100, 0),
+                stored_target("idle", "channel-idle", 100, 0),
+            ],
+        );
+        let policy = ModelRouterPolicy {
+            load_balancer_strategy: "adaptive".to_string(),
+            sticky_mode: "disabled".to_string(),
+            sticky_ttl_secs: 1800,
+        };
+        let selected = runtime.select_targets_matching_with_meta_and_rate_limit(
+            &route,
+            &policy,
+            None,
+            |_| true,
+            |_| false,
+            |target| (false, if target.id == "busy" { 0.9 } else { 0.0 }),
+        );
+        assert_eq!(
+            selected
+                .iter()
+                .map(|item| item.target.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["idle", "busy"],
+            "adaptive scoring must prefer the channel with more remaining quota"
+        );
+
+        // Without rate-limit pressure the configured order is preserved.
+        let selected = runtime.select_targets_matching_with_meta_and_rate_limit(
+            &route,
+            &policy,
+            None,
+            |_| true,
+            |_| false,
+            |_| (false, 0.0),
+        );
+        assert_eq!(
+            selected
+                .iter()
+                .map(|item| item.target.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["busy", "idle"]
         );
     }
 

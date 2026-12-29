@@ -419,6 +419,78 @@ pub enum PluginCommand {
         #[command(subcommand)]
         command: PluginCheckinCommand,
     },
+    /// Inspect and configure per-channel rate limits
+    RateLimit {
+        #[command(subcommand)]
+        command: PluginRateLimitCommand,
+    },
+}
+
+/// Subcommands of `aitoolbox plugin rate-limit`.
+#[derive(Debug, Subcommand)]
+pub enum PluginRateLimitCommand {
+    /// List live rate limit status for channels with configured limits
+    List,
+    /// Show one channel's live rate limit status
+    Get { channel_id: String },
+    /// Replace one channel's rate limit config, or clear it with --clear
+    Set {
+        channel_id: String,
+        /// Traffic bucket scope: channel or per_credential
+        #[arg(long, value_name = "channel|per_credential")]
+        scope: Option<String>,
+        /// Long-window reset mode: fixed or sliding
+        #[arg(long, value_name = "fixed|sliding")]
+        window_mode: Option<String>,
+        /// Requests per minute
+        #[arg(long, value_name = "N")]
+        rpm: Option<u64>,
+        /// Requests per hour
+        #[arg(long, value_name = "N")]
+        rph: Option<u64>,
+        /// Requests per day
+        #[arg(long, value_name = "N")]
+        rpd: Option<u64>,
+        /// Tokens per minute
+        #[arg(long, value_name = "N")]
+        tpm: Option<u64>,
+        /// Maximum concurrent in-flight requests
+        #[arg(long, value_name = "N")]
+        max_concurrent: Option<u32>,
+        /// Maximum queued requests while concurrency is saturated
+        #[arg(long, value_name = "N")]
+        queue_size: Option<u32>,
+        /// Per-request queue wait timeout in milliseconds
+        #[arg(long, value_name = "MS")]
+        queue_timeout_ms: Option<u64>,
+        /// Per-model rate limit rules as a JSON array, e.g. '[{"modelId":"gpt-4","rpm":5}]'
+        #[arg(long, value_name = "JSON")]
+        model_rules_json: Option<String>,
+        /// Clear the channel's rate limit configuration
+        #[arg(
+            long,
+            conflicts_with_all = [
+                "scope",
+                "window_mode",
+                "rpm",
+                "rph",
+                "rpd",
+                "tpm",
+                "max_concurrent",
+                "queue_size",
+                "queue_timeout_ms",
+                "model_rules_json",
+            ]
+        )]
+        clear: bool,
+    },
+    /// Reset rate limit counters for one channel or one subject
+    Reset {
+        channel_id: String,
+        /// Subject key to reset (omit to reset the whole channel)
+        #[arg(long, value_name = "SUBJECT_KEY")]
+        subject: Option<String>,
+    },
 }
 
 /// Subcommands of `aitoolbox plugin search`.
@@ -7378,5 +7450,122 @@ mod tests {
         assert!(try_parse_plugin(&["page-sort"]).is_err());
         assert!(try_parse_plugin(&["channel-sort", "--order", "a", "--clear-order"]).is_err());
         assert!(try_parse_plugin(&["page-sort", "--order", "a", "--clear-order"]).is_err());
+    }
+
+    #[test]
+    fn parses_plugin_rate_limit_subcommands_and_flags() {
+        assert!(matches!(
+            parse_plugin(&["rate-limit", "list"]),
+            PluginCommand::RateLimit {
+                command: PluginRateLimitCommand::List
+            }
+        ));
+        assert!(matches!(
+            parse_plugin(&["rate-limit", "get", "custom-1"]),
+            PluginCommand::RateLimit {
+                command: PluginRateLimitCommand::Get { channel_id }
+            } if channel_id == "custom-1"
+        ));
+        let PluginCommand::RateLimit {
+            command:
+                PluginRateLimitCommand::Set {
+                    channel_id,
+                    scope,
+                    window_mode,
+                    rpm,
+                    rph,
+                    rpd,
+                    tpm,
+                    max_concurrent,
+                    queue_size,
+                    queue_timeout_ms,
+                    model_rules_json,
+                    clear,
+                },
+        } = parse_plugin(&[
+            "rate-limit",
+            "set",
+            "custom-1",
+            "--scope",
+            "per_credential",
+            "--window-mode",
+            "sliding",
+            "--rpm",
+            "60",
+            "--rph",
+            "1000",
+            "--rpd",
+            "10000",
+            "--tpm",
+            "200000",
+            "--max-concurrent",
+            "4",
+            "--queue-size",
+            "8",
+            "--queue-timeout-ms",
+            "30000",
+            "--model-rules-json",
+            r#"[{"modelId":"gpt-4","rpm":5}]"#,
+        ])
+        else {
+            panic!("expected `plugin rate-limit set`");
+        };
+        assert_eq!(channel_id, "custom-1");
+        assert_eq!(scope.as_deref(), Some("per_credential"));
+        assert_eq!(window_mode.as_deref(), Some("sliding"));
+        assert_eq!(rpm, Some(60));
+        assert_eq!(rph, Some(1000));
+        assert_eq!(rpd, Some(10000));
+        assert_eq!(tpm, Some(200000));
+        assert_eq!(max_concurrent, Some(4));
+        assert_eq!(queue_size, Some(8));
+        assert_eq!(queue_timeout_ms, Some(30000));
+        assert_eq!(
+            model_rules_json.as_deref(),
+            Some(r#"[{"modelId":"gpt-4","rpm":5}]"#)
+        );
+        assert!(!clear);
+
+        assert!(matches!(
+            parse_plugin(&["rate-limit", "set", "custom-1", "--clear"]),
+            PluginCommand::RateLimit {
+                command: PluginRateLimitCommand::Set { clear: true, .. }
+            }
+        ));
+        let PluginCommand::RateLimit {
+            command: PluginRateLimitCommand::Reset { channel_id, subject },
+        } = parse_plugin(&["rate-limit", "reset", "custom-1", "--subject", "acct:demo"])
+        else {
+            panic!("expected `plugin rate-limit reset`");
+        };
+        assert_eq!(channel_id, "custom-1");
+        assert_eq!(subject.as_deref(), Some("acct:demo"));
+        assert!(matches!(
+            parse_plugin(&["rate-limit", "reset", "custom-1"]),
+            PluginCommand::RateLimit {
+                command: PluginRateLimitCommand::Reset { subject: None, .. }
+            }
+        ));
+
+        for args in [
+            vec!["rate-limit"],
+            vec!["rate-limit", "get"],
+            vec!["rate-limit", "set"],
+            vec!["rate-limit", "set", "custom-1", "--clear", "--rpm", "10"],
+            vec![
+                "rate-limit",
+                "set",
+                "custom-1",
+                "--clear",
+                "--model-rules-json",
+                "[]",
+            ],
+            vec!["rate-limit", "set", "custom-1", "--rpm", "-1"],
+            vec!["rate-limit", "set", "custom-1", "--max-concurrent", "-1"],
+            vec!["rate-limit", "set", "custom-1", "--max-concurrent", "4294967296"],
+            vec!["rate-limit", "reset"],
+        ] {
+            assert!(try_parse_plugin(&args).is_err(), "{args:?}");
+        }
     }
 }

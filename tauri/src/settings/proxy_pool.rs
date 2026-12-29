@@ -974,6 +974,7 @@ mod tests {
                 enabled: None,
                 remark: None,
                 proxy: Some(ProxySelection::profile(saved.id.clone())),
+                rate_limit: None,
             },
         )
         .unwrap();

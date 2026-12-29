@@ -11,7 +11,7 @@ use args::{
     PersonaAppendPosition, PersonaCommand, PersonaCreateFields, PersonaImportFields, PersonaMode,
     PersonaScopeMode, PersonaSettingsFields, PersonaTargetKind, PersonaUpdateFields,
     PluginApiKeysCommand, PluginCheckinCommand, PluginCommand, PluginPagePolicyCommand,
-    PluginSearchCommand, PluginSearchConfigFields, PluginSettingsFields,
+    PluginRateLimitCommand, PluginSearchCommand, PluginSearchConfigFields, PluginSettingsFields,
     PluginTaskCaptchaCommand, PluginTaskCaptchaServiceCommand, PluginTaskNotifyCommand,
     PluginTaskScriptsCommand, PluginTasksCommand, PricingCommand, PrivacyCommand, PromptCommand,
     TaskCaptchaPreset, TaskCaptchaProxyMode,
@@ -361,9 +361,87 @@ fn validate_plugin_command(command: &PluginCommand) -> Result<(), Failure> {
             _ => {}
         },
         PluginCommand::Tasks { command } => validate_plugin_tasks_command(command)?,
+        PluginCommand::RateLimit { command } => validate_plugin_rate_limit_command(command)?,
         _ => {}
     }
     Ok(())
+}
+
+/// Validates the per-channel rate-limit commands before the CLI reads the
+/// discovery file so blank ids and malformed flags fail locally with exit code
+/// 2 even when the desktop app is not running.
+fn validate_plugin_rate_limit_command(command: &PluginRateLimitCommand) -> Result<(), Failure> {
+    match command {
+        PluginRateLimitCommand::List => Ok(()),
+        PluginRateLimitCommand::Get { channel_id } => {
+            require_non_empty(channel_id, "channel id")?;
+            Ok(())
+        }
+        PluginRateLimitCommand::Set {
+            channel_id,
+            scope,
+            window_mode,
+            rpm,
+            rph,
+            rpd,
+            tpm,
+            max_concurrent,
+            queue_size,
+            queue_timeout_ms,
+            model_rules_json,
+            clear,
+        } => {
+            require_non_empty(channel_id, "channel id")?;
+            if let Some(scope) = scope {
+                match scope.trim() {
+                    "channel" | "per_credential" => {}
+                    _ => {
+                        return Err(Failure::Usage(
+                            "--scope must be channel or per_credential".to_string(),
+                        ))
+                    }
+                }
+            }
+            if let Some(window_mode) = window_mode {
+                match window_mode.trim() {
+                    "fixed" | "sliding" => {}
+                    _ => {
+                        return Err(Failure::Usage(
+                            "--window-mode must be fixed or sliding".to_string(),
+                        ))
+                    }
+                }
+            }
+            if let Some(raw) = model_rules_json {
+                parse_model_rules_json(raw)?;
+            }
+            if !*clear
+                && scope.is_none()
+                && window_mode.is_none()
+                && rpm.is_none()
+                && rph.is_none()
+                && rpd.is_none()
+                && tpm.is_none()
+                && max_concurrent.is_none()
+                && queue_size.is_none()
+                && queue_timeout_ms.is_none()
+                && model_rules_json.is_none()
+            {
+                return Err(Failure::Usage(
+                    "plugin rate-limit set needs at least one rate limit flag or --clear"
+                        .to_string(),
+                ));
+            }
+            Ok(())
+        }
+        PluginRateLimitCommand::Reset { channel_id, subject } => {
+            require_non_empty(channel_id, "channel id")?;
+            if let Some(subject) = subject {
+                require_non_empty(subject, "subject key")?;
+            }
+            Ok(())
+        }
+    }
 }
 
 /// Validates the API-key channel/tool scope flags before the CLI reads the
@@ -1335,6 +1413,7 @@ fn run_plugin(cli: &Cli, command: &PluginCommand) -> Result<Value, Failure> {
         PluginCommand::Tasks { .. } => unreachable!("tasks are handled before connecting"),
         PluginCommand::ApiKeys { command } => run_plugin_api_keys(cli, &client, command),
         PluginCommand::Checkin { command } => run_plugin_checkin(&client, command),
+        PluginCommand::RateLimit { command } => run_plugin_rate_limit(&client, command),
     }
 }
 
@@ -2729,6 +2808,148 @@ fn search_source_path(source_key: &str) -> String {
         "/v1/plugins/search/sources/{}",
         encode_segment(source_key)
     )
+}
+
+fn run_plugin_rate_limit(
+    client: &Client,
+    command: &PluginRateLimitCommand,
+) -> Result<Value, Failure> {
+    match command {
+        PluginRateLimitCommand::List => Ok(client
+            .request(Method::Get, "/v1/plugins/rate-limits", None)?
+            .body),
+        PluginRateLimitCommand::Get { channel_id } => {
+            let channel_id = require_non_empty(channel_id, "channel id")?;
+            Ok(client
+                .request(Method::Get, &rate_limit_channel_path(channel_id), None)?
+                .body)
+        }
+        PluginRateLimitCommand::Set {
+            channel_id,
+            scope,
+            window_mode,
+            rpm,
+            rph,
+            rpd,
+            tpm,
+            max_concurrent,
+            queue_size,
+            queue_timeout_ms,
+            model_rules_json,
+            clear,
+        } => {
+            let channel_id = require_non_empty(channel_id, "channel id")?;
+            let body = rate_limit_set_body(
+                *clear,
+                scope.as_deref(),
+                window_mode.as_deref(),
+                *rpm,
+                *rph,
+                *rpd,
+                *tpm,
+                *max_concurrent,
+                *queue_size,
+                *queue_timeout_ms,
+                model_rules_json.as_deref(),
+            )?;
+            Ok(client
+                .request(
+                    Method::Put,
+                    &rate_limit_channel_path(channel_id),
+                    Some(&body),
+                )?
+                .body)
+        }
+        PluginRateLimitCommand::Reset { channel_id, subject } => {
+            let channel_id = require_non_empty(channel_id, "channel id")?;
+            let body = match subject {
+                Some(subject) => {
+                    let subject = require_non_empty(subject, "subject key")?;
+                    json!({ "subjectKey": subject })
+                }
+                None => json!({}),
+            };
+            Ok(client
+                .request(
+                    Method::Post,
+                    &format!("{}/reset", rate_limit_channel_path(channel_id)),
+                    Some(&body),
+                )?
+                .body)
+        }
+    }
+}
+
+fn rate_limit_channel_path(channel_id: &str) -> String {
+    format!("/v1/plugins/rate-limits/{}", encode_segment(channel_id))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rate_limit_set_body(
+    clear: bool,
+    scope: Option<&str>,
+    window_mode: Option<&str>,
+    rpm: Option<u64>,
+    rph: Option<u64>,
+    rpd: Option<u64>,
+    tpm: Option<u64>,
+    max_concurrent: Option<u32>,
+    queue_size: Option<u32>,
+    queue_timeout_ms: Option<u64>,
+    model_rules_json: Option<&str>,
+) -> Result<Value, Failure> {
+    if clear {
+        return Ok(Value::Null);
+    }
+    let mut body = Map::new();
+    if let Some(scope) = scope {
+        body.insert("scope".to_string(), json!(scope.trim()));
+    }
+    if let Some(window_mode) = window_mode {
+        body.insert("windowMode".to_string(), json!(window_mode.trim()));
+    }
+    if let Some(rpm) = rpm {
+        body.insert("rpm".to_string(), json!(rpm));
+    }
+    if let Some(rph) = rph {
+        body.insert("rph".to_string(), json!(rph));
+    }
+    if let Some(rpd) = rpd {
+        body.insert("rpd".to_string(), json!(rpd));
+    }
+    if let Some(tpm) = tpm {
+        body.insert("tpm".to_string(), json!(tpm));
+    }
+    if let Some(max_concurrent) = max_concurrent {
+        body.insert("maxConcurrent".to_string(), json!(max_concurrent));
+    }
+    if let Some(queue_size) = queue_size {
+        body.insert("queueSize".to_string(), json!(queue_size));
+    }
+    if let Some(queue_timeout_ms) = queue_timeout_ms {
+        body.insert("queueTimeoutMs".to_string(), json!(queue_timeout_ms));
+    }
+    if let Some(raw) = model_rules_json {
+        body.insert("modelRules".to_string(), parse_model_rules_json(raw)?);
+    }
+    Ok(Value::Object(body))
+}
+
+/// Parse `--model-rules-json` as a JSON array of per-model rule objects.
+fn parse_model_rules_json(raw: &str) -> Result<Value, Failure> {
+    if raw.trim().is_empty() {
+        return Err(Failure::Usage(
+            "--model-rules-json must not be empty".to_string(),
+        ));
+    }
+    let value: Value = serde_json::from_str(raw)
+        .map_err(|error| Failure::Usage(format!("--model-rules-json is not valid JSON: {error}")))?;
+    if !value.is_array() {
+        return Err(Failure::Usage(
+            "--model-rules-json must be a JSON array".to_string(),
+        ));
+    }
+    Ok(value)
 }
 
 /// Builds the partial `PluginSearchConfig` patch. `None` means no flag and no
@@ -6548,6 +6769,9 @@ fn print_human(value: &Value) {
 /// account / sort control routes. Returns `None` for other shapes so
 /// `print_human` can keep its existing fallbacks.
 fn format_plugin_ops_human(object: &Map<String, Value>) -> Option<Vec<String>> {
+    if let Some(lines) = format_rate_limit_human(object) {
+        return Some(lines);
+    }
     if object.len() == 1
         && object
             .get("listings")
@@ -6625,6 +6849,232 @@ fn format_plugin_ops_human(object: &Map<String, Value>) -> Option<Vec<String>> {
         return Some(format_plugin_page_policy(object));
     }
     None
+}
+
+/// Human output for `plugin rate-limit get|list|set|reset` responses,
+/// including the channel default config, per-model rule summaries and live
+/// per-model statuses.
+fn format_rate_limit_human(object: &Map<String, Value>) -> Option<Vec<String>> {
+    if object.len() == 1 && object.get("statuses").is_some_and(Value::is_object) {
+        let statuses = object
+            .get("statuses")
+            .and_then(Value::as_object)
+            .expect("checked above");
+        if statuses.is_empty() {
+            return Some(vec!["(no channel rate limits configured)".to_string()]);
+        }
+        let mut lines = Vec::new();
+        for (channel_id, status) in statuses {
+            if let Some(status) = status.as_object() {
+                lines.extend(format_rate_limit_status_lines(channel_id, status));
+            }
+        }
+        return Some(lines);
+    }
+    if object.contains_key("channelId")
+        && object.contains_key("exhausted")
+        && object.contains_key("subjects")
+    {
+        let channel_id = text(object.get("channelId"));
+        return Some(format_rate_limit_status_lines(&channel_id, object));
+    }
+    if object.contains_key("channelId") && object.contains_key("rateLimit") {
+        let mut lines = vec![format!("channel:        {}", text(object.get("channelId")))];
+        match object.get("rateLimit").and_then(Value::as_object) {
+            Some(config) => lines.extend(format_rate_limit_config_lines("rate limit", config)),
+            None => lines.push("rate limit:     (cleared)".to_string()),
+        }
+        return Some(lines);
+    }
+    if object.get("reset").and_then(Value::as_bool) == Some(true)
+        && object.contains_key("channelId")
+    {
+        return Some(vec![
+            format!("channel:        {}", text(object.get("channelId"))),
+            "reset:          yes".to_string(),
+        ]);
+    }
+    None
+}
+
+fn format_rate_limit_config_lines(prefix: &str, config: &Map<String, Value>) -> Vec<String> {
+    let scope = text(config.get("scope"));
+    let window_mode = text(config.get("windowMode"));
+    let label = if prefix == "config" {
+        format!("{prefix}:         ")
+    } else {
+        format!("{prefix}: ")
+    };
+    let mut lines = vec![format!(
+        "{label}{} (scope={scope}, window={window_mode})",
+        format_rate_limit_config_dimensions(config)
+    )];
+    if let Some(rules) = config.get("modelRules").and_then(Value::as_array) {
+        for rule in rules.iter().filter_map(Value::as_object) {
+            let model_id = text(rule.get("modelId"));
+            let rule_scope = text(rule.get("scope"));
+            let rule_window = text(rule.get("windowMode"));
+            lines.push(format!(
+                "  model {model_id}: {} (scope={rule_scope}, window={rule_window})",
+                format_rate_limit_config_dimensions(rule)
+            ));
+        }
+    }
+    lines
+}
+
+fn format_rate_limit_config_dimensions(config: &Map<String, Value>) -> String {
+    let mut parts = Vec::new();
+    for key in ["rpm", "rph", "rpd", "tpm"] {
+        if let Some(value) = config.get(key).and_then(Value::as_u64) {
+            parts.push(format!("{key}={value}"));
+        }
+    }
+    if let Some(value) = config.get("maxConcurrent").and_then(Value::as_u64) {
+        let mut concurrency = format!("maxConcurrent={value}");
+        if let Some(queue) = config.get("queueSize").and_then(Value::as_u64) {
+            concurrency.push_str(&format!(" queueSize={queue}"));
+        }
+        if let Some(timeout) = config.get("queueTimeoutMs").and_then(Value::as_u64) {
+            concurrency.push_str(&format!(" queueTimeoutMs={timeout}"));
+        }
+        parts.push(concurrency);
+    }
+    if parts.is_empty() {
+        "(none)".to_string()
+    } else {
+        parts.join(" ")
+    }
+}
+
+fn format_rate_limit_status_lines(
+    channel_id: &str,
+    status: &Map<String, Value>,
+) -> Vec<String> {
+    let state = if status.get("exhausted").and_then(Value::as_bool) == Some(true) {
+        "exhausted"
+    } else {
+        "available"
+    };
+    let mut lines = vec![format!("channel:        {channel_id}  [{state}]")];
+    match status.get("config").and_then(Value::as_object) {
+        Some(config) => lines.extend(format_rate_limit_config_lines("config", config)),
+        None => lines.push("config:         (none)".to_string()),
+    }
+    if let Some(overall) = status.get("overall").and_then(Value::as_object) {
+        lines.push(format!(
+            "overall:        {}",
+            format_rate_limit_subject_status(overall)
+        ));
+    }
+    for subject in status
+        .get("subjects")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+    {
+        if let Some(subject) = subject.as_object() {
+            lines.push(format!(
+                "  subject:      {}",
+                format_rate_limit_subject_status(subject)
+            ));
+        }
+    }
+    for model in status
+        .get("models")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+    {
+        let Some(model) = model.as_object() else {
+            continue;
+        };
+        let model_id = text(model.get("modelId"));
+        let scope = text(model.get("scope"));
+        let window = text(model.get("windowMode"));
+        let model_state = if model.get("exhausted").and_then(Value::as_bool) == Some(true) {
+            "exhausted"
+        } else {
+            "available"
+        };
+        lines.push(format!(
+            "  model {model_id}: {model_state} (scope={scope}, window={window})"
+        ));
+        if let Some(overall) = model.get("overall").and_then(Value::as_object) {
+            lines.push(format!(
+                "    overall:    {}",
+                format_rate_limit_subject_status(overall)
+            ));
+        }
+        for subject in model
+            .get("subjects")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+        {
+            if let Some(subject) = subject.as_object() {
+                lines.push(format!(
+                    "    subject:    {}",
+                    format_rate_limit_subject_status(subject)
+                ));
+            }
+        }
+    }
+    lines
+}
+
+fn format_rate_limit_subject_status(subject: &Map<String, Value>) -> String {
+    let subject_key = text(subject.get("subjectKey"));
+    let label = subject
+        .get("label")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let mut summary = format_rate_limit_subject_dimensions(subject);
+    if subject.get("exhausted").and_then(Value::as_bool) == Some(true) {
+        summary.push_str(" [exhausted]");
+    }
+    let mut prefix = if subject_key.is_empty() {
+        "channel".to_string()
+    } else {
+        subject_key
+    };
+    if !label.is_empty() {
+        prefix.push_str(&format!(" ({label})"));
+    }
+    format!("{prefix}: {summary}")
+}
+
+fn format_rate_limit_subject_dimensions(subject: &Map<String, Value>) -> String {
+    let mut parts = Vec::new();
+    for key in ["rpm", "rph", "rpd", "tpm"] {
+        if let Some(status) = subject.get(key).and_then(Value::as_object) {
+            let current = status.get("current").and_then(Value::as_u64).unwrap_or(0);
+            let limit = status.get("limit").and_then(Value::as_u64).unwrap_or(0);
+            parts.push(format!("{key}={current}/{limit}"));
+        }
+    }
+    if let Some(concurrency) = subject.get("concurrency").and_then(Value::as_object) {
+        let in_flight = concurrency
+            .get("inFlight")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let max_concurrent = concurrency
+            .get("maxConcurrent")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let waiting = concurrency
+            .get("waiting")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        parts.push(format!(
+            "concurrency={in_flight}/{max_concurrent} waiting={waiting}"
+        ));
+    }
+    if parts.is_empty() {
+        "(none)".to_string()
+    } else {
+        parts.join(" ")
+    }
 }
 
 fn format_market_listings(listings: &[Value]) -> Vec<String> {
@@ -18370,5 +18820,283 @@ mod tests {
             ]
         );
         assert!(format_plugin_tasks_human(no_csp.as_object().unwrap()).is_none());
+    }
+
+    fn parse_plugin_rate_limit_command(args: &[&str]) -> PluginRateLimitCommand {
+        let cli = Cli::try_parse_from(
+            std::iter::once("aitoolbox")
+                .chain(["plugin", "rate-limit"].iter().copied())
+                .chain(args.iter().copied()),
+        )
+        .unwrap_or_else(|error| panic!("failed to parse {args:?}: {error}"));
+        match cli.command {
+            Command::Plugin {
+                command:
+                    PluginCommand::RateLimit {
+                        command,
+                    },
+            } => command,
+            other => panic!("expected `plugin rate-limit`, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn plugin_rate_limit_requests_use_expected_methods_paths_and_bodies() {
+        let list_response = json!({ "statuses": {} });
+        let (value, request) = run_plugin_mock(&["rate-limit", "list"], list_response.clone());
+        assert_eq!(value, list_response);
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "GET");
+        assert_eq!(path, "/v1/plugins/rate-limits");
+        assert_eq!(body, Value::Null);
+
+        let status_response = json!({
+            "channelId": "custom-1",
+            "config": { "rpm": 60 },
+            "exhausted": false,
+            "overall": null,
+            "subjects": []
+        });
+        let (value, request) = run_plugin_mock(
+            &["rate-limit", "get", "custom-1"],
+            status_response.clone(),
+        );
+        assert_eq!(value, status_response);
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "GET");
+        assert_eq!(path, "/v1/plugins/rate-limits/custom-1");
+        assert_eq!(body, Value::Null);
+
+        let set_response = json!({ "channelId": "custom-1", "rateLimit": { "rpm": 60 } });
+        let (value, request) = run_plugin_mock(
+            &[
+                "rate-limit",
+                "set",
+                "custom-1",
+                "--scope",
+                "per_credential",
+                "--window-mode",
+                "sliding",
+                "--rpm",
+                "60",
+                "--rph",
+                "1000",
+                "--rpd",
+                "10000",
+                "--tpm",
+                "200000",
+                "--max-concurrent",
+                "4",
+                "--queue-size",
+                "8",
+                "--queue-timeout-ms",
+                "30000",
+            ],
+            set_response.clone(),
+        );
+        assert_eq!(value, set_response);
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "PUT");
+        assert_eq!(path, "/v1/plugins/rate-limits/custom-1");
+        assert_eq!(
+            body,
+            json!({
+                "scope": "per_credential",
+                "windowMode": "sliding",
+                "rpm": 60,
+                "rph": 1000,
+                "rpd": 10000,
+                "tpm": 200000,
+                "maxConcurrent": 4,
+                "queueSize": 8,
+                "queueTimeoutMs": 30000
+            })
+        );
+
+        let model_rules_response = json!({
+            "channelId": "custom-1",
+            "rateLimit": { "rpm": 60, "modelRules": [{ "modelId": "gpt-4", "rpm": 5 }] }
+        });
+        let (value, request) = run_plugin_mock(
+            &[
+                "rate-limit",
+                "set",
+                "custom-1",
+                "--rpm",
+                "60",
+                "--model-rules-json",
+                r#"[{"modelId":"gpt-4","rpm":5}]"#,
+            ],
+            model_rules_response.clone(),
+        );
+        assert_eq!(value, model_rules_response);
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "PUT");
+        assert_eq!(path, "/v1/plugins/rate-limits/custom-1");
+        assert_eq!(
+            body,
+            json!({
+                "rpm": 60,
+                "modelRules": [{ "modelId": "gpt-4", "rpm": 5 }]
+            })
+        );
+
+        let clear_response = json!({ "channelId": "custom-1", "rateLimit": null });
+        let (value, request) = run_plugin_mock(
+            &["rate-limit", "set", "custom-1", "--clear"],
+            clear_response.clone(),
+        );
+        assert_eq!(value, clear_response);
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "PUT");
+        assert_eq!(path, "/v1/plugins/rate-limits/custom-1");
+        assert_eq!(body, Value::Null);
+
+        let reset_response = json!({ "channelId": "custom-1", "reset": true });
+        let (value, request) = run_plugin_mock(
+            &["rate-limit", "reset", "custom-1"],
+            reset_response.clone(),
+        );
+        assert_eq!(value, reset_response);
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "POST");
+        assert_eq!(path, "/v1/plugins/rate-limits/custom-1/reset");
+        assert_eq!(body, json!({}));
+
+        let (value, request) = run_plugin_mock(
+            &["rate-limit", "reset", "custom-1", "--subject", "acct:demo"],
+            reset_response.clone(),
+        );
+        assert_eq!(value, reset_response);
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "POST");
+        assert_eq!(path, "/v1/plugins/rate-limits/custom-1/reset");
+        assert_eq!(body, json!({ "subjectKey": "acct:demo" }));
+
+        let (_, request) = run_plugin_mock(
+            &["rate-limit", "get", "custom/a b"],
+            json!({ "channelId": "custom/a b", "exhausted": false, "subjects": [] }),
+        );
+        let (method, path, _) = parse_mock_request(&request);
+        assert_eq!(method, "GET");
+        assert_eq!(path, "/v1/plugins/rate-limits/custom%2Fa%20b");
+    }
+
+    #[test]
+    fn plugin_rate_limit_validation_rejects_blank_and_missing_flags_locally() {
+        for args in [
+            vec!["get", "  "],
+            vec!["reset", ""],
+            vec!["reset", "custom-1", "--subject", "  "],
+            vec!["set", "custom-1"],
+            vec!["set", "custom-1", "--scope", "global"],
+            vec!["set", "custom-1", "--window-mode", "rolling"],
+            vec!["set", "custom-1", "--model-rules-json", ""],
+            vec!["set", "custom-1", "--model-rules-json", "{}"],
+            vec!["set", "custom-1", "--model-rules-json", "not-json"],
+            vec!["set", "  ", "--clear"],
+        ] {
+            let command = parse_plugin_rate_limit_command(&args);
+            let error = validate_plugin_rate_limit_command(&command).unwrap_err();
+            assert!(matches!(error, Failure::Usage(_)), "{args:?}: {error:?}");
+        }
+        for args in [
+            vec!["list"],
+            vec!["get", "custom-1"],
+            vec!["reset", "custom-1"],
+            vec!["reset", "custom-1", "--subject", "acct:demo"],
+            vec!["set", "custom-1", "--clear"],
+            vec!["set", "custom-1", "--rpm", "10"],
+            vec!["set", "custom-1", "--scope", "per_credential", "--max-concurrent", "2"],
+            vec![
+                "set",
+                "custom-1",
+                "--model-rules-json",
+                r#"[{"modelId":"gpt-4","rpm":5}]"#,
+            ],
+            vec!["set", "custom-1", "--rpm", "10", "--model-rules-json", "[]"],
+        ] {
+            let command = parse_plugin_rate_limit_command(&args);
+            validate_plugin_rate_limit_command(&command).unwrap_or_else(|error| {
+                panic!("{args:?} should validate: {error:?}")
+            });
+        }
+    }
+
+    #[test]
+    fn plugin_rate_limit_human_output_lists_model_rules_and_statuses() {
+        let status = json!({
+            "channelId": "custom-1",
+            "config": {
+                "scope": "channel",
+                "windowMode": "fixed",
+                "rpm": 60,
+                "modelRules": [
+                    {
+                        "modelId": "gpt-4",
+                        "scope": "per_credential",
+                        "windowMode": "sliding",
+                        "rpm": 5,
+                        "maxConcurrent": 2
+                    }
+                ]
+            },
+            "exhausted": false,
+            "overall": {
+                "subjectKey": "",
+                "exhausted": false,
+                "rpm": { "current": 1, "limit": 60 }
+            },
+            "subjects": [],
+            "models": [
+                {
+                    "modelId": "gpt-4",
+                    "scope": "per_credential",
+                    "windowMode": "sliding",
+                    "exhausted": false,
+                    "overall": null,
+                    "subjects": [
+                        {
+                            "subjectKey": "model:gpt-4|acct:demo",
+                            "label": "Demo",
+                            "exhausted": true,
+                            "rpm": { "current": 5, "limit": 5 }
+                        }
+                    ]
+                }
+            ]
+        });
+        let lines = format_rate_limit_human(status.as_object().unwrap()).expect("status lines");
+        let text = lines.join("\n");
+        assert!(text.contains("channel:        custom-1  [available]"), "{text}");
+        assert!(text.contains("config:         rpm=60 (scope=channel, window=fixed)"), "{text}");
+        assert!(
+            text.contains("model gpt-4: rpm=5 maxConcurrent=2 (scope=per_credential, window=sliding)"),
+            "{text}"
+        );
+        assert!(text.contains("overall:        channel: rpm=1/60"), "{text}");
+        assert!(
+            text.contains("model gpt-4: available (scope=per_credential, window=sliding)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("subject:    model:gpt-4|acct:demo (Demo): rpm=5/5 [exhausted]"),
+            "{text}"
+        );
+
+        let list = json!({ "statuses": { "custom-1": status } });
+        let lines = format_rate_limit_human(list.as_object().unwrap()).expect("list lines");
+        assert!(lines
+            .iter()
+            .any(|line| line.contains("model gpt-4: available")));
+
+        let set = json!({ "channelId": "custom-1", "rateLimit": status["config"].clone() });
+        let lines = format_rate_limit_human(set.as_object().unwrap()).expect("set lines");
+        let text = lines.join("\n");
+        assert!(text.contains("rate limit: rpm=60 (scope=channel, window=fixed)"), "{text}");
+        assert!(
+            text.contains("model gpt-4: rpm=5 maxConcurrent=2 (scope=per_credential, window=sliding)"),
+            "{text}"
+        );
     }
 }

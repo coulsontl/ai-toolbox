@@ -1212,6 +1212,7 @@ mod tests {
             updated_at: String::new(),
             usage_query: None,
             proxy: None,
+            rate_limit: None,
         }
     }
 
@@ -1364,6 +1365,7 @@ mod tests {
                 enabled: Some(true),
                 remark: None,
                 proxy: None,
+                rate_limit: None,
             },
         )
         .expect("create channel");

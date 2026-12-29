@@ -553,6 +553,7 @@ fn create_test_custom_channel_with_protocol(
             remark: None,
             usage_query: None,
             proxy: None,
+            rate_limit: None,
         },
     )
     .expect("create custom channel")
@@ -3400,6 +3401,7 @@ fn model_router_skips_a_custom_channel_whose_model_was_removed() {
             remark: None,
             usage_query: None,
             proxy: None,
+            rate_limit: None,
         },
     )
     .expect("remove the routed model from the custom channel");

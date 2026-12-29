@@ -57,6 +57,7 @@ fn create_channel(db: &SqliteDbState, protocol: &str, base_url: &str, model_id: 
             enabled: None,
             remark: None,
             proxy: None,
+            rate_limit: None,
         },
     )
     .expect("create custom channel")

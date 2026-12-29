@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::plugins::channel_rate_limit::ChannelRateLimitConfig;
 use crate::plugins::custom_channels::CustomChannelView;
 use crate::plugins::search_hub::types::PluginSearchConfig;
 use crate::settings::proxy_pool::ProxySelection;
@@ -1621,6 +1622,11 @@ pub struct PluginSettings {
     /// stored map.
     #[serde(default)]
     pub provider_proxies: HashMap<String, ProxySelection>,
+    /// Explicit per-channel rate limit configurations, keyed by provider id.
+    /// Written by `store::set_provider_rate_limit`; the generic settings save
+    /// preserves the stored map.
+    #[serde(default)]
+    pub provider_rate_limits: HashMap<String, ChannelRateLimitConfig>,
     /// Whether the background pass checks enabled, unpinned npm plugins.
     #[serde(default)]
     pub auto_update_enabled: bool,
@@ -1718,6 +1724,7 @@ impl Default for PluginSettings {
             provider_account_strategy: HashMap::new(),
             provider_tags: HashMap::new(),
             provider_proxies: HashMap::new(),
+            provider_rate_limits: HashMap::new(),
             auto_update_enabled: false,
             auto_update_interval_hours: default_auto_update_interval_hours(),
             last_auto_update_check_at: None,

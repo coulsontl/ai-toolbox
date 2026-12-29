@@ -18,6 +18,7 @@ pub mod background_tasks;
 pub mod builtin_plugins;
 pub mod bun_host;
 pub mod bun_runtime;
+pub mod channel_rate_limit;
 pub mod channel_usage;
 pub mod checkin;
 pub mod cli_integration;
@@ -74,6 +75,7 @@ use crate::http_client;
 use api_keys::ApiKeyRuntime;
 use bun_host::BunHost;
 use bun_runtime::BunRuntime;
+use channel_rate_limit::ChannelRateLimitRuntime;
 use gateway_bridge::PluginGatewayState;
 use middleware_rt::MiddlewareRuntime;
 use model_router::ModelRouterRuntime;
@@ -106,6 +108,8 @@ pub struct PluginManager {
     tasks: Arc<tasks::TaskScheduler>,
     /// Check-in orchestration scheduler and its in-flight account claims.
     checkin: Arc<checkin::CheckinScheduler>,
+    /// Per-channel / per-credential rate limit windows and concurrency slots.
+    rate_limiter: Arc<ChannelRateLimitRuntime>,
     page_server: Arc<PluginPageServer>,
     /// Serializes package mutations: installs, uninstalls, record edits,
     /// reloads and update checks. Background updates use `try_lock`.
@@ -181,6 +185,9 @@ pub fn verify_gateway_host_token(candidate: &str) -> bool {
 impl PluginManager {
     pub fn new(db: SqliteDbState, app_data_dir: PathBuf) -> PluginManagerState {
         let paths = PluginPaths::new(app_data_dir);
+        let rate_limiter = Arc::new(ChannelRateLimitRuntime::new(
+            paths.channel_rate_limit_state_path(),
+        ));
         let bun = Arc::new(BunRuntime::new(db.clone(), paths.clone()));
         let host = Arc::new(BunHost::new(db.clone(), paths.clone(), bun.clone()));
         // Middleware `console.*` output goes to the same runtime log ring the
@@ -229,6 +236,7 @@ impl PluginManager {
             readers,
             tasks: Arc::new(tasks::TaskScheduler::new()),
             checkin: Arc::new(checkin::CheckinScheduler::new()),
+            rate_limiter,
             page_server: Arc::new(PluginPageServer::new()),
             update_lock: tokio::sync::Mutex::new(()),
             market_refresh_failures: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -300,6 +308,11 @@ impl PluginManager {
         &self.checkin
     }
 
+    /// Per-channel / per-credential rate limit runtime shared with the gateway.
+    pub fn rate_limiter(&self) -> &Arc<ChannelRateLimitRuntime> {
+        &self.rate_limiter
+    }
+
     /// Stop every plugin-owned runtime before a backup restore overwrites
     /// plugin files.
     ///
@@ -313,6 +326,9 @@ impl PluginManager {
         self.checkin.stop_for_restore();
         self.readers.shutdown_all();
         self.search_hub.clear_cache();
+        if let Err(error) = self.rate_limiter.flush_if_dirty() {
+            log::warn!("Failed to flush channel rate limit state before restore: {error}");
+        }
         self.host.stop_for_restore().await;
     }
 
@@ -450,6 +466,10 @@ pub fn invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
         commands::plugins_set_account_proxy,
         commands::plugins_set_provider_tags,
         commands::plugins_bulk_manage_channel_tags,
+        commands::plugins_set_channel_rate_limit,
+        commands::plugins_get_channel_rate_limit_status,
+        commands::plugins_list_channel_rate_limit_statuses,
+        commands::plugins_reset_channel_rate_limit,
         commands::plugins_reorder_accounts,
         commands::plugins_account_set_enabled,
         commands::plugins_set_provider_option,

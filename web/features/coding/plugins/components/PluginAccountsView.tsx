@@ -19,6 +19,7 @@ import {
   Check,
   ChevronDown,
   CircleAlert,
+  Gauge,
   GripVertical,
   KeyRound,
   MoreHorizontal,
@@ -67,6 +68,7 @@ import {
   checkinPluginAccount,
   deleteCustomChannel,
   getCheckinSnapshot,
+  listChannelRateLimitStatuses,
   listCustomChannels,
   listCustomChannelQuotas,
   listPluginAccounts,
@@ -74,7 +76,10 @@ import {
   setPluginChannelSort,
   updateCustomChannel,
   type BulkManageChannelTagsResult,
+  type ChannelModelRateLimitRule,
   type ChannelQuotaRecord,
+  type ChannelRateLimitConfig,
+  type ChannelRateLimitStatus,
   type CheckinAccountSlotView,
   type CheckinChangedEventPayload,
   type CheckinScheduleSnapshot,
@@ -85,6 +90,7 @@ import {
   type PluginListSortMode,
   type PluginListSortState,
   type PluginProviderRow,
+  type ModelRateLimitStatus,
   type RegisteredPluginAction,
   type RegisteredPluginPanel,
 } from '@/services';
@@ -130,6 +136,15 @@ import {
   summarizeCheckinHeaderBadge,
 } from '../utils/checkinHelpers';
 import {
+  formatModelRuleSummaryChips,
+  formatRateLimitSummaryChips,
+  formatResetCountdown,
+  formatSubjectRateLimitChips,
+  getRateLimitSeverity,
+  hasActiveRateLimit,
+  type RateLimitSummaryChip,
+} from '../utils/rateLimitHelpers';
+import {
   invalidatePluginProvidersCache,
   loadPluginProvidersShared,
   refreshPluginProvidersShared,
@@ -153,6 +168,7 @@ import ChannelColumnSettings, {
 import ChannelFacetedFilter, { type FacetedFilterOption } from './ChannelFacetedFilter';
 import facetedStyles from './ChannelFacetedFilter.module.less';
 import CheckinOrchestrationModal from './CheckinOrchestrationModal';
+import ChannelRateLimitModal from './ChannelRateLimitModal';
 import CustomChannelEditorModal from './CustomChannelEditorModal';
 import CustomChannelEndpointsModal from './CustomChannelEndpointsModal';
 import CustomChannelKeysModal from './CustomChannelKeysModal';
@@ -388,6 +404,18 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
   const [quotaRecordsByChannelId, setQuotaRecordsByChannelId] = React.useState<
     Map<string, ChannelQuotaRecord>
   >(() => new Map());
+  const [rateLimitStatuses, setRateLimitStatuses] = React.useState<
+    Record<string, ChannelRateLimitStatus>
+  >({});
+  const [rateLimitTarget, setRateLimitTarget] = React.useState<{
+    channelId: string;
+    channelName: string;
+    credentialLabel: 'account' | 'apiKey';
+    kind: 'custom' | 'plugin';
+    config: ChannelRateLimitConfig | null;
+    availableModels: Array<{ id: string; name?: string; apiId?: string }>;
+  } | null>(null);
+  const rateLimitStatusSeqRef = React.useRef(0);
   const [refreshingQuotaChannelIds, setRefreshingQuotaChannelIds] = React.useState<Set<string>>(
     () => new Set(),
   );
@@ -472,6 +500,25 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
     profileDisabled: t('plugins.accounts.proxy.badgeProfileDisabled'),
     profileMissing: t('plugins.accounts.proxy.badgeProfileMissing'),
   }), [t]);
+
+  const rateLimitChipLabels = React.useMemo(() => ({
+    concurrency: t('plugins.accounts.rateLimit.dimension.concurrency'),
+    modelRules: t('plugins.accounts.rateLimit.modelRulesChip'),
+  }), [t]);
+
+  const reloadRateLimitStatuses = React.useCallback(async () => {
+    const seq = rateLimitStatusSeqRef.current + 1;
+    rateLimitStatusSeqRef.current = seq;
+    try {
+      const next = await listChannelRateLimitStatuses();
+      if (seq !== rateLimitStatusSeqRef.current) {
+        return;
+      }
+      setRateLimitStatuses(next ?? {});
+    } catch {
+      // Live counters are optional decoration; keep the table working silently.
+    }
+  }, []);
 
   const reloadCheckinSnapshot = React.useCallback(async () => {
     const seq = checkinSnapshotSeqRef.current + 1;
@@ -617,12 +664,13 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
       },
     );
 
-    // Fast lane: local SQLite queries (~5ms) for custom channels, accounts and
-    // quota snapshots.
-    const [customResult, accountsResult, quotasResult] = await Promise.allSettled([
+    // Fast lane: local SQLite queries (~5ms) for custom channels, accounts,
+    // quota snapshots and live rate limit counters.
+    const [customResult, accountsResult, quotasResult, rateLimitsResult] = await Promise.allSettled([
       listCustomChannels(),
       listPluginAccounts(),
       listCustomChannelQuotas(),
+      listChannelRateLimitStatuses(),
     ]);
     if (seq !== loadSeqRef.current) {
       return;
@@ -650,6 +698,10 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
       setQuotaRecordsByChannelId(new Map(
         quotasResult.value.map((record) => [record.channelId, record]),
       ));
+    }
+
+    if (rateLimitsResult.status === 'fulfilled') {
+      setRateLimitStatuses(rateLimitsResult.value ?? {});
     }
 
     if (!manual) {
@@ -1736,6 +1788,7 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
     setEditorChannel(null);
     clearCustomChannelParams(saved.id);
     message.success(t('plugins.accounts.custom.saved'));
+    void reloadRateLimitStatuses();
     void notifyCustomChannelsChanged();
   };
 
@@ -1762,6 +1815,49 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
     void notifyCustomChannelsChanged();
   };
 
+  const openRateLimitModal = React.useCallback((target: {
+    channelId: string;
+    channelName: string;
+    credentialLabel: 'account' | 'apiKey';
+    kind: 'custom' | 'plugin';
+    config: ChannelRateLimitConfig | null;
+    availableModels: Array<{ id: string; name?: string; apiId?: string }>;
+  }) => {
+    setRateLimitTarget(target);
+  }, []);
+
+  const handleRateLimitSaved = React.useCallback((
+    channelId: string,
+    config: ChannelRateLimitConfig | null,
+    nextStatus: ChannelRateLimitStatus | null,
+  ) => {
+    setCustomChannels((current) => current.map((channel) => (
+      channel.id === channelId ? { ...channel, rateLimit: config } : channel
+    )));
+    setPluginProviders((current) => current.map((provider) => (
+      provider.id === channelId ? { ...provider, rateLimit: config } : provider
+    )));
+    setRateLimitStatuses((current) => {
+      const next = { ...current };
+      if (config) {
+        if (nextStatus) {
+          next[channelId] = nextStatus;
+        }
+      } else {
+        delete next[channelId];
+      }
+      return next;
+    });
+    if (config && !nextStatus) {
+      void reloadRateLimitStatuses();
+    }
+    invalidatePluginProvidersCache();
+    const isCustom = customChannels.some((channel) => channel.id === channelId);
+    if (isCustom) {
+      void notifyCustomChannelsChanged();
+    }
+  }, [customChannels, notifyCustomChannelsChanged, reloadRateLimitStatuses]);
+
   const handleCustomChannelMenu = (
     channel: CustomChannelView,
     provider: PluginProviderRow,
@@ -1773,6 +1869,20 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
         break;
       case 'add-to-cli':
         setAddToCliProvider(provider);
+        break;
+      case 'rate-limit':
+        openRateLimitModal({
+          channelId: channel.id,
+          channelName: channel.name,
+          credentialLabel: 'apiKey',
+          kind: 'custom',
+          config: channel.rateLimit ?? null,
+          availableModels: channel.models.map((model) => ({
+            id: model.id,
+            name: model.name,
+            apiId: model.apiId,
+          })),
+        });
         break;
       case 'overrides':
         setOverrideChannel(channel);
@@ -1839,6 +1949,11 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
       key: 'usage',
       icon: <Wallet size={14} aria-hidden="true" />,
       label: t('plugins.accounts.custom.menu.usage'),
+    },
+    {
+      key: 'rate-limit',
+      icon: <Gauge size={14} aria-hidden="true" />,
+      label: t('plugins.accounts.rateLimit.menuItem'),
     },
     { type: 'divider' },
     {
@@ -1907,6 +2022,9 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
           ));
           setUsageChannel((current) => (
             current?.id === channel.id ? null : current
+          ));
+          setRateLimitTarget((current) => (
+            current?.channelId === channel.id ? null : current
           ));
           setQuotaRecordsByChannelId((current) => {
             if (!current.has(channel.id)) {
@@ -2110,6 +2228,21 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
       void handleCheckinProvider(provider);
       return;
     }
+    if (key === 'rate-limit') {
+      openRateLimitModal({
+        channelId: provider.id,
+        channelName: provider.name || provider.id,
+        credentialLabel: 'account',
+        kind: 'plugin',
+        config: provider.rateLimit ?? null,
+        availableModels: (provider.models ?? []).map((model) => ({
+          id: model.id,
+          name: model.name,
+          apiId: model.apiId,
+        })),
+      });
+      return;
+    }
     if (key.startsWith('plugin-action:')) {
       const actionKey = key.slice('plugin-action:'.length);
       const action = providerMenuActions.find(
@@ -2160,6 +2293,11 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
         key: 'checkin',
         label: t('plugins.accounts.checkinAll'),
         disabled: !provider.checkin || accountCount === 0 || checkinProviderId === provider.id,
+      },
+      {
+        key: 'rate-limit',
+        icon: <Gauge size={14} aria-hidden="true" />,
+        label: t('plugins.accounts.rateLimit.menuItem'),
       },
     ];
     if (providerMenuActions.length > 0 && onTriggerAction) {
@@ -2237,6 +2375,104 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
       ))}
     </div>
   );
+
+  const buildRateLimitTooltipLines = (
+    config: ChannelRateLimitConfig | null,
+    status: ChannelRateLimitStatus | null,
+    chips: RateLimitSummaryChip[],
+  ): string[] => {
+    const lines: string[] = [];
+    const formatChipLiveText = (chip: RateLimitSummaryChip): string => {
+      if (chip.current === null) {
+        return chip.text;
+      }
+      const reset = chip.resetInSecs != null && chip.resetInSecs > 0
+        ? ` · ${t('plugins.accounts.rateLimit.resetIn', {
+          time: formatResetCountdown(chip.resetInSecs, i18n.language),
+        })}`
+        : '';
+      const waiting = chip.waiting != null && chip.waiting > 0
+        ? ` · ${t('plugins.accounts.rateLimit.queueWaiting', { count: chip.waiting })}`
+        : '';
+      return `${chip.label} ${chip.current}/${chip.limit}${reset}${waiting}`;
+    };
+    for (const chip of chips) {
+      lines.push(formatChipLiveText(chip));
+    }
+    if (config?.scope === 'per_credential' && status && status.subjects.length > 0) {
+      for (const subject of status.subjects.slice(0, 4)) {
+        const subjectChips = formatSubjectRateLimitChips(config, subject, rateLimitChipLabels);
+        if (subjectChips.length > 0) {
+          lines.push(
+            `${subject.label || subject.subjectKey}: ${subjectChips.map((chip) => chip.text).join(' · ')}`,
+          );
+        }
+      }
+      if (status.subjects.length > 4) {
+        lines.push(`+${status.subjects.length - 4}`);
+      }
+    }
+    const modelStatuses = status?.models ?? [];
+    if (modelStatuses.length > 0) {
+      const modelRules = config?.modelRules ?? [];
+      const resolveModelRule = (
+        modelStatus: ModelRateLimitStatus,
+      ): ChannelModelRateLimitRule => {
+        const normalizedModelId = modelStatus.modelId.trim().toLowerCase();
+        const matched = modelRules.find(
+          (rule) => rule.modelId.trim().toLowerCase() === normalizedModelId,
+        );
+        if (matched) {
+          return matched;
+        }
+        const subject = modelStatus.overall ?? modelStatus.subjects[0] ?? null;
+        return {
+          modelId: modelStatus.modelId,
+          scope: modelStatus.scope,
+          windowMode: modelStatus.windowMode,
+          rpm: subject?.rpm?.limit ?? null,
+          rph: subject?.rph?.limit ?? null,
+          rpd: subject?.rpd?.limit ?? null,
+          tpm: subject?.tpm?.limit ?? null,
+          maxConcurrent: subject?.concurrency?.maxConcurrent ?? null,
+        };
+      };
+      for (const modelStatus of modelStatuses.slice(0, 4)) {
+        const rule = resolveModelRule(modelStatus);
+        const modelChips = formatModelRuleSummaryChips(
+          rule,
+          modelStatus,
+          rateLimitChipLabels,
+        );
+        const summary = modelChips.map(formatChipLiveText).join(' · ');
+        if (summary) {
+          lines.push(`${modelStatus.modelId}: ${summary}`);
+        }
+        if (modelStatus.scope === 'per_credential') {
+          for (const subject of modelStatus.subjects.slice(0, 2)) {
+            const subjectChips = formatSubjectRateLimitChips(
+              rule,
+              subject,
+              rateLimitChipLabels,
+            );
+            if (subjectChips.length > 0) {
+              lines.push(
+                `${modelStatus.modelId} · ${subject.label || subject.subjectKey}: ${subjectChips.map(formatChipLiveText).join(' · ')}`,
+              );
+            }
+          }
+          if (modelStatus.subjects.length > 2) {
+            lines.push(`+${modelStatus.subjects.length - 2}`);
+          }
+        }
+      }
+      if (modelStatuses.length > 4) {
+        lines.push(`+${modelStatuses.length - 4}`);
+      }
+    }
+    lines.push(t('plugins.accounts.rateLimit.clickToConfigure'));
+    return lines;
+  };
 
   const renderPluginQuotaCell = (provider: PluginProviderRow) => {
     const summary = pluginQuotaSummaryByProvider.get(provider.id);
@@ -2501,6 +2737,75 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
       </div>
     );
 
+    const rowRateLimitConfig = customChannel
+      ? (customChannel.rateLimit ?? null)
+      : (provider.rateLimit ?? null);
+    const rowRateLimitStatus = rateLimitStatuses[provider.id] ?? null;
+    const rowRateLimitEffectiveConfig = rowRateLimitConfig
+      ?? rowRateLimitStatus?.config
+      ?? null;
+    const rowRateLimitChips = formatRateLimitSummaryChips(
+      rowRateLimitEffectiveConfig,
+      rowRateLimitStatus,
+      rateLimitChipLabels,
+    );
+    const rowRateLimitSeverity = hasActiveRateLimit(rowRateLimitEffectiveConfig)
+      ? getRateLimitSeverity(rowRateLimitStatus ?? {
+        channelId: provider.id,
+        config: rowRateLimitEffectiveConfig,
+        exhausted: false,
+        overall: null,
+        subjects: [],
+      })
+      : 'none';
+    const rowRateLimitBadge = rowRateLimitChips.length > 0 ? (
+      <Tooltip
+        title={renderMultilineTooltip(
+          buildRateLimitTooltipLines(
+            rowRateLimitEffectiveConfig,
+            rowRateLimitStatus,
+            rowRateLimitChips,
+          ),
+        )}
+      >
+        <button
+          type="button"
+          className={`${styles.rateLimitBadge} ${
+            rowRateLimitSeverity === 'exhausted'
+              ? styles.rateLimitBadgeExhausted
+              : rowRateLimitSeverity === 'warning'
+                ? styles.rateLimitBadgeWarning
+                : ''
+          }`}
+          aria-label={t('plugins.accounts.rateLimit.badgeAria', {
+            name: provider.name || provider.id,
+          })}
+          onClick={(event) => {
+            event.stopPropagation();
+            openRateLimitModal({
+              channelId: provider.id,
+              channelName: provider.name || provider.id,
+              credentialLabel: customChannel ? 'apiKey' : 'account',
+              kind: customChannel ? 'custom' : 'plugin',
+              config: rowRateLimitEffectiveConfig,
+              availableModels: (customChannel ? customChannel.models : provider.models ?? [])
+                .map((model) => ({
+                  id: model.id,
+                  name: model.name,
+                  apiId: model.apiId,
+                })),
+            });
+          }}
+        >
+          <Gauge size={11} aria-hidden="true" />
+          <span className={styles.rateLimitBadgeText}>
+            {rowRateLimitChips[0].text}
+            {rowRateLimitChips.length > 1 ? ` +${rowRateLimitChips.length - 1}` : ''}
+          </span>
+        </button>
+      </Tooltip>
+    ) : null;
+
     const cells = (
       <>
         {bulkMode ? (
@@ -2539,6 +2844,9 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
               </span>
             </span>
           </button>
+          {rowRateLimitBadge ? (
+            <div className={styles.channelRateLimitRow}>{rowRateLimitBadge}</div>
+          ) : null}
         </div>
 
         {columnVisibility.source ? (
@@ -3412,6 +3720,21 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
           ]);
         }}
         onOpenModelTest={(provider) => setTestProvider(provider)}
+        rateLimitStatus={selectedPluginProvider
+          ? rateLimitStatuses[selectedPluginProvider.id] ?? null
+          : null}
+        onOpenRateLimit={(provider) => openRateLimitModal({
+          channelId: provider.id,
+          channelName: provider.name || provider.id,
+          credentialLabel: 'account',
+          kind: 'plugin',
+          config: provider.rateLimit ?? null,
+          availableModels: (provider.models ?? []).map((model) => ({
+            id: model.id,
+            name: model.name,
+            apiId: model.apiId,
+          })),
+        })}
         onClose={() => setDetailProvider(null)}
         usageRefreshNonce={usageRefreshNonce}
       />
@@ -3530,6 +3853,22 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
         provider={addToCliProvider}
         accounts={addToCliAccounts}
         onClose={() => setAddToCliProvider(null)}
+      />
+
+      <ChannelRateLimitModal
+        open={active && Boolean(rateLimitTarget)}
+        channelId={rateLimitTarget?.channelId ?? null}
+        channelName={rateLimitTarget?.channelName ?? ''}
+        credentialLabel={rateLimitTarget?.credentialLabel ?? 'account'}
+        initialConfig={rateLimitTarget?.config ?? null}
+        availableModels={rateLimitTarget?.availableModels ?? []}
+        onClose={() => {
+          setRateLimitTarget(null);
+          // Resets/clears happen inside the modal; refresh the table snapshot
+          // so row badges never keep stale counters after closing.
+          void reloadRateLimitStatuses();
+        }}
+        onSaved={handleRateLimitSaved}
       />
     </div>
   );

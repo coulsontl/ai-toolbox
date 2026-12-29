@@ -42,6 +42,7 @@ use crate::plugins::model_router;
 use crate::plugins::paths::PluginPaths;
 use crate::plugins::test_runs::{append_test_run, TestRunRecord, TestRunRequest, TestRunResponse};
 use crate::plugins::types::{normalize_channel_tags, normalize_channel_tags_lenient};
+use super::channel_rate_limit::{normalize_rate_limit_config, ChannelRateLimitConfig};
 use crate::plugins::PluginManagerState;
 use crate::settings::proxy_pool::{normalize_proxy_selection, ProxySelection};
 use super::channel_usage::types::{CustomChannelUsageQueryConfig, CustomChannelUsageQueryView};
@@ -274,6 +275,9 @@ pub struct CustomChannelRecord {
     /// Per-channel proxy selection override.
     #[serde(default)]
     pub proxy: Option<ProxySelection>,
+    /// Per-channel rate limit configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit: Option<ChannelRateLimitConfig>,
     #[serde(default)]
     pub created_at: String,
     #[serde(default)]
@@ -366,6 +370,9 @@ pub struct CustomChannelView {
     /// Per-channel proxy selection override.
     #[serde(default)]
     pub proxy: Option<ProxySelection>,
+    /// Per-channel rate limit configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit: Option<ChannelRateLimitConfig>,
     pub referenced_route_count: usize,
     pub created_at: String,
     pub updated_at: String,
@@ -415,6 +422,9 @@ pub struct CustomChannelCreateInput {
     /// Per-channel proxy selection override.
     #[serde(default)]
     pub proxy: Option<ProxySelection>,
+    /// Optional initial rate limit configuration.
+    #[serde(default)]
+    pub rate_limit: Option<ChannelRateLimitConfig>,
 }
 
 /// Partial update payload. Omitted fields keep their stored value; an omitted
@@ -478,6 +488,10 @@ pub struct CustomChannelUpdateInput {
     /// `inherit` clears it.
     #[serde(default)]
     pub proxy: Option<ProxySelection>,
+    /// Per-channel rate limit configuration. Omitted keeps the stored value;
+    /// an all-empty configuration clears it.
+    #[serde(default)]
+    pub rate_limit: Option<ChannelRateLimitConfig>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -590,6 +604,8 @@ pub struct CustomChannelEndpoint {
     pub models: Vec<CustomChannelModel>,
     /// Per-channel proxy selection override, applied to gateway requests.
     pub proxy: Option<ProxySelection>,
+    /// Per-channel rate limit configuration, applied by the gateway.
+    pub rate_limit: Option<ChannelRateLimitConfig>,
 }
 
 /// One gateway channel endpoint: either the Bun-hosted plugin bridge or a
@@ -609,6 +625,7 @@ pub struct CustomChannelKeyPlan {
     pub provider_id: String,
     pub key_strategy: String,
     pub api_keys: Vec<String>,
+    pub rate_limit: Option<ChannelRateLimitConfig>,
 }
 
 impl CustomChannelKeyPlan {
@@ -617,6 +634,7 @@ impl CustomChannelKeyPlan {
             provider_id: endpoint.provider_id.clone(),
             key_strategy: endpoint.key_strategy.clone(),
             api_keys: endpoint.api_keys.clone(),
+            rate_limit: endpoint.rate_limit.clone(),
         }
     }
 }
@@ -2160,6 +2178,25 @@ fn write_custom_channel(db: &SqliteDbState, record: &CustomChannelRecord) -> Res
     db.with_conn(|conn| write_custom_channel_in_conn(conn, record))
 }
 
+/// Replace a custom channel's rate limit configuration and return the
+/// normalized value (`None` clears it).
+pub fn set_custom_channel_rate_limit(
+    db: &SqliteDbState,
+    id: &str,
+    rate_limit: Option<ChannelRateLimitConfig>,
+) -> Result<Option<ChannelRateLimitConfig>, String> {
+    let id = id.trim();
+    if id.is_empty() {
+        return Err("Custom channel id cannot be empty".to_string());
+    }
+    let normalized = normalize_rate_limit_config(rate_limit)?;
+    let mut record = get_custom_channel_record(db, id)?
+        .ok_or_else(|| format!("Custom channel '{id}' was not found"))?;
+    record.rate_limit = normalized.clone();
+    write_custom_channel(db, &record)?;
+    Ok(normalized)
+}
+
 /// Replace a custom channel's usage/query config and return the sanitized view.
 pub(crate) fn set_custom_channel_usage_query(
     db: &SqliteDbState,
@@ -2242,6 +2279,7 @@ fn view_from_record(
         enabled: record.enabled,
         remark: record.remark.clone(),
         proxy: record.proxy.clone(),
+        rate_limit: record.rate_limit.clone(),
         referenced_route_count,
         created_at: record.created_at.clone(),
         updated_at: record.updated_at.clone(),
@@ -2314,6 +2352,7 @@ fn build_create_record(
         enabled: input.enabled.unwrap_or(true),
         remark: input.remark.unwrap_or_default().trim().to_string(),
         proxy: normalize_proxy_selection(input.proxy)?,
+        rate_limit: normalize_rate_limit_config(input.rate_limit)?,
         created_at: String::new(),
         updated_at: String::new(),
     })
@@ -2434,6 +2473,9 @@ fn apply_update(
     }
     if let Some(proxy) = input.proxy {
         record.proxy = normalize_proxy_selection(Some(proxy))?;
+    }
+    if let Some(rate_limit) = input.rate_limit {
+        record.rate_limit = normalize_rate_limit_config(Some(rate_limit))?;
     }
     Ok(record)
 }
@@ -2845,6 +2887,7 @@ pub struct CustomChannelRequestEndpoint {
     pub upstream_model_id: Option<String>,
     pub models: Vec<CustomChannelModel>,
     pub proxy: Option<ProxySelection>,
+    pub rate_limit: Option<ChannelRateLimitConfig>,
 }
 
 /// Resolve one custom channel endpoint for `request_type`.
@@ -2943,6 +2986,7 @@ pub fn resolve_custom_channel_endpoint_for_request(
         upstream_model_id,
         models: record.models.clone(),
         proxy: record.proxy.clone(),
+        rate_limit: record.rate_limit.clone(),
     })
 }
 
@@ -2997,6 +3041,7 @@ pub fn resolve_custom_channel_endpoint(
         upstream_model_id: endpoint.upstream_model_id,
         models: endpoint.models,
         proxy: endpoint.proxy,
+        rate_limit: endpoint.rate_limit,
     })
 }
 
@@ -3928,6 +3973,11 @@ pub fn plugins_create_custom_channel<R: crate::host::Runtime>(
     input: CustomChannelCreateInput,
 ) -> Result<CustomChannelView, String> {
     let view = create_custom_channel(db.inner(), input)?;
+    if let Some(manager) = app.try_state::<PluginManagerState>() {
+        manager
+            .rate_limiter()
+            .sync_channel_config(&view.id, view.rate_limit.as_ref());
+    }
     let _ = app.emit("config-changed", "window");
     let _ = app.emit("config-changed", "custom-channels");
     Ok(view)
@@ -3942,6 +3992,9 @@ pub fn plugins_update_custom_channel<R: crate::host::Runtime>(
     let channel_id = input.id.trim().to_string();
     let view = update_custom_channel(db.inner(), input)?;
     if let Some(manager) = app.try_state::<PluginManagerState>() {
+        manager
+            .rate_limiter()
+            .sync_channel_config(&view.id, view.rate_limit.as_ref());
         if let Ok(Some(record)) = get_custom_channel_record(db.inner(), &channel_id) {
             let mut valid_keys = record.effective_api_keys();
             if let Some(extra_key) = record
@@ -3973,6 +4026,8 @@ pub fn plugins_delete_custom_channel<R: crate::host::Runtime>(
 ) -> Result<DeleteCustomChannelResult, String> {
     let result = delete_custom_channel(db.inner(), &id)?;
     if let Some(manager) = app.try_state::<PluginManagerState>() {
+        manager.rate_limiter().sync_channel_config(&result.id, None);
+        let _ = manager.rate_limiter().reset_channel(&result.id, None);
         if let Err(error) =
             super::channel_usage::cache::clear_channel(manager.paths(), &result.id)
         {
@@ -4057,6 +4112,7 @@ mod tests {
             remark: None,
             usage_query: None,
             proxy: None,
+            rate_limit: None,
         }
     }
 
@@ -4080,6 +4136,7 @@ mod tests {
             remark: None,
             usage_query: None,
             proxy: None,
+            rate_limit: None,
         }
     }
 
@@ -4264,6 +4321,154 @@ mod tests {
         }))
         .unwrap();
         assert!(legacy.tags.is_empty());
+    }
+
+    #[test]
+    fn custom_channel_rate_limit_persists_updates_clears_and_reaches_endpoints() {
+        use crate::plugins::channel_rate_limit::{RateLimitScope, RateLimitWindowMode};
+        let db = test_db();
+        let config = ChannelRateLimitConfig {
+            scope: RateLimitScope::PerCredential,
+            window_mode: RateLimitWindowMode::Sliding,
+            rpm: Some(10),
+            rph: Some(100),
+            rpd: None,
+            tpm: None,
+            max_concurrent: Some(2),
+            queue_size: Some(1),
+            queue_timeout_ms: Some(500),
+            model_rules: Vec::new(),
+        };
+        let view = create_custom_channel(
+            &db,
+            CustomChannelCreateInput {
+                rate_limit: Some(config.clone()),
+                ..create_input("Limited", "openai-chat", "https://api.example.com")
+            },
+        )
+        .unwrap();
+        assert_eq!(view.rate_limit, Some(config.clone()));
+        let record = get_custom_channel_record(&db, &view.id).unwrap().unwrap();
+        assert_eq!(record.rate_limit, Some(config.clone()));
+        let value = serde_json::to_value(&view).unwrap();
+        assert_eq!(value["rateLimit"]["scope"], "per_credential");
+        assert_eq!(value["rateLimit"]["windowMode"], "sliding");
+        assert_eq!(value["rateLimit"]["maxConcurrent"], 2);
+        assert_eq!(value["rateLimit"]["queueSize"], 1);
+        assert_eq!(value["rateLimit"]["queueTimeoutMs"], 500);
+
+        // Omitted keeps the stored config.
+        let updated = update_custom_channel(
+            &db,
+            CustomChannelUpdateInput {
+                name: Some("Renamed".to_string()),
+                ..update_only(&view.id)
+            },
+        )
+        .unwrap();
+        assert_eq!(updated.rate_limit, Some(config.clone()));
+
+        // Passing an all-zero configuration clears it.
+        let cleared = update_custom_channel(
+            &db,
+            CustomChannelUpdateInput {
+                rate_limit: Some(ChannelRateLimitConfig {
+                    rpm: Some(0),
+                    ..ChannelRateLimitConfig::default()
+                }),
+                ..update_only(&view.id)
+            },
+        )
+        .unwrap();
+        assert_eq!(cleared.rate_limit, None);
+        assert_eq!(
+            get_custom_channel_record(&db, &view.id)
+                .unwrap()
+                .unwrap()
+                .rate_limit,
+            None
+        );
+
+        // Dedicated writer normalizes, rejects invalid input and preserves the
+        // stored value on failure.
+        let saved = set_custom_channel_rate_limit(&db, &view.id, Some(config.clone())).unwrap();
+        assert_eq!(saved, Some(config.clone()));
+        assert_eq!(
+            get_custom_channel_record(&db, &view.id)
+                .unwrap()
+                .unwrap()
+                .rate_limit,
+            Some(config.clone())
+        );
+        let error = set_custom_channel_rate_limit(
+            &db,
+            &view.id,
+            Some(ChannelRateLimitConfig {
+                queue_size: Some(2),
+                ..ChannelRateLimitConfig::default()
+            }),
+        )
+        .unwrap_err();
+        assert!(error.contains("maxConcurrent"), "{error}");
+        assert_eq!(
+            get_custom_channel_record(&db, &view.id)
+                .unwrap()
+                .unwrap()
+                .rate_limit,
+            Some(config.clone())
+        );
+        assert!(set_custom_channel_rate_limit(&db, "custom-missing", Some(config.clone())).is_err());
+        assert!(set_custom_channel_rate_limit(&db, "  ", Some(config.clone())).is_err());
+
+        // Endpoint resolution carries the config to the gateway.
+        let endpoint = resolve_custom_channel_endpoint(&db, &view.id, "model-a", None).unwrap();
+        assert_eq!(endpoint.rate_limit, Some(config.clone()));
+        let request_endpoint = resolve_custom_channel_endpoint_for_request(
+            &db,
+            &view.id,
+            "model-a",
+            GatewayRequestType::Chat,
+            None,
+        )
+        .unwrap();
+        assert_eq!(request_endpoint.rate_limit, Some(config.clone()));
+
+        assert_eq!(
+            set_custom_channel_rate_limit(&db, &view.id, None).unwrap(),
+            None
+        );
+        assert_eq!(
+            get_custom_channel_record(&db, &view.id)
+                .unwrap()
+                .unwrap()
+                .rate_limit,
+            None
+        );
+
+        // Create rejects invalid rate limit configs.
+        let error = create_custom_channel(
+            &db,
+            CustomChannelCreateInput {
+                rate_limit: Some(ChannelRateLimitConfig {
+                    queue_timeout_ms: Some(100),
+                    ..ChannelRateLimitConfig::default()
+                }),
+                ..create_input("Invalid", "openai-chat", "https://api.example.com")
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("maxConcurrent"), "{error}");
+
+        // Legacy records default to no rate limit.
+        let legacy: CustomChannelRecord = serde_json::from_value(serde_json::json!({
+            "id": "custom-legacy-rate",
+            "name": "Legacy",
+            "protocol": "openai-chat",
+            "baseUrl": "https://api.example.com",
+            "apiKey": "sk-old",
+        }))
+        .unwrap();
+        assert_eq!(legacy.rate_limit, None);
     }
 
     #[test]

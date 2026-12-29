@@ -930,6 +930,93 @@ export interface PluginProviderAccount {
   listError: string;
 }
 
+/** Which traffic bucket a channel rate limit applies to. */
+export type RateLimitScope = 'channel' | 'per_credential';
+
+/** How long-window (`rph` / `rpd`) rate limit counters reset. */
+export type RateLimitWindowMode = 'fixed' | 'sliding';
+
+/** Per-model rate limit rule layered on top of the channel default (both apply when set). */
+export interface ChannelModelRateLimitRule {
+  modelId: string;
+  scope: RateLimitScope;
+  windowMode: RateLimitWindowMode;
+  rpm?: number | null;
+  rph?: number | null;
+  rpd?: number | null;
+  tpm?: number | null;
+  maxConcurrent?: number | null;
+  queueSize?: number | null;
+  queueTimeoutMs?: number | null;
+}
+
+/** Persisted rate limit configuration of one channel (plugin provider or custom channel). */
+export interface ChannelRateLimitConfig {
+  scope: RateLimitScope;
+  windowMode: RateLimitWindowMode;
+  rpm?: number | null;
+  rph?: number | null;
+  rpd?: number | null;
+  tpm?: number | null;
+  maxConcurrent?: number | null;
+  queueSize?: number | null;
+  queueTimeoutMs?: number | null;
+  /** Optional per-model rules layered on top of the channel default (both apply when set). */
+  modelRules?: ChannelModelRateLimitRule[];
+}
+
+/** Live usage of one configured rate dimension. */
+export interface ChannelRateLimitDimensionStatus {
+  current: number;
+  limit: number;
+  remaining: number;
+  resetInSecs?: number | null;
+  exhausted: boolean;
+}
+
+/** Live usage of one subject's concurrency limiter. */
+export interface ChannelConcurrencyStatus {
+  inFlight: number;
+  waiting: number;
+  maxConcurrent: number;
+  queueSize?: number | null;
+  queueTimeoutMs?: number | null;
+  exhausted: boolean;
+}
+
+/** Live status of one subject (the whole channel or one account / API key). */
+export interface SubjectRateLimitStatus {
+  subjectKey: string;
+  label?: string | null;
+  exhausted: boolean;
+  rpm?: ChannelRateLimitDimensionStatus | null;
+  rph?: ChannelRateLimitDimensionStatus | null;
+  rpd?: ChannelRateLimitDimensionStatus | null;
+  tpm?: ChannelRateLimitDimensionStatus | null;
+  concurrency?: ChannelConcurrencyStatus | null;
+}
+
+/** Live rate limit status of one per-model rule of a channel. */
+export interface ModelRateLimitStatus {
+  modelId: string;
+  scope: RateLimitScope;
+  windowMode: RateLimitWindowMode;
+  exhausted: boolean;
+  overall?: SubjectRateLimitStatus | null;
+  subjects: SubjectRateLimitStatus[];
+}
+
+/** Live rate limit status of one channel. */
+export interface ChannelRateLimitStatus {
+  channelId: string;
+  config?: ChannelRateLimitConfig | null;
+  exhausted: boolean;
+  overall?: SubjectRateLimitStatus | null;
+  subjects: SubjectRateLimitStatus[];
+  /** Per-model live statuses for configured model rules. */
+  models?: ModelRateLimitStatus[];
+}
+
 /** One provider row returned by the plugin host's `providers` method. */
 export interface PluginProviderRow {
   id: string;
@@ -971,6 +1058,8 @@ export interface PluginProviderRow {
   accountStrategy?: ChannelScheduleStrategy;
   /** Channel-level proxy override; missing/inherit falls back to the global proxy. */
   proxy?: ProxySelection | null;
+  /** Channel-level rate limit configuration; missing/null disables limiting. */
+  rateLimit?: ChannelRateLimitConfig | null;
   signedIn: boolean;
   authType: string;
   accountId: string;
@@ -2237,6 +2326,38 @@ export const setPluginProviderTags = (
 ): Promise<string[]> =>
   invoke<string[]>('plugins_set_provider_tags', { providerId, tags });
 
+/** Persist one channel's rate limit configuration (custom channel or plugin provider). */
+export const setChannelRateLimit = (
+  channelId: string,
+  rateLimit: ChannelRateLimitConfig | null,
+): Promise<ChannelRateLimitConfig | null> =>
+  invoke<ChannelRateLimitConfig | null>('plugins_set_channel_rate_limit', {
+    channelId,
+    rateLimit,
+  });
+
+/** Read the live rate limit status of one channel. */
+export const getChannelRateLimitStatus = (
+  channelId: string,
+): Promise<ChannelRateLimitStatus> =>
+  invoke<ChannelRateLimitStatus>('plugins_get_channel_rate_limit_status', { channelId });
+
+/** Read live rate limit statuses for every channel with limits configured. */
+export const listChannelRateLimitStatuses = (): Promise<
+  Record<string, ChannelRateLimitStatus>
+> =>
+  invoke<Record<string, ChannelRateLimitStatus>>('plugins_list_channel_rate_limit_statuses');
+
+/** Clear rate limit counters for one channel, or one subject when `subjectKey` is set. */
+export const resetChannelRateLimit = (
+  channelId: string,
+  subjectKey?: string | null,
+): Promise<void> =>
+  invoke<void>('plugins_reset_channel_rate_limit', {
+    channelId,
+    subjectKey: subjectKey ?? null,
+  });
+
 /** Persist the channel-level proxy override; `null` restores inheritance. */
 export const setPluginProviderProxy = (
   providerId: string,
@@ -2557,6 +2678,8 @@ export interface CustomChannelView {
   tags: string[];
   /** Channel-level proxy override; missing/inherit falls back to the global proxy. */
   proxy?: ProxySelection | null;
+  /** Channel-level rate limit configuration; missing/null disables limiting. */
+  rateLimit?: ChannelRateLimitConfig | null;
   /** Sanitized usage-query config; absent when the channel has none. */
   usageQuery?: CustomChannelUsageQueryView | null;
   referencedRouteCount: number;
@@ -2772,6 +2895,8 @@ export interface CustomChannelCreateInput {
   autoSyncModelPattern?: string;
   /** Channel-level proxy override; inherit falls back to the global proxy. */
   proxy?: ProxySelection | null;
+  /** Optional initial rate limit configuration. */
+  rateLimit?: ChannelRateLimitConfig | null;
 }
 
 export interface CustomChannelUpdateInput {
@@ -2796,6 +2921,11 @@ export interface CustomChannelUpdateInput {
   autoSyncModelPattern?: string;
   /** Channel-level proxy override; inherit falls back to the global proxy. */
   proxy?: ProxySelection | null;
+  /**
+   * Rate limit configuration. Omitted keeps the stored value; an all-empty
+   * configuration clears it (the backend normalizes zero/null limits to `None`).
+   */
+  rateLimit?: ChannelRateLimitConfig | null;
 }
 
 export interface DeleteCustomChannelResult {

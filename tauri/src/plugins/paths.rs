@@ -159,6 +159,12 @@ impl PluginPaths {
         self.root().join("custom-channel-quotas.json")
     }
 
+    /// `<app_data>/plugins/channel-rate-limit-state.json` — persisted RPH/RPD
+    /// rate-limit buckets (disposable local state, not backed up).
+    pub fn channel_rate_limit_state_path(&self) -> PathBuf {
+        self.root().join("channel-rate-limit-state.json")
+    }
+
     /// `<app_data>/plugins/extension-process-grants.json` — remembered
     /// executable approvals of host extensions.
     pub fn extension_process_grants_path(&self) -> PathBuf {
@@ -382,6 +388,10 @@ mod tests {
         assert_eq!(
             paths.custom_channel_quotas_path(),
             root.join("custom-channel-quotas.json")
+        );
+        assert_eq!(
+            paths.channel_rate_limit_state_path(),
+            root.join("channel-rate-limit-state.json")
         );
         assert_eq!(
             paths.webview_profiles_dir(),

@@ -883,6 +883,7 @@ export function customChannelToProviderRow(channel: CustomChannelView): PluginPr
     name: channel.name,
     tags: channel.tags ?? [],
     proxy: channel.proxy ?? null,
+    rateLimit: channel.rateLimit ?? null,
     npm,
     api: channel.baseUrl,
     methods: [],

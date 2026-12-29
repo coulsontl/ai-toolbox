@@ -1,0 +1,375 @@
+.fields {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.compact {
+  gap: 10px;
+}
+
+// Standard horizontal form row: dark 13px label on the left, controls and
+// their 11px muted hint stacked on the right.
+.formRow {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: 88px minmax(0, 1fr);
+  align-items: start;
+  gap: 12px;
+}
+
+.rowLabel {
+  color: var(--color-text-primary);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 24px;
+}
+
+.rowControl {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.radioGroup {
+  display: flex;
+  min-width: 0;
+  min-height: 24px;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+
+  :global(.ant-radio-wrapper) {
+    margin-inline-end: 0;
+    color: var(--color-text-primary);
+    font-size: 13px;
+    line-height: 24px;
+  }
+}
+
+.fieldHint {
+  color: var(--color-text-tertiary);
+  font-size: 11px;
+  line-height: 16px;
+}
+
+.emptyRuleRow {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.addLimitRow {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+}
+
+.dimensionList {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.dimensionCard {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--pl-border);
+  border-radius: 8px;
+  background: var(--pl-surface);
+}
+
+.dimensionRow,
+.subFieldRow {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 10px;
+}
+
+.dimensionInfo {
+  display: flex;
+  min-width: 0;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.dimensionTitle {
+  color: var(--color-text-primary);
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 18px;
+}
+
+.subFieldLabel {
+  color: var(--color-text-primary);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 18px;
+}
+
+.dimensionDescription {
+  color: var(--color-text-tertiary);
+  font-size: 11px;
+  line-height: 15px;
+}
+
+.dimensionControl {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 6px;
+}
+
+.valueInput {
+  width: 140px;
+  flex: 0 0 auto;
+}
+
+.unit {
+  width: 64px;
+  flex: 0 0 64px;
+  color: var(--color-text-secondary);
+  font-size: 11px;
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+.removeSlot {
+  width: 26px;
+  height: 26px;
+  flex: 0 0 26px;
+}
+
+.concurrencyOptions {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 6px;
+  margin-left: 10px;
+  padding-left: 10px;
+  border-left: 2px solid var(--pl-divider);
+}
+
+// The dropdown menu portals to `document.body`, outside the `--pl-*` theme
+// root, so these labels use the global `--color-*` tokens.
+.addMenuLabel {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 2px;
+  padding: 2px 0;
+}
+
+.addMenuTitle {
+  color: var(--color-text-primary);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 18px;
+}
+
+.addMenuHint {
+  color: var(--color-text-tertiary);
+  font-size: 11px;
+  line-height: 15px;
+}
+
+.modelRulesSection {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 4px;
+  padding-top: 14px;
+  border-top: 1px solid var(--pl-divider);
+}
+
+.modelRulesHeader {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.modelRulesTitle {
+  display: inline-flex;
+  min-width: 0;
+  align-items: center;
+  gap: 6px;
+}
+
+.modelRulesTitleText {
+  color: var(--color-text-primary);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 18px;
+}
+
+.modelRuleCount {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--pl-surface-raised);
+  color: var(--pl-text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 16px;
+}
+
+.modelRuleList {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.modelRuleCard {
+  min-width: 0;
+  border: 1px solid var(--pl-border);
+  border-radius: 8px;
+  background: var(--pl-surface);
+}
+
+.modelRuleHeader {
+  display: flex;
+  min-width: 0;
+  min-height: 30px;
+  align-items: center;
+  gap: 4px;
+  padding: 0 4px 0 8px;
+}
+
+.modelRuleToggle {
+  display: flex;
+  min-width: 0;
+  height: 30px;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: 8px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+
+  &:focus-visible {
+    outline: 2px solid var(--pl-accent-border);
+    outline-offset: 2px;
+    border-radius: 6px;
+  }
+}
+
+.modelRuleId {
+  overflow: hidden;
+  min-width: 0;
+  max-width: 45%;
+  flex: 0 1 auto;
+  color: var(--pl-text-primary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 18px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.modelRuleIdPlaceholder {
+  color: var(--pl-text-muted);
+  font-family: var(--font-sans);
+  font-weight: 400;
+}
+
+.modelRuleMissingBadge {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border: 1px solid var(--pl-warning-border);
+  border-radius: 999px;
+  background: var(--pl-warning-bg);
+  color: var(--pl-warning);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+.modelRuleSummary {
+  overflow: hidden;
+  min-width: 0;
+  flex: 1 1 auto;
+  color: var(--pl-text-secondary);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  line-height: 16px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.modelRuleChevron {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  color: var(--pl-text-muted);
+}
+
+.modelRuleBody {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px 10px 12px;
+  border-top: 1px solid var(--pl-divider);
+
+  // Flatten the dimension rows inside an expanded model rule so they do not
+  // read as cards nested inside the rule card.
+  .dimensionCard {
+    border-color: var(--pl-divider);
+    background: transparent;
+  }
+}
+
+.modelRuleModelInput {
+  width: 100%;
+}
+
+@media (max-width: 640px) {
+  .dimensionRow,
+  .subFieldRow {
+    flex-wrap: wrap;
+  }
+
+  .dimensionControl {
+    margin-left: auto;
+  }
+
+  .concurrencyOptions {
+    margin-left: 0;
+    padding-left: 8px;
+  }
+}
+
+@media (max-width: 520px) {
+  .formRow {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
+  }
+}

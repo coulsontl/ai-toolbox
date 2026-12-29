@@ -140,6 +140,7 @@ fn create_channel(
             enabled: Some(true),
             remark: None,
             proxy: None,
+            rate_limit: None,
         },
     )
     .expect("create custom channel")

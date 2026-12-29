@@ -1,4 +1,7 @@
 mod cache_injector;
+mod channel_rate_limit;
+#[cfg(test)]
+mod channel_rate_limit_tests;
 mod compat;
 mod connectivity_test;
 mod content_encoding;
@@ -944,6 +947,11 @@ impl ProxyGatewayRuntime {
         // stopped UI never keeps showing rows that can no longer finish.
         self.context.live_requests.clear();
         self.context.save_health_registry_now();
+        if let Some(manager) = self.context.plugin_manager.as_ref() {
+            if let Err(error) = manager.rate_limiter().flush_if_dirty() {
+                log::warn!("failed to flush channel rate limit state while stopping gateway: {error}");
+            }
+        }
     }
 }
 
@@ -4460,6 +4468,9 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
             observations: Default::default(),
             live_request: None,
             api_key_id: None,
+            rate_limit_lease: None,
+            rate_limit_recorder: None,
+            rate_limit_rejection: None,
         }
     }
 

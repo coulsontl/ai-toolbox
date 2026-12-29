@@ -7761,6 +7761,7 @@
           "tagsHint": "Tags power list filtering and downstream channel search; optional.",
           "remark": "Remark",
           "remarkPlaceholder": "Optional note about quota, purpose or origin",
+          "advancedOptionsHint": "More advanced settings (rate limits, protocol endpoints, header/body overrides, transform options, and usage queries) can be configured from the \"More\" menu in the channel list.",
           "nameRequired": "Enter a channel name",
           "baseUrlRequired": "Enter a base URL",
           "apiKeyRequired": "Enter an API key",
@@ -8301,6 +8302,112 @@
         "dragHandle": "Drag to reorder {{name}}",
         "saveFailed": "Failed to save sort mode: {{error}}",
         "reorderFailed": "Failed to save channel order: {{error}}"
+      },
+      "rateLimit": {
+        "label": "Rate limit",
+        "menuItem": "Rate limit",
+        "configure": "Rate limit",
+        "title": "Rate limit · {{name}}",
+        "unconfigured": "Not configured",
+        "placeholder": "Unlimited",
+        "scopeLabel": "Scope",
+        "scopeChannel": "Channel-wide (default)",
+        "scopeAccount": "Per account",
+        "scopeApiKey": "Per API key",
+        "scopeChannelHint": "All accounts / API keys in this channel share one rate limit quota",
+        "scopeAccountHint": "Each account has its own quota; when one hits the limit, traffic switches to the next available account",
+        "scopeApiKeyHint": "Each API key has its own quota; when one hits the limit, traffic switches to the next available key",
+        "rulesLabel": "Rate limit rules",
+        "windowModeLabel": "Counting window",
+        "windowFixed": "Fixed hour / calendar day",
+        "windowSliding": "Sliding window",
+        "windowFixedHint": "Applies to RPH and RPD limits: resets automatically at each clock hour and at 00:00 (local time) every day",
+        "windowSlidingHint": "Applies to RPH and RPD limits: counts the rolling past 60 minutes / past 24 hours to smooth bursts across boundaries",
+        "emptyHint": "No rate limit rules yet. Click \"Add limit\" to add the ones you need.",
+        "addLimit": "Add limit",
+        "removeLimit": "Remove {{name}}",
+        "queueSizeHint": "Leave empty for unlimited queueing; enter a positive integer to return 429 when the queue is full",
+        "queueTimeoutHint": "Leave empty to follow the request timeout",
+        "dimensionItems": {
+          "rpm": {
+            "title": "Requests per minute (RPM)",
+            "description": "Limit requests over a sliding 60-second window",
+            "unit": "req/min"
+          },
+          "rph": {
+            "title": "Requests per hour (RPH)",
+            "description": "Limit requests per clock hour or rolling hour",
+            "unit": "req/hr"
+          },
+          "rpd": {
+            "title": "Requests per day (RPD)",
+            "description": "Limit requests per calendar day or rolling 24 hours",
+            "unit": "req/day"
+          },
+          "tpm": {
+            "title": "Tokens per minute (TPM)",
+            "description": "Limit total token usage over a sliding 60-second window",
+            "unit": "tokens/min"
+          },
+          "concurrency": {
+            "title": "Max concurrency",
+            "description": "Limit in-flight requests; optional queueing",
+            "unit": "concurrent"
+          }
+        },
+        "modelRulesTitle": "Per-model limits (additive)",
+        "modelRulesEmpty": "Layered on top of the channel defaults; leave the channel defaults empty if you only need per-model limits.",
+        "addModelRule": "Add model",
+        "modelRuleSelectModel": "Select model",
+        "modelRuleNoLimit": "No limits",
+        "modelRuleMissingBadge": "Missing from models",
+        "modelRuleMissingTooltip": "The current channel model list does not include this model. The rule is kept — you can keep it, change the model ID, or remove it manually.",
+        "removeModelRule": "Remove model rule",
+        "modelIdLabel": "Model ID",
+        "modelIdPlaceholder": "Select or type a model ID",
+        "modelRulesChip": "{{count}} model rules",
+        "modelLiveTitle": "Per-model usage",
+        "fields": {
+          "rpm": "RPM (per minute)",
+          "rph": "RPH (per hour)",
+          "rpd": "RPD (per day)",
+          "tpm": "TPM (tokens/min)",
+          "maxConcurrent": "Max concurrency",
+          "queueSize": "Queue size",
+          "queueTimeoutMs": "Queue timeout (ms)"
+        },
+        "queueUnboundedHint": "Without a queue size, requests beyond the concurrency limit wait until a slot frees up (or time out).",
+        "errors": {
+          "negative": "{{field}} cannot be negative",
+          "invalidInteger": "{{field}} must be a non-negative integer",
+          "queueSizeRequiresConcurrency": "Set max concurrency before configuring a queue size",
+          "queueTimeoutRequiresConcurrency": "Set max concurrency before configuring a queue timeout",
+          "modelIdRequired": "Model rules require a model ID",
+          "duplicateModelId": "Model IDs must be unique within a channel",
+          "modelRuleLimitRequired": "Each model rule needs at least one limit (RPM / RPH / RPD / TPM / max concurrency)"
+        },
+        "liveTitle": "Live usage",
+        "resetAll": "Reset counters",
+        "reset": "Reset",
+        "resetSuccess": "Rate limit counters reset",
+        "resetFailed": "Failed to reset counters: {{error}}",
+        "saveSuccess": "Rate limit saved",
+        "saveFailed": "Failed to save rate limit: {{error}}",
+        "clearSuccess": "Rate limit cleared",
+        "clearFailed": "Failed to clear rate limit: {{error}}",
+        "clear": "Clear rate limit",
+        "loadStatusFailed": "Failed to load live usage: {{error}}",
+        "subjectEmpty": "No active accounts or API keys",
+        "queueWaiting": "{{count}} queued",
+        "resetIn": "resets in {{time}}",
+        "clickToConfigure": "Click to open rate limit settings",
+        "badgeAria": "View rate limit settings for {{name}}",
+        "dimension": {
+          "concurrency": "Concurrency"
+        },
+        "severityNormal": "Normal",
+        "severityWarning": "Near limit",
+        "severityExhausted": "Exhausted"
       }
     },
     "routes": {

@@ -7758,6 +7758,7 @@
           "tagsHint": "标签用于列表筛选与下游渠道搜索，可留空。",
           "remark": "备注",
           "remarkPlaceholder": "可选说明，例如额度、用途或来源",
+          "advancedOptionsHint": "更多高级配置（如限流设置、协议端点、请求头与参数覆盖、转换选项及用量查询等）可在渠道列表右侧「更多」菜单中设置。",
           "nameRequired": "请填写渠道名称",
           "baseUrlRequired": "请填写 Base URL",
           "apiKeyRequired": "请填写 API Key",
@@ -8298,6 +8299,112 @@
         "dragHandle": "拖拽调整 {{name}} 的顺序",
         "saveFailed": "保存排序方式失败：{{error}}",
         "reorderFailed": "保存渠道顺序失败：{{error}}"
+      },
+      "rateLimit": {
+        "label": "限流设置",
+        "menuItem": "限流设置",
+        "configure": "限流设置",
+        "title": "限流设置 · {{name}}",
+        "unconfigured": "未配置",
+        "placeholder": "不限",
+        "scopeLabel": "作用域",
+        "scopeChannel": "渠道级（默认）",
+        "scopeAccount": "单账号级",
+        "scopeApiKey": "单 API Key 级",
+        "scopeChannelHint": "整条渠道下的所有账号 / API Key 共享同一份限流配额",
+        "scopeAccountHint": "每个账号独立计算配额，单个触顶后自动切换到下一个可用账号",
+        "scopeApiKeyHint": "每个 API Key 独立计算配额，单个触顶后自动切换到下一个可用 Key",
+        "rulesLabel": "限流规则",
+        "windowModeLabel": "统计窗口",
+        "windowFixed": "自然整点 / 自然日",
+        "windowSliding": "滑动窗口",
+        "windowFixedHint": "作用于每小时 RPH 与每天 RPD 限流：按本机时区整点（每小时）与 00:00（每天）自动清零重置",
+        "windowSlidingHint": "作用于每小时 RPH 与每天 RPD 限流：按过去 60 分钟 / 过去 24 小时滚动统计，平滑防止跨边界突发",
+        "emptyHint": "暂未添加限流规则，点击「添加限制」按需添加",
+        "addLimit": "添加限制",
+        "removeLimit": "移除 {{name}}",
+        "queueSizeHint": "留空表示不限排队，填正整数满队返回 429",
+        "queueTimeoutHint": "留空表示跟随请求超时",
+        "dimensionItems": {
+          "rpm": {
+            "title": "每分钟请求数 (RPM)",
+            "description": "按 60 秒滑动窗口限制请求次数",
+            "unit": "次/分"
+          },
+          "rph": {
+            "title": "每小时请求数 (RPH)",
+            "description": "按整点或过去 1 小时限制请求次数",
+            "unit": "次/时"
+          },
+          "rpd": {
+            "title": "每天请求数 (RPD)",
+            "description": "按自然日或过去 24 小时限制请求次数",
+            "unit": "次/天"
+          },
+          "tpm": {
+            "title": "每分钟 Token 数 (TPM)",
+            "description": "按 60 秒滑动窗口限制总 Token 消耗",
+            "unit": "Tokens/分"
+          },
+          "concurrency": {
+            "title": "最大并发数",
+            "description": "限制同时处理中的请求数，可选配置排队",
+            "unit": "并发"
+          }
+        },
+        "modelRulesTitle": "按模型限流（叠加）",
+        "modelRulesEmpty": "可叠加在渠道限流之上；仅需按模型限流时，上方渠道默认全部留空即可。",
+        "addModelRule": "添加模型",
+        "modelRuleSelectModel": "选择模型",
+        "modelRuleNoLimit": "未设限",
+        "modelRuleMissingBadge": "已不在模型列表",
+        "modelRuleMissingTooltip": "当前渠道模型列表未包含此模型，规则已保留，可继续保留、修改模型 ID 或手动移除",
+        "removeModelRule": "删除模型规则",
+        "modelIdLabel": "模型 ID",
+        "modelIdPlaceholder": "选择或输入模型 ID",
+        "modelRulesChip": "{{count}} 个模型限流",
+        "modelLiveTitle": "按模型限流用量",
+        "fields": {
+          "rpm": "RPM（每分钟）",
+          "rph": "RPH（每小时）",
+          "rpd": "RPD（每天）",
+          "tpm": "TPM（每分 Token）",
+          "maxConcurrent": "最大并发",
+          "queueSize": "排队容量",
+          "queueTimeoutMs": "排队超时 (ms)"
+        },
+        "queueUnboundedHint": "未设置排队容量时，超出并发的请求将排队等待直至槽位释放（或超时）",
+        "errors": {
+          "negative": "{{field}} 不能为负数",
+          "invalidInteger": "{{field}} 必须为非负整数",
+          "queueSizeRequiresConcurrency": "设置排队容量前请先填写最大并发",
+          "queueTimeoutRequiresConcurrency": "设置排队超时前请先填写最大并发",
+          "modelIdRequired": "模型规则必须填写模型 ID",
+          "duplicateModelId": "同一渠道内模型 ID 不能重复",
+          "modelRuleLimitRequired": "模型规则至少需要填写一项限流值（RPM / RPH / RPD / TPM / 最大并发）"
+        },
+        "liveTitle": "实时用量",
+        "resetAll": "重置计数",
+        "reset": "重置",
+        "resetSuccess": "限流计数已重置",
+        "resetFailed": "重置计数失败：{{error}}",
+        "saveSuccess": "限流设置已保存",
+        "saveFailed": "保存限流设置失败：{{error}}",
+        "clearSuccess": "已清除限流设置",
+        "clearFailed": "清除限流设置失败：{{error}}",
+        "clear": "清除限流",
+        "loadStatusFailed": "读取实时用量失败：{{error}}",
+        "subjectEmpty": "暂无活跃账号或 API Key",
+        "queueWaiting": "排队 {{count}}",
+        "resetIn": "{{time}} 后重置",
+        "clickToConfigure": "点击打开限流设置",
+        "badgeAria": "查看 {{name}} 的限流设置",
+        "dimension": {
+          "concurrency": "并发"
+        },
+        "severityNormal": "正常",
+        "severityWarning": "接近上限",
+        "severityExhausted": "已触顶"
       }
     },
     "routes": {

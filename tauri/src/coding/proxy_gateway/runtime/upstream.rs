@@ -1,3 +1,4 @@
+use super::channel_rate_limit;
 use super::compat::classifier_guard;
 use super::compat::claude_auto_mode;
 use super::compat::claude_safeguards;
@@ -85,6 +86,9 @@ use crate::host::Emitter;
 use crate::http_client::{self, ProxyMode};
 use crate::plugins::api_keys::types::ApiKeyAccessScope;
 use crate::plugins::api_keys::AuthenticatedApiKey;
+use crate::plugins::channel_rate_limit::{
+    ChannelRateLimitConfig, ChannelRateLimitEvaluation, RateLimitRejection,
+};
 use crate::plugins::custom_channels::{
     self as custom_channels, ChannelEndpoint, CustomChannelEndpoint, CustomChannelKeyPlan,
 };
@@ -4630,6 +4634,7 @@ async fn send_resolved_endpoint_request(
     middleware_state: &MiddlewareState,
     custom_channel_keys: Option<&CustomChannelKeyPlan>,
     live: Option<&super::live_requests::LiveRequestGuard>,
+    rate_limit_enabled: bool,
 ) -> DebugHttpResponse {
     let settings = context.settings_snapshot();
     let app_config = effective_app_config_for_route(&settings, route);
@@ -4692,6 +4697,7 @@ async fn send_resolved_endpoint_request(
             provider,
             requested_model,
             upstream_model_id,
+            &[],
             UpstreamAttemptConfig {
                 thinking_rectifier_enabled: settings.thinking_rectifier_enabled,
                 responses_encrypted_content_rectifier_enabled: settings
@@ -4708,6 +4714,7 @@ async fn send_resolved_endpoint_request(
             },
             middleware_state,
             custom_channel_keys,
+            rate_limit_enabled,
         )
         .await;
 
@@ -4725,6 +4732,21 @@ async fn send_resolved_endpoint_request(
                 response.attempt_count = attempt_count;
                 response.provider_attempt_count = provider_retry_count.saturating_add(1);
                 response.failover = false;
+
+                if let Some(rejection) = response.rate_limit_rejection.clone() {
+                    response.error_category = Some(rejection.error_code().to_string());
+                    provider_attempts.push(provider_attempt_log(
+                        &response,
+                        AttemptTiming::finish(
+                            attempt_started_at,
+                            attempt_started,
+                            attempt_retry_wait,
+                        ),
+                        context,
+                    ));
+                    response.provider_attempts = provider_attempts;
+                    return response;
+                }
 
                 if response.is_streaming {
                     match validate_streaming_first_chunk(
@@ -5089,6 +5111,7 @@ pub(super) async fn forward_plugin_inference(
         return response;
     }
     let live = options.live_request.as_deref();
+    let rate_limit_enabled = !channel_rate_limit::request_is_rate_limit_exempt(request, options);
     let RequestMiddlewareRun {
         state: middleware_state,
         hook_run: gateway_hook_run,
@@ -5260,6 +5283,7 @@ pub(super) async fn forward_plugin_inference(
             &middleware_state,
             Some(&custom_channel_keys),
             live,
+            rate_limit_enabled,
         )
         .await;
         return finish_plugin_inference_response(
@@ -5392,6 +5416,7 @@ pub(super) async fn forward_plugin_inference(
         &middleware_state,
         None,
         live,
+        rate_limit_enabled,
     )
     .await;
     finish_plugin_inference_response(
@@ -5826,19 +5851,53 @@ async fn forward_model_router_targets(
                 None => true,
             }
     });
-    let targets = manager.model_router().select_targets_matching_with_meta(
-        &route_record,
-        &policy,
-        session_key.as_deref(),
-        |target| {
-            auth_key.map_or(true, |key| key.allows_channel(&target.provider_id))
-                && match condition_context.as_mut() {
-                    Some(eval_context) => matches_target_when(target.when.as_ref(), eval_context),
-                    None => true,
-                }
-        },
-        |target| !is_model_available(context, &model_router_health_key(route, target)),
+    let rate_limit_enabled = channel_rate_limit::gateway_request_rate_limit_enabled(
+        request,
+        is_connectivity_test,
+        disable_health_mutation,
     );
+    let rate_limit_evaluations: HashMap<String, ChannelRateLimitEvaluation> =
+        if rate_limit_enabled {
+            route_record
+                .targets
+                .iter()
+                .filter(|target| target.enabled)
+                .filter_map(|target| {
+                    channel_rate_limit::evaluate_channel_rate_limit(
+                        context,
+                        db,
+                        &target.provider_id,
+                        &[target.target_model.as_str(), requested_model.as_str()],
+                    )
+                    .map(|evaluation| (target.id.clone(), evaluation))
+                })
+                .collect()
+        } else {
+            HashMap::new()
+        };
+    let targets = manager
+        .model_router()
+        .select_targets_matching_with_meta_and_rate_limit(
+            &route_record,
+            &policy,
+            session_key.as_deref(),
+            |target| {
+                auth_key.map_or(true, |key| key.allows_channel(&target.provider_id))
+                    && match condition_context.as_mut() {
+                        Some(eval_context) => {
+                            matches_target_when(target.when.as_ref(), eval_context)
+                        }
+                        None => true,
+                    }
+            },
+            |target| !is_model_available(context, &model_router_health_key(route, target)),
+            |target| {
+                rate_limit_evaluations
+                    .get(&target.id)
+                    .map(|evaluation| (evaluation.exhausted, evaluation.max_ratio))
+                    .unwrap_or((false, 0.0))
+            },
+        );
     if targets.is_empty() {
         if any_enabled_matches_conditions && auth_key.is_some() {
             return ModelRouterOutcome::TerminalFailure(attach_prior_retry_state(
@@ -5872,9 +5931,12 @@ async fn forward_model_router_targets(
     // an all-cooling route can answer 503 `cooling_down` without any upstream
     // attempt.
     let mut skipped_by_health: Vec<String> = Vec::new();
+    let mut skipped_by_rate_limit: Vec<String> = Vec::new();
+    let mut best_rate_limit_rejection: Option<RateLimitRejection> = None;
     let mut targets = targets;
     if !is_connectivity_test {
         targets.retain(|selected| {
+            let mut keep = true;
             let available =
                 is_model_available(context, &model_router_health_key(route, &selected.target));
             if !available {
@@ -5882,8 +5944,24 @@ async fn forward_model_router_targets(
                 if !skipped_by_health.contains(&provider_id) {
                     skipped_by_health.push(provider_id);
                 }
+                keep = false;
             }
-            available
+            if let Some(evaluation) = rate_limit_evaluations.get(&selected.target.id) {
+                if evaluation.exhausted {
+                    let provider_id = selected.target.provider_id.clone();
+                    if !skipped_by_rate_limit.contains(&provider_id) {
+                        skipped_by_rate_limit.push(provider_id);
+                    }
+                    if let Some(rejection) = evaluation.rejection.as_ref() {
+                        channel_rate_limit::update_best_rejection(
+                            &mut best_rate_limit_rejection,
+                            rejection,
+                        );
+                    }
+                    keep = false;
+                }
+            }
+            keep
         });
     }
 
@@ -6083,6 +6161,8 @@ async fn forward_model_router_targets(
             {
                 break 'targets;
             }
+            let attempt_count_before = retry_state.attempt_count;
+            let retry_count_before = retry_state.retry_count;
             let current_attempt_is_rectifier_retry =
                 std::mem::take(&mut is_opaque_state_rectifier_retry);
             if !current_attempt_is_rectifier_retry {
@@ -6112,12 +6192,14 @@ async fn forward_model_router_targets(
                 &mut provider,
                 &requested_model,
                 &upstream_model_id,
+                &target.target_model,
                 &settings,
                 upstream_response_snapshot_limit,
                 privacy,
                 middleware_state,
                 custom_channel_keys.as_ref(),
                 force_strip_responses_opaque_state.clone(),
+                rate_limit_enabled,
             )
             .await;
             match result {
@@ -6135,6 +6217,33 @@ async fn forward_model_router_targets(
                     response.attempt_count = retry_state.attempt_count;
                     response.provider_attempt_count = provider_retry_count.saturating_add(1);
                     response.failover = retry_state.attempted_provider_count > 1;
+
+                    if let Some(rejection) = response.rate_limit_rejection.clone() {
+                        response.error_category = Some(rejection.error_code().to_string());
+                        retry_state.attempt_count = attempt_count_before;
+                        retry_state.retry_count = retry_count_before;
+                        channel_rate_limit::update_best_rejection(
+                            &mut best_rate_limit_rejection,
+                            &rejection,
+                        );
+                        retry_state.provider_attempts.push(model_router_attempt_log(
+                            &response,
+                            AttemptTiming::finish(
+                                attempt_started_at,
+                                attempt_started,
+                                attempt_retry_wait,
+                            ),
+                            context,
+                            sticky_hit,
+                        ));
+                        last_failure_response = Some(response);
+                        retry_state.last_failure_provider =
+                            Some((provider.id.clone(), Some(provider.name.clone())));
+                        if let Some(live) = live {
+                            live.note_retrying();
+                        }
+                        break;
+                    }
 
                     if response.is_streaming {
                         match validate_streaming_first_chunk(
@@ -6606,6 +6715,21 @@ async fn forward_model_router_targets(
     if last_failure_response.is_none()
         && unsupported_count_tokens.is_none()
         && retry_state.provider_attempts.len() == attempts_before_targets
+        && !skipped_by_rate_limit.is_empty()
+    {
+        if let Some(rejection) = best_rate_limit_rejection.as_ref() {
+            let mut response =
+                channel_rate_limit::local_rate_limit_response(route, rejection, None, None);
+            response.requested_model = Some(requested_model.clone());
+            apply_billing_meta(&mut response);
+            let response = attach_prior_retry_state(response, retry_state);
+            return ModelRouterOutcome::ContinueFailover(response);
+        }
+    }
+
+    if last_failure_response.is_none()
+        && unsupported_count_tokens.is_none()
+        && retry_state.provider_attempts.len() == attempts_before_targets
         && !skipped_by_health.is_empty()
     {
         let mut response = json_response(
@@ -6629,6 +6753,11 @@ async fn forward_model_router_targets(
     }
 
     if let Some(mut response) = last_failure_response {
+        if response.rate_limit_rejection.is_some() {
+            if let Some(rejection) = best_rate_limit_rejection.as_ref() {
+                channel_rate_limit::apply_local_rate_limit_rejection(&mut response, rejection);
+            }
+        }
         response.requested_model = Some(requested_model.clone());
         response.attempt_count = retry_state.attempt_count;
         if response.provider_attempt_count == 0 {
@@ -6686,12 +6815,14 @@ async fn send_model_router_target_request(
     provider: &mut UpstreamProvider,
     requested_model: &str,
     upstream_model_id: &str,
+    target_model: &str,
     settings: &ProxyGatewaySettings,
     upstream_response_snapshot_limit: Option<usize>,
     privacy: Option<&PrivacyRequest>,
     middleware_state: &MiddlewareState,
     custom_channel_keys: Option<&CustomChannelKeyPlan>,
     force_strip_responses_opaque_state: Option<ResponsesEncryptedContentError>,
+    rate_limit_enabled: bool,
 ) -> Result<DebugHttpResponse, GatewayForwardError> {
     #[cfg(test)]
     if let Some(sender) = MODEL_ROUTER_TEST_SENDER.with(|slot| slot.borrow().clone()) {
@@ -6715,6 +6846,7 @@ async fn send_model_router_target_request(
         provider,
         requested_model,
         upstream_model_id,
+        &[target_model],
         UpstreamAttemptConfig {
             thinking_rectifier_enabled: settings.thinking_rectifier_enabled,
             responses_encrypted_content_rectifier_enabled: settings
@@ -6731,6 +6863,7 @@ async fn send_model_router_target_request(
         },
         middleware_state,
         custom_channel_keys,
+        rate_limit_enabled,
     )
     .await
 }
@@ -8596,6 +8729,11 @@ pub(super) async fn forward_to_upstream(
     // In-flight tracking is best-effort UI state: every hook below is a no-op
     // when the request did not register one (in-process callers, tests).
     let live = options.live_request.as_deref();
+    let rate_limit_enabled = channel_rate_limit::gateway_request_rate_limit_enabled(
+        request,
+        options.provider_override_id.is_some(),
+        options.disable_health_mutation,
+    );
     let requested_model =
         extract_requested_model(request, route).unwrap_or_else(|| "unknown".to_string());
     let aux_task = (route.cli_key == GatewayCliKey::Codex && !route.is_agent())
@@ -8788,6 +8926,7 @@ pub(super) async fn forward_to_upstream(
     refresh_health_registry(context);
     let mut skipped_by_health = Vec::new();
     let mut skipped_by_declaration = Vec::new();
+    let mut best_rate_limit_rejection: Option<RateLimitRejection> = None;
     // The single-provider shortcut below means "this deployment has one
     // candidate site", not "the cross-site gate pinned *this* request to one
     // site". With cross-site failover disabled the list is narrowed on purpose,
@@ -8859,6 +8998,12 @@ pub(super) async fn forward_to_upstream(
                         // case every later candidate is skipped, and count the
                         // router itself as an attempted candidate even when it
                         // failed before issuing any target attempt.
+                        if let Some(rejection) = response.rate_limit_rejection.as_ref() {
+                            channel_rate_limit::update_best_rejection(
+                                &mut best_rate_limit_rejection,
+                                rejection,
+                            );
+                        }
                         retry_state.last_failure_response = Some(response);
                         retry_state.attempted_provider_count =
                             retry_state.attempted_provider_count.max(1);
@@ -9002,6 +9147,8 @@ pub(super) async fn forward_to_upstream(
                 break 'providers;
             }
 
+            let attempt_count_before = retry_state.attempt_count;
+            let retry_count_before = retry_state.retry_count;
             let current_attempt_is_rectifier_retry =
                 std::mem::take(&mut is_opaque_state_rectifier_retry);
             if !current_attempt_is_rectifier_retry {
@@ -9053,6 +9200,7 @@ pub(super) async fn forward_to_upstream(
                 &mut provider,
                 &requested_model,
                 &upstream_model_id,
+                &[],
                 UpstreamAttemptConfig {
                     thinking_rectifier_enabled: settings.thinking_rectifier_enabled,
                     responses_encrypted_content_rectifier_enabled: settings
@@ -9069,6 +9217,7 @@ pub(super) async fn forward_to_upstream(
                 },
                 middleware_state,
                 None,
+                rate_limit_enabled,
             )
             .await
             {
@@ -9091,6 +9240,32 @@ pub(super) async fn forward_to_upstream(
                     response.attempt_count = retry_state.attempt_count;
                     response.provider_attempt_count = provider_retry_count.saturating_add(1);
                     response.failover = retry_state.attempted_provider_count > 1;
+
+                    if let Some(rejection) = response.rate_limit_rejection.clone() {
+                        response.error_category = Some(rejection.error_code().to_string());
+                        retry_state.attempt_count = attempt_count_before;
+                        retry_state.retry_count = retry_count_before;
+                        channel_rate_limit::update_best_rejection(
+                            &mut best_rate_limit_rejection,
+                            &rejection,
+                        );
+                        retry_state.provider_attempts.push(provider_attempt_log(
+                            &response,
+                            AttemptTiming::finish(
+                                attempt_started_at,
+                                attempt_started,
+                                attempt_retry_wait,
+                            ),
+                            context,
+                        ));
+                        retry_state.last_failure_response = Some(response);
+                        retry_state.last_failure_provider =
+                            Some((provider.id.clone(), Some(provider.name.clone())));
+                        if let Some(live) = live {
+                            live.note_retrying();
+                        }
+                        continue 'providers;
+                    }
 
                     if response.is_streaming {
                         match validate_streaming_first_chunk(
@@ -9523,6 +9698,11 @@ pub(super) async fn forward_to_upstream(
 
     save_health_registry_if_needed(context, retry_state.health_changed);
     if let Some(mut response) = retry_state.last_failure_response {
+        if response.rate_limit_rejection.is_some() {
+            if let Some(rejection) = best_rate_limit_rejection.as_ref() {
+                channel_rate_limit::apply_local_rate_limit_rejection(&mut response, rejection);
+            }
+        }
         response.provider_attempts = retry_state.provider_attempts;
         return response;
     }
@@ -9711,9 +9891,11 @@ struct PluginAccountGuard {
     provider_name: String,
     model: String,
     switched: Arc<Mutex<Option<String>>>,
+    rate_limit_session: Option<Arc<channel_rate_limit::PluginRateLimitSession>>,
 }
 
 impl PluginAccountGuard {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         context: &GatewayRuntimeContext,
         request: &DebugHttpRequest,
@@ -9724,6 +9906,7 @@ impl PluginAccountGuard {
         provider_id: &str,
         provider_name: &str,
         model: &str,
+        rate_limit_session: Option<Arc<channel_rate_limit::PluginRateLimitSession>>,
     ) -> Self {
         Self {
             middleware: if claude_safeguards::is_internal_safeguard_request(request) {
@@ -9744,6 +9927,7 @@ impl PluginAccountGuard {
             provider_name: provider_name.to_string(),
             model: model.to_string(),
             switched: Arc::new(Mutex::new(None)),
+            rate_limit_session,
         }
     }
 
@@ -9758,38 +9942,43 @@ impl PluginAccountGuard {
 
     /// Whether the rotation may move to `account`. Only an explicit
     /// `{ skip: true }` vetoes it; other outcomes fail open inside
-    /// `run_on_account`.
+    /// `run_on_account`. Middleware runs before rate-limit admission so a veto
+    /// never consumes a rate-limit slot for an account that is not used.
     async fn allows(&self, account: String) -> bool {
-        let Some(middleware) = self.middleware.as_ref() else {
-            self.remember(&account);
-            return true;
-        };
-        if !middleware.has_on_account_hooks() {
-            self.remember(&account);
-            return true;
-        }
-        let candidate = AccountCandidate {
-            provider_id: self.provider_id.clone(),
-            provider_name: self.provider_name.clone(),
-            account_key: account.clone(),
-            kind: self.provider_id.clone(),
-            model: self.model.clone(),
-        };
-        match middleware
-            .run_on_account(&self.info, &candidate, &self.state)
-            .await
-        {
-            AccountOutcome::Use => {
-                self.remember(&account);
-                true
+        if let Some(middleware) = self.middleware.as_ref() {
+            if middleware.has_on_account_hooks() {
+                let candidate = AccountCandidate {
+                    provider_id: self.provider_id.clone(),
+                    provider_name: self.provider_name.clone(),
+                    account_key: account.clone(),
+                    kind: self.provider_id.clone(),
+                    model: self.model.clone(),
+                };
+                match middleware
+                    .run_on_account(&self.info, &candidate, &self.state)
+                    .await
+                {
+                    AccountOutcome::Use => {}
+                    AccountOutcome::Skip { by } => {
+                        log::debug!(
+                            "gateway middleware '{by}' vetoed plugin account switch to '{account}'"
+                        );
+                        return false;
+                    }
+                }
             }
-            AccountOutcome::Skip { by } => {
+        }
+        if let Some(session) = self.rate_limit_session.as_ref() {
+            if let Err(rejection) = session.admit_account(&account).await {
                 log::debug!(
-                    "gateway middleware '{by}' vetoed plugin account switch to '{account}'"
+                    "channel rate limit vetoed plugin account switch to '{account}': {}",
+                    rejection.message
                 );
-                false
+                return false;
             }
         }
+        self.remember(&account);
+        true
     }
 
     /// The last account this attempt rotated to, falling back to the account
@@ -9838,6 +10027,7 @@ struct UpstreamAttemptConfig<'a> {
     privacy: Option<&'a PrivacyRequest>,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_upstream_request(
     context: &GatewayRuntimeContext,
     request: &DebugHttpRequest,
@@ -9846,12 +10036,65 @@ async fn send_upstream_request(
     provider: &mut UpstreamProvider,
     requested_model: &str,
     upstream_model_id: &str,
+    extra_rate_limit_models: &[&str],
     attempt: UpstreamAttemptConfig<'_>,
     middleware_state: &MiddlewareState,
     custom_channel_keys: Option<&CustomChannelKeyPlan>,
+    rate_limit_enabled: bool,
+) -> Result<DebugHttpResponse, GatewayForwardError> {
+    let lease_slot: Arc<Mutex<Option<channel_rate_limit::ChannelRateLimitLease>>> =
+        Arc::new(Mutex::new(None));
+    let result = send_upstream_request_inner(
+        context,
+        request,
+        db,
+        route,
+        provider,
+        requested_model,
+        upstream_model_id,
+        extra_rate_limit_models,
+        attempt,
+        middleware_state,
+        custom_channel_keys,
+        rate_limit_enabled,
+        &lease_slot,
+    )
+    .await;
+    match result {
+        Ok(mut response) => {
+            if response.rate_limit_rejection.is_none() {
+                let lease = lease_slot.lock().ok().and_then(|mut slot| slot.take());
+                channel_rate_limit::attach_rate_limit_lease(&mut response, lease);
+            }
+            Ok(response)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_upstream_request_inner(
+    context: &GatewayRuntimeContext,
+    request: &DebugHttpRequest,
+    db: &SqliteDbState,
+    route: &GatewayRoute,
+    provider: &mut UpstreamProvider,
+    requested_model: &str,
+    upstream_model_id: &str,
+    extra_rate_limit_models: &[&str],
+    attempt: UpstreamAttemptConfig<'_>,
+    middleware_state: &MiddlewareState,
+    custom_channel_keys: Option<&CustomChannelKeyPlan>,
+    rate_limit_enabled: bool,
+    lease_slot: &Arc<Mutex<Option<channel_rate_limit::ChannelRateLimitLease>>>,
 ) -> Result<DebugHttpResponse, GatewayForwardError> {
     // Keep `attempt` intact for the rectifier retries below; copy out only the
     // values this body reads directly.
+    let mut rate_limit_candidates =
+        channel_rate_limit::rate_limit_candidate_models(&[requested_model, upstream_model_id]);
+    for model in extra_rate_limit_models {
+        channel_rate_limit::push_rate_limit_candidate_model(&mut rate_limit_candidates, model);
+    }
     let thinking_rectifier_enabled = attempt.thinking_rectifier_enabled;
     let responses_encrypted_content_rectifier_enabled =
         attempt.responses_encrypted_content_rectifier_enabled;
@@ -9905,6 +10148,8 @@ async fn send_upstream_request(
     }
     let mut plugin_endpoint: Option<gateway_bridge::PluginProviderEndpoint> = None;
     let mut plugin_account: Option<String> = None;
+    let mut plugin_rate_limit_session: Option<Arc<channel_rate_limit::PluginRateLimitSession>> =
+        None;
     let mut custom_upstream_model_id: Option<String> = None;
     let mut custom_upstream_model_name: Option<String> = None;
     if let Some(reference) = provider.plugin_provider.clone() {
@@ -9951,11 +10196,48 @@ async fn send_upstream_request(
             } else {
                 requested_model
             };
-            let initial_plugin_account = gateway_bridge::select_plugin_account_with_session(
+            let mut initial_plugin_account = gateway_bridge::select_plugin_account_with_session(
                 manager,
                 &reference,
                 plugin_session_key.as_deref(),
             );
+            if rate_limit_enabled {
+                if let Some(config) =
+                    channel_rate_limit::provider_rate_limit_config(db, &reference.provider_id)
+                {
+                    let session = Arc::new(channel_rate_limit::PluginRateLimitSession::new(
+                        Arc::clone(manager.rate_limiter()),
+                        reference.provider_id.clone(),
+                        config,
+                        rate_limit_candidates.clone(),
+                        Arc::clone(lease_slot),
+                    ));
+                    let candidate_accounts =
+                        gateway_bridge::enabled_accounts(manager, &reference.provider_id)
+                            .unwrap_or_default();
+                    match channel_rate_limit::select_and_admit_plugin_account(
+                        &session,
+                        reference.account_strategy,
+                        &initial_plugin_account,
+                        &candidate_accounts,
+                    )
+                    .await
+                    {
+                        Ok(selected_account) => {
+                            initial_plugin_account = selected_account;
+                            plugin_rate_limit_session = Some(session);
+                        }
+                        Err(rejection) => {
+                            return Ok(channel_rate_limit::local_rate_limit_response(
+                                route,
+                                &rejection,
+                                Some(&provider.id),
+                                Some(&provider.name),
+                            ));
+                        }
+                    }
+                }
+            }
             let endpoint = gateway_bridge::resolve_plugin_provider_endpoint_for_account(
                 manager,
                 Some(&reference.plugin_spec),
@@ -9998,16 +10280,62 @@ async fn send_upstream_request(
         .or(custom_upstream_model_name);
     // Pick the starting API key for a custom channel; every key travels with
     // the request so retries never re-read the record.
+    let mut custom_rate_limit_session: Option<channel_rate_limit::CustomRateLimitSession> = None;
     if let Some(keys) = custom_channel_keys.as_ref() {
-        if keys.api_keys.len() > 1 {
-            if let Some(selected) = custom_channels::select_custom_channel_key(
+        let preferred_key = if keys.api_keys.len() > 1 {
+            custom_channels::select_custom_channel_key(
                 &keys.provider_id,
                 &keys.key_strategy,
                 plugin_session_key.as_deref(),
                 &keys.api_keys,
-            ) {
-                provider.api_key = selected;
+            )
+            .unwrap_or_else(|| provider.api_key.clone())
+        } else {
+            provider.api_key.clone()
+        };
+        let rate_limit_config = keys
+            .rate_limit
+            .clone()
+            .filter(ChannelRateLimitConfig::is_active);
+        if rate_limit_enabled {
+            if let (Some(config), Some(manager)) =
+                (rate_limit_config, context.plugin_manager.as_ref())
+            {
+                channel_rate_limit::push_rate_limit_candidate_model(
+                    &mut rate_limit_candidates,
+                    upstream_model_id,
+                );
+                let session = channel_rate_limit::CustomRateLimitSession::new(
+                    Arc::clone(manager.rate_limiter()),
+                    keys.provider_id.clone(),
+                    config,
+                    rate_limit_candidates.clone(),
+                    Arc::clone(lease_slot),
+                );
+                let ordered = channel_rate_limit::ordered_custom_key_candidates(
+                    &preferred_key,
+                    &keys.api_keys,
+                    &HashSet::new(),
+                );
+                match channel_rate_limit::admit_custom_key(&session, &ordered).await {
+                    Ok(selected) => {
+                        provider.api_key = selected;
+                        custom_rate_limit_session = Some(session);
+                    }
+                    Err(rejection) => {
+                        return Ok(channel_rate_limit::local_rate_limit_response(
+                            route,
+                            &rejection,
+                            Some(&provider.id),
+                            Some(&provider.name),
+                        ));
+                    }
+                }
+            } else if keys.api_keys.len() > 1 {
+                provider.api_key = preferred_key;
             }
+        } else if keys.api_keys.len() > 1 {
+            provider.api_key = preferred_key;
         }
     }
     let compact_compat = CodexResponsesCompactCompat::new(route, provider);
@@ -10104,6 +10432,19 @@ async fn send_upstream_request(
             }
         }
     }
+    if let (Some(session), Some(account)) = (
+        plugin_rate_limit_session.as_ref(),
+        plugin_account.as_ref(),
+    ) {
+        if let Err(rejection) = session.admit_account(account).await {
+            return Ok(channel_rate_limit::local_rate_limit_response(
+                route,
+                &rejection,
+                Some(&provider.id),
+                Some(&provider.name),
+            ));
+        }
+    }
     let plugin_account_guard = PluginAccountGuard::new(
         context,
         request,
@@ -10118,6 +10459,7 @@ async fn send_upstream_request(
             .unwrap_or(provider.id.as_str()),
         &provider.name,
         upstream_model_id,
+        plugin_rate_limit_session.clone(),
     );
     // `onProvider` runs once per provider try on the client-native body the
     // request arrived with (Magpie's `Tried`), before conversion to the
@@ -10382,13 +10724,52 @@ async fn send_upstream_request(
                     cooldown,
                 );
                 tried_keys.insert(provider.api_key.clone());
-                let next = custom_channels::select_custom_channel_key(
-                    &keys.provider_id,
-                    &keys.key_strategy,
-                    plugin_session_key.as_deref(),
-                    &keys.api_keys,
-                )
-                .filter(|next| !tried_keys.contains(next));
+                let next = if custom_rate_limit_session
+                    .as_ref()
+                    .is_some_and(|session| session.effective_has_per_credential())
+                {
+                    let session = custom_rate_limit_session
+                        .as_ref()
+                        .expect("checked above");
+                    session.clear_lease();
+                    let scheduled = custom_channels::select_custom_channel_key(
+                        &keys.provider_id,
+                        &keys.key_strategy,
+                        plugin_session_key.as_deref(),
+                        &keys.api_keys,
+                    )
+                    .filter(|next| !tried_keys.contains(next));
+                    let mut ordered = Vec::new();
+                    if let Some(scheduled) = scheduled {
+                        ordered.push(scheduled);
+                    }
+                    for key in &keys.api_keys {
+                        if !tried_keys.contains(key) && !ordered.contains(key) {
+                            ordered.push(key.clone());
+                        }
+                    }
+                    match channel_rate_limit::admit_custom_key(session, &ordered).await {
+                        Ok(next) => Some(next),
+                        Err(rejection) => {
+                            drop(response);
+                            session.clear_lease();
+                            return Ok(channel_rate_limit::local_rate_limit_response(
+                                route,
+                                &rejection,
+                                Some(&provider.id),
+                                Some(&provider.name),
+                            ));
+                        }
+                    }
+                } else {
+                    custom_channels::select_custom_channel_key(
+                        &keys.provider_id,
+                        &keys.key_strategy,
+                        plugin_session_key.as_deref(),
+                        &keys.api_keys,
+                    )
+                    .filter(|next| !tried_keys.contains(next))
+                };
                 let Some(next) = next else {
                     break response;
                 };
@@ -11457,6 +11838,7 @@ pub(super) async fn run_websocket_aux_http(
         &mut provider,
         requested_model,
         upstream_model_id,
+        &[],
         UpstreamAttemptConfig {
             thinking_rectifier_enabled: settings.thinking_rectifier_enabled,
             responses_encrypted_content_rectifier_enabled: settings
@@ -11473,6 +11855,7 @@ pub(super) async fn run_websocket_aux_http(
         },
         &middleware_state,
         None,
+        true,
     )
     .await;
 
@@ -12559,6 +12942,9 @@ async fn build_gateway_response(
             observations,
             live_request: None,
             api_key_id: None,
+            rate_limit_lease: None,
+            rate_limit_recorder: None,
+            rate_limit_rejection: None,
             note: format!(
                 "aggregated {} streaming response from provider id={} name={}",
                 aggregate_kind.label(),
@@ -12767,6 +13153,9 @@ async fn build_gateway_response(
             observations,
             live_request: None,
             api_key_id: None,
+            rate_limit_lease: None,
+            rate_limit_recorder: None,
+            rate_limit_rejection: None,
             note: format!(
                 "streaming forwarded to provider id={} name={}",
                 provider.id, provider.name
@@ -13054,6 +13443,9 @@ async fn build_gateway_response(
         observations,
         live_request: None,
         api_key_id: None,
+        rate_limit_lease: None,
+        rate_limit_recorder: None,
+        rate_limit_rejection: None,
         note: format!(
             "forwarded to provider id={} name={}",
             provider.id, provider.name
@@ -15801,6 +16193,9 @@ pub(super) fn buffered_gateway_response(
         observations,
         live_request: None,
         api_key_id: None,
+        rate_limit_lease: None,
+        rate_limit_recorder: None,
+        rate_limit_rejection: None,
         note: format!(
             "forwarded to provider id={} name={}",
             provider.id, provider.name
@@ -29051,6 +29446,9 @@ data: {data}\r\n\r\n"
             note: String::new(),
             live_request: None,
             api_key_id: None,
+            rate_limit_lease: None,
+            rate_limit_recorder: None,
+            rate_limit_rejection: None,
         }
     }
 
@@ -32297,6 +32695,9 @@ data: {data}\r\n\r\n"
             note: String::new(),
             live_request: None,
             api_key_id: None,
+            rate_limit_lease: None,
+            rate_limit_recorder: None,
+            rate_limit_rejection: None,
         };
 
         let error = validate_streaming_first_chunk(&mut response, 1)
@@ -32679,6 +33080,9 @@ data: {data}\r\n\r\n"
             note: String::new(),
             live_request: None,
             api_key_id: None,
+            rate_limit_lease: None,
+            rate_limit_recorder: None,
+            rate_limit_rejection: None,
         };
 
         validate_streaming_first_chunk(&mut response, 1)
@@ -39089,6 +39493,7 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
             provider_name: "Demo".to_string(),
             model: "m".to_string(),
             switched: Arc::new(Mutex::new(None)),
+            rate_limit_session: None,
         };
         assert!(crate::host::async_runtime::block_on(
             guard.allows("rotated".to_string())
@@ -40782,6 +41187,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
                 remark: None,
                 usage_query: None,
                 proxy: None,
+                rate_limit: None,
             },
         )
         .expect("create custom channel")
@@ -41327,6 +41733,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
                 remark: None,
                 usage_query: None,
                 proxy: None,
+                rate_limit: None,
             },
         )
         .expect("create custom channel")
@@ -41355,6 +41762,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
                 remark: None,
                 usage_query: None,
                 proxy: None,
+                rate_limit: None,
             },
         )
         .expect("disable the first key");
@@ -41463,6 +41871,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
                 remark: None,
                 usage_query: None,
                 proxy: None,
+                rate_limit: None,
             },
         )
         .expect("create custom channel")
@@ -41534,6 +41943,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
                 remark: None,
                 usage_query: None,
                 proxy: None,
+                rate_limit: None,
             },
         )
         .expect("create mapped custom channel")
@@ -41943,6 +42353,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
                 remark: None,
                 usage_query: None,
                 proxy: None,
+                rate_limit: None,
             },
         )
         .expect("create custom channel")
