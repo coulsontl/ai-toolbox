@@ -7,6 +7,7 @@ import type { TFunction } from 'i18next';
 
 import type {
   InstalledPluginRecord,
+  PluginTaskBrowserCaptureConfig,
   PluginTaskFieldDef,
   PluginTaskManifest,
   PluginTaskScript,
@@ -46,6 +47,7 @@ import {
   normalizeTaskProxySelection,
   resolveManifestTaskTitle,
   resolveMaskedSecretInput,
+  resolveTaskBrowserEntryUrl,
   resolveTaskFieldsAndActions,
   resolveTaskSecretFieldState,
   scriptTaskItemKey,
@@ -1438,4 +1440,228 @@ test('isMaskedSecretDisplay and isSubmitableTaskSecretValue never accept the mas
   assert.equal(isSubmitableTaskSecretValue('s3cret'), true);
   assert.equal(isSubmitableTaskSecretValue('  s3cret  '), true);
   assert.equal(isSubmitableTaskSecretValue('a=1\nb=2'), true);
+});
+
+const browserCaptureScript = (
+  overrides: Partial<PluginTaskScript> = {},
+  capture: Partial<PluginTaskBrowserCaptureConfig> = {},
+): PluginTaskScript => ({
+  ...demoScript,
+  fields: [field({ key: 'baseUrl', defaultValue: 'https://default.example.com' })],
+  browserCapture: {
+    urlField: 'baseUrl',
+    entryPath: '/console',
+    localStorageKeys: [],
+    onCaptureAction: 'sync_browser_session',
+    ...capture,
+  },
+  ...overrides,
+});
+
+const browserCaptureTask = (
+  overrides: Partial<PluginTaskView> = {},
+): PluginTaskView => makeTask({
+  id: 'browser-task',
+  source: 'script',
+  scriptId: 'demo',
+  values: { baseUrl: 'https://example.com' },
+  ...overrides,
+});
+
+test('resolveTaskBrowserEntryUrl joins baseUrl and entryPath with trailing slashes normalized', () => {
+  const script = browserCaptureScript();
+  assert.equal(
+    resolveTaskBrowserEntryUrl(browserCaptureTask(), [script], []),
+    'https://example.com/console',
+  );
+  assert.equal(
+    resolveTaskBrowserEntryUrl(
+      browserCaptureTask({ values: { baseUrl: 'https://example.com///' } }),
+      [script],
+      [],
+    ),
+    'https://example.com/console',
+  );
+  assert.equal(
+    resolveTaskBrowserEntryUrl(
+      browserCaptureTask({ values: { baseUrl: '  https://example.com/  ' } }),
+      [script],
+      [],
+    ),
+    'https://example.com/console',
+  );
+  const scriptWithoutEntryPath = browserCaptureScript();
+  delete (scriptWithoutEntryPath.browserCapture as Partial<PluginTaskBrowserCaptureConfig>)
+    .entryPath;
+  assert.equal(
+    resolveTaskBrowserEntryUrl(
+      browserCaptureTask({ values: { baseUrl: 'https://example.com' } }),
+      [scriptWithoutEntryPath],
+      [],
+    ),
+    'https://example.com/console',
+    'missing entryPath falls back to the backend default /console',
+  );
+});
+
+test('resolveTaskBrowserEntryUrl normalises base urls like normalise_browser_url', () => {
+  const script = browserCaptureScript();
+  assert.equal(
+    resolveTaskBrowserEntryUrl(
+      browserCaptureTask({ values: { baseUrl: 'example.com' } }),
+      [script],
+      [],
+    ),
+    'https://example.com/console',
+  );
+  for (const badUrl of [
+    'https://exa\nmple.com',
+    'https://example.com/\u0001',
+    `https://example.com/${'a'.repeat(2048)}`,
+  ]) {
+    assert.equal(
+      resolveTaskBrowserEntryUrl(
+        browserCaptureTask({ values: { baseUrl: badUrl } }),
+        [script],
+        [],
+      ),
+      null,
+      `expected ${JSON.stringify(badUrl)} to be rejected`,
+    );
+  }
+});
+
+test('resolveTaskBrowserEntryUrl prefers draftValues over task values and field defaults', () => {
+  const script = browserCaptureScript();
+  assert.equal(
+    resolveTaskBrowserEntryUrl(
+      browserCaptureTask(),
+      [script],
+      [],
+      { baseUrl: 'https://draft.example.com' },
+    ),
+    'https://draft.example.com/console',
+  );
+  assert.equal(
+    resolveTaskBrowserEntryUrl(
+      browserCaptureTask(),
+      [script],
+      [],
+      { baseUrl: '   ' },
+    ),
+    'https://example.com/console',
+  );
+  assert.equal(
+    resolveTaskBrowserEntryUrl(
+      browserCaptureTask({ values: {} }),
+      [script],
+      [],
+    ),
+    'https://default.example.com/console',
+  );
+});
+
+test('resolveTaskBrowserEntryUrl resolves manifest tasks and custom url fields', () => {
+  const capture = {
+    urlField: 'siteUrl',
+    entryPath: '/checkin',
+    localStorageKeys: [],
+    onCaptureAction: 'sync_browser_session',
+  };
+  const plugin = makePluginWithTasks('plugin-browser', {
+    tasks: [makeManifestTask({
+      id: 'checkin',
+      fields: [field({ key: 'siteUrl' })],
+      browserCapture: capture,
+    })],
+  });
+  const task = makeTask({
+    id: 'manifest-browser',
+    source: 'manifest',
+    scriptId: null,
+    pluginId: 'plugin-browser',
+    pluginTaskId: 'checkin',
+    values: { siteUrl: 'https://manifest.example.com' },
+  });
+  assert.equal(
+    resolveTaskBrowserEntryUrl(task, [], [plugin]),
+    'https://manifest.example.com/checkin',
+  );
+});
+
+test('resolveTaskBrowserEntryUrl returns null when browserCapture or the url is missing', () => {
+  assert.equal(resolveTaskBrowserEntryUrl(browserCaptureTask(), [demoScript], []), null);
+  const script = browserCaptureScript();
+  assert.equal(
+    resolveTaskBrowserEntryUrl(browserCaptureTask({ values: {} }), [script], [], null),
+    'https://default.example.com/console',
+  );
+  assert.equal(
+    resolveTaskBrowserEntryUrl(
+      browserCaptureTask({ values: {} }),
+      [browserCaptureScript({ fields: [field({ key: 'baseUrl' })] })],
+      [],
+    ),
+    null,
+  );
+  assert.equal(
+    resolveTaskBrowserEntryUrl(
+      browserCaptureTask({ values: { baseUrl: '   ' } }),
+      [browserCaptureScript({ fields: [] })],
+      [],
+    ),
+    null,
+  );
+});
+
+test('resolveTaskBrowserEntryUrl rejects non-http(s) protocols', () => {
+  for (const badUrl of [
+    'javascript:alert(1)',
+    'file:///etc/passwd',
+    'data:text/html,<script>alert(1)</script>',
+    'ftp://example.com',
+    'not a url',
+  ]) {
+    assert.equal(
+      resolveTaskBrowserEntryUrl(
+        browserCaptureTask({ values: { baseUrl: badUrl } }),
+        [browserCaptureScript()],
+        [],
+      ),
+      null,
+      `expected ${badUrl} to be rejected`,
+    );
+  }
+});
+
+test('resolveTaskBrowserEntryUrl rejects invalid entry paths', () => {
+  for (const badPath of [
+    '',
+    '   ',
+    ' /console',
+    'console',
+    '/a/../b',
+    '/bad\npath',
+    '/bad\u0000path',
+    `/${'a'.repeat(256)}`,
+  ]) {
+    assert.equal(
+      resolveTaskBrowserEntryUrl(
+        browserCaptureTask(),
+        [browserCaptureScript({}, { entryPath: badPath })],
+        [],
+      ),
+      null,
+      `expected ${JSON.stringify(badPath)} to be rejected`,
+    );
+  }
+  assert.equal(
+    resolveTaskBrowserEntryUrl(
+      browserCaptureTask(),
+      [browserCaptureScript({}, { entryPath: `/${'a'.repeat(255)}` })],
+      [],
+    ),
+    `https://example.com/${'a'.repeat(255)}`,
+    '256 characters is within the backend entry path limit',
+  );
 });

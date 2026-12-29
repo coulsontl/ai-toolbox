@@ -11,6 +11,9 @@ const tasksViewSource = readSource(
 const tasksStylesSource = readSource(
   '../../../../../features/coding/plugins/components/PluginTasksView.module.less',
 );
+const browserModalSource = readSource(
+  '../../../../../features/coding/plugins/components/TaskBrowserSessionModal.tsx',
+);
 
 const templateRowSource = (() => {
   const start = tasksViewSource.indexOf('const renderTemplateRow = ');
@@ -610,7 +613,7 @@ test('proxy badges treat loading and failed profile pools as unavailable instead
   );
 });
 
-test('task browser capture actions are desktop-gated and wired to modal and event', () => {
+test('task browser capture actions are wired to modal and event on desktop and web', () => {
   assert.match(
     tasksViewSource,
     /import \{ isWebRuntime \} from '@\/platform\/runtimeCapabilities';/,
@@ -628,8 +631,136 @@ test('task browser capture actions are desktop-gated and wired to modal and even
   assert.equal(tasksViewSource.includes('plugins.tasks.actions.deleteManifest'), false);
   assert.match(
     tasksViewSource,
-    /<TaskBrowserSessionModal\s+open=\{Boolean\(browserModal\)\}\s+taskId=\{browserModal\?\.taskId \?\? null\}/,
+    /<TaskBrowserSessionModal\s+open=\{Boolean\(browserModal\)\}\s+taskId=\{browserModal\?\.taskId \?\? null\}\s+taskName=\{browserModal\?\.taskName\}\s+webMode=\{Boolean\(browserModal\?\.webMode\)\}\s+siteUrl=\{browserModal\?\.siteUrl \?\? null\}\s+refreshActionId=\{browserModal\?\.refreshActionId \?\? null\}/,
   );
+});
+
+test('task browser globe button and menu entry render on desktop and web, clear-browser stays desktop-only', () => {
+  assert.match(
+    tasksViewSource,
+    /\bresolveTaskBrowserEntryUrl,/,
+  );
+  assert.match(
+    tasksViewSource,
+    /const supportsBrowser = taskSupportsBrowserCapture\(task, scripts, installedPlugins\);/,
+  );
+  assert.equal(
+    (tasksViewSource.match(/const supportsBrowser = taskSupportsBrowserCapture\(task, scripts, installedPlugins\);/g) ?? []).length,
+    2,
+    'both the menu and row renderer should resolve supportsBrowser without a desktop gate',
+  );
+  assert.match(
+    tasksViewSource,
+    /const supportsDesktopBrowser = desktopRuntime && supportsBrowser;/,
+  );
+  // Row icon button: visible on both runtimes, desktop opens the built-in browser.
+  assert.match(
+    tasksViewSource,
+    /\{supportsBrowser \? \(\s*<Tooltip\s+title=\{desktopRuntime\s+\? t\('plugins\.tasks\.actions\.browserLogin'\)\s+: t\('plugins\.tasks\.actions\.webManualCheckin'\)\}/,
+  );
+  assert.match(
+    tasksViewSource,
+    /aria-label=\{desktopRuntime\s+\? t\('plugins\.tasks\.actions\.browserLogin'\)\s+: t\('plugins\.tasks\.actions\.webManualCheckin'\)\}/,
+  );
+  assert.match(
+    tasksViewSource,
+    /onClick=\{desktopRuntime\s+\? \(\) => void handleOpenBrowser\(task\)\s+: \(\) => handleOpenWebBrowser\(task\)\}/,
+  );
+  // Menu: browser-login on both runtimes, clear-browser gated to desktop.
+  assert.match(
+    tasksViewSource,
+    /key: 'browser-login',\s*icon: <Globe size=\{13\} aria-hidden="true" \/>,\s*label: desktopRuntime\s+\? t\('plugins\.tasks\.actions\.browserLogin'\)\s+: t\('plugins\.tasks\.actions\.webManualCheckin'\),\s*onClick: desktopRuntime\s+\? \(\) => void handleOpenBrowser\(task\)\s+: \(\) => handleOpenWebBrowser\(task\),/,
+  );
+  assert.match(
+    tasksViewSource,
+    /if \(supportsDesktopBrowser\) \{\s*items\.push\(\{\s*key: 'clear-browser',/,
+  );
+  assert.match(
+    tasksViewSource,
+    /key: 'check-status',\s*icon: <RefreshCw size=\{13\} aria-hidden="true" \/>,\s*label: t\('plugins\.tasks\.actions\.checkStatus'\),/,
+  );
+});
+
+test('web manual check-in opens the resolved site synchronously and opens the web modal', () => {
+  assert.match(
+    tasksViewSource,
+    /const handleOpenWebBrowser = \(task: PluginTaskView\) => \{\s*const siteUrl = resolveTaskBrowserEntryUrl\(task, scripts, installedPlugins\);\s*if \(!siteUrl\) \{\s*message\.error\(t\('plugins\.tasks\.browser\.webMissingUrl'\)\);\s*return;\s*\}\s*window\.open\(siteUrl, '_blank', 'noopener,noreferrer'\);\s*setBrowserModal\(\{\s*taskId: task\.id,\s*taskName: task\.name,\s*webMode: true,\s*siteUrl,\s*refreshActionId: taskHasAction\(task, 'check_status', scripts, installedPlugins\)\s*\? 'check_status'\s*: null,\s*\}\);\s*\};/,
+  );
+  assert.match(
+    tasksViewSource,
+    /const \[browserModal, setBrowserModal\] = React\.useState<\{\s*taskId: string;\s*taskName: string;\s*webMode\?: boolean;\s*siteUrl\?: string \| null;\s*refreshActionId\?: string \| null;\s*\} \| null>\(null\);/,
+  );
+});
+
+test('web modal onCaptured toasts success and reloads without duplicating error toasts', () => {
+  const onCapturedStart = tasksViewSource.indexOf('onCaptured={(result) => {');
+  const onCapturedEnd = tasksViewSource.indexOf('}}', onCapturedStart);
+  assert.ok(onCapturedStart >= 0 && onCapturedEnd > onCapturedStart);
+  const onCapturedSource = tasksViewSource.slice(onCapturedStart, onCapturedEnd + 2);
+  assert.match(
+    onCapturedSource,
+    /setTasks\(\(current\) => current\.map\(\(item\) => \(\s*item\.id === result\.task\.id \? result\.task : item\s*\)\)\);/,
+  );
+  assert.match(
+    onCapturedSource,
+    /if \(browserModal\?\.webMode\) \{\s*if \(result\.outcome\.success\) \{\s*message\.success\(\s*result\.outcome\.message \|\| t\('plugins\.tasks\.toast\.checkStatusSuccess'\),\s*\);\s*\}\s*void loadAll\(true\);\s*\}/,
+  );
+  assert.equal(
+    onCapturedSource.includes('message.error'),
+    false,
+    'web mode failures are shown inside the modal, not as a duplicate toast',
+  );
+});
+
+test('TaskBrowserSessionModal web mode skips Tauri events and IPC and runs the refresh action', () => {
+  assert.match(browserModalSource, /webMode\?: boolean;/);
+  assert.match(browserModalSource, /siteUrl\?: string \| null;/);
+  assert.match(browserModalSource, /refreshActionId\?: string \| null;/);
+  assert.match(
+    browserModalSource,
+    /if \(webMode \|\| !open \|\| !taskId\) return undefined;/,
+  );
+  assert.match(browserModalSource, /\}, \[open, taskId, webMode\]\);/);
+  assert.match(browserModalSource, /t\('plugins\.tasks\.browser\.webSessionTitleWithTask', \{ name: taskName \}\)/);
+  assert.match(browserModalSource, /t\('plugins\.tasks\.browser\.webSessionTitle'\)/);
+  assert.match(browserModalSource, /t\('plugins\.tasks\.browser\.webNoticeTitle'\)/);
+  assert.match(browserModalSource, /t\('plugins\.tasks\.browser\.webNoticeDescription'\)/);
+  assert.match(browserModalSource, /t\('plugins\.tasks\.browser\.webRefreshStatus'\)/);
+  assert.match(browserModalSource, /t\('plugins\.tasks\.browser\.webReopenSite'\)/);
+  assert.match(browserModalSource, /t\('plugins\.tasks\.browser\.webClose'\)/);
+  assert.match(
+    browserModalSource,
+    /const result = refreshActionId\s*\? await runPluginTaskAction\(taskId, refreshActionId\)\s*: await runPluginTask\(taskId\);/,
+  );
+  assert.match(
+    browserModalSource,
+    /await onCaptured\?\.\(result\);\s*if \(result\.outcome\.success\) \{\s*onClose\(\);\s*\} else \{\s*setError\(\s*result\.outcome\.error\s*\|\| result\.outcome\.message\s*\|\| t\('plugins\.tasks\.toast\.checkStatusFailed'\),\s*\);/,
+  );
+  assert.match(
+    browserModalSource,
+    /\} catch \(refreshError\) \{\s*setError\(formatPluginError\(refreshError\)\);/,
+  );
+  assert.match(
+    browserModalSource,
+    /const handleWebReopenSite = \(\) => \{\s*if \(!siteUrl\) return;\s*window\.open\(siteUrl, '_blank', 'noopener,noreferrer'\);\s*\};/,
+  );
+  assert.match(
+    browserModalSource,
+    /disabled=\{!siteUrl \|\| Boolean\(busyAction\)\}/,
+  );
+  assert.match(
+    browserModalSource,
+    /disabled=\{Boolean\(busyAction\)\}\s+icon=\{<X size=\{13\} aria-hidden="true" \/>\}\s+onClick=\{onClose\}\s+>\s+\{t\('plugins\.tasks\.browser\.webClose'\)\}/,
+    'the web close button must stay disabled while a refresh is in flight',
+  );
+  assert.match(
+    browserModalSource,
+    /className=\{`\$\{styles\.browserModalSecondaryActions\} \$\{styles\.browserModalSecondaryActionsWeb\}`\}/,
+    'web secondary actions align left with the primary action',
+  );
+  assert.equal(/from ['"]antd['"]/.test(browserModalSource), false);
+  assert.equal(/<Alert\b/.test(browserModalSource), false);
+  assert.match(browserModalSource, /from '@\/ui'/);
 });
 
 test('task browser i18n keys exist in both locales with matching structure', () => {
@@ -654,12 +785,21 @@ test('task browser i18n keys exist in both locales with matching structure', () 
     'cleared',
     'clearFailed',
     'unsupported',
+    'webSessionTitle',
+    'webSessionTitleWithTask',
+    'webNoticeTitle',
+    'webNoticeDescription',
+    'webRefreshStatus',
+    'webReopenSite',
+    'webClose',
+    'webMissingUrl',
   ]) {
     assert.equal(typeof zhBrowser[key], 'string');
     assert.equal(typeof enBrowser[key], 'string');
   }
   for (const keys of [
     ['actions', 'browserLogin'],
+    ['actions', 'webManualCheckin'],
     ['actions', 'checkStatus'],
     ['actions', 'clearBrowser'],
     ['config', 'browserLogin'],

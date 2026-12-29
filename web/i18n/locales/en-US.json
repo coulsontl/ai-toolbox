@@ -10101,6 +10101,7 @@
         "deleteTask": "Delete task",
         "deleteManifest": "Managed by the plugin",
         "browserLogin": "Built-in browser login / manual check-in",
+        "webManualCheckin": "Open site for manual check-in",
         "checkStatus": "Check balance & status",
         "clearBrowser": "Clear browser login state",
         "manifestTemplates": "Plugin task templates",
@@ -10124,7 +10125,15 @@
         "clearConfirmContent": "This closes the built-in browser for \"{{name}}\" and deletes its saved browser data; you will need to sign in again next time.",
         "cleared": "Browser login state cleared",
         "clearFailed": "Failed to clear the browser login state: {{error}}",
-        "unsupported": "The built-in browser is only available on desktop"
+        "unsupported": "The built-in browser is only available on desktop",
+        "webSessionTitle": "Manual check-in",
+        "webSessionTitleWithTask": "Manual check-in — {{name}}",
+        "webNoticeTitle": "Site opened in a new browser tab",
+        "webNoticeDescription": "Sign in or complete manual check-in in the new tab (your browser keeps login cookies automatically for next time). Then click below to refresh balance and status.",
+        "webRefreshStatus": "I've checked in, refresh status",
+        "webReopenSite": "Reopen site",
+        "webClose": "Close",
+        "webMissingUrl": "Task has no valid site URL configured (must start with http:// or https://)"
       },
       "filters": {
         "taskSearchPlaceholder": "Search task name, source or script",

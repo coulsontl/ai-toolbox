@@ -10098,6 +10098,7 @@
         "deleteTask": "删除任务",
         "deleteManifest": "随插件管理删除",
         "browserLogin": "内置浏览器登录 / 手动签到",
+        "webManualCheckin": "打开站点手动签到",
         "checkStatus": "查询余额与状态",
         "clearBrowser": "清除浏览器登录态",
         "manifestTemplates": "插件任务模板",
@@ -10121,7 +10122,15 @@
         "clearConfirmContent": "将关闭「{{name}}」的内置浏览器并删除该任务保存的浏览器登录数据，下次需要重新登录。",
         "cleared": "浏览器登录态已清除",
         "clearFailed": "清除浏览器登录态失败：{{error}}",
-        "unsupported": "内置浏览器仅在桌面端可用"
+        "unsupported": "内置浏览器仅在桌面端可用",
+        "webSessionTitle": "手动签到",
+        "webSessionTitleWithTask": "手动签到 — {{name}}",
+        "webNoticeTitle": "已在新标签页打开站点",
+        "webNoticeDescription": "请在新标签页中完成登录或手动签到（当前浏览器会自动记住登录 Cookie，下次打开无需重复登录）。完成后回到这里点击下方按钮刷新余额与状态。",
+        "webRefreshStatus": "我已签到，刷新余额与状态",
+        "webReopenSite": "重新打开站点",
+        "webClose": "关闭",
+        "webMissingUrl": "任务尚未配置有效的站点地址（需以 http:// 或 https:// 开头）"
       },
       "filters": {
         "taskSearchPlaceholder": "搜索任务名称、来源或脚本",

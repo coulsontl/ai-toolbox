@@ -613,6 +613,95 @@ export const taskHasAction = (
 ): boolean => resolveTaskFieldsAndActions(task, scripts, installedPlugins)
   .actions.some((action) => action.id === actionId);
 
+const MAX_BROWSER_URL_LEN = 2048;
+const MAX_BROWSER_ENTRY_PATH_LEN = 256;
+/** Unicode control characters (`char::is_control` in Rust = category Cc). */
+const CONTROL_CHARACTER_PATTERN = /[\u0000-\u001f\u007f-\u009f]/;
+
+const parseHttpUrl = (raw: string): URL | null => {
+  if (CONTROL_CHARACTER_PATTERN.test(raw)) return null;
+  try {
+    const url = new URL(raw);
+    if ((url.protocol !== 'http:' && url.protocol !== 'https:') || !url.hostname) {
+      return null;
+    }
+    return url;
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * Mirrors `normalise_browser_url` (`tauri/src/coding/url_utils.rs`): trim,
+ * reject empty / over-long / control-character input, prepend `https://` when
+ * no scheme is given, and accept only `http:` / `https:` URLs with a host.
+ */
+const normaliseBrowserUrl = (raw: string): URL | null => {
+  const trimmed = raw.trim();
+  if (
+    !trimmed
+    || trimmed.length > MAX_BROWSER_URL_LEN
+    || CONTROL_CHARACTER_PATTERN.test(trimmed)
+  ) {
+    return null;
+  }
+  const hasScheme = /^[A-Za-z0-9+.-]+:\/\//.test(trimmed);
+  return parseHttpUrl(hasScheme ? trimmed : `https://${trimmed}`);
+};
+
+const firstNonEmptyString = (...candidates: unknown[]): string | null => {
+  for (const candidate of candidates) {
+    if (typeof candidate !== 'string') continue;
+    const trimmed = candidate.trim();
+    if (trimmed) return trimmed;
+  }
+  return null;
+};
+
+/**
+ * Resolve the `http(s)` entry URL a task's browser capture contract points at.
+ *
+ * Mirrors `tauri/src/plugins/tasks/browser.rs` (`resolve_base_url` +
+ * `resolve_entry_path` + `build_target_url`, and the `https://` auto-prefix
+ * from `normalise_browser_url`) so the Web/Docker manual check-in flow opens
+ * the same page as the desktop built-in browser. Returns `null` when the
+ * contract is missing, the site URL is unset or not HTTP(S), or the entry
+ * path is invalid.
+ */
+export const resolveTaskBrowserEntryUrl = (
+  task: PluginTaskView,
+  scripts: PluginTaskScript[],
+  installedPlugins: InstalledPluginRecord[],
+  draftValues?: Record<string, unknown> | null,
+): string | null => {
+  const resolution = resolveTaskFieldsAndActions(task, scripts, installedPlugins);
+  const browserCapture = resolution.browserCapture;
+  if (!browserCapture) return null;
+  const urlField = browserCapture.urlField?.trim() || 'baseUrl';
+  const rawBaseUrl = firstNonEmptyString(
+    draftValues?.[urlField],
+    task.values?.[urlField],
+    resolution.fields.find((field) => field.key === urlField)?.defaultValue,
+  );
+  if (!rawBaseUrl) return null;
+  const baseUrl = normaliseBrowserUrl(rawBaseUrl);
+  if (!baseUrl) return null;
+  const entryPath = typeof browserCapture.entryPath === 'string'
+    ? browserCapture.entryPath
+    : '/console';
+  if (
+    !entryPath.startsWith('/')
+    || Array.from(entryPath).length > MAX_BROWSER_ENTRY_PATH_LEN
+    || entryPath.includes('..')
+    || CONTROL_CHARACTER_PATTERN.test(entryPath)
+  ) {
+    return null;
+  }
+  const combined = `${baseUrl.toString().replace(/\/+$/, '')}${entryPath}`;
+  const resolved = parseHttpUrl(combined);
+  return resolved ? resolved.toString() : null;
+};
+
 export const taskSourceLabel = (source: PluginTaskSource, t: TFunction): string => {
   switch (source) {
     case 'script':

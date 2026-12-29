@@ -96,6 +96,7 @@ import {
   formatTaskTimestamp,
   manifestTaskItemKey,
   normalizeTaskListSortMode,
+  resolveTaskBrowserEntryUrl,
   resolveTaskFieldsAndActions,
   scriptTaskItemKey,
   selectTaskRowStatusChips,
@@ -226,6 +227,9 @@ const PluginTasksView: React.FC<PluginTasksViewProps> = ({
   const [browserModal, setBrowserModal] = React.useState<{
     taskId: string;
     taskName: string;
+    webMode?: boolean;
+    siteUrl?: string | null;
+    refreshActionId?: string | null;
   } | null>(null);
   const [cfSolveOpen, setCfSolveOpen] = React.useState(false);
   const [notifyOpen, setNotifyOpen] = React.useState(false);
@@ -650,6 +654,26 @@ const PluginTasksView: React.FC<PluginTasksViewProps> = ({
     }
   };
 
+  // Web/Docker: `window.open` must run synchronously inside the click handler
+  // before any state update or `await`, otherwise browsers block the popup.
+  const handleOpenWebBrowser = (task: PluginTaskView) => {
+    const siteUrl = resolveTaskBrowserEntryUrl(task, scripts, installedPlugins);
+    if (!siteUrl) {
+      message.error(t('plugins.tasks.browser.webMissingUrl'));
+      return;
+    }
+    window.open(siteUrl, '_blank', 'noopener,noreferrer');
+    setBrowserModal({
+      taskId: task.id,
+      taskName: task.name,
+      webMode: true,
+      siteUrl,
+      refreshActionId: taskHasAction(task, 'check_status', scripts, installedPlugins)
+        ? 'check_status'
+        : null,
+    });
+  };
+
   const handleCheckStatus = async (task: PluginTaskView) => {
     setTaskBusy(task.id, true);
     try {
@@ -1028,15 +1052,19 @@ const PluginTasksView: React.FC<PluginTasksViewProps> = ({
 
   const taskMenuItems = (task: PluginTaskView): MenuProps['items'] => {
     const deletable = canDeletePluginTask(task, tasks);
-    const supportsBrowser = desktopRuntime
-      && taskSupportsBrowserCapture(task, scripts, installedPlugins);
+    const supportsBrowser = taskSupportsBrowserCapture(task, scripts, installedPlugins);
+    const supportsDesktopBrowser = desktopRuntime && supportsBrowser;
     const items: NonNullable<MenuProps['items']> = [];
     if (supportsBrowser) {
       items.push({
         key: 'browser-login',
         icon: <Globe size={13} aria-hidden="true" />,
-        label: t('plugins.tasks.actions.browserLogin'),
-        onClick: () => void handleOpenBrowser(task),
+        label: desktopRuntime
+          ? t('plugins.tasks.actions.browserLogin')
+          : t('plugins.tasks.actions.webManualCheckin'),
+        onClick: desktopRuntime
+          ? () => void handleOpenBrowser(task)
+          : () => handleOpenWebBrowser(task),
       });
     }
     if (taskHasAction(task, 'check_status', scripts, installedPlugins)) {
@@ -1047,7 +1075,7 @@ const PluginTasksView: React.FC<PluginTasksViewProps> = ({
         onClick: () => void handleCheckStatus(task),
       });
     }
-    if (supportsBrowser) {
+    if (supportsDesktopBrowser) {
       items.push({
         key: 'clear-browser',
         icon: <Eraser size={13} aria-hidden="true" />,
@@ -1084,8 +1112,7 @@ const PluginTasksView: React.FC<PluginTasksViewProps> = ({
   const renderTaskRow = (task: PluginTaskView, sortableRowId: string | null = null) => {
     const running = task.lastStatus === 'running';
     const busy = busyTaskIds.has(task.id);
-    const supportsBrowser = desktopRuntime
-      && taskSupportsBrowserCapture(task, scripts, installedPlugins);
+    const supportsBrowser = taskSupportsBrowserCapture(task, scripts, installedPlugins);
     const lastMessage = task.lastError || task.lastMessage;
     const proxyBadge = formatTaskProxyBadge(
       task.proxySelection,
@@ -1197,12 +1224,20 @@ const PluginTasksView: React.FC<PluginTasksViewProps> = ({
             </button>
           </Tooltip>
           {supportsBrowser ? (
-            <Tooltip title={t('plugins.tasks.actions.browserLogin')}>
+            <Tooltip
+              title={desktopRuntime
+                ? t('plugins.tasks.actions.browserLogin')
+                : t('plugins.tasks.actions.webManualCheckin')}
+            >
               <button
                 type="button"
                 className={styles.rowIconButton}
-                aria-label={t('plugins.tasks.actions.browserLogin')}
-                onClick={() => void handleOpenBrowser(task)}
+                aria-label={desktopRuntime
+                  ? t('plugins.tasks.actions.browserLogin')
+                  : t('plugins.tasks.actions.webManualCheckin')}
+                onClick={desktopRuntime
+                  ? () => void handleOpenBrowser(task)
+                  : () => handleOpenWebBrowser(task)}
               >
                 <Globe size={14} aria-hidden="true" />
               </button>
@@ -1948,11 +1983,22 @@ const PluginTasksView: React.FC<PluginTasksViewProps> = ({
         open={Boolean(browserModal)}
         taskId={browserModal?.taskId ?? null}
         taskName={browserModal?.taskName}
+        webMode={Boolean(browserModal?.webMode)}
+        siteUrl={browserModal?.siteUrl ?? null}
+        refreshActionId={browserModal?.refreshActionId ?? null}
         onClose={() => setBrowserModal(null)}
         onCaptured={(result) => {
           setTasks((current) => current.map((item) => (
             item.id === result.task.id ? result.task : item
           )));
+          if (browserModal?.webMode) {
+            if (result.outcome.success) {
+              message.success(
+                result.outcome.message || t('plugins.tasks.toast.checkStatusSuccess'),
+              );
+            }
+            void loadAll(true);
+          }
         }}
       />
       <TaskRunsDrawer
