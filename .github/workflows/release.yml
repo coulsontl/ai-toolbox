@@ -1245,8 +1245,8 @@ jobs:
           # release body, and use GitHub's generated notes as a floor when the
           # body is still the workflow template.
           release_body=$(gh api "repos/$REPO/releases/$RELEASE_ID" --jq '.body // ""')
-          if ! grep -q '## What' <<<"$release_body"; then
-            echo "::warning::Release body has no What's Changed section; generating fallback notes"
+          if ! grep -Eq '(^## What|^### |^- )' <<<"$release_body"; then
+            echo "::warning::Release body has no changelog entries; generating fallback notes"
             generated_body=$(gh api -X POST "repos/$REPO/releases/generate-notes" \
               -f tag_name="$TAG" \
               --jq '.body // ""')
