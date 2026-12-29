@@ -6,7 +6,9 @@
 export const DEFAULT_UI_ZOOM = 100;
 export const MIN_UI_ZOOM = 80;
 export const MAX_UI_ZOOM = 150;
-export const UI_ZOOM_OPTIONS = [80, 90, 100, 110, 120, 125, 135, 150] as const;
+export const UI_ZOOM_OPTIONS = [
+  80, 85, 90, 95, 100, 105, 110, 115, 120, 125, 130, 135, 140, 145, 150,
+] as const;
 
 /** Normalize a persisted or requested zoom percentage into an integer in range. */
 export const normalizeUiZoom = (value: unknown): number => {

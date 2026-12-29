@@ -43,9 +43,21 @@ test('normalizeUiZoom falls back to the default for non-positive or non-finite i
   assert.equal(normalizeUiZoom('120'), DEFAULT_UI_ZOOM);
 });
 
+test('UI_ZOOM_OPTIONS exposes 5% step presets from 80% to 150%', () => {
+  assert.deepEqual(
+    [...UI_ZOOM_OPTIONS],
+    [80, 85, 90, 95, 100, 105, 110, 115, 120, 125, 130, 135, 140, 145, 150],
+  );
+  assert.equal(UI_ZOOM_OPTIONS.length, 15);
+  assert.ok(UI_ZOOM_OPTIONS.includes(105));
+  assert.ok(UI_ZOOM_OPTIONS.includes(145));
+});
+
 test('getUiZoomSelectValues returns the preset list when the current value is a preset', () => {
   assert.deepEqual(getUiZoomSelectValues(100), [...UI_ZOOM_OPTIONS]);
   assert.deepEqual(getUiZoomSelectValues(80), [...UI_ZOOM_OPTIONS]);
+  assert.deepEqual(getUiZoomSelectValues(105), [...UI_ZOOM_OPTIONS]);
+  assert.deepEqual(getUiZoomSelectValues(145), [...UI_ZOOM_OPTIONS]);
   assert.deepEqual(getUiZoomSelectValues(150), [...UI_ZOOM_OPTIONS]);
   // Out-of-range values normalize onto the preset bounds.
   assert.deepEqual(getUiZoomSelectValues(10), [...UI_ZOOM_OPTIONS]);
@@ -53,10 +65,18 @@ test('getUiZoomSelectValues returns the preset list when the current value is a 
 });
 
 test('getUiZoomSelectValues inserts a non-preset current value in ascending order', () => {
-  assert.deepEqual(getUiZoomSelectValues(105), [80, 90, 100, 105, 110, 120, 125, 135, 150]);
-  assert.deepEqual(getUiZoomSelectValues(83), [80, 83, 90, 100, 110, 120, 125, 135, 150]);
-  assert.deepEqual(getUiZoomSelectValues(145), [80, 90, 100, 110, 120, 125, 135, 145, 150]);
-  assert.deepEqual(getUiZoomSelectValues(87.6), [80, 88, 90, 100, 110, 120, 125, 135, 150]);
+  assert.deepEqual(getUiZoomSelectValues(103), [
+    80, 85, 90, 95, 100, 103, 105, 110, 115, 120, 125, 130, 135, 140, 145, 150,
+  ]);
+  assert.deepEqual(getUiZoomSelectValues(83), [
+    80, 83, 85, 90, 95, 100, 105, 110, 115, 120, 125, 130, 135, 140, 145, 150,
+  ]);
+  assert.deepEqual(getUiZoomSelectValues(147), [
+    80, 85, 90, 95, 100, 105, 110, 115, 120, 125, 130, 135, 140, 145, 147, 150,
+  ]);
+  assert.deepEqual(getUiZoomSelectValues(87.6), [
+    80, 85, 88, 90, 95, 100, 105, 110, 115, 120, 125, 130, 135, 140, 145, 150,
+  ]);
 });
 
 test('resolveMacDragBarHeight keeps the drag bar at 28 physical pixels across zoom levels', () => {
