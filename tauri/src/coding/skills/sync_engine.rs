@@ -237,7 +237,9 @@ fn remove_path_any(path: &Path) -> Result<()> {
     };
     let ft = meta.file_type();
 
-    // Handle symlinks and junctions
+    // Handle symlinks and junctions. On Windows, Rust std `is_symlink()` covers
+    // both IO_REPARSE_TAG_SYMLINK and IO_REPARSE_TAG_MOUNT_POINT (junctions)
+    // regardless of whether the link target still exists.
     if ft.is_symlink() {
         #[cfg(unix)]
         {
@@ -247,12 +249,18 @@ fn remove_path_any(path: &Path) -> Result<()> {
         }
         #[cfg(windows)]
         {
-            // On Windows, directory junctions need remove_dir, not remove_file
-            if path.is_dir() {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+            // Decide from the link's own reparse-point attributes instead of
+            // path.is_dir(): is_dir() follows the link and returns false for a
+            // broken junction/directory symlink, which would make remove_file
+            // fail with access denied (os error 5).
+            if meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0 {
                 std::fs::remove_dir(path)
-                    .with_context(|| format!("remove dir junction {:?}", path))?;
+                    .with_context(|| format!("remove dir link {:?}", path))?;
             } else {
-                std::fs::remove_file(path).with_context(|| format!("remove symlink {:?}", path))?;
+                std::fs::remove_file(path)
+                    .with_context(|| format!("remove file symlink {:?}", path))?;
             }
         }
         return Ok(());
@@ -419,45 +427,7 @@ pub fn copy_dir_recursive(source: &Path, target: &Path) -> Result<()> {
 
 /// Remove path (file, dir, or symlink/junction)
 pub fn remove_path(path: &str) -> Result<(), String> {
-    let p = Path::new(path);
-
-    // Use symlink_metadata to check if path exists (works for broken symlinks too)
-    let meta = match std::fs::symlink_metadata(p) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(err.to_string()),
-    };
-    let ft = meta.file_type();
-
-    // Handle symlinks and junctions
-    if ft.is_symlink() {
-        #[cfg(unix)]
-        {
-            // On Unix (macOS, Linux), always use remove_file for symlinks
-            // regardless of what they point to
-            std::fs::remove_file(p).map_err(|err| err.to_string())?;
-        }
-        #[cfg(windows)]
-        {
-            // On Windows, directory junctions need remove_dir, not remove_file
-            // Check if it's a directory link by checking if the path is a dir
-            // (symlink_metadata tells us it's a link, is_dir follows the link)
-            if p.is_dir() {
-                std::fs::remove_dir(p).map_err(|err| err.to_string())?;
-            } else {
-                std::fs::remove_file(p).map_err(|err| err.to_string())?;
-            }
-        }
-        return Ok(());
-    }
-
-    if ft.is_dir() {
-        std::fs::remove_dir_all(p).map_err(|err| err.to_string())?;
-        return Ok(());
-    }
-
-    std::fs::remove_file(p).map_err(|err| err.to_string())?;
-    Ok(())
+    remove_path_any(Path::new(path)).map_err(|err| format!("{err:#}"))
 }
 
 #[cfg(test)]
@@ -647,6 +617,133 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(target.join("SKILL.md")).unwrap(),
             "---\nname: valid\n---\nmanaged\n"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sync_engine_remove_path_removes_broken_junction() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let source = temp.path().join("source");
+        let link = temp.path().join("broken-junction");
+        std::fs::create_dir(&source).expect("create junction target");
+        junction::create(&source, &link).expect("create junction");
+        std::fs::remove_dir(&source).expect("remove junction target");
+
+        remove_path(link.to_str().expect("utf-8 junction path")).expect("remove broken junction");
+
+        assert_eq!(
+            std::fs::symlink_metadata(&link)
+                .expect_err("junction should be removed")
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sync_engine_overwrite_replaces_broken_junction_target() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let source = temp.path().join("source");
+        let target = temp.path().join("target");
+        let missing = temp.path().join("missing");
+        std::fs::create_dir(&source).expect("create source");
+        std::fs::write(source.join("SKILL.md"), "---\nname: valid\n---\n")
+            .expect("write source file");
+        std::fs::create_dir(&missing).expect("create junction target");
+        junction::create(&missing, &target).expect("create junction");
+        std::fs::remove_dir(&missing).expect("remove junction target");
+
+        let outcome = sync_dir_hybrid_with_overwrite(&source, &target, true)
+            .expect("overwrite should replace broken junction");
+
+        assert!(outcome.replaced);
+        assert_eq!(
+            std::fs::read_to_string(target.join("SKILL.md")).expect("read synced file"),
+            "---\nname: valid\n---\n"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sync_engine_remove_path_preserves_valid_junction_source_contents() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let source = temp.path().join("source");
+        let link = temp.path().join("valid-junction");
+        std::fs::create_dir(&source).expect("create junction target");
+        std::fs::write(source.join("SKILL.md"), "keep").expect("write source file");
+        junction::create(&source, &link).expect("create junction");
+
+        remove_path(link.to_str().expect("utf-8 junction path")).expect("remove junction");
+
+        assert_eq!(
+            std::fs::symlink_metadata(&link)
+                .expect_err("junction should be removed")
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert_eq!(
+            std::fs::read_to_string(source.join("SKILL.md")).expect("source file intact"),
+            "keep"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sync_engine_copy_overwrite_replaces_broken_junction_target() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let source = temp.path().join("source");
+        let target = temp.path().join("target");
+        let missing = temp.path().join("missing");
+        std::fs::create_dir(&source).expect("create source");
+        std::fs::write(source.join("SKILL.md"), "---\nname: valid\n---\n")
+            .expect("write source file");
+        std::fs::create_dir(&missing).expect("create junction target");
+        junction::create(&missing, &target).expect("create junction");
+        std::fs::remove_dir(&missing).expect("remove junction target");
+
+        let outcome = sync_dir_copy_with_overwrite(&source, &target, true)
+            .expect("copy overwrite should replace broken junction");
+
+        assert!(outcome.replaced);
+        assert!(matches!(outcome.mode_used, SyncMode::Copy));
+        assert_eq!(
+            std::fs::read_to_string(target.join("SKILL.md")).expect("read copied file"),
+            "---\nname: valid\n---\n"
+        );
+    }
+
+    #[test]
+    fn sync_engine_remove_path_handles_file_dir_and_missing() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let file = temp.path().join("file.txt");
+        let dir = temp.path().join("dir");
+        let missing = temp.path().join("missing");
+        std::fs::write(&file, "content").expect("write file");
+        std::fs::create_dir_all(dir.join("nested")).expect("create nested dir");
+        std::fs::write(dir.join("nested").join("inner.txt"), "inner").expect("write inner file");
+
+        remove_path(file.to_str().expect("utf-8 file path")).expect("remove file");
+        remove_path(dir.to_str().expect("utf-8 dir path")).expect("remove dir");
+        remove_path(missing.to_str().expect("utf-8 missing path")).expect("remove missing path");
+
+        assert_eq!(
+            std::fs::symlink_metadata(&file)
+                .expect_err("file should be removed")
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&dir)
+                .expect_err("dir should be removed")
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&missing)
+                .expect_err("missing path stays missing")
+                .kind(),
+            std::io::ErrorKind::NotFound
         );
     }
 }

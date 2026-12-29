@@ -840,6 +840,7 @@ description: "可选的描述"
 - 配置中使用正斜杠（跨平台兼容）
 - 运行时转换为系统原生分隔符
 - Windows 路径比较不区分大小写
+- Windows 下删除 symlink / junction 必须基于 `symlink_metadata` 自身属性（`FILE_ATTRIBUTE_DIRECTORY` 位）决定 `remove_dir` / `remove_file`，不能使用会跟随目标的 `path.is_dir()`，也不能依赖 `junction::exists`（其内部同样调用 `Path::exists()` 跟随目标，对断链 Junction 必返回 `false`）；断链 Junction 会因误调 `remove_file` 触发 `os error 5`（拒绝访问）。本机路径删除统一收口在 `sync_engine::remove_path_any`（`remove_path` 只是其薄封装），不要在别处重复实现。
 
 ### 8.2 不支持符号链接的工具限制（Cursor / Antigravity CLI / Antigravity Global）
 
