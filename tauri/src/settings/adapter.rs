@@ -1,9 +1,10 @@
 use super::types::{
     default_backup_file_filter_rules, default_gateway_dashboard_layout, default_nav_layout,
-    default_sidebar_hidden_by_page, normalize_gateway_dashboard_layout, AppSettings,
-    BackupCustomEntry, BackupEncryptionConfig, BackupFileFilterRule, GatewayDashboardLayout,
-    GatewayUsageRangeSelection, S3Config, SessionContentFilter, SessionDetailFilters,
-    SessionRoleFilter, WebDAVConfig, DEFAULT_NAV_LAYOUT,
+    default_sidebar_hidden_by_page, normalize_gateway_dashboard_layout, normalize_ui_zoom,
+    AppSettings, BackupCustomEntry, BackupEncryptionConfig, BackupFileFilterRule,
+    GatewayDashboardLayout, GatewayUsageRangeSelection, S3Config, SessionContentFilter,
+    SessionDetailFilters, SessionRoleFilter, WebDAVConfig, DEFAULT_NAV_LAYOUT, DEFAULT_UI_ZOOM,
+    MAX_UI_ZOOM,
 };
 /**
  * Settings Adapter Layer
@@ -51,6 +52,7 @@ pub fn from_db_value(value: Value) -> AppSettings {
         proxy_url: get_str(&value, "proxy_url", ""),
         active_proxy_id: get_opt_str(&value, "active_proxy_id"),
         theme: get_str(&value, "theme", "system"),
+        ui_zoom: get_ui_zoom(&value),
         auto_backup_enabled: get_bool(&value, "auto_backup_enabled", false),
         auto_backup_interval_days: get_u32(&value, "auto_backup_interval_days", 7),
         auto_backup_max_keep: get_u32(&value, "auto_backup_max_keep", 10),
@@ -145,6 +147,7 @@ pub fn to_db_value(settings: &AppSettings) -> Value {
     if !matches!(normalized_settings.nav_layout.as_str(), "top" | "left") {
         normalized_settings.nav_layout = default_nav_layout();
     }
+    normalized_settings.ui_zoom = normalize_ui_zoom(normalized_settings.ui_zoom);
 
     // Use serde to serialize the entire structure
     // This ensures all types are properly converted
@@ -247,6 +250,19 @@ fn get_u32(value: &Value, key: &str, default: u32) -> u32 {
         .and_then(|v| v.as_u64())
         .map(|v| v as u32)
         .unwrap_or(default)
+}
+
+/// Read the persisted UI zoom percentage. Missing keys, non-numeric values and
+/// `0` fall back to the default; positive values are clamped to `80..=150`.
+/// Values above `u32::MAX` clamp to the maximum instead of truncating.
+fn get_ui_zoom(value: &Value) -> u32 {
+    let Some(raw) = value.get("ui_zoom").and_then(|v| v.as_u64()) else {
+        return DEFAULT_UI_ZOOM;
+    };
+    if raw == 0 {
+        return DEFAULT_UI_ZOOM;
+    }
+    normalize_ui_zoom(raw.min(MAX_UI_ZOOM as u64) as u32)
 }
 
 fn get_string_array(value: &Value, key: &str, defaults: &[&str]) -> Vec<String> {
@@ -779,7 +795,7 @@ mod tests {
     use crate::settings::{
         DEFAULT_ANTIGRAVITY_PROCESS_RESTART_MODE, DEFAULT_CLAUDE_DESKTOP_RESTART_MODE,
         DEFAULT_CODEX_DAEMON_RESTART_MODE, DEFAULT_NAV_LAYOUT,
-        DEFAULT_OPENCODE_RUNTIME_RESTART_MODE,
+        DEFAULT_OPENCODE_RUNTIME_RESTART_MODE, DEFAULT_UI_ZOOM, MAX_UI_ZOOM, MIN_UI_ZOOM,
     };
     use serde_json::json;
 
@@ -2038,5 +2054,60 @@ mod tests {
         settings.update_github_mirror = "https://gh-proxy.com".to_string();
         let round_tripped = from_db_value(to_db_value(&settings));
         assert_eq!(round_tripped.update_github_mirror, "https://gh-proxy.com");
+    }
+
+    #[test]
+    fn ui_zoom_defaults_to_100_for_legacy_rows_missing_or_invalid_values() {
+        assert_eq!(from_db_value(json!({})).ui_zoom, DEFAULT_UI_ZOOM);
+        assert_eq!(from_db_value(json!({ "theme": "dark" })).ui_zoom, DEFAULT_UI_ZOOM);
+        for invalid in [
+            json!(0),
+            json!("120"),
+            json!(null),
+            json!(-10),
+            json!(12.5),
+            json!([120]),
+            json!({ "value": 120 }),
+        ] {
+            let settings = from_db_value(json!({ "ui_zoom": invalid }));
+            assert_eq!(
+                settings.ui_zoom, DEFAULT_UI_ZOOM,
+                "invalid ui_zoom should fall back to the default"
+            );
+        }
+        // Values above u32::MAX clamp to the maximum instead of truncating.
+        assert_eq!(from_db_value(json!({ "ui_zoom": u64::MAX })).ui_zoom, MAX_UI_ZOOM);
+    }
+
+    #[test]
+    fn ui_zoom_clamps_out_of_range_values() {
+        assert_eq!(from_db_value(json!({ "ui_zoom": 50 })).ui_zoom, MIN_UI_ZOOM);
+        assert_eq!(from_db_value(json!({ "ui_zoom": 79 })).ui_zoom, MIN_UI_ZOOM);
+        assert_eq!(from_db_value(json!({ "ui_zoom": 80 })).ui_zoom, 80);
+        assert_eq!(from_db_value(json!({ "ui_zoom": 125 })).ui_zoom, 125);
+        assert_eq!(from_db_value(json!({ "ui_zoom": 150 })).ui_zoom, 150);
+        assert_eq!(from_db_value(json!({ "ui_zoom": 220 })).ui_zoom, MAX_UI_ZOOM);
+    }
+
+    #[test]
+    fn ui_zoom_round_trips_through_the_adapter() {
+        let mut settings = super::AppSettings::default();
+        settings.ui_zoom = 125;
+        let round_tripped = from_db_value(to_db_value(&settings));
+        assert_eq!(round_tripped.ui_zoom, 125);
+    }
+
+    #[test]
+    fn to_db_value_normalizes_out_of_range_ui_zoom() {
+        let mut settings = super::AppSettings::default();
+
+        settings.ui_zoom = 220;
+        assert_eq!(to_db_value(&settings)["ui_zoom"], json!(MAX_UI_ZOOM));
+
+        settings.ui_zoom = 50;
+        assert_eq!(to_db_value(&settings)["ui_zoom"], json!(MIN_UI_ZOOM));
+
+        settings.ui_zoom = 0;
+        assert_eq!(to_db_value(&settings)["ui_zoom"], json!(DEFAULT_UI_ZOOM));
     }
 }

@@ -530,6 +530,10 @@ pub struct AppSettings {
     pub active_proxy_id: Option<String>,
     /// Theme mode: "light", "dark", or "system" (default: "system")
     pub theme: String,
+    /// Desktop UI zoom percentage (default: 100, valid range 80..=150).
+    /// Stored as an integer percentage to avoid floating-point drift.
+    #[serde(default = "default_ui_zoom")]
+    pub ui_zoom: u32,
     /// Enable auto backup (default: false)
     pub auto_backup_enabled: bool,
     /// Auto backup interval in days (default: 7)
@@ -699,6 +703,7 @@ impl Default for AppSettings {
             proxy_url: String::new(),
             active_proxy_id: None,
             theme: "system".to_string(),
+            ui_zoom: default_ui_zoom(),
             auto_backup_enabled: false,
             auto_backup_interval_days: 7,
             auto_backup_max_keep: 10,
@@ -766,6 +771,27 @@ impl Default for AppSettings {
 /// Serde default for boolean flags that default to enabled.
 fn default_true() -> bool {
     true
+}
+
+/// Default UI zoom percentage (100 = unscaled).
+pub const DEFAULT_UI_ZOOM: u32 = 100;
+/// Minimum supported UI zoom percentage.
+pub const MIN_UI_ZOOM: u32 = 80;
+/// Maximum supported UI zoom percentage.
+pub const MAX_UI_ZOOM: u32 = 150;
+
+pub fn default_ui_zoom() -> u32 {
+    DEFAULT_UI_ZOOM
+}
+
+/// Normalize a persisted or submitted zoom percentage: `0` falls back to the
+/// default, any other value is clamped to `80..=150`.
+pub fn normalize_ui_zoom(zoom: u32) -> u32 {
+    if zoom == 0 {
+        DEFAULT_UI_ZOOM
+    } else {
+        zoom.clamp(MIN_UI_ZOOM, MAX_UI_ZOOM)
+    }
 }
 
 /// Default navigation layout: keep the top tab bar until the user opts into

@@ -16,6 +16,8 @@ export interface RuntimeCapabilities {
   supportsNativeDialog: boolean;
   supportsDesktopUpdater: boolean;
   supportsLocalCliTakeover: boolean;
+  /** Whether the desktop shell supports applying an interface zoom percentage. */
+  supportsWindowZoom: boolean;
   defaultHideLocalCliTabs: boolean;
   publicUrl?: string | null;
   /** Server-side directory (inside the data dir) for `dialog.save` staging files. */
@@ -37,6 +39,7 @@ export const DESKTOP_RUNTIME_CAPABILITIES: RuntimeCapabilities = {
   supportsNativeDialog: true,
   supportsDesktopUpdater: true,
   supportsLocalCliTakeover: true,
+  supportsWindowZoom: true,
   defaultHideLocalCliTabs: false,
   publicUrl: null,
   exportStagingDir: null,
@@ -57,6 +60,7 @@ export const SERVER_RUNTIME_CAPABILITIES: RuntimeCapabilities = {
   supportsNativeDialog: false,
   supportsDesktopUpdater: false,
   supportsLocalCliTakeover: false,
+  supportsWindowZoom: false,
   defaultHideLocalCliTabs: true,
   publicUrl: null,
   exportStagingDir: null,

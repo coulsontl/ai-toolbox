@@ -50,6 +50,7 @@ function createSettings(overrides: Partial<AppSettings> = {}): AppSettings {
     proxy_mode: 'system',
     proxy_url: '',
     theme: 'system',
+    ui_zoom: 100,
     auto_backup_enabled: false,
     auto_backup_interval_days: 7,
     auto_backup_max_keep: 10,

@@ -6,6 +6,7 @@ import {
   saveManualCliPath,
   setAutoLaunch,
   setKeepAwake,
+  setUiZoom as setUiZoomApi,
   type AppSettings,
   type NavLayout,
   type ProxyMode,
@@ -48,6 +49,7 @@ import { createKeepAwakeSettingsSlice, type KeepAwakeSettingsState } from './kee
 import { backupSettingsStatePatch, buildLaunchOnStartupSettings } from './settingsStoreUtils';
 import { getCachedRuntimeCapabilities } from '@/platform/runtimeCapabilities';
 import { resolveVisibleTabsForRuntime } from '@/utils/runtimeVisibleTabs';
+import { DEFAULT_UI_ZOOM, normalizeUiZoom } from '@/utils/uiZoom';
 
 // Re-export types for convenience (using camelCase for frontend)
 export interface WebDAVConfigFE {
@@ -121,6 +123,8 @@ interface SettingsState extends KeepAwakeSettingsState {
   startMinimized: boolean;
   startLightweight: boolean;
   lightweightOnClose: boolean;
+  /** Desktop interface zoom percentage (80–150, default 100). */
+  uiZoom: number;
 
   // Proxy settings
   proxyMode: ProxyMode;
@@ -220,6 +224,8 @@ interface SettingsState extends KeepAwakeSettingsState {
   setRightToolbarOrder: (order: string[]) => Promise<void>;
   setNavLayout: (layout: NavLayout) => Promise<void>;
   setLeftNavCollapsed: (collapsed: boolean) => Promise<void>;
+  /** Persist the desktop interface zoom percentage (optimistic, rolls back on failure). */
+  setUiZoom: (zoom: number) => Promise<void>;
   /**
    * Save visibility and collapsed entries in one settings write. Hiding a
    * right-side entry must also drop its collapsed mark; two concurrent full
@@ -320,6 +326,7 @@ export const useSettingsStore = create<SettingsState>()((set, get) => ({
   startMinimized: false,
   startLightweight: false,
   lightweightOnClose: false,
+  uiZoom: DEFAULT_UI_ZOOM,
   proxyMode: 'system',
   proxyUrl: '',
   activeProxyId: null,
@@ -378,6 +385,7 @@ export const useSettingsStore = create<SettingsState>()((set, get) => ({
         startMinimized: settings.start_minimized ?? false,
         startLightweight: settings.start_lightweight ?? false,
         lightweightOnClose: settings.lightweight_on_close ?? false,
+        uiZoom: normalizeUiZoom(settings.ui_zoom),
         keepComputerAwake: settings.keep_computer_awake ?? false,
         proxyMode: settings.proxy_mode ?? 'system',
         proxyUrl: settings.proxy_url || '',
@@ -696,6 +704,20 @@ export const useSettingsStore = create<SettingsState>()((set, get) => ({
       await saveSettings(newSettings);
     } catch (error) {
       set({ leftNavCollapsed: previousValue });
+      throw error;
+    }
+  },
+
+  setUiZoom: async (zoom) => {
+    const previous = get().uiZoom;
+    const normalized = normalizeUiZoom(zoom);
+    set({ uiZoom: normalized });
+
+    try {
+      const saved = await setUiZoomApi(normalized);
+      set({ uiZoom: normalizeUiZoom(saved) });
+    } catch (error) {
+      set({ uiZoom: previous });
       throw error;
     }
   },

@@ -1301,6 +1301,9 @@
     },
     "currentLanguage": "当前语言",
     "currentTheme": "当前主题",
+    "uiZoom": "界面缩放",
+    "uiZoomDefault": "100% (默认)",
+    "uiZoomSaveFailed": "保存界面缩放失败",
     "lastBackup": "上次备份",
     "gateway": {
       "title": "网关",

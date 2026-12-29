@@ -3,8 +3,8 @@ use serde_json::Value;
 use super::{
     adapter,
     types::{
-        default_gateway_dashboard_layout, normalize_gateway_dashboard_layout, AppSettings,
-        GatewayDashboardLayout, GatewayUsageRangeSelection, SessionDetailFilters,
+        default_gateway_dashboard_layout, normalize_gateway_dashboard_layout, normalize_ui_zoom,
+        AppSettings, GatewayDashboardLayout, GatewayUsageRangeSelection, SessionDetailFilters,
     },
 };
 use crate::db::helpers::{db_get, db_patch_fields, db_put};
@@ -151,6 +151,21 @@ fn preserve_gateway_dashboard_layout(
         object.insert("gateway_dashboard_layout".to_string(), existing_layout);
     }
     Ok(())
+}
+
+/// Persist the UI zoom percentage, patching only the `ui_zoom` key and
+/// returning the normalized value that was stored.
+pub fn save_ui_zoom_to_sqlite_state(
+    sqlite_state: &SqliteDbState,
+    zoom: u32,
+) -> Result<u32, String> {
+    let normalized = normalize_ui_zoom(zoom);
+    super::provider_list_state::patch_or_create_settings_field(
+        sqlite_state,
+        "ui_zoom",
+        Value::from(normalized),
+    )?;
+    Ok(normalized)
 }
 
 /// Persist the gateway dashboard layout, patching only its own key. Validates
@@ -450,6 +465,63 @@ mod tests {
             patched.last_auto_backup_time.as_deref(),
             Some("2026-05-20T00:00:00Z")
         );
+    }
+
+    #[test]
+    fn legacy_settings_row_reads_default_ui_zoom() {
+        let sqlite_state = SqliteDbState::in_memory_for_test().expect("sqlite");
+        sqlite_state
+            .with_conn(|conn| {
+                db_put(
+                    conn,
+                    DbTable::Settings,
+                    SETTINGS_ID,
+                    &serde_json::json!({ "theme": "dark" }),
+                )
+            })
+            .expect("insert legacy row");
+
+        let loaded = load_settings_from_sqlite_state(&sqlite_state).expect("load legacy");
+        assert_eq!(loaded.ui_zoom, crate::settings::DEFAULT_UI_ZOOM);
+        assert_eq!(loaded.theme, "dark");
+    }
+
+    #[test]
+    fn save_ui_zoom_patches_only_its_key_and_creates_missing_record() {
+        let sqlite_state = SqliteDbState::in_memory_for_test().expect("sqlite");
+
+        // No settings record yet: the single-key patch creates the singleton row.
+        let normalized = save_ui_zoom_to_sqlite_state(&sqlite_state, 125).expect("save zoom");
+        assert_eq!(normalized, 125);
+        let created = load_settings_from_sqlite_state(&sqlite_state).expect("load created");
+        assert_eq!(created.ui_zoom, 125);
+        assert_eq!(created.theme, "system");
+
+        // Out-of-range values are normalized before persisting.
+        assert_eq!(
+            save_ui_zoom_to_sqlite_state(&sqlite_state, 220).expect("clamp max"),
+            crate::settings::MAX_UI_ZOOM
+        );
+        assert_eq!(
+            save_ui_zoom_to_sqlite_state(&sqlite_state, 50).expect("clamp min"),
+            crate::settings::MIN_UI_ZOOM
+        );
+        assert_eq!(
+            save_ui_zoom_to_sqlite_state(&sqlite_state, 0).expect("default"),
+            crate::settings::DEFAULT_UI_ZOOM
+        );
+
+        // Other settings survive the single-key patch.
+        let mut settings = load_settings_from_sqlite_state(&sqlite_state).expect("load");
+        settings.theme = "dark".to_string();
+        save_settings_to_sqlite_state(&sqlite_state, &settings).expect("save full");
+        assert_eq!(
+            save_ui_zoom_to_sqlite_state(&sqlite_state, 130).expect("patch zoom"),
+            130
+        );
+        let loaded = load_settings_from_sqlite_state(&sqlite_state).expect("reload");
+        assert_eq!(loaded.ui_zoom, 130);
+        assert_eq!(loaded.theme, "dark");
     }
 
     #[test]

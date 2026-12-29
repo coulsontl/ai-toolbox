@@ -117,6 +117,7 @@ impl TestServer {
             supports_auto_launch: false,
             supports_keep_awake: false,
             supports_mini_browser: false,
+            supports_window_zoom: false,
             supports_wsl: false,
             supports_local_folder_reveal: false,
             supports_native_dialog: false,

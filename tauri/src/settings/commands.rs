@@ -18,6 +18,35 @@ pub async fn get_settings(
     store::load_settings_from_sqlite_state(&sqlite_state)
 }
 
+/// Apply the UI zoom percentage to the desktop main window's webview.
+///
+/// Headless builds have no native window, so this is a no-op. The main window
+/// may host embedded mini-browser child webviews, in which case
+/// `get_webview_window("main")` returns `None`; looking the main webview up by
+/// label keeps zoom working in that state.
+pub(crate) fn apply_main_window_zoom(app: &crate::host::AppHandle, zoom: u32) {
+    #[cfg(feature = "desktop")]
+    {
+        use crate::host::Manager;
+        let normalized = super::types::normalize_ui_zoom(zoom);
+        let scale_factor = normalized as f64 / 100.0;
+        let Some(webview) = app.get_webview("main") else {
+            return;
+        };
+        if let Err(error) = webview.set_zoom(scale_factor) {
+            log::warn!(
+                "Failed to apply UI zoom {}% to main window: {}",
+                normalized,
+                error
+            );
+        }
+    }
+    #[cfg(not(feature = "desktop"))]
+    {
+        let _ = (app, zoom);
+    }
+}
+
 /// Save settings to database using adapter layer.
 #[ai_toolbox_rpc_macros::command]
 pub async fn save_settings(
@@ -26,12 +55,26 @@ pub async fn save_settings(
     settings: AppSettings,
 ) -> Result<(), String> {
     store::save_settings_to_sqlite_state(&sqlite_state, &settings)?;
+    apply_main_window_zoom(&app, settings.ui_zoom);
 
     if let Err(err) = crate::host::refresh_tray_menu(&app).await {
         log::warn!("Failed to refresh tray after saving settings: {err}");
     }
 
     Ok(())
+}
+
+/// Persist the desktop UI zoom percentage (clamped to 80..=150), apply it to
+/// the main window immediately and return the normalized value.
+#[ai_toolbox_rpc_macros::command]
+pub async fn set_ui_zoom(
+    sqlite_state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
+    zoom: u32,
+) -> Result<u32, String> {
+    let normalized = store::save_ui_zoom_to_sqlite_state(&sqlite_state, zoom)?;
+    apply_main_window_zoom(&app, normalized);
+    Ok(normalized)
 }
 
 /// Load the persisted session-detail filter visibility. Returns `None` when no

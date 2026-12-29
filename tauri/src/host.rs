@@ -48,6 +48,7 @@ pub struct RuntimeCapabilities {
     pub supports_auto_launch: bool,
     pub supports_keep_awake: bool,
     pub supports_mini_browser: bool,
+    pub supports_window_zoom: bool,
     pub supports_wsl: bool,
     pub supports_local_folder_reveal: bool,
     pub supports_native_dialog: bool,
@@ -74,6 +75,7 @@ impl RuntimeCapabilities {
             supports_auto_launch: true,
             supports_keep_awake: true,
             supports_mini_browser: true,
+            supports_window_zoom: true,
             supports_wsl: cfg!(target_os = "windows"),
             supports_local_folder_reveal: true,
             supports_native_dialog: true,
@@ -562,6 +564,7 @@ mod tests {
         assert!(capabilities.supports_auto_launch);
         assert!(capabilities.supports_keep_awake);
         assert!(capabilities.supports_mini_browser);
+        assert!(capabilities.supports_window_zoom);
         assert!(capabilities.supports_local_folder_reveal);
         assert!(capabilities.supports_native_dialog);
         assert!(capabilities.supports_desktop_updater);
@@ -575,6 +578,7 @@ mod tests {
         assert_eq!(value["runtimeMode"], json!("desktop"));
         assert_eq!(value["isDocker"], json!(false));
         assert_eq!(value["supportsTray"], json!(true));
+        assert_eq!(value["supportsWindowZoom"], json!(true));
         assert_eq!(value["supportsWsl"], json!(cfg!(target_os = "windows")));
         assert_eq!(value["publicUrl"], serde_json::Value::Null);
         assert_eq!(value["exportStagingDir"], serde_json::Value::Null);
@@ -666,6 +670,10 @@ mod tests {
             "desktop must keep local CLI tabs visible by default"
         );
         assert!(capabilities.supports_tray, "desktop must keep the tray");
+        assert!(
+            capabilities.supports_window_zoom,
+            "desktop must keep window zoom support"
+        );
         assert!(
             capabilities.supports_local_cli_takeover,
             "desktop must keep local CLI takeover"

@@ -243,7 +243,16 @@ async fn wake_main_window_async<R: Runtime>(app: tauri::AppHandle<R>, source: &'
     let geometry = take_saved_geometry();
     let app_for_build = app.clone();
     let build_result = tokio::task::spawn_blocking(move || {
-        crate::build_main_window(&app_for_build, geometry).map(|_| ())
+        // Re-apply the persisted UI zoom when the main window is rebuilt so a
+        // wake-up from lightweight mode matches a cold start.
+        let ui_zoom = app_for_build
+            .try_state::<crate::db::SqliteDbState>()
+            .and_then(|sqlite_state| {
+                crate::settings::store::load_settings_from_sqlite_state(&sqlite_state).ok()
+            })
+            .map(|settings| settings.ui_zoom)
+            .unwrap_or(crate::settings::DEFAULT_UI_ZOOM);
+        crate::build_main_window(&app_for_build, geometry, ui_zoom).map(|_| ())
     })
     .await;
 

@@ -2,7 +2,10 @@ import React from 'react';
 import { Button, Input, Popconfirm, Typography, message } from '@/ui';
 import { Globe, Plus, RefreshCw, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import { platform } from '@tauri-apps/plugin-os';
 import { useKeepAlive } from '@/components/layout/KeepAliveOutlet';
+import { useSettingsStore } from '@/stores';
+import { resolveCssToPhysicalScale } from '@/utils/uiZoom';
 import {
   MINI_BROWSER_ONEOFF_PROFILE_ID,
   clearMiniBrowserProfile,
@@ -109,6 +112,8 @@ const PARKED_BOUNDS: MiniBrowserBounds = { x: 0, y: 0, width: 1, height: 1 };
 export const MiniBrowserPage: React.FC = () => {
   const { t } = useTranslation();
   const { isActive } = useKeepAlive();
+  const uiZoom = useSettingsStore((state) => state.uiZoom);
+  const currentPlatform = React.useMemo(() => platform(), []);
   const [busy, setBusy] = React.useState(false);
   const [url, setUrl] = React.useState('');
   const [sites, setSites] = React.useState<MiniBrowserSite[]>(() => loadMiniBrowserSites());
@@ -409,8 +414,13 @@ export const MiniBrowserPage: React.FC = () => {
   const measureHostBounds = React.useCallback((): MiniBrowserBounds | null => {
     const host = embedHostRef.current;
     if (!host) return null;
-    return toMiniBrowserBounds(host.getBoundingClientRect(), window.devicePixelRatio);
-  }, []);
+    const physicalScale = resolveCssToPhysicalScale(
+      window.devicePixelRatio,
+      uiZoom,
+      currentPlatform,
+    );
+    return toMiniBrowserBounds(host.getBoundingClientRect(), physicalScale);
+  }, [currentPlatform, uiZoom]);
 
   /** Invalidate every reply still in flight for one profile. */
   const bumpGeneration = React.useCallback((profileId: string) => {
@@ -577,6 +587,16 @@ export const MiniBrowserPage: React.FC = () => {
     }
     scheduleFlush();
   }, [markDesiredBounds, measureHostBounds, scheduleFlush]);
+
+  // Interface zoom changes the physical size of the same CSS rectangle, so
+  // re-measure and flush once whenever the zoom level changes.
+  const previousUiZoomRef = React.useRef(uiZoom);
+  React.useEffect(() => {
+    if (previousUiZoomRef.current === uiZoom) return;
+    previousUiZoomRef.current = uiZoom;
+    if (!isActiveRef.current) return;
+    remeasureAfterScaleChange();
+  }, [remeasureAfterScaleChange, uiZoom]);
 
   // Layout changes reach the backend through one merged path: the host's own
   // resize, the window resizing, and any scrolling ancestor (`main` is the
@@ -779,7 +799,7 @@ export const MiniBrowserPage: React.FC = () => {
 
       const host = embedHostRef.current;
       if (!host) return;
-      const bounds = toMiniBrowserBounds(host.getBoundingClientRect(), window.devicePixelRatio);
+      const bounds = measureHostBounds();
       if (!bounds) {
         // A hidden route has no layout, so the host measures as an empty
         // rectangle. The tab stays listed and loads when the route is shown.
@@ -835,7 +855,7 @@ export const MiniBrowserPage: React.FC = () => {
         setOpeningProfiles((previous) => previous.filter((id) => id !== profileId));
       }
     },
-    [bumpGeneration, refresh, t],
+    [bumpGeneration, measureHostBounds, refresh, t],
   );
 
   /** Put a tab in the strip and bring it to the front, loading it if needed. */

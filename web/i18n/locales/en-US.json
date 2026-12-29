@@ -1301,6 +1301,9 @@
     },
     "currentLanguage": "Current Language",
     "currentTheme": "Current Theme",
+    "uiZoom": "Interface Zoom",
+    "uiZoomDefault": "100% (Default)",
+    "uiZoomSaveFailed": "Failed to save interface zoom",
     "lastBackup": "Last Backup",
     "gateway": {
       "title": "Gateway",

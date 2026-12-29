@@ -8,6 +8,7 @@ import { invoke } from '@tauri-apps/api/core';
 import type { CodexDaemonRestartMode } from '@/types/codex';
 import type { OpenCodeRuntimeRestartMode } from '@/types/opencode';
 import type { AntigravityProcessRestartMode } from '../utils/antigravityProcessRestartMode';
+import { DEFAULT_UI_ZOOM } from '../utils/uiZoom';
 import type { ClaudeDesktopRestartMode } from '../features/coding/shared/desktopAppRestart/desktopAppRestart';
 
 // Types matching Rust structures
@@ -162,6 +163,8 @@ export interface AppSettings {
   /** Named proxy profile the global `custom` mode points at. */
   active_proxy_id?: string | null;
   theme: string;
+  /** Desktop interface zoom percentage (80–150, default 100). */
+  ui_zoom: number;
   auto_backup_enabled: boolean;
   auto_backup_interval_days: number;
   auto_backup_max_keep: number;
@@ -294,6 +297,7 @@ export const defaultSettings: AppSettings = {
   proxy_url: '',
   active_proxy_id: null,
   theme: 'system',
+  ui_zoom: DEFAULT_UI_ZOOM,
   auto_backup_enabled: false,
   auto_backup_interval_days: 7,
   auto_backup_max_keep: 10,
@@ -601,6 +605,12 @@ export const setAutoLaunch = async (enabled: boolean): Promise<void> => {
 export const setKeepAwake = async (enabled: boolean): Promise<void> => {
   await invoke('set_keep_awake', { enabled });
 };
+
+/**
+ * Persist the desktop interface zoom percentage via the dedicated single-field
+ * command. Resolves with the normalized integer percentage applied by the backend.
+ */
+export const setUiZoom = async (zoom: number): Promise<number> => invoke<number>('set_ui_zoom', { zoom });
 
 /**
  * Get auto launch status

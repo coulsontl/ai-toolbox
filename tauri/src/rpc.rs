@@ -108,7 +108,7 @@ fn classify_command(command: &str) -> Option<RpcDomain> {
     if matches!(
         command,
         "get_runtime_capabilities" | "get_startup_recovery" | "get_startup_recovery_info" | "exit_app" | "get_settings" |
-        "save_settings" | "get_session_detail_filters" | "save_session_detail_filters" | "get_gateway_usage_range" |
+        "save_settings" | "set_ui_zoom" | "get_session_detail_filters" | "save_session_detail_filters" | "get_gateway_usage_range" |
         "save_gateway_usage_range" | "get_gateway_dashboard_layout" | "save_gateway_dashboard_layout" |
         "reset_gateway_dashboard_layout" | "get_provider_list_state" | "save_provider_sort_mode" | "save_provider_view_mode" |
         "record_provider_last_used" | "probe_manual_cli_version" | "set_manual_cli_path" | "detect_manual_cli_path" |
@@ -342,6 +342,7 @@ async fn host_settings(
         "exit_app" => invoke_rpc!(crate::startup_recovery::__rpc_exit_app, app, args),
         "get_settings" => invoke_rpc!(crate::settings::__rpc_get_settings, app, args),
         "save_settings" => invoke_rpc!(crate::settings::__rpc_save_settings, app, args),
+        "set_ui_zoom" => invoke_rpc!(crate::settings::__rpc_set_ui_zoom, app, args),
         "get_session_detail_filters" => invoke_rpc!(crate::settings::__rpc_get_session_detail_filters, app, args),
         "save_session_detail_filters" => invoke_rpc!(crate::settings::__rpc_save_session_detail_filters, app, args),
         "get_gateway_usage_range" => invoke_rpc!(crate::settings::__rpc_get_gateway_usage_range, app, args),

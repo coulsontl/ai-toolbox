@@ -245,11 +245,13 @@ fn primary_monitor_work_area<R: tauri::Runtime>(
 /// Create the main window. Shared by startup and lightweight-mode rebuild so
 /// both paths produce the same window. `geometry` (logical units) restores the
 /// pre-destroy window placement; `None` centers a default-sized window inside
-/// the primary monitor's work area.
+/// the primary monitor's work area. `ui_zoom` is the persisted zoom percentage,
+/// applied before the window is shown.
 #[cfg(feature = "desktop")]
 pub(crate) fn build_main_window<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     geometry: Option<lightweight::WindowGeometry>,
+    ui_zoom: u32,
 ) -> tauri::Result<tauri::WebviewWindow<R>> {
     use tauri::{WebviewUrl, WebviewWindowBuilder};
 
@@ -294,7 +296,15 @@ pub(crate) fn build_main_window<R: tauri::Runtime>(
             .hidden_title(true);
     }
 
-    builder.build()
+    let window = builder.build()?;
+    let normalized_zoom = settings::normalize_ui_zoom(ui_zoom);
+    if let Err(error) = window.set_zoom(normalized_zoom as f64 / 100.0) {
+        warn!(
+            "Failed to apply UI zoom {}% to main window: {}",
+            normalized_zoom, error
+        );
+    }
+    Ok(window)
 }
 
 #[cfg(feature = "desktop")]
@@ -1330,8 +1340,12 @@ pub fn run() {
                             }
                             // Startup settings are only read after the database
                             // opens, so the main window has not been created yet.
-                            let window = build_main_window(&app_handle, None)
-                                .expect("Failed to create main window");
+                            let window = build_main_window(
+                                &app_handle,
+                                None,
+                                settings::DEFAULT_UI_ZOOM,
+                            )
+                            .expect("Failed to create main window");
                             let _ = window.show();
                             let _ = window.set_focus();
                             return Ok(());
@@ -1344,19 +1358,25 @@ pub fn run() {
             // Read startup behavior synchronously before creating the main
             // window, so start_lightweight can skip build_main_window entirely
             // instead of creating WebView2 just to destroy it moments later.
-            let (launch_on_startup, keep_computer_awake, start_minimized, start_lightweight) =
-                match settings::store::load_settings_from_sqlite_state(&db_state) {
-                    Ok(settings) => (
-                        settings.launch_on_startup,
-                        settings.keep_computer_awake,
-                        settings.start_minimized,
-                        settings.start_lightweight,
-                    ),
-                    Err(error) => {
-                        warn!("读取启动设置失败: {}", error);
-                        (false, false, false, false)
-                    }
-                };
+            let (
+                launch_on_startup,
+                keep_computer_awake,
+                start_minimized,
+                start_lightweight,
+                ui_zoom,
+            ) = match settings::store::load_settings_from_sqlite_state(&db_state) {
+                Ok(settings) => (
+                    settings.launch_on_startup,
+                    settings.keep_computer_awake,
+                    settings.start_minimized,
+                    settings.start_lightweight,
+                    settings.ui_zoom,
+                ),
+                Err(error) => {
+                    warn!("读取启动设置失败: {}", error);
+                    (false, false, false, false, settings::DEFAULT_UI_ZOOM)
+                }
+            };
 
             #[cfg(all(feature = "desktop", target_os = "linux"))]
             if !start_lightweight && auto_downgrade_enabled {
@@ -1375,7 +1395,7 @@ pub fn run() {
             } else {
                 // Create main window with platform-specific configuration
                 info!("正在创建主窗口...");
-                let _window = build_main_window(&app_handle, None)
+                let _window = build_main_window(&app_handle, None, ui_zoom)
                     .expect("Failed to create main window");
             }
 
@@ -2622,6 +2642,7 @@ pub fn run() {
             // Settings
             settings::get_settings,
             settings::save_settings,
+            settings::set_ui_zoom,
             settings::get_session_detail_filters,
             settings::save_session_detail_filters,
             settings::get_gateway_usage_range,

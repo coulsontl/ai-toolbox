@@ -441,7 +441,7 @@ test('MainLayout renders the left sidebar and drops the top header height in lef
   assert.match(mainLayoutSource, /const useLeftNav = navLayout === 'left' && showAppHeader;/);
   assert.match(
     mainLayoutSource,
-    /const contentTopOffset = useLeftNav \? DRAG_BAR_HEIGHT : showAppHeader \? CONTENT_TOP_OFFSET : DRAG_BAR_HEIGHT;/,
+    /const contentTopOffset = useLeftNav\s*\?\s*effectiveDragBarHeight\s*:\s*showAppHeader\s*\?\s*headerTotalHeight\s*:\s*effectiveDragBarHeight;/,
   );
   assert.match(mainLayoutSource, /styles\.layoutLeftNav/);
   assert.match(
@@ -458,6 +458,22 @@ test('MainLayout renders the left sidebar and drops the top header height in lef
   assert.match(
     mainLayoutStylesSource,
     /\.mainLeftNav \{\s*position: relative;\s*flex: 1;\s*min-width: 0;\s*height: 100vh;\s*box-sizing: border-box;\s*overflow-y: auto;\s*padding-top: var\(--content-top-offset\);\s*\}/,
+  );
+});
+
+test('MainLayout compensates the macOS drag bar height for interface zoom', () => {
+  assert.match(mainLayoutSource, /import \{ resolveMacDragBarHeight \} from '@\/utils\/uiZoom';/);
+  assert.match(mainLayoutSource, /const \{ uiZoom \} = useSettingsStore\(\);/);
+  assert.match(
+    mainLayoutSource,
+    /const effectiveDragBarHeight = DRAG_BAR_HEIGHT > 0\s*\?\s*resolveMacDragBarHeight\(uiZoom, DRAG_BAR_HEIGHT\)\s*:\s*0;/,
+  );
+  assert.match(mainLayoutSource, /const headerTotalHeight = effectiveDragBarHeight \+ HEADER_HEIGHT;/);
+  assert.match(mainLayoutSource, /style=\{\{ height: effectiveDragBarHeight \}\}/);
+  assert.match(mainLayoutSource, /dragBarHeight=\{effectiveDragBarHeight\}/);
+  assert.match(
+    mainLayoutSource,
+    /style=\{\{ top: 0, height: headerTotalHeight, paddingTop: effectiveDragBarHeight \}\}/,
   );
 });
 

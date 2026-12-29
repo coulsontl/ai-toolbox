@@ -29,6 +29,7 @@
 - `collapsed_toolbar_tabs` 与 `visible_tabs` 同属 `AppSettings`：`visible_tabs` 决定模块是否显示，`collapsed_toolbar_tabs` 只记录顶栏右侧按钮被设为「默认收起」的模块 key（前端据此渲染一键展开）。adapter 读取时**缺键返回空数组**，不做 allowlist 过滤——未知模块 key 原样保留，前端可以先于后端支持新模块。
 - `right_toolbar_order` 记录顶栏右侧按钮的自定义从左到右顺序（模块 key 列表）。**空数组表示沿用内置默认顺序**，用于保护从未排序过的老用户：新增模块时不会因持久化了一份旧顺序而发生顺序跳变。读取同样不做 allowlist 过滤。
 - `nav_layout` 与 `left_nav_collapsed` 记录主导航布局与左侧栏收起状态：`nav_layout` 仅接受 `"top"`（默认，顶部 tab 栏）或 `"left"`（左侧导航栏），adapter 读写两端都做白名单归一化（缺键、空串、非法值回退 `"top"`）；`left_nav_collapsed` 默认 `false`（展开文字），`true` 时左侧栏仅显示图标。
+- `ui_zoom` 是桌面端主窗口的界面缩放比例，存整数百分比（默认 `100`，有效范围 `80..=150`；`0` 读取时回落默认值，越界值读写两端都经 `normalize_ui_zoom` 钳制），避免浮点误差。`set_ui_zoom` 通过 `save_ui_zoom_to_sqlite_state` 只 patch `ui_zoom` 这一个键，随后调用 `apply_main_window_zoom` 将 `zoom / 100` 应用到主窗口 webview（headless 为 no-op，`RuntimeCapabilities.supports_window_zoom` 为 `false`）；通用 `save_settings` 保存成功后也会同步应用。冷启动在 `build_main_window` 中、轻量模式唤醒重建主窗口时都会在窗口显示前按库中 `ui_zoom` 调用 `set_zoom`。不启用缩放快捷键（不开启 `zoom_hotkeys_enabled`）。
 
 ## 关键流程
 

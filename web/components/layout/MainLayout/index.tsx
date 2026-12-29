@@ -17,6 +17,7 @@ import { usePluginAgentTabs } from '@/features/coding/shared/plugins/usePluginAg
 import { usePluginPages } from '@/features/coding/shared/plugins/usePluginPages';
 import { isPluginPageTabKey, resolveOrderedCodingSubTabs } from '@/utils/codingTabOrder';
 import { partitionRightToolbarItems, resolveRightToolbarOrder } from '@/utils/toolbarCollapse';
+import { resolveMacDragBarHeight } from '@/utils/uiZoom';
 import { useAppStore, useSettingsStore, useRuntimeStore } from '@/stores';
 import { useThemeStore } from '@/stores/themeStore';
 import { WSLStatusIndicator } from '@/features/settings/components/WSLStatusIndicator';
@@ -85,7 +86,6 @@ const DRAG_BAR_HEIGHT = isWebRuntime()
     ? 0
     : 28; // px
 const HEADER_HEIGHT = 56; // px
-const CONTENT_TOP_OFFSET = DRAG_BAR_HEIGHT + HEADER_HEIGHT;
 
 // A pending tray route is a one-shot handoff. React StrictMode mounts effects
 // twice in development, so cache the in-flight read: the second mount must see
@@ -104,6 +104,7 @@ const MainLayout: React.FC = () => {
   const { setCurrentModule, setCurrentSubTab, currentSubTab } = useAppStore();
   const { visibleTabs, collapsedToolbarTabs, rightToolbarOrder } = useSettingsStore();
   const { navLayout, leftNavCollapsed, setLeftNavCollapsed } = useSettingsStore();
+  const { uiZoom } = useSettingsStore();
   const { capabilities } = useRuntimeStore();
   const { resolvedTheme } = useThemeStore();
   const { config, status, loadError } = useWSLSync();
@@ -209,7 +210,16 @@ const MainLayout: React.FC = () => {
   // Left navigation mode replaces the fixed top bar with the sidebar; secondary
   // routes without an app header keep neither chrome.
   const useLeftNav = navLayout === 'left' && showAppHeader;
-  const contentTopOffset = useLeftNav ? DRAG_BAR_HEIGHT : showAppHeader ? CONTENT_TOP_OFFSET : DRAG_BAR_HEIGHT;
+  // Keep the macOS overlay drag bar aligned with the native traffic lights at any zoom.
+  const effectiveDragBarHeight = DRAG_BAR_HEIGHT > 0
+    ? resolveMacDragBarHeight(uiZoom, DRAG_BAR_HEIGHT)
+    : 0;
+  const headerTotalHeight = effectiveDragBarHeight + HEADER_HEIGHT;
+  const contentTopOffset = useLeftNav
+    ? effectiveDragBarHeight
+    : showAppHeader
+      ? headerTotalHeight
+      : effectiveDragBarHeight;
   const isGatewayVisible = visibleTabs.includes('gateway');
   const isPluginsVisible = visibleTabs.includes('plugins');
   const isImageVisible = visibleTabs.includes('image');
@@ -863,7 +873,7 @@ const MainLayout: React.FC = () => {
         <div
           className={styles.dragBar}
           data-tauri-drag-region
-          style={{ height: DRAG_BAR_HEIGHT }}
+          style={{ height: effectiveDragBarHeight }}
         >
           <img
             src="/tray-icon.png"
@@ -878,7 +888,7 @@ const MainLayout: React.FC = () => {
         <LeftNavSidebar
           collapsed={leftNavCollapsed}
           onToggleCollapsed={handleToggleLeftNavCollapsed}
-          dragBarHeight={DRAG_BAR_HEIGHT}
+          dragBarHeight={effectiveDragBarHeight}
           mainItems={leftNavMainItems}
           pinnedItems={pinnedLeftNavItems}
           collapsedItems={collapsedLeftNavItems}
@@ -890,7 +900,7 @@ const MainLayout: React.FC = () => {
         <header
           className={styles.header}
           data-tauri-drag-region
-          style={{ top: 0, height: CONTENT_TOP_OFFSET, paddingTop: DRAG_BAR_HEIGHT }}
+          style={{ top: 0, height: headerTotalHeight, paddingTop: effectiveDragBarHeight }}
         >
           <div className={styles.headerContent} data-tauri-drag-region>
             {showCodingTabs ? (

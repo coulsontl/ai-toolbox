@@ -2,7 +2,10 @@ import React from 'react';
 import { Checkbox, Modal, Spin } from '@/ui';
 import { RefreshCw } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import { platform } from '@tauri-apps/plugin-os';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
+import { useSettingsStore } from '@/stores';
+import { resolveCssToPhysicalScale } from '@/utils/uiZoom';
 import {
   approvePluginDeclaredFsRoot,
   cancelPluginExtensionProcess,
@@ -157,6 +160,8 @@ const ExtensionTabFrame: React.FC<ExtensionTabFrameProps> = ({
 }) => {
   const { t, i18n } = useTranslation();
   const title = getPluginTabTitle(tab, i18n.language);
+  const uiZoom = useSettingsStore((state) => state.uiZoom);
+  const currentPlatform = React.useMemo(() => platform(), []);
   const iframeRef = React.useRef<HTMLIFrameElement | null>(null);
   const helloTimerRef = React.useRef<number | null>(null);
   const handshakeRef = React.useRef(false);
@@ -248,15 +253,19 @@ const ExtensionTabFrame: React.FC<ExtensionTabFrameProps> = ({
       const rect = iframe?.getBoundingClientRect();
       const left = rect?.left ?? 0;
       const top = rect?.top ?? 0;
-      const dpr = window.devicePixelRatio || 1;
+      const physicalScale = resolveCssToPhysicalScale(
+        window.devicePixelRatio || 1,
+        uiZoom,
+        currentPlatform,
+      );
       return {
-        x: (left + relative.x) * dpr,
-        y: (top + relative.y) * dpr,
-        width: Math.max(1, relative.width * dpr),
-        height: Math.max(1, relative.height * dpr),
+        x: (left + relative.x) * physicalScale,
+        y: (top + relative.y) * physicalScale,
+        width: Math.max(1, relative.width * physicalScale),
+        height: Math.max(1, relative.height * physicalScale),
       };
     },
-    [],
+    [currentPlatform, uiZoom],
   );
 
   const sendSlotBounds = React.useCallback(async (slot: WebviewSlot) => {
@@ -393,6 +402,19 @@ const ExtensionTabFrame: React.FC<ExtensionTabFrameProps> = ({
       }
     };
   }, [frameKey, scheduleBoundsSync, sessionUrl]);
+
+  // Interface zoom changes the physical size of the same CSS rectangle; resend
+  // the active slots' bounds so native children stay aligned with the frame.
+  React.useEffect(() => {
+    if (!slotsShouldShow()) {
+      return;
+    }
+    for (const slot of slotsRef.current.values()) {
+      if (slot.logicalVisible) {
+        void sendSlotBounds(slot);
+      }
+    }
+  }, [sendSlotBounds, slotsShouldShow, uiZoom]);
 
   // Tab switches, KeepAlive hiding and modal overlays all hide native child
   // webviews; becoming visible again re-applies bounds before showing them.

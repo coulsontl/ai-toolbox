@@ -81,6 +81,7 @@ sequenceDiagram
 - Skills 目标既可能是链接，也可能是带归属标记的复制目录；警告统一称“同步目标”，翻译解析仍兼容已持久化的旧“链接”警告。
 - Skills 警告需要先按完整文案解析，再处理通用的 `; ` 错误拼接；技能名/路径本身允许分号和引号，命令诊断可能包含换行，不能先拆分或使用不匹配换行的表达式。`lastSyncWarnings` 表示最近一次 Skills 同步，普通文件/MCP 同步不清空它；实时警告 Alert 移除后，旧的实时警告清理逻辑可以保留但不再有可见影响。
 - 设置项如果同时有数据库偏好和系统副作用（例如开机自启），用户偏好必须先落库，系统调用失败不能阻止偏好保存。一个用户动作需要联动多个字段时，应构造一次 settings payload 保存，避免多个异步全量保存互相覆盖。
+- 界面缩放（`AppSettings.ui_zoom`，整数百分比 80–150、默认 100）仅在桌面端（`capabilities.supportsWindowZoom`）的「通用设置 → 外观」渲染，Web/Docker 端隐藏，不提供全局快捷键。保存走专用 `set_ui_zoom` 单字段命令（`settingsApi.setUiZoom`），`settingsStore.setUiZoom` 乐观更新并在失败时回滚；纯函数（归一化、下拉候选、macOS 拖拽条高度补偿、内嵌原生 Webview 物理缩放换算）收口在 `web/utils/uiZoom.ts`，由 `web/test/utils/uiZoom.test.ts` 回归。
 - 防休眠开关的完整“读取偏好 → 保存 → 应用系统状态”流程必须串行执行。`save_settings` 保存后会等待托盘刷新，而合并刷新可能让后发请求先返回；不能只依靠后端系统调用互斥来保证最后一次操作生效。操作期间显示 loading/disabled，失败后解除忙碌状态并允许重试。
 - 防休眠开关显示持久化偏好；系统应用失败时保留已保存的偏好，单独显示可访问的行内错误，不能让 rejected Promise 静默消失，也不能把尚未保存的值显示成已保存。启动恢复失败必须记录后端日志；系统资源的线程归属遵守根文档的 Async Runtime Safety 规则。
 - Gateway 设置页会按 `appProxyConfigKeys` 判断每 CLI 的 `app_configs` 是否为空。后续给 `AppProxyConfig` 增加字段时必须同步更新这个 key 集合，否则设置页清空超时/重试字段时可能误删相邻功能保存的配置。

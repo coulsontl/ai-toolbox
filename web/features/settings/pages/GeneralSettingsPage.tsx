@@ -117,6 +117,7 @@ import {
 } from '@/utils/updateGithubMirror';
 import { restartApp } from '@/services/settingsApi';
 import { isWebRuntime } from '@/platform/runtimeCapabilities';
+import { DEFAULT_UI_ZOOM, getUiZoomSelectValues } from '@/utils/uiZoom';
 import { triggerFileDownload } from '@/platform/web-shim/download';
 import { usePluginAgentTabs } from '@/features/coding/shared/plugins/usePluginAgentTabs';
 import {
@@ -387,6 +388,8 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
     collapsedToolbarTabs,
     setCollapsedToolbarTabs,
     setToolbarTabVisibility,
+    uiZoom,
+    setUiZoom,
     rightToolbarOrder,
     setRightToolbarOrder,
   } = useSettingsStore();
@@ -1527,6 +1530,27 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
             style={{ width: 160 }}
           />
         </div>
+        {capabilities.supportsWindowZoom && (
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <Text>{t('settings.uiZoom')}:</Text>
+            <Select
+              value={uiZoom}
+              onChange={(value: number) => {
+                void setUiZoom(value).catch((error) => {
+                  console.error('Failed to save interface zoom:', error);
+                  message.error(t('settings.uiZoomSaveFailed'));
+                });
+              }}
+              options={getUiZoomSelectValues(uiZoom).map((value) => ({
+                value,
+                label: value === DEFAULT_UI_ZOOM
+                  ? t('settings.uiZoomDefault')
+                  : `${value}%`,
+              }))}
+              style={{ width: 160 }}
+            />
+          </div>
+        )}
         {isLinux && capabilities.runtimeMode === 'desktop' && <LinuxRenderingSetting />}
       </div>
 
