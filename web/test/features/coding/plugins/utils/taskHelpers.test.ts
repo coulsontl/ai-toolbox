@@ -51,10 +51,12 @@ import {
   scriptTaskItemKey,
   selectTaskRowStatusChips,
   sortTaskInstances,
+  taskHasAction,
   taskHasSecretFields,
   taskRunnerLabel,
   taskSourceLabel,
   taskStatusLabel,
+  taskSupportsBrowserCapture,
   taskTimezoneOptions,
   taskTriggerLabel,
   validateDeclarativeFields,
@@ -483,7 +485,7 @@ test('canDeletePluginTask always allows script and dynamic tasks', () => {
   assert.equal(canDeletePluginTask(dynamicTask, tasks), true);
 });
 
-test('canDeletePluginTask keeps a single manifest instance protected', () => {
+test('canDeletePluginTask allows deleting the last manifest instance', () => {
   const manifestTask = makeTask({
     id: 'manifest-1',
     source: 'manifest',
@@ -491,7 +493,7 @@ test('canDeletePluginTask keeps a single manifest instance protected', () => {
     pluginId: 'plugin-a',
     pluginTaskId: 'checkin',
   });
-  assert.equal(canDeletePluginTask(manifestTask, [manifestTask]), false);
+  assert.equal(canDeletePluginTask(manifestTask, [manifestTask]), true);
 });
 
 test('canDeletePluginTask allows deleting duplicated manifest instances', () => {
@@ -512,7 +514,7 @@ test('canDeletePluginTask allows deleting duplicated manifest instances', () => 
   assert.equal(canDeletePluginTask(copy, tasks), true);
 });
 
-test('canDeletePluginTask counts only manifest instances with the same pluginId and pluginTaskId', () => {
+test('canDeletePluginTask allows every manifest instance regardless of siblings', () => {
   const target = makeTask({
     id: 'manifest-1',
     source: 'manifest',
@@ -532,9 +534,9 @@ test('canDeletePluginTask counts only manifest instances with the same pluginId 
   });
   const scriptTask = makeTask({ id: 'script-1', source: 'script' });
   const tasks = [target, otherPlugin, otherTask, scriptTask];
-  assert.equal(canDeletePluginTask(target, tasks), false);
-  assert.equal(canDeletePluginTask(otherPlugin, tasks), false);
-  assert.equal(canDeletePluginTask(otherTask, tasks), false);
+  assert.equal(canDeletePluginTask(target, tasks), true);
+  assert.equal(canDeletePluginTask(otherPlugin, tasks), true);
+  assert.equal(canDeletePluginTask(otherTask, tasks), true);
 });
 
 test('canDeletePluginTask allows deleting orphan manifest records missing ids', () => {
@@ -606,6 +608,74 @@ test('resolveTaskFieldsAndActions resolves scripts, manifest tasks and dynamic t
   );
   assert.equal(missingScript.script, null);
   assert.deepEqual(missingScript.fields, []);
+});
+
+test('resolveTaskFieldsAndActions resolves browserCapture and action helpers', () => {
+  const capture = {
+    urlField: 'baseUrl',
+    entryPath: '/console',
+    localStorageKeys: ['user'],
+    onCaptureAction: 'sync_browser_session',
+  };
+  const scriptWithCapture: PluginTaskScript = {
+    ...demoScript,
+    browserCapture: capture,
+    actions: [
+      ...(demoScript.actions ?? []),
+      { id: 'check_status', label: 'Check status', placement: 'footer', variant: 'outline' },
+    ],
+  };
+  const manifestTaskWithCapture: PluginTaskManifest = {
+    ...makeManifestTask(),
+    browserCapture: capture,
+  };
+  const pluginWithCapture = makePluginWithTasks('plugin-capture', {
+    tasks: [manifestTaskWithCapture],
+  });
+
+  const scriptTask = makeTask({ id: 'script-capture', source: 'script', scriptId: 'demo' });
+  const resolvedScript = resolveTaskFieldsAndActions(scriptTask, [scriptWithCapture], []);
+  assert.deepEqual(resolvedScript.browserCapture, capture);
+  assert.equal(taskSupportsBrowserCapture(scriptTask, [scriptWithCapture], []), true);
+  assert.equal(
+    taskHasAction(scriptTask, 'check_status', [scriptWithCapture], []),
+    true,
+  );
+  assert.equal(taskHasAction(scriptTask, 'missing_action', [scriptWithCapture], []), false);
+
+  const manifestTask = makeTask({
+    id: 'manifest-capture',
+    source: 'manifest',
+    scriptId: null,
+    pluginId: 'plugin-capture',
+    pluginTaskId: 'checkin',
+  });
+  const resolvedManifest = resolveTaskFieldsAndActions(
+    manifestTask,
+    [],
+    [pluginWithCapture],
+  );
+  assert.deepEqual(resolvedManifest.browserCapture, capture);
+  assert.equal(taskSupportsBrowserCapture(manifestTask, [], [pluginWithCapture]), true);
+  assert.equal(
+    taskHasAction(manifestTask, 'check_status', [], [pluginWithCapture]),
+    false,
+  );
+
+  const dynamicTask = makeTask({
+    id: 'dynamic-capture',
+    source: 'dynamic',
+    scriptId: null,
+    pluginId: 'plugin-capture',
+  });
+  const resolvedDynamic = resolveTaskFieldsAndActions(
+    dynamicTask,
+    [scriptWithCapture],
+    [pluginWithCapture],
+  );
+  assert.equal(resolvedDynamic.browserCapture, null);
+  assert.equal(taskSupportsBrowserCapture(dynamicTask, [scriptWithCapture], [pluginWithCapture]), false);
+  assert.equal(taskHasAction(dynamicTask, 'check_status', [scriptWithCapture], [pluginWithCapture]), false);
 });
 
 test('selectTaskRowStatusChips drops duplicates of the displayed last-run message', () => {

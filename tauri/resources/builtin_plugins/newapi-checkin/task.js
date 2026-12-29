@@ -67,6 +67,36 @@ function normalizeRawCookie(raw) {
   return serializeCookieMap(parseCookieHeader(text));
 }
 
+function validUserAgent(value) {
+  const text = typeof value === 'string' ? value.trim() : '';
+  if (!text || /[\u0000-\u001f\u007f]/.test(text)) return '';
+  return text.slice(0, 512);
+}
+
+function readBrowserSession(ctx) {
+  const raw = ctx && ctx.browserSession;
+  if (!isRecord(raw)) return null;
+  const cookie = normalizeRawCookie(raw.cookie);
+  if (!cookie || !cookie.includes('=')) return null;
+  const cfClearanceRaw = typeof raw.cfClearance === 'string' ? raw.cfClearance.trim() : '';
+  const cfClearance = cfClearanceRaw && !/[\u0000-\u001f\u007f]/.test(cfClearanceRaw) ? cfClearanceRaw : '';
+  const userAgent = validUserAgent(raw.userAgent);
+  const localStorage = isRecord(raw.localStorage) ? raw.localStorage : {};
+  const captureModeRaw = String(raw.captureMode || 'status').trim().toLowerCase();
+  const captureMode = ['status', 'checkin', 'cookie_only'].includes(captureModeRaw) ? captureModeRaw : 'status';
+  return { cookie, cfClearance, userAgent, localStorage, captureMode };
+}
+
+function parseBrowserUserHint(localStorage) {
+  const raw = localStorage && localStorage.user;
+  if (typeof raw !== 'string' || !raw.trim()) return { userId: '', username: '' };
+  const parsed = parseJsonSafe(raw);
+  if (!isRecord(parsed)) return { userId: '', username: '' };
+  const id = parsed.id !== undefined && parsed.id !== null ? String(parsed.id).trim() : '';
+  const username = String(parsed.username || parsed.display_name || parsed.displayName || '').trim();
+  return { userId: id, username };
+}
+
 function getAuthType(ctx) {
   const raw = String((ctx && ctx.form && ctx.form.authType) || 'password').trim().toLowerCase();
   return raw === 'token' || raw === 'cookie' ? raw : 'password';
@@ -537,6 +567,8 @@ function buildCompatUserIdHeaders(userId) {
 
 function buildAuthHeaders(baseUrl, session, refererPath) {
   const headers = { ...buildSiteHeaders(baseUrl, refererPath) };
+  const sessionUserAgent = validUserAgent(session && session.userAgent);
+  if (sessionUserAgent) headers['User-Agent'] = sessionUserAgent;
   if (session && session.mode === 'dashboard' && session.accessToken) {
     headers.Authorization = `Bearer ${session.accessToken}`;
     if (session.refreshCookie) headers.Cookie = session.refreshCookie;
@@ -555,13 +587,13 @@ async function syncResponseCookies(ctx, session, response) {
     const updated = applySetCookies(session.refreshCookie || '', response);
     if (!updated.changed) return session;
     const nextSession = { ...session, refreshCookie: updated.cookie, updatedAt: Date.now() };
-    await saveSession(ctx, nextSession);
+    if (!nextSession.transient) await saveSession(ctx, nextSession);
     return nextSession;
   }
   const updated = applySetCookies(session.cookie || '', response);
   if (!updated.changed || !updated.cookie) return session;
   const nextSession = { ...session, cookie: updated.cookie, updatedAt: Date.now() };
-  await saveSession(ctx, nextSession);
+  if (!nextSession.transient) await saveSession(ctx, nextSession);
   return nextSession;
 }
 
@@ -1265,7 +1297,7 @@ async function fetchSelfProfile(ctx, session) {
     const resolvedName = String(profile.username || profile.display_name || nextSession.username || '');
     if (nextSession.userId !== resolvedId || (resolvedName && nextSession.username !== resolvedName)) {
       nextSession = { ...nextSession, userId: resolvedId, username: resolvedName || nextSession.username, updatedAt: Date.now() };
-      if (nextSession.mode !== 'token' && nextSession.authType !== 'token') await saveSession(ctx, nextSession);
+      if (nextSession.mode !== 'token' && nextSession.authType !== 'token' && !nextSession.transient) await saveSession(ctx, nextSession);
     }
   }
   return { ok: true, user: profile, session: nextSession };
@@ -2462,10 +2494,10 @@ async function handleNoIndependentCheckin(ctx, siteInfo, state) {
   );
 }
 
-async function runCheckinOrReloginFlow(ctx, siteInfo, forceRelogin) {
+async function runCheckinOrReloginFlow(ctx, siteInfo, forceRelogin, prevalidatedState) {
   const quotaUnit = siteInfo.quotaPerUnit;
   const authType = getAuthType(ctx);
-  const state = await ensureValidSession(ctx, siteInfo, authType === 'password' ? forceRelogin : false);
+  const state = prevalidatedState || await ensureValidSession(ctx, siteInfo, authType === 'password' ? forceRelogin : false);
   let session = state.session;
   let user = state.user;
   let beforeQuota = state.beforeQuota;
@@ -2546,6 +2578,180 @@ function previewPromptResult() {
   };
 }
 
+async function syncBrowserSession(ctx, siteInfo, browser) {
+  const baseUrl = siteInfo.baseUrl;
+  const quotaUnit = siteInfo.quotaPerUnit;
+  const authType = getAuthType(ctx);
+  const hint = parseBrowserUserHint(browser.localStorage);
+  const patchForm = {};
+  let activeSession = null;
+  let user = null;
+  let tokenFallback = false;
+
+  if (authType === 'cookie') {
+    patchForm.cookie = browser.cookie;
+    const configuredUserId = String(ctx.form.cookieUserId || '').trim();
+    const cookieSession = {
+      authType: 'cookie',
+      mode: 'cookie',
+      baseUrl,
+      cookie: browser.cookie,
+      sourceCookie: browser.cookie,
+      userId: configuredUserId || hint.userId || '',
+      username: hint.username || '',
+      userAgent: browser.userAgent || '',
+      source: 'browser',
+      updatedAt: Date.now(),
+    };
+    const profile = await fetchSelfProfile(ctx, cookieSession);
+    if (!profile.ok) {
+      throw new Error(`浏览器 Cookie 已失效或无权访问（${profile.message}），请确认已在内置浏览器中登录站点`);
+    }
+    user = profile.user;
+    const resolvedUserId = user.id !== undefined && user.id !== null ? String(user.id) : cookieSession.userId;
+    const resolvedUsername = String(user.username || user.display_name || cookieSession.username || (resolvedUserId ? `ID ${resolvedUserId}` : '当前用户'));
+    activeSession = {
+      ...profile.session,
+      authType: 'cookie',
+      mode: 'cookie',
+      cookie: profile.session && profile.session.cookie ? profile.session.cookie : browser.cookie,
+      sourceCookie: browser.cookie,
+      userId: resolvedUserId,
+      username: resolvedUsername,
+      userAgent: browser.userAgent || '',
+      source: 'browser',
+      updatedAt: Date.now(),
+    };
+    await saveSession(ctx, activeSession);
+    if (resolvedUserId) patchForm.cookieUserId = resolvedUserId;
+  } else if (authType === 'password') {
+    const passwordSession = {
+      authType: 'password',
+      mode: 'cookie',
+      baseUrl,
+      cookie: browser.cookie,
+      userId: hint.userId || '',
+      username: hint.username || '',
+      userAgent: browser.userAgent || '',
+      source: 'browser',
+      updatedAt: Date.now(),
+    };
+    const profile = await fetchSelfProfile(ctx, passwordSession);
+    if (!profile.ok) {
+      throw new Error(`浏览器 Cookie 已失效或无权访问（${profile.message}），请确认已在内置浏览器中登录站点`);
+    }
+    user = profile.user;
+    const resolvedUserId = user.id !== undefined && user.id !== null ? String(user.id) : passwordSession.userId;
+    const resolvedUsername = String(user.username || user.display_name || passwordSession.username || (resolvedUserId ? `ID ${resolvedUserId}` : ''));
+    activeSession = {
+      ...profile.session,
+      authType: 'password',
+      mode: 'cookie',
+      cookie: profile.session && profile.session.cookie ? profile.session.cookie : browser.cookie,
+      userId: resolvedUserId,
+      username: resolvedUsername,
+      userAgent: browser.userAgent || '',
+      source: 'browser',
+      updatedAt: Date.now(),
+    };
+    await saveSession(ctx, activeSession);
+  } else {
+    const accessToken = String(ctx.form.accessToken || '').trim();
+    const userId = String(ctx.form.userId || '').trim();
+    if (!accessToken) throw new Error('请先填写系统访问令牌');
+    if (!userId) throw new Error('请先填写用户 ID');
+    const tokenSession = {
+      authType: 'token',
+      mode: 'token',
+      baseUrl,
+      accessToken,
+      userId,
+      username: `ID ${userId}`,
+      userAgent: browser.userAgent || '',
+      updatedAt: Date.now(),
+    };
+    const check = await fetchSelfProfile(ctx, tokenSession);
+    if (check.ok) {
+      user = check.user;
+      const resolvedUserId = user.id !== undefined && user.id !== null ? String(user.id) : userId;
+      activeSession = {
+        ...tokenSession,
+        userId: resolvedUserId,
+        username: String(user.username || user.display_name || tokenSession.username),
+      };
+      ctx.log('访问令牌验证有效，用户 ID:', activeSession.userId, '用户名:', activeSession.username);
+    } else {
+      tokenFallback = true;
+      ctx.log('访问令牌验证失败，回退使用内置浏览器捕获的会话:', check.message);
+      const fallbackSession = {
+        authType: 'cookie',
+        mode: 'cookie',
+        baseUrl,
+        cookie: browser.cookie,
+        sourceCookie: browser.cookie,
+        userId: String(ctx.form.cookieUserId || '').trim() || hint.userId || '',
+        username: hint.username || '',
+        userAgent: browser.userAgent || '',
+        source: 'browser',
+        transient: true,
+        updatedAt: Date.now(),
+      };
+      const fallback = await fetchSelfProfile(ctx, fallbackSession);
+      if (!fallback.ok) {
+        throw new Error(`访问令牌验证失败（${check.message}），且内置浏览器 Cookie 也无法访问站点（${fallback.message}），请检查访问令牌或重新在内置浏览器中登录`);
+      }
+      user = fallback.user;
+      const resolvedUserId = user.id !== undefined && user.id !== null ? String(user.id) : fallbackSession.userId;
+      const resolvedUsername = String(user.username || user.display_name || fallbackSession.username || (resolvedUserId ? `ID ${resolvedUserId}` : '当前用户'));
+      activeSession = {
+        ...fallbackSession,
+        cookie: fallback.session && fallback.session.cookie ? fallback.session.cookie : browser.cookie,
+        userId: resolvedUserId,
+        username: resolvedUsername,
+      };
+    }
+  }
+
+  if (browser.captureMode === 'checkin') {
+    const beforeQuota = readQuotaNumber(user);
+    const flow = await runCheckinOrReloginFlow(ctx, siteInfo, false, {
+      session: activeSession,
+      user,
+      beforeQuota,
+      afterQuota: beforeQuota,
+      relogged: false,
+    });
+    const quotaText = formatQuota(flow.user && flow.user.quota, quotaUnit);
+    const result = {
+      level: 'success',
+      message: `已同步内置浏览器会话并完成签到：${flow.summaryText}（剩余额度 ${quotaText}）`,
+      status: {
+        account: formatAccountStatus(flow.session),
+        quota: formatQuotaStatus(quotaText, flow.deltaInfo),
+        todayCheckin: flow.shortTag,
+      },
+    };
+    if (Object.keys(patchForm).length > 0) result.patchForm = patchForm;
+    return result;
+  }
+
+  const quotaText = formatQuota(user && user.quota, quotaUnit);
+  const todayCheckin = await readCheckinStatusSummary(ctx, siteInfo, activeSession);
+  const fallbackNote = tokenFallback ? '（访问令牌验证未通过，已使用内置浏览器会话）' : '';
+  const prefix = browser.captureMode === 'cookie_only' ? '已从内置浏览器同步登录态' : '已从内置浏览器同步会话';
+  const result = {
+    level: 'success',
+    message: `${prefix}${fallbackNote}，用户 ${activeSession.username || '当前用户'}（ID: ${activeSession.userId || '未知'}），剩余额度 ${quotaText}`,
+    status: {
+      account: formatAccountStatus(activeSession),
+      quota: quotaText,
+      todayCheckin,
+    },
+  };
+  if (Object.keys(patchForm).length > 0) result.patchForm = patchForm;
+  return result;
+}
+
 export async function onAction(action, ctx) {
   const authType = getAuthType(ctx);
 
@@ -2558,6 +2764,24 @@ export async function onAction(action, ctx) {
       message: authType === 'password' ? '已退出并清除缓存的会话与用户 ID' : '已清除本地缓存（不会注销远端访问令牌或浏览器登录态）',
       status: { account: '未登录', quota: '—', todayCheckin: '—' },
     };
+  }
+
+  if (action === 'sync_browser_session') {
+    if (isPreviewTrigger(ctx) && !hasBaseUrl(ctx)) return previewPromptResult();
+    const browser = readBrowserSession(ctx);
+    if (!browser) throw new Error('未在内置浏览器中检测到站点 Cookie，请先完成登录后再同步');
+    const baseUrl = normalizeBaseUrl(ctx.form.baseUrl);
+    if (browser.cfClearance) {
+      const cfUserAgent = browser.userAgent || DEFAULT_USER_AGENT;
+      await writeCfClearanceState(
+        ctx,
+        baseUrl,
+        { cookie: `cf_clearance=${browser.cfClearance}`, userAgent: cfUserAgent },
+        cfUserAgent,
+      );
+    }
+    const siteInfo = await createSiteInfo(ctx);
+    return await syncBrowserSession(ctx, siteInfo, browser);
   }
 
   if (isPreviewTrigger(ctx) && !hasBaseUrl(ctx)) return previewPromptResult();

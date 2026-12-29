@@ -515,7 +515,7 @@ test('sortable task tables add the drag column grid and template actions span ov
 
   assert.match(
     tasksStylesSource,
-    /\.taskTableHeaderSortable,\s*\.taskTableRowSortable\s*\{[\s\S]*?min-width: 928px;[\s\S]*?grid-template-columns:\s*28px/,
+    /\.taskTableHeaderSortable,\s*\.taskTableRowSortable\s*\{[\s\S]*?min-width: 932px;[\s\S]*?grid-template-columns:\s*28px/,
   );
   assert.match(
     tasksStylesSource,
@@ -608,6 +608,74 @@ test('proxy badges treat loading and failed profile pools as unavailable instead
     tasksViewSource.indexOf('loadFailed: proxyProfilesLoadFailed,') > 0,
     'the loadFailed flag from useProxyProfiles should be wired into the badge options',
   );
+});
+
+test('task browser capture actions are desktop-gated and wired to modal and event', () => {
+  assert.match(
+    tasksViewSource,
+    /import \{ isWebRuntime \} from '@\/platform\/runtimeCapabilities';/,
+  );
+  assert.match(tasksViewSource, /const desktopRuntime = !isWebRuntime\(\);/);
+  assert.match(tasksViewSource, /openPluginTaskBrowser\(task\.id\)/);
+  assert.match(tasksViewSource, /<Globe size=\{14\} aria-hidden="true" \/>/);
+  assert.match(tasksViewSource, /runPluginTaskAction\(task\.id, 'check_status'\)/);
+  assert.match(tasksViewSource, /clearPluginTaskBrowser\(task\.id\)/);
+  assert.match(
+    tasksViewSource,
+    /listen<TaskBrowserChangedPayload>\('plugin-tasks-browser-changed'/,
+  );
+  assert.match(tasksViewSource, /label: t\('plugins\.tasks\.actions\.deleteTask'\)/);
+  assert.equal(tasksViewSource.includes('plugins.tasks.actions.deleteManifest'), false);
+  assert.match(
+    tasksViewSource,
+    /<TaskBrowserSessionModal\s+open=\{Boolean\(browserModal\)\}\s+taskId=\{browserModal\?\.taskId \?\? null\}/,
+  );
+});
+
+test('task browser i18n keys exist in both locales with matching structure', () => {
+  const zh = JSON.parse(readSource('../../../../../i18n/locales/zh-CN.json'));
+  const en = JSON.parse(readSource('../../../../../i18n/locales/en-US.json'));
+  const zhBrowser = zh.plugins.tasks.browser;
+  const enBrowser = en.plugins.tasks.browser;
+  assert.deepEqual(Object.keys(zhBrowser).sort(), Object.keys(enBrowser).sort());
+  for (const key of [
+    'sessionTitle',
+    'sessionTitleWithTask',
+    'sessionNoticeTitle',
+    'sessionNoticeDescription',
+    'syncStatus',
+    'syncCheckin',
+    'syncCookieOnly',
+    'focusWindow',
+    'closeOnly',
+    'actionFailed',
+    'clearConfirmTitle',
+    'clearConfirmContent',
+    'cleared',
+    'clearFailed',
+    'unsupported',
+  ]) {
+    assert.equal(typeof zhBrowser[key], 'string');
+    assert.equal(typeof enBrowser[key], 'string');
+  }
+  for (const keys of [
+    ['actions', 'browserLogin'],
+    ['actions', 'checkStatus'],
+    ['actions', 'clearBrowser'],
+    ['config', 'browserLogin'],
+    ['config', 'browserLoginHint'],
+    ['toast', 'checkStatusSuccess'],
+    ['toast', 'checkStatusFailed'],
+    ['toast', 'checkStatusError'],
+    ['toast', 'browserOpenFailed'],
+    ['toast', 'browserSyncSuccess'],
+    ['toast', 'browserSyncFailed'],
+  ]) {
+    const zhValue = keys.reduce((acc, key) => acc?.[key], zh.plugins.tasks);
+    const enValue = keys.reduce((acc, key) => acc?.[key], en.plugins.tasks);
+    assert.equal(typeof zhValue, 'string', `zh-CN missing ${keys.join('.')}`);
+    assert.equal(typeof enValue, 'string', `en-US missing ${keys.join('.')}`);
+  }
 });
 
 test('task proxy and secret reveal i18n keys exist in both locales', () => {

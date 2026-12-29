@@ -2462,6 +2462,11 @@ fn parse_task(root: &Path, raw: &Value) -> Result<PluginTaskManifest, String> {
         }
     }
     task.domains = task_domains;
+    if let Some(browser_capture) = &mut task.browser_capture {
+        browser_capture
+            .validate_and_normalize()
+            .map_err(|error| format!("task '{}' browserCapture: {error}", task.id))?;
+    }
     let mut field_keys = HashSet::new();
     task.fields.retain_mut(|field| {
         field.key = field.key.trim().to_string();

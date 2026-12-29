@@ -195,6 +195,93 @@ pub enum TaskSource {
     Dynamic,
 }
 
+/// Declarative contract for the task-level persistent built-in browser session.
+///
+/// A task that declares `browserCapture` can open an isolated persistent
+/// WebView window, let the user sign in, and capture cookies / user agent /
+/// selected `localStorage` entries for the task script.
+pub const MAX_BROWSER_CAPTURE_STORAGE_KEYS: usize = 16;
+pub const MAX_BROWSER_CAPTURE_STORAGE_KEY_LEN: usize = 64;
+pub const MAX_BROWSER_CAPTURE_ENTRY_PATH_LEN: usize = 256;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TaskBrowserCaptureConfig {
+    /// Form field key holding the target site base URL (default `baseUrl`).
+    pub url_field: String,
+    /// Relative path opened in the built-in browser (default `/console`).
+    pub entry_path: String,
+    /// `localStorage` keys captured from the target origin.
+    pub local_storage_keys: Vec<String>,
+    /// Task action invoked automatically after the user closes the window.
+    pub on_capture_action: String,
+}
+
+impl Default for TaskBrowserCaptureConfig {
+    fn default() -> Self {
+        Self {
+            url_field: "baseUrl".to_string(),
+            entry_path: "/console".to_string(),
+            local_storage_keys: Vec::new(),
+            on_capture_action: "sync_browser_session".to_string(),
+        }
+    }
+}
+
+impl TaskBrowserCaptureConfig {
+    /// Validate and normalize the manifest-provided browser capture contract.
+    pub fn validate_and_normalize(&mut self) -> Result<(), String> {
+        self.url_field = self.url_field.trim().to_string();
+        if !valid_identifier(&self.url_field) {
+            return Err(format!(
+                "browserCapture.urlField is invalid: {}",
+                self.url_field
+            ));
+        }
+        self.entry_path = self.entry_path.trim().to_string();
+        if self.entry_path.is_empty()
+            || !self.entry_path.starts_with('/')
+            || self.entry_path.chars().count() > MAX_BROWSER_CAPTURE_ENTRY_PATH_LEN
+            || self.entry_path.chars().any(char::is_control)
+            || self.entry_path.contains("..")
+        {
+            return Err(
+                "browserCapture.entryPath must start with \"/\", be at most 256 characters and must not contain \"..\" or control characters"
+                    .to_string(),
+            );
+        }
+        if self.local_storage_keys.len() > MAX_BROWSER_CAPTURE_STORAGE_KEYS {
+            return Err(format!(
+                "browserCapture.localStorageKeys may declare at most {MAX_BROWSER_CAPTURE_STORAGE_KEYS} keys"
+            ));
+        }
+        let mut keys = Vec::new();
+        for raw in &self.local_storage_keys {
+            let key = raw.trim().to_string();
+            if key.is_empty()
+                || key.chars().count() > MAX_BROWSER_CAPTURE_STORAGE_KEY_LEN
+                || key.chars().any(char::is_control)
+            {
+                return Err(format!(
+                    "Invalid browserCapture.localStorageKeys entry: {raw}"
+                ));
+            }
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+        self.local_storage_keys = keys;
+        self.on_capture_action = self.on_capture_action.trim().to_string();
+        if !valid_identifier(&self.on_capture_action) {
+            return Err(format!(
+                "browserCapture.onCaptureAction is invalid: {}",
+                self.on_capture_action
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// A local or imported declarative task script.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -227,6 +314,8 @@ pub struct TaskScriptRecord {
     pub actions: Vec<TaskActionDef>,
     #[serde(default)]
     pub status_fields: Vec<TaskStatusFieldDef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_capture: Option<TaskBrowserCaptureConfig>,
     #[serde(default)]
     pub script_body: String,
     #[serde(default)]
@@ -253,6 +342,7 @@ impl Default for TaskScriptRecord {
             fields: Vec::new(),
             actions: Vec::new(),
             status_fields: Vec::new(),
+            browser_capture: None,
             script_body: String::new(),
             created_at: 0,
             updated_at: 0,
@@ -495,6 +585,9 @@ pub fn validate_and_normalize_script(script: &mut TaskScriptRecord) -> Result<()
             status.label = status.key.clone();
         }
     }
+    if let Some(browser_capture) = &mut script.browser_capture {
+        browser_capture.validate_and_normalize()?;
+    }
     Ok(())
 }
 
@@ -503,7 +596,7 @@ pub fn validate_and_normalize_script(script: &mut TaskScriptRecord) -> Result<()
 /// The header only carries the declared shape. Saved form values, secrets and
 /// runtime state never reach this output.
 pub fn serialize_single_file(script: &TaskScriptRecord) -> String {
-    let header = json!({
+    let mut header = json!({
         "id": script.id,
         "name": script.name,
         "version": script.version,
@@ -520,6 +613,9 @@ pub fn serialize_single_file(script: &TaskScriptRecord) -> String {
         "actions": script.actions,
         "statusFields": script.status_fields,
     });
+    if let Some(browser_capture) = &script.browser_capture {
+        header["browserCapture"] = json!(browser_capture);
+    }
     let pretty = serde_json::to_string_pretty(&header).unwrap_or_else(|_| "{}".to_string());
     format!(
         "/* {HEADER_MARKER}\n{pretty}\n*/\n\n{}",
@@ -597,6 +693,13 @@ pub fn parse_single_file(raw: &str) -> Result<TaskScriptRecord, String> {
             .map_err(|error| format!("Status field declarations are invalid: {error}"))?,
         _ => Vec::new(),
     };
+    let browser_capture = match meta.get("browserCapture") {
+        Some(value) if !value.is_null() => Some(
+            serde_json::from_value::<TaskBrowserCaptureConfig>(value.clone())
+                .map_err(|error| format!("browserCapture declaration is invalid: {error}"))?,
+        ),
+        _ => None,
+    };
     let domains = meta
         .pointer("/permissions/domains")
         .or_else(|| meta.get("domains"))
@@ -664,6 +767,7 @@ pub fn parse_single_file(raw: &str) -> Result<TaskScriptRecord, String> {
         fields,
         actions,
         status_fields,
+        browser_capture,
         script_body: body,
         created_at: 0,
         updated_at: 0,
@@ -1785,6 +1889,58 @@ mod tests {
         assert!(text.contains("\"captcha\": true"), "{text}");
         let parsed = parse_single_file(&text).expect("captcha roundtrip");
         assert!(parsed.declares_captcha);
+    }
+
+    #[test]
+    fn browser_capture_config_roundtrips_single_file_and_rejects_bad_shapes() {
+        let mut script = sample_script();
+        script.browser_capture = Some(TaskBrowserCaptureConfig {
+            url_field: "baseUrl".to_string(),
+            entry_path: "/console".to_string(),
+            local_storage_keys: vec!["user".to_string(), "token".to_string()],
+            on_capture_action: "sync_browser_session".to_string(),
+        });
+        validate_and_normalize_script(&mut script).expect("valid browser capture");
+        let text = serialize_single_file(&script);
+        assert!(text.contains("\"browserCapture\""), "{text}");
+        let parsed = parse_single_file(&text).expect("browser capture roundtrip");
+        assert_eq!(parsed.browser_capture, script.browser_capture);
+
+        let mut bad_field = TaskBrowserCaptureConfig::default();
+        bad_field.url_field = "bad field".to_string();
+        assert!(bad_field.validate_and_normalize().is_err());
+
+        let mut bad_action = TaskBrowserCaptureConfig::default();
+        bad_action.on_capture_action = "1bad".to_string();
+        assert!(bad_action.validate_and_normalize().is_err());
+
+        for bad_path in ["", "console", "/a/../b", "/bad\npath"] {
+            let mut bad_entry = TaskBrowserCaptureConfig::default();
+            bad_entry.entry_path = bad_path.to_string();
+            assert!(
+                bad_entry.validate_and_normalize().is_err(),
+                "entryPath {bad_path:?} must be rejected"
+            );
+        }
+
+        let mut too_many_keys = TaskBrowserCaptureConfig::default();
+        too_many_keys.local_storage_keys =
+            (0..=MAX_BROWSER_CAPTURE_STORAGE_KEYS).map(|index| format!("k{index}")).collect();
+        assert!(too_many_keys.validate_and_normalize().is_err());
+
+        let mut bad_key = TaskBrowserCaptureConfig::default();
+        bad_key.local_storage_keys = vec!["bad\u{0007}key".to_string()];
+        assert!(bad_key.validate_and_normalize().is_err());
+
+        let raw = format!(
+            "/* {HEADER_MARKER}\n{}\n*/\n\nrun();",
+            json!({
+                "id": "bad-browser-capture",
+                "name": "Bad",
+                "browserCapture": {"entryPath": "console"},
+            })
+        );
+        assert!(parse_single_file(&raw).is_err());
     }
 
     #[test]

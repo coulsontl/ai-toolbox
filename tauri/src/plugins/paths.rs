@@ -239,6 +239,19 @@ impl PluginPaths {
             .join(format!("{}.enc", task_hash_prefix(task_id)))
     }
 
+    /// `<app_data>/plugins/task-browser-profiles` — isolated, persistent
+    /// built-in browser profiles for scheduled tasks (disposable local state,
+    /// not backed up).
+    pub fn task_browser_profiles_dir(&self) -> PathBuf {
+        self.root().join("task-browser-profiles")
+    }
+
+    /// `<app_data>/plugins/task-browser-profiles/<sha16>`.
+    pub fn task_browser_profile_dir(&self, task_id: &str) -> PathBuf {
+        self.task_browser_profiles_dir()
+            .join(task_hash_prefix(task_id))
+    }
+
     /// Create the directories the plugin system writes into.
     pub fn ensure_dirs(&self) -> Result<(), String> {
         for dir in [
@@ -276,7 +289,7 @@ pub(crate) fn plugin_hash_prefix(plugin_id: &str) -> String {
 /// First 16 hex characters of the task id's SHA-256. Task ids come from the
 /// frontend and may contain slashes or other path syntax, so they only ever
 /// reach the filesystem as this digest.
-fn task_hash_prefix(task_id: &str) -> String {
+pub(crate) fn task_hash_prefix(task_id: &str) -> String {
     let digest = Sha256::digest(task_id.as_bytes());
     hex::encode(&digest[..8])
 }
@@ -378,6 +391,10 @@ mod tests {
         assert_eq!(paths.checkin_runs_dir(), root.join("checkin-runs"));
         assert_eq!(paths.task_storage_dir(), root.join("task-storage"));
         assert_eq!(
+            paths.task_browser_profiles_dir(),
+            root.join("task-browser-profiles")
+        );
+        assert_eq!(
             paths.extension_grants_path(),
             root.join("extension-grants.json")
         );
@@ -415,8 +432,13 @@ mod tests {
         for task_id in ["demo", "../../evil", "..\\..\\evil", "C:/Windows", ""] {
             let runs = paths.task_runs_path(task_id);
             let storage = paths.task_storage_path(task_id);
+            let browser_profile = paths.task_browser_profile_dir(task_id);
             assert_eq!(runs.parent(), Some(paths.task_runs_dir().as_path()));
             assert_eq!(storage.parent(), Some(paths.task_storage_dir().as_path()));
+            assert_eq!(
+                browser_profile.parent(),
+                Some(paths.task_browser_profiles_dir().as_path())
+            );
             let stem = runs.file_stem().unwrap().to_string_lossy().to_string();
             assert_eq!(stem.len(), 16);
             assert!(stem.chars().all(|ch| ch.is_ascii_hexdigit()), "{stem}");
@@ -424,6 +446,11 @@ mod tests {
                 storage.file_stem().unwrap().to_string_lossy(),
                 stem,
                 "both files share the task hash"
+            );
+            assert_eq!(
+                browser_profile.file_name().unwrap().to_string_lossy(),
+                stem,
+                "browser profile shares the task hash"
             );
         }
         assert_eq!(

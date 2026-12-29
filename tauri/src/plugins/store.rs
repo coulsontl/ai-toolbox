@@ -411,6 +411,9 @@ pub fn save_plugin_settings(
         next.task_order = existing.task_order;
         next.task_template_sort_mode = existing.task_template_sort_mode;
         next.task_template_order = existing.task_template_order;
+        // Manifest task dismissals are written by the task deletion/creation
+        // helpers; a generic settings save must never revive them.
+        next.dismissed_manifest_tasks = existing.dismissed_manifest_tasks;
         next.auto_update_interval_hours = next.auto_update_interval_hours.clamp(1, 720);
         // Reader limits are part of the runtime settings form. Normalize them
         // here so every writer (desktop, Control API, import) persists the same
@@ -490,6 +493,96 @@ pub fn set_task_template_sort(
     order: Option<&[String]>,
 ) -> Result<PluginListSortState, String> {
     set_list_sort(db, sort_mode, order, ListSortTarget::TaskTemplate)
+}
+
+fn manifest_task_dismissal_key(plugin_id: &str, plugin_task_id: &str) -> String {
+    format!("{}:{}", plugin_id.trim(), plugin_task_id.trim())
+}
+
+/// Remember that the user deleted the last instance of a manifest task, so
+/// manifest sync keeps that template at zero instances instead of recreating
+/// it.
+pub fn mark_manifest_task_dismissed(
+    db: &SqliteDbState,
+    plugin_id: &str,
+    plugin_task_id: &str,
+) -> Result<(), String> {
+    let plugin_id = plugin_id.trim();
+    let plugin_task_id = plugin_task_id.trim();
+    if plugin_id.is_empty() || plugin_task_id.is_empty() {
+        return Ok(());
+    }
+    let key = manifest_task_dismissal_key(plugin_id, plugin_task_id);
+    db.with_conn(|conn| {
+        let mut settings = read_plugin_settings_from_conn(conn)?;
+        if settings.dismissed_manifest_tasks.iter().any(|item| item == &key) {
+            return Ok(());
+        }
+        settings.dismissed_manifest_tasks.push(key);
+        let value = record_to_value(&settings)?;
+        db_put(
+            conn,
+            table(PluginEntityKind::Settings),
+            SETTINGS_RECORD_ID,
+            &value,
+        )
+    })
+}
+
+/// Clear one manifest task's dismissal, e.g. after the user manually creates a
+/// new instance from the task template.
+pub fn clear_manifest_task_dismissed(
+    db: &SqliteDbState,
+    plugin_id: &str,
+    plugin_task_id: &str,
+) -> Result<(), String> {
+    let key = manifest_task_dismissal_key(plugin_id, plugin_task_id);
+    db.with_conn(|conn| {
+        let mut settings = read_plugin_settings_from_conn(conn)?;
+        let before = settings.dismissed_manifest_tasks.len();
+        settings
+            .dismissed_manifest_tasks
+            .retain(|item| item != &key);
+        if settings.dismissed_manifest_tasks.len() == before {
+            return Ok(());
+        }
+        let value = record_to_value(&settings)?;
+        db_put(
+            conn,
+            table(PluginEntityKind::Settings),
+            SETTINGS_RECORD_ID,
+            &value,
+        )
+    })
+}
+
+/// Clear every manifest task dismissal owned by one plugin (uninstall).
+pub fn clear_dismissed_manifest_tasks_for_plugin(
+    db: &SqliteDbState,
+    plugin_id: &str,
+) -> Result<(), String> {
+    let plugin_id = plugin_id.trim();
+    if plugin_id.is_empty() {
+        return Ok(());
+    }
+    let prefix = format!("{plugin_id}:");
+    db.with_conn(|conn| {
+        let mut settings = read_plugin_settings_from_conn(conn)?;
+        let before = settings.dismissed_manifest_tasks.len();
+        settings
+            .dismissed_manifest_tasks
+            .retain(|item| !item.starts_with(&prefix));
+        if settings.dismissed_manifest_tasks.len() == before {
+            return Ok(());
+        }
+        let value = record_to_value(&settings)?;
+        db_put(
+            conn,
+            table(PluginEntityKind::Settings),
+            SETTINGS_RECORD_ID,
+            &value,
+        )
+    })
 }
 
 /// Which plugin list pair of settings fields a sort write targets.
@@ -2417,6 +2510,38 @@ mod tests {
         assert_eq!(
             stored.task_template_order,
             vec!["script:one", "manifest:plugin:task"]
+        );
+    }
+
+    #[test]
+    fn manifest_task_dismissals_dedupe_preserve_order_and_survive_settings_saves() {
+        let db = test_db();
+        mark_manifest_task_dismissed(&db, "plugin-a", "task-1").unwrap();
+        mark_manifest_task_dismissed(&db, "plugin-b", "task-2").unwrap();
+        mark_manifest_task_dismissed(&db, "plugin-a", "task-1").unwrap();
+        mark_manifest_task_dismissed(&db, "plugin-a", "task-3").unwrap();
+        assert_eq!(
+            get_plugin_settings(&db).unwrap().dismissed_manifest_tasks,
+            vec!["plugin-a:task-1", "plugin-b:task-2", "plugin-a:task-3"]
+        );
+
+        let mut stale = PluginSettings::default();
+        stale.dismissed_manifest_tasks = vec!["stale:task".to_string()];
+        save_plugin_settings(&db, &stale).unwrap();
+        assert_eq!(
+            get_plugin_settings(&db).unwrap().dismissed_manifest_tasks,
+            vec!["plugin-a:task-1", "plugin-b:task-2", "plugin-a:task-3"]
+        );
+
+        clear_manifest_task_dismissed(&db, "plugin-a", "task-1").unwrap();
+        assert_eq!(
+            get_plugin_settings(&db).unwrap().dismissed_manifest_tasks,
+            vec!["plugin-b:task-2", "plugin-a:task-3"]
+        );
+        clear_dismissed_manifest_tasks_for_plugin(&db, "plugin-a").unwrap();
+        assert_eq!(
+            get_plugin_settings(&db).unwrap().dismissed_manifest_tasks,
+            vec!["plugin-b:task-2"]
         );
     }
 }

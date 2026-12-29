@@ -301,7 +301,13 @@
           { "key": "account", "label": "账号状态" },
           { "key": "quota", "label": "剩余额度" },
           { "key": "todayCheckin", "label": "今日签到" }
-        ]
+        ],
+        "browserCapture": {
+          "urlField": "baseUrl",
+          "entryPath": "/console",
+          "localStorageKeys": ["user"],
+          "onCaptureAction": "sync_browser_session"
+        }
       }
     ]
   }

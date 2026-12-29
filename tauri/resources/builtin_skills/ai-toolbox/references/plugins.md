@@ -3055,7 +3055,7 @@ console.log(await aiToolbox.tray.getItems());
 
 插件定时任务有三个入口，共用同一套任务实例：`package.json` 的 `aiToolbox.tasks[]`（清单任务）、桌面端「插件中心 → 定时任务」（`/plugins/tasks`）里的「任务实例 / 任务脚本」双视图，以及 CLI `aitoolbox plugin tasks`（任务实例、脚本、通知渠道全量管理；命令树与参数见 `references/control-cli.md` §2.2）。任务实例按来源分为 `script` / `manifest` / `dynamic` 三种；只有 `dynamic` 任务由插件页面在运行时创建。
 
-- 「任务实例」视图：搜索与来源/状态筛选、启用停用、改排期与超时、填写声明式表单、立即运行、查看/清空运行记录、配置通知渠道。`manifest` 任务由清单同步：同一 `(pluginId, pluginTaskId)` 只有 1 条实例时界面禁用删除并提示随插件管理；复制出多条实例后允许删除多余副本（保留最后 1 条受清单托管）。
+- 「任务实例」视图：搜索与来源/状态筛选、启用停用、改排期与超时、填写声明式表单、立即运行、查看/清空运行记录、配置通知渠道。`manifest` 任务由清单同步；**所有任务实例都可删除**，包括某清单任务的最后 1 条实例：删除最后 1 条会在 `PluginSettings.dismissedManifestTasks` 记录 `"{pluginId}:{pluginTaskId}"`，后续清单同步保持该模板为 0 条而不是重新创建；手动从模板新建实例或卸载插件会清除对应 dismissal。声明 `browserCapture` 的任务在桌面端还提供内置浏览器登录/手动签到、查询余额与状态（声明 `check_status` 动作时）和清除浏览器登录态入口。
 - 「任务脚本」视图：新建/编辑 `.task.js` 单文件脚本、导入/导出 `.task.js`、可视化 ↔ 代码双向同步、沙箱试跑。试跑不写任务实例、不真实外发通知，但 `ctx.http` 仍会真实请求脚本允许的域名（见 §8.8.5 与 §8.8.9）；CLI 可用 `aitoolbox plugin tasks scripts preview --source-task-id <id>` 在后端安全复用已有任务密钥。
 
 #### 8.8.1 三种来源与生命周期
@@ -3081,8 +3081,9 @@ console.log(await aiToolbox.tray.getItems());
 | `enabled` / `schedule` / `values` / `secretsEnc` / `notifyAllowed` | 保留用户值 |
 | `statusSummary` / `lastRunAt` / `nextRunAt` / `lastStatus` / `lastDurationMs` / `lastMessage` / `lastError` / `createdAt` | 保留 |
 | 新建任务 | `enabled = defaultEnabled`、`schedule = defaultSchedule`、`notifyAllowed = true`，表单值与密钥为空 |
-| 复制实例 | 同一 `(pluginId, pluginTaskId)` 可存在多条独立实例（用于同一模板配置多个站点/账号）；`plugin reload` 同步全部实例的契约字段，仅在清单移除该任务 id 时连同运行记录与任务存储一起清理；存在多条副本时允许删除多余副本（保留最后 1 条受清单托管） |
-| 清单中已删除的任务 | 删除该任务 id 下全部实例的任务记录、运行日志与任务存储 |
+| 复制实例 | 同一 `(pluginId, pluginTaskId)` 可存在多条独立实例（用于同一模板配置多个站点/账号）；`plugin reload` 同步全部实例的契约字段，仅在清单移除该任务 id 时连同运行记录与任务存储一起清理；所有实例均可删除，删除最后 1 条会写入 `dismissedManifestTasks` 防止清单同步复活 |
+| 删除最后一条实例 | 删除任务记录、运行日志、任务存储与内置浏览器 Profile，并在 `PluginSettings.dismissedManifestTasks` 记录 `"{pluginId}:{pluginTaskId}"`；之后安装/重载/清单同步跳过该模板；用户手动新建同模板实例会清除 dismissal；卸载插件清除该插件的全部 dismissal |
+| 清单中已删除的任务 | 删除该任务 id 下全部实例的任务记录、运行日志与任务存储（不写入 dismissal） |
 
 清单任务在运行时的域名列表：任务在清单中声明自身 `domains` 时优先使用任务级 `domains`（允许 `"*"`，仍受沙箱 SSRF 守卫保护，会拒绝私网 / 回环地址）；未声明时沿用插件 `aiToolbox.net.allowHosts`。`aiToolbox.net.allowHosts` 本身仍不允许 `"*"`。
 
@@ -3111,6 +3112,22 @@ console.log(await aiToolbox.tray.getItems());
 | `fields[]` | 任务表单字段，最多 64 条；见 §8.8.3 |
 | `actions[]` | 手动动作，最多 16 条；见 §8.8.3 |
 | `statusFields[]` | 状态摘要字段，最多 16 条；见 §8.8.3 |
+| `browserCapture` | 可选；声明任务级持久化内置浏览器捕获契约，见下文与 §8.8.5 |
+
+`browserCapture` 形状（清单任务与 `.task.js` 头部均支持；动态任务不支持）：
+
+```json
+{
+  "urlField": "baseUrl",
+  "entryPath": "/console",
+  "localStorageKeys": ["user"],
+  "onCaptureAction": "sync_browser_session"
+}
+```
+
+- `urlField` 必须是合法字段 key（默认 `baseUrl`），指向保存目标站点根地址的表单字段；`entryPath` 必须以 `/` 开头、≤ 256 字符且不含 `..` 或控制字符（默认 `/console`）；`localStorageKeys` 最多 16 个、每个 ≤ 64 字符且去重（默认 `[]`）；`onCaptureAction` 必须是合法动作标识（默认 `sync_browser_session`）。
+- 仅桌面端可用：每个任务使用独立、持久的 WebView Profile，目录为 `<app_data>/plugins/task-browser-profiles/<sha16>`（`<sha16>` 为任务 id 的 SHA-256 前 16 位 hex；macOS 使用 `data_store_identifier` 隔离）；窗口 label 为 `task-browser-<sha16>`，不加入 Tauri capabilities，页面没有任何宿主命令权限，导航仅允许 `http` / `https`，并复用任务自身 `proxySelection` 解析出的代理。Profile 是本地可丢弃状态，**不进入备份**；删除任务或卸载插件（`purgeData`）会尽力清理 Profile。
+- 用户打开内置浏览器并登录后，直接关闭窗口会自动读取目标 host 的 Cookie、`cf_clearance`、页面 `User-Agent` 与声明的 `localStorageKeys`，然后以 `ctx.browserSession` 执行 `onCaptureAction`；也可以手动触发捕获模式 `status` / `checkin` / `cookie_only`（`cookie_only` 只同步 Cookie 并验证，不执行签到）。`plugins_tasks_browser_open` 支持可选的 `draftValues` 与 `captureMode`（`status` / `cookie_only`）：配置抽屉打开时会把未保存的表单草稿与 `cookie_only` 一并传入，窗口存活期间（重复打开会更新）直接关闭窗口的自动同步也使用这份草稿与模式，因此把 `authType` 临时切到 `cookie` 未保存也能正确写回 Cookie 与 `cookieUserId`。桌面端提供 5 个命令：`plugins_tasks_browser_open`、`plugins_tasks_browser_capture`、`plugins_tasks_browser_close`、`plugins_tasks_browser_clear`、`plugins_tasks_browser_status`；捕获完成/关闭/清除会 emit `plugin-tasks-browser-changed`（payload `{ taskId, open, captured, success?, message?, error? }`）。
 
 `defaultSchedule` 只有两种形状：
 
@@ -3225,6 +3242,7 @@ console.log(await aiToolbox.tray.getItems());
 | `ctx.notify.send(title, body, data?)` | `async` → `{ sent, channels?, errors?, reason?, preview? }` | 发送通知；见 §8.8.6 |
 | `ctx.channels.reportQuota(channelId, payload)` | `async` → `{ reported, preview, snapshot? }` | 仅当插件声明 `channels:quota:write` 时注入；为存在的自定义渠道保存本插件上报的额度快照（`source` 固定 `plugin` + 本插件 id，payload 规则同 §8.4.6）。必须是插件自有任务（`pluginId` 非空）；试跑/预览只校验 payload 并写日志，不落盘、返回 `preview: true`；payload ≤ 256 KiB |
 | `ctx.captcha.solveTurnstile(options)` / `ctx.captcha.solveCfClearance(options)` | `async` → 结果对象 | 仅当任务声明 `tasks:captcha`（`.task.js` 为 `permissions.captcha: true`）时注入；使用用户全局「CF 自动求解」设置（多求解服务按优先级兜底），见 §8.8.6「CF 自动求解（`ctx.captcha`）」 |
+| `ctx.browserSession` | 只读对象或 `null` | 仅通过内置浏览器捕获动作运行时注入，其他运行（定时、手动、普通动作、预览）为 `null`；形状 `{ cookie, cfClearance, userAgent, localStorage, captureMode }`（`cookie` 为目标 host 的 Cookie 请求头，`cfClearance` 可空，`localStorage` 只含声明键，`captureMode` 为 `status` / `checkin` / `cookie_only`）；对象及其 `localStorage` 被冻结且属性不可写，脚本只能读取 |
 | `ctx.crypto.md5(value)` | `string` | MD5 十六进制 |
 | `ctx.crypto.sha1(value)` | `string` | SHA-1 十六进制 |
 | `ctx.crypto.sha256(value)` | `string` | SHA-256 十六进制 |
@@ -3270,7 +3288,7 @@ console.log(await aiToolbox.tray.getItems());
 - 返回字符串等价于 `{ message: string }`；返回 `undefined` 表示成功但没有消息。
 - `status` 与 `statusPatch` 都是状态摘要 map，键值会写入 `statusSummary`；两者同时存在时同名键以 `status` 为准。最多 32 项，值转成字符串（`null` 丢弃），每个值截到 200 字符。
 - `message` 截到 1000 字符；`level` 只接受上表四个值，未知值忽略。
-- `qrText` 最长 4096 字符；`imageDataUrl` 只接受 `data:image/png|jpeg|webp|gif;base64,` 且不超过 2 MiB；`patchForm` 最多 32 项，会在运行结束后写回实例表单值。
+- `qrText` 最长 4096 字符；`imageDataUrl` 只接受 `data:image/png|jpeg|webp|gif;base64,` 且不超过 2 MiB；`patchForm` 最多 32 项，会在运行结束后写回实例表单值：普通字段写入 `values`，而脚本/清单声明为密钥的字段（`secret: true` 或 `type: "password"`）会先自动加密合并进任务 `secretsEnc` 并从 IPC 响应中剥离，绝不把明文密钥回传给 UI/Control API。
 - `qrSvg` 存在于 `TaskExecutionOutcome` DTO 中，但当前 sandbox 返回值不读取它；需要展示二维码时返回 `qrText`，桌面端会在本地生成 SVG（不向外部服务发送）。
 
 `event` 的 `onTrigger` 返回值：
@@ -3483,8 +3501,8 @@ export async function onSchedule(ctx) {
 
 - 头部标记同时接受 `@ai-toolbox-task-plugin` 与 `@agent2api-task-plugin`，导出时统一写前者。
 - 头部必须是文件中的 `/* ... */` 块；JSON 字符串里出现 `*/`（例如 `*/15 * * * *`）时解析器会继续尝试后续 `*/`，直到 JSON 解析成功，所以不必手工转义 cron。
-- 头部字段：`id`（slug）、`name`（必需）、`version`（默认 `0.1.0`）、`description`、`icon`、`defaultSchedule`、`defaultTimeoutSecs`、`permissions.domains`、`permissions.notify`、`permissions.captcha`（布尔，默认 `false`；等价于插件级 `tasks:captcha`）、`fields`、`actions`、`statusFields`。导出时 `serialize` 会写出 `permissions.captcha`。
-- 头部校验与限额（`validate_and_normalize_script`）：`id` 转小写后必须匹配 `^[a-z][a-z0-9-]{0,63}$`（小写字母开头，只含小写字母、数字、`-`，1–64 字符；清单任务 id 则允许数字开头与 `_`，上限 40）；`name` trim 截断到 100 字符且不能为空；`description` ≤ 2000；`version` ≤ 40（空回退 `0.1.0`）；`defaultSchedule` 需通过 `normalize_schedule`；`defaultTimeoutSecs` 必须在 `1..=300`，越界直接报错（清单任务的 `timeoutSecs` 则是 `0 → 60` 后 clamp 到 `1..=300`）；脚本正文 ≤ 256 KiB；`permissions.domains` ≤ 32 条（`aiToolbox.tasks` 清单任务为 64 条），每条经 `normalize_domain`（转小写、去 `http(s)://`、路径与端口，支持 `*` 与 `*.example.com`）并去重；`fields` ≤ 64、`actions` ≤ 16、`statusFields` ≤ 16，字段/动作/状态键的标识符校验（字母或 `_` 开头、只含字母数字 `_` `-`、≤ 64、拒绝 `__proto__` / `prototype` / `constructor` / `signal`）与 `when` 引用校验见 §8.8.3。
+- 头部字段：`id`（slug）、`name`（必需）、`version`（默认 `0.1.0`）、`description`、`icon`、`defaultSchedule`、`defaultTimeoutSecs`、`permissions.domains`、`permissions.notify`、`permissions.captcha`（布尔，默认 `false`；等价于插件级 `tasks:captcha`）、`fields`、`actions`、`statusFields`、`browserCapture`（可选；形状与校验同 §8.8.2，导出时原样写出）。
+- 头部校验与限额（`validate_and_normalize_script`）：`id` 转小写后必须匹配 `^[a-z][a-z0-9-]{0,63}$`（小写字母开头，只含小写字母、数字、`-`，1–64 字符；清单任务 id 则允许数字开头与 `_`，上限 40）；`name` trim 截断到 100 字符且不能为空；`description` ≤ 2000；`version` ≤ 40（空回退 `0.1.0`）；`defaultSchedule` 需通过 `normalize_schedule`；`defaultTimeoutSecs` 必须在 `1..=300`，越界直接报错（清单任务的 `timeoutSecs` 则是 `0 → 60` 后 clamp 到 `1..=300`）；脚本正文 ≤ 256 KiB；`permissions.domains` ≤ 32 条（`aiToolbox.tasks` 清单任务为 64 条），每条经 `normalize_domain`（转小写、去 `http(s)://`、路径与端口，支持 `*` 与 `*.example.com`）并去重；`fields` ≤ 64、`actions` ≤ 16、`statusFields` ≤ 16，字段/动作/状态键的标识符校验（字母或 `_` 开头、只含字母数字 `_` `-`、≤ 64、拒绝 `__proto__` / `prototype` / `constructor` / `signal`）与 `when` 引用校验见 §8.8.3；可选 `browserCapture` 按 §8.8.2 校验（`urlField` / `onCaptureAction` 标识符合法、`entryPath` 以 `/` 开头且不含 `..`/控制字符、`localStorageKeys` ≤ 16）。
 - 兼容旧格式：`defaultCron` / `defaultTimezone` / `defaultTimeout`，以及顶层 `domains` / `declaresNotify` / `declaresCaptcha`（解析时与 `permissions.captcha` 兼容）。
 - 正文可导出 `onSchedule(ctx)` / `onAction(action, ctx)`，也可以直接写顶层语句；`export` 前缀会被剥离后执行。
 - 导出 `.task.js` 时只写声明形状，**不会**包含任何实例表单值、密钥或运行状态；导入会重新校验并保存为新的任务脚本，不会自动创建实例（编辑器里可勾选「保存后同步创建一条默认定时任务」）。
@@ -3665,7 +3683,8 @@ export async function onAction(action, ctx) {
 
 #### 8.8.11 安全与排障
 
-- 运行记录会持久化 `message`、`error` 与 `output`；`ctx.log` 只做通用凭据脱敏。**不要打印 `ctx.form` 里的 `password` / 自定义 secret 字段**，也不要把它们放进 `status` 或 `patchForm`。
+- 运行记录会持久化 `message`、`error` 与 `output`；`ctx.log` 只做通用凭据脱敏。**不要打印 `ctx.form` 里的 `password` / 自定义 secret 字段**，也不要把它们放进 `status` 或 `output`。`patchForm` 里声明为密钥的字段会自动加密落盘并从响应剥离（见 §8.8.6），但非声明为密钥的敏感值仍会明文写入 `values`，不要把 secret 放进未声明的字段。
+- 内置浏览器登录/同步失败：内置浏览器仅在桌面端可用；确认任务声明了 `browserCapture`、`urlField` 对应字段已填写可访问的 `http(s)` 站点根地址、窗口已登录且目标 host 与站点一致；Profile 位于 `<app_data>/plugins/task-browser-profiles/<sha16>` 且不进备份，需要重新登录时用任务菜单「清除浏览器登录态」或 `plugins_tasks_browser_clear`。Windows 读取 Cookie 在阻塞线程执行并有超时保护，macOS 使用 `data_store_identifier` 隔离 Profile。
 - `savedSecrets` 只返回键存在标记；保存时 `values` 里的 secret 字段会被自动移到加密存储，`secrets` 里的空字符串不会覆盖旧值，`clearSecrets` 才删除。桌面端/面板可按需调用 RPC `plugins_tasks_reveal_secret`（入参 `{ id, key }`，返回该任务单个已保存密钥的明文或 `null`）供用户在编辑界面点击查看；该命令**不暴露**给 Control API 与 `aitoolbox` CLI，控制面与 CLI 永远只看到 `savedSecrets: { key: true }`，绝不返回明文。
 - 任务代理相关排障：显式 `profile` 任务运行失败并提示 profile 已停用/不存在时，检查「设置 → 网络代理」中该 profile 是否存在且启用；经代理访问仍被拒绝时检查目标是否为字面量内网 IP、`localhost` 或不在任务 `domains` 白名单内（仅 `custom` 显式代理 URL 模式跳过本机 DNS 预检，`system` 仍执行本机 DNS 预检，两者都不关闭静态 SSRF 守卫）；使用 `socks5://` 的代理会自动按 `socks5h://` 让代理端解析域名。
 - `event` 任务记 `skipped`：确认目标页面存活、`tasks.onTrigger` 已注册、`tabId` 正确；页面未打开时等满 `timeoutSecs` 后按 `skipped`（`level=warning`）记录。
@@ -3677,7 +3696,7 @@ export async function onAction(action, ctx) {
 - 实际触发时间与 cron 表达式不完全一致：检查任务 `jitterMinutes`（`0..=60`，默认 `0`）；`> 0` 时每次定时触发会在计划时间前后随机偏移 ±N 分钟，需要准点执行时设为 `0`。
 - 企业微信/钉钉纯文本仍出现 Markdown 符号：确认渠道 `messageFormat` 为 `text` 且 `stripMarkdown` 未被设为 `false`（默认 `true` 会清理 Markdown 与 `<font>` 标签）。
 - 卸载/删除边界：卸载插件默认保留任务日志与任务存储，只有「清除数据」才删除；删除任务脚本则总是级联删除实例、运行记录与任务存储。
-- **内置任务插件 `builtin:newapi-checkin`（「New API 登录保活与签到」）**：零 Bun 依赖的内置任务插件。支持账号密码（RSA-OAEP 加密登录，绝不降级明文）、TOTP 2FA、Dashboard Auth 刷新、访问令牌、浏览器 Cookie 登录；覆盖 New API / Veloera / AnyRouter / WONG 多协议「先查后签」与退出重登兜底；支持复制任务实例管理多个站点。已接入原生 PoW 挑战（`/api/user/pow/challenge`，支持 `action=login` 与 `action=checkin`，覆盖 `/api/status` 的 `pow_mode`：`replace` / `fallback` / `supplement`；兼容英文 `pow` / `proof of work` 与中文「工作量证明 / 算力验证 / 算力校验」错误提示自动重试；挑战接口返回 401 时密码模式自动退出重登并重新挑战；远端难度超过安全上限（默认 28 bit，可在 `powCustomConfig.maxDifficulty` 调整到 0–256）时拒绝计算；`pow_mode=fallback` 在无可用 CF 求解器时自动降级使用 PoW；求解顺序始终先 Turnstile 后 PoW，Turnstile 重试后会重新获取并计算新鲜 PoW 解）。已接入 CF 自动求解（清单声明 `tasks:captcha`）：默认 `auto` 模式下常规站点签到仍先发送请求，仅在服务端明确返回 Turnstile / 人机验证拒绝时被动调用 `ctx.captcha.solveTurnstile` 并携带 `?turnstile=<token>` 重试一次，同时会按 `/api/status` 的 `pow_mode` 与高级挑战策略在首次请求前预求解 Turnstile / PoW（自动模式探测未知签到端点时会跳过预求 PoW；登录页 Turnstile 在需要时先求解）；整页 Cloudflare 挑战自动调用 `ctx.captcha.solveCfClearance` 并复用返回的 `cf_clearance` 与 `User-Agent`（Turnstile 组合返回的 `cfClearance` 也会缓存复用），非预览模式下 `cf_clearance` + `userAgent` 会持久化到任务 storage 复用（24 小时有效期，遇挑战页失效或 `clear_session` 时自动清理）；`cfClearanceMode=always` 会在首次请求前主动预求解 `cf_clearance`，`off` 则不再自动求解整页挑战。未启用、预览模式或旧版本宿主未注入 `ctx.captcha` 时保留原有错误提示并引导到「CF 自动求解」配置。高级设置新增 5 个字段：`challengeMode`（`auto` 自动按 `/api/status` 与接口提示决定 / `pow` 固定使用 PoW / `turnstile` 强制 CF Turnstile / `both` 强制 Turnstile + PoW 双校验 / `off` 禁用自动挑战）、`cfClearanceMode`（`auto` 拦截时自动求解 / `always` 首次请求前强制预先通过 CF 整页挑战 / `off` 禁用自动整页挑战）、`turnstileSiteKey`（手动覆盖 Turnstile site key，留空读取 `/api/status` 的 `turnstile_site_key`）、`powChallengePath`（自定义挑战接口路径，支持 `{{action}}` 占位符，默认 `/api/user/pow/challenge` 并自动附带 `action` 参数）、`powCustomConfig`（JSON 覆盖自定义协议字段：`method` / `requestBody` / `challengeIdPath` / `prefixPath` / `difficultyPath` / `nonceFormat` / `suffix` / `algorithm` / `submitIn` / `challengeParam` / `nonceParam` / `hashParam` / `maxAttempts` / `maxDifficulty`，其中 `method` 支持 GET/POST、`nonceFormat` 支持 `hex8` / `decimal` / `hex`、`submitIn` 支持 `query` / `body` / `header`、`maxAttempts` 为非负整数（`0` 表示不限次数，默认 50000000）、`maxDifficulty` 为 0–256 的整数、`challengeIdPath` 可留空以兼容无状态 PoW）。
+- **内置任务插件 `builtin:newapi-checkin`（「New API 登录保活与签到」）**：零 Bun 依赖的内置任务插件。支持账号密码（RSA-OAEP 加密登录，绝不降级明文）、TOTP 2FA、Dashboard Auth 刷新、访问令牌、浏览器 Cookie 登录；覆盖 New API / Veloera / AnyRouter / WONG 多协议「先查后签」与退出重登兜底；支持复制任务实例管理多个站点。已接入原生 PoW 挑战（`/api/user/pow/challenge`，支持 `action=login` 与 `action=checkin`，覆盖 `/api/status` 的 `pow_mode`：`replace` / `fallback` / `supplement`；兼容英文 `pow` / `proof of work` 与中文「工作量证明 / 算力验证 / 算力校验」错误提示自动重试；挑战接口返回 401 时密码模式自动退出重登并重新挑战；远端难度超过安全上限（默认 28 bit，可在 `powCustomConfig.maxDifficulty` 调整到 0–256）时拒绝计算；`pow_mode=fallback` 在无可用 CF 求解器时自动降级使用 PoW；求解顺序始终先 Turnstile 后 PoW，Turnstile 重试后会重新获取并计算新鲜 PoW 解）。已接入 CF 自动求解（清单声明 `tasks:captcha`）：默认 `auto` 模式下常规站点签到仍先发送请求，仅在服务端明确返回 Turnstile / 人机验证拒绝时被动调用 `ctx.captcha.solveTurnstile` 并携带 `?turnstile=<token>` 重试一次，同时会按 `/api/status` 的 `pow_mode` 与高级挑战策略在首次请求前预求解 Turnstile / PoW（自动模式探测未知签到端点时会跳过预求 PoW；登录页 Turnstile 在需要时先求解）；整页 Cloudflare 挑战自动调用 `ctx.captcha.solveCfClearance` 并复用返回的 `cf_clearance` 与 `User-Agent`（Turnstile 组合返回的 `cfClearance` 也会缓存复用），非预览模式下 `cf_clearance` + `userAgent` 会持久化到任务 storage 复用（24 小时有效期，遇挑战页失效或 `clear_session` 时自动清理）；`cfClearanceMode=always` 会在首次请求前主动预求解 `cf_clearance`，`off` 则不再自动求解整页挑战。未启用、预览模式或旧版本宿主未注入 `ctx.captcha` 时保留原有错误提示并引导到「CF 自动求解」配置。高级设置新增 5 个字段：`challengeMode`（`auto` 自动按 `/api/status` 与接口提示决定 / `pow` 固定使用 PoW / `turnstile` 强制 CF Turnstile / `both` 强制 Turnstile + PoW 双校验 / `off` 禁用自动挑战）、`cfClearanceMode`（`auto` 拦截时自动求解 / `always` 首次请求前强制预先通过 CF 整页挑战 / `off` 禁用自动整页挑战）、`turnstileSiteKey`（手动覆盖 Turnstile site key，留空读取 `/api/status` 的 `turnstile_site_key`）、`powChallengePath`（自定义挑战接口路径，支持 `{{action}}` 占位符，默认 `/api/user/pow/challenge` 并自动附带 `action` 参数）、`powCustomConfig`（JSON 覆盖自定义协议字段：`method` / `requestBody` / `challengeIdPath` / `prefixPath` / `difficultyPath` / `nonceFormat` / `suffix` / `algorithm` / `submitIn` / `challengeParam` / `nonceParam` / `hashParam` / `maxAttempts` / `maxDifficulty`，其中 `method` 支持 GET/POST、`nonceFormat` 支持 `hex8` / `decimal` / `hex`、`submitIn` 支持 `query` / `body` / `header`、`maxAttempts` 为非负整数（`0` 表示不限次数，默认 50000000）、`maxDifficulty` 为 0–256 的整数、`challengeIdPath` 可留空以兼容无状态 PoW）。清单同时声明 `browserCapture`（`urlField: "baseUrl"`、`entryPath: "/console"`、`localStorageKeys: ["user"]`、`onCaptureAction: "sync_browser_session"`）：桌面端任务行提供「内置浏览器登录 / 手动签到」，登录后直接关闭窗口会自动同步 Cookie、`cf_clearance`、User-Agent 与 `localStorage.user` 并执行 `sync_browser_session`（把 Cookie 与 `cookieUserId` 写回任务，`patchForm` 中的 `cookie` 自动加密保存）；任务菜单还提供「查询余额与状态」（`check_status` 动作）与「清除浏览器登录态」。
 
 ## 9. 本地调试闭环（Agent 优先用 `aitoolbox`）
 

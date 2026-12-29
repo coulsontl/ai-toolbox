@@ -33,7 +33,9 @@ import {
   Clock,
   Copy,
   Download,
+  Eraser,
   FileCode2,
+  Globe,
   GripVertical,
   ListChecks,
   Loader2,
@@ -54,7 +56,9 @@ import { AppSearchInput } from '@/components/common/AppInput';
 import { AppSwitch } from '@/components/common/AppSwitch';
 import { SegmentedTabs } from '@/components/common/SegmentedTabs';
 import { useProxyProfiles } from '@/features/settings/hooks/useProxyProfiles';
+import { isWebRuntime } from '@/platform/runtimeCapabilities';
 import {
+  clearPluginTaskBrowser,
   deletePluginTask,
   deleteTaskScript,
   duplicatePluginTask,
@@ -62,9 +66,11 @@ import {
   getPluginSettings,
   listPluginTasks,
   listTaskScripts,
+  openPluginTaskBrowser,
   patchPluginTask,
   patchTaskScript,
   runPluginTask,
+  runPluginTaskAction,
   setPluginTaskSort,
   setPluginTaskTemplateSort,
   stopPluginTask,
@@ -94,15 +100,20 @@ import {
   scriptTaskItemKey,
   selectTaskRowStatusChips,
   sortTaskInstances,
+  taskHasAction,
   taskRunnerLabel,
   taskSourceLabel,
   taskStatusLabel,
+  taskSupportsBrowserCapture,
   type ManifestTaskTemplate,
   type PendingNewPluginTask,
   type TaskListSortMode,
   type TaskSourceFilter,
   type TaskStatusFilter,
 } from '../utils/taskHelpers';
+import TaskBrowserSessionModal, {
+  type TaskBrowserChangedPayload,
+} from './TaskBrowserSessionModal';
 import TaskCfSolveModal from './TaskCfSolveModal';
 import TaskConfigDrawer, { type TaskConfigTarget } from './TaskConfigDrawer';
 import TaskNotifyModal from './TaskNotifyModal';
@@ -212,6 +223,10 @@ const PluginTasksView: React.FC<PluginTasksViewProps> = ({
   const [statusFilter, setStatusFilter] = React.useState<TaskStatusFilter>('all');
   const [configTarget, setConfigTarget] = React.useState<TaskConfigTarget | null>(null);
   const [runsTask, setRunsTask] = React.useState<PluginTaskView | null>(null);
+  const [browserModal, setBrowserModal] = React.useState<{
+    taskId: string;
+    taskName: string;
+  } | null>(null);
   const [cfSolveOpen, setCfSolveOpen] = React.useState(false);
   const [notifyOpen, setNotifyOpen] = React.useState(false);
   const [scriptEditorOpen, setScriptEditorOpen] = React.useState(false);
@@ -359,7 +374,62 @@ const PluginTasksView: React.FC<PluginTasksViewProps> = ({
     };
   }, [loadAll]);
 
+  React.useEffect(() => {
+    let disposed = false;
+    let stop: (() => void) | null = null;
+    listen<TaskBrowserChangedPayload>('plugin-tasks-browser-changed', (event) => {
+      if (disposed) return;
+      const payload = event.payload;
+      if (!payload) return;
+      if (!payload.open) {
+        setBrowserModal((current) => (
+          current?.taskId === payload.taskId ? null : current
+        ));
+      }
+      if (payload.captured) {
+        if (payload.success) {
+          message.success(
+            payload.message || t('plugins.tasks.toast.browserSyncSuccess'),
+          );
+        } else {
+          message.error(
+            payload.error
+            || payload.message
+            || t('plugins.tasks.toast.browserSyncFailed'),
+          );
+        }
+        void loadAll(true);
+      }
+    }).then((unlisten) => {
+      if (disposed) unlisten();
+      else stop = unlisten;
+    }).catch(() => {
+      // The desktop event bridge is optional in browser previews.
+    });
+    return () => {
+      disposed = true;
+      stop?.();
+    };
+  }, [loadAll, message, t]);
+
+  // Keep an open config drawer on the latest task snapshot (for example after
+  // a browser capture updated `savedSecrets` or `values`). Only replace the
+  // snapshot when persisted data changed so polling never resets form state.
+  React.useEffect(() => {
+    setConfigTarget((current) => {
+      if (current?.kind !== 'edit') return current;
+      const latest = tasks.find((task) => task.id === current.task.id);
+      if (!latest) return current;
+      const changed = latest.updatedAt !== current.task.updatedAt
+        || JSON.stringify(latest.savedSecrets) !== JSON.stringify(current.task.savedSecrets)
+        || JSON.stringify(latest.values) !== JSON.stringify(current.task.values)
+        || JSON.stringify(latest.statusSummary) !== JSON.stringify(current.task.statusSummary);
+      return changed ? { ...current, task: latest } : current;
+    });
+  }, [tasks]);
+
   const hasRunningTask = tasks.some((task) => task.lastStatus === 'running');
+  const desktopRuntime = !isWebRuntime();
 
   React.useEffect(() => {
     if (!active || !hasRunningTask) return undefined;
@@ -560,6 +630,69 @@ const PluginTasksView: React.FC<PluginTasksViewProps> = ({
           await loadAll(true);
         } catch (error) {
           message.error(t('plugins.tasks.toast.deleteFailed', { error: formatPluginError(error) }));
+        }
+      },
+    });
+  };
+
+  const handleOpenBrowser = async (task: PluginTaskView) => {
+    try {
+      const status = await openPluginTaskBrowser(task.id);
+      if (!status.supported) {
+        message.error(t('plugins.tasks.browser.unsupported'));
+        return;
+      }
+      setBrowserModal({ taskId: task.id, taskName: task.name });
+    } catch (error) {
+      message.error(
+        t('plugins.tasks.toast.browserOpenFailed', { error: formatPluginError(error) }),
+      );
+    }
+  };
+
+  const handleCheckStatus = async (task: PluginTaskView) => {
+    setTaskBusy(task.id, true);
+    try {
+      const result = await runPluginTaskAction(task.id, 'check_status');
+      setTasks((current) => current.map((item) => (
+        item.id === result.task.id ? result.task : item
+      )));
+      if (result.outcome.success) {
+        message.success(
+          result.outcome.message || t('plugins.tasks.toast.checkStatusSuccess'),
+        );
+      } else {
+        message.error(
+          result.outcome.error
+          || result.outcome.message
+          || t('plugins.tasks.toast.checkStatusFailed'),
+        );
+      }
+    } catch (error) {
+      message.error(
+        t('plugins.tasks.toast.checkStatusError', { error: formatPluginError(error) }),
+      );
+    } finally {
+      setTaskBusy(task.id, false);
+      void loadAll(true);
+    }
+  };
+
+  const handleClearBrowser = (task: PluginTaskView) => {
+    modal.confirm({
+      title: t('plugins.tasks.browser.clearConfirmTitle'),
+      content: t('plugins.tasks.browser.clearConfirmContent', { name: task.name }),
+      okText: t('plugins.tasks.actions.clearBrowser'),
+      cancelText: t('plugins.tasks.config.cancel'),
+      okButtonProps: { danger: true },
+      onOk: async () => {
+        try {
+          await clearPluginTaskBrowser(task.id);
+          message.success(t('plugins.tasks.browser.cleared'));
+        } catch (error) {
+          message.error(
+            t('plugins.tasks.browser.clearFailed', { error: formatPluginError(error) }),
+          );
         }
       },
     });
@@ -895,25 +1028,50 @@ const PluginTasksView: React.FC<PluginTasksViewProps> = ({
 
   const taskMenuItems = (task: PluginTaskView): MenuProps['items'] => {
     const deletable = canDeletePluginTask(task, tasks);
-    return [
-      {
-        key: 'duplicate',
-        icon: <Copy size={13} aria-hidden="true" />,
-        label: t('plugins.tasks.actions.duplicate'),
-        onClick: () => void handleDuplicateTask(task),
-      },
-      { type: 'divider' },
-      {
-        key: 'delete',
-        icon: <Trash2 size={13} aria-hidden="true" />,
-        label: deletable
-          ? t('plugins.tasks.actions.deleteTask')
-          : t('plugins.tasks.actions.deleteManifest'),
-        danger: deletable,
-        disabled: !deletable,
-        onClick: deletable ? () => handleDeleteTask(task) : undefined,
-      },
-    ];
+    const supportsBrowser = desktopRuntime
+      && taskSupportsBrowserCapture(task, scripts, installedPlugins);
+    const items: NonNullable<MenuProps['items']> = [];
+    if (supportsBrowser) {
+      items.push({
+        key: 'browser-login',
+        icon: <Globe size={13} aria-hidden="true" />,
+        label: t('plugins.tasks.actions.browserLogin'),
+        onClick: () => void handleOpenBrowser(task),
+      });
+    }
+    if (taskHasAction(task, 'check_status', scripts, installedPlugins)) {
+      items.push({
+        key: 'check-status',
+        icon: <RefreshCw size={13} aria-hidden="true" />,
+        label: t('plugins.tasks.actions.checkStatus'),
+        onClick: () => void handleCheckStatus(task),
+      });
+    }
+    if (supportsBrowser) {
+      items.push({
+        key: 'clear-browser',
+        icon: <Eraser size={13} aria-hidden="true" />,
+        label: t('plugins.tasks.actions.clearBrowser'),
+        onClick: () => handleClearBrowser(task),
+      });
+    }
+    if (items.length > 0) items.push({ type: 'divider' });
+    items.push({
+      key: 'duplicate',
+      icon: <Copy size={13} aria-hidden="true" />,
+      label: t('plugins.tasks.actions.duplicate'),
+      onClick: () => void handleDuplicateTask(task),
+    });
+    items.push({ type: 'divider' });
+    items.push({
+      key: 'delete',
+      icon: <Trash2 size={13} aria-hidden="true" />,
+      label: t('plugins.tasks.actions.deleteTask'),
+      danger: deletable,
+      disabled: !deletable,
+      onClick: deletable ? () => handleDeleteTask(task) : undefined,
+    });
+    return items;
   };
 
   const taskProxyBadgeLabels = React.useMemo(() => ({
@@ -926,6 +1084,8 @@ const PluginTasksView: React.FC<PluginTasksViewProps> = ({
   const renderTaskRow = (task: PluginTaskView, sortableRowId: string | null = null) => {
     const running = task.lastStatus === 'running';
     const busy = busyTaskIds.has(task.id);
+    const supportsBrowser = desktopRuntime
+      && taskSupportsBrowserCapture(task, scripts, installedPlugins);
     const lastMessage = task.lastError || task.lastMessage;
     const proxyBadge = formatTaskProxyBadge(
       task.proxySelection,
@@ -1036,6 +1196,18 @@ const PluginTasksView: React.FC<PluginTasksViewProps> = ({
                   : <Play size={14} aria-hidden="true" />}
             </button>
           </Tooltip>
+          {supportsBrowser ? (
+            <Tooltip title={t('plugins.tasks.actions.browserLogin')}>
+              <button
+                type="button"
+                className={styles.rowIconButton}
+                aria-label={t('plugins.tasks.actions.browserLogin')}
+                onClick={() => void handleOpenBrowser(task)}
+              >
+                <Globe size={14} aria-hidden="true" />
+              </button>
+            </Tooltip>
+          ) : null}
           <Tooltip title={t('plugins.tasks.actions.configure')}>
             <button
               type="button"
@@ -1771,6 +1943,17 @@ const PluginTasksView: React.FC<PluginTasksViewProps> = ({
         installedPlugins={installedPlugins}
         onClose={() => setConfigTarget(null)}
         onSaved={handleConfigSaved}
+      />
+      <TaskBrowserSessionModal
+        open={Boolean(browserModal)}
+        taskId={browserModal?.taskId ?? null}
+        taskName={browserModal?.taskName}
+        onClose={() => setBrowserModal(null)}
+        onCaptured={(result) => {
+          setTasks((current) => current.map((item) => (
+            item.id === result.task.id ? result.task : item
+          )));
+        }}
       />
       <TaskRunsDrawer
         open={Boolean(runsTask)}

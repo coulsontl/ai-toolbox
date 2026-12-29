@@ -449,6 +449,15 @@ mod tests {
         assert_eq!(task["defaultEnabled"], false);
         assert_eq!(task["timeoutSecs"], 180);
         assert_eq!(task["domains"], json!(["*"]));
+        assert_eq!(
+            task["browserCapture"],
+            json!({
+                "urlField": "baseUrl",
+                "entryPath": "/console",
+                "localStorageKeys": ["user"],
+                "onCaptureAction": "sync_browser_session"
+            })
+        );
 
         let fields = task["fields"].as_array().unwrap();
         assert_eq!(fields.len(), 23);
@@ -1193,12 +1202,23 @@ mod tests {
       return parsed;
     },
   });
-  globalThis.__mockBuildCtx = (formJson, taskJson, captchaEnabled) => {
+  globalThis.__mockBuildCtx = (formJson, taskJson, captchaEnabled, browserSessionJson) => {
     const form = JSON.parse(formJson);
     const task = JSON.parse(taskJson);
+    const browserSession = browserSessionJson ? JSON.parse(browserSessionJson) : null;
     const ctx = {
       form: Object.freeze({ ...form }),
       task: Object.freeze({ ...task }),
+      browserSession: browserSession && typeof browserSession === 'object'
+        ? Object.freeze({
+            ...browserSession,
+            localStorage: Object.freeze(
+              browserSession.localStorage && typeof browserSession.localStorage === 'object'
+                ? { ...browserSession.localStorage }
+                : {}
+            ),
+          })
+        : null,
       http,
       storage,
       notify,
@@ -1221,7 +1241,7 @@ mod tests {
         action: Option<&str>,
         tail: Option<String>,
     ) -> Result<Value, String> {
-        run_task_js_with_options(host, form, trigger, action, tail, false).await
+        run_task_js_with_options(host, form, trigger, action, tail, false, None).await
     }
 
     async fn run_task_js_with_captcha(
@@ -1231,7 +1251,26 @@ mod tests {
         action: Option<&str>,
         tail: Option<String>,
     ) -> Result<Value, String> {
-        run_task_js_with_options(host, form, trigger, action, tail, true).await
+        run_task_js_with_options(host, form, trigger, action, tail, true, None).await
+    }
+
+    async fn run_task_js_with_browser_session(
+        host: Arc<MockHost>,
+        form: Value,
+        trigger: &str,
+        action: Option<&str>,
+        browser_session: Value,
+    ) -> Result<Value, String> {
+        run_task_js_with_options(
+            host,
+            form,
+            trigger,
+            action,
+            None,
+            false,
+            Some(browser_session),
+        )
+        .await
     }
 
     async fn run_task_js_with_options(
@@ -1241,9 +1280,11 @@ mod tests {
         action: Option<&str>,
         tail: Option<String>,
         captcha_enabled: bool,
+        browser_session: Option<Value>,
     ) -> Result<Value, String> {
         let script = normalized_task_js();
         let form_json = form.to_string();
+        let browser_session_json = browser_session.unwrap_or(Value::Null).to_string();
         let task_json = json!({
             "id": "task-newapi",
             "name": "New API 登录保活与签到",
@@ -1266,10 +1307,11 @@ mod tests {
         let wrapped = format!(
             r#"(async () => {{
   "use strict";
-  const ctx = globalThis.__mockBuildCtx(globalThis.__form_json, globalThis.__task_json, {captcha_enabled});
+  const ctx = globalThis.__mockBuildCtx(globalThis.__form_json, globalThis.__task_json, {captcha_enabled}, globalThis.__browser_session_json);
   delete globalThis.__mockBuildCtx;
   delete globalThis.__form_json;
   delete globalThis.__task_json;
+  delete globalThis.__browser_session_json;
   const __topResult = await (async () => {{
 {script}
 {tail_code}
@@ -1510,6 +1552,9 @@ mod tests {
                     .map_err(|error| error.to_string())?;
                 globals
                     .set("__task_json", task_json.clone())
+                    .map_err(|error| error.to_string())?;
+                globals
+                    .set("__browser_session_json", browser_session_json.clone())
                     .map_err(|error| error.to_string())?;
 
                 let promise: Promise = match js.eval(wrapped.clone()) {
@@ -6978,5 +7023,517 @@ mod tests {
         assert_eq!(result["level"], "success");
         assert_eq!(host.requests_matching("GET", "/api/user/pow/challenge").len(), 1);
         assert_eq!(host.requests_matching("POST", "/api/user/checkin").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn sync_browser_session_cookie_mode_saves_cf_clearance_and_patch_form() {
+        let violations = new_violations();
+        let host = MockHost::new({
+            let violations = violations.clone();
+            move |request| match (request.method.as_str(), request.path_without_query().as_str()) {
+                ("GET", "/api/status") => {
+                    expect_header(&violations, request, "cookie", "cf_clearance=clear-cookie");
+                    expect_header(&violations, request, "user-agent", "BrowserUA/1.0");
+                    MockResponse::ok(json!({
+                        "success": true,
+                        "data": {"system_name": "New API", "quota_per_unit": 1_000_000}
+                    }))
+                }
+                ("GET", "/api/user/self") => {
+                    expect_header(
+                        &violations,
+                        request,
+                        "cookie",
+                        "session=browser-session; cf_clearance=clear-cookie",
+                    );
+                    expect_header(&violations, request, "user-agent", "BrowserUA/1.0");
+                    expect_header(&violations, request, "new-api-user", "77");
+                    MockResponse::ok(json!({
+                        "success": true,
+                        "data": {
+                            "id": 77,
+                            "username": "browser-user",
+                            "quota": 2_000_000,
+                            "used_quota": 500_000
+                        }
+                    }))
+                }
+                ("GET", "/api/user/checkin") => {
+                    expect_header(
+                        &violations,
+                        request,
+                        "cookie",
+                        "session=browser-session; cf_clearance=clear-cookie",
+                    );
+                    MockResponse::ok(json!({
+                        "success": true,
+                        "data": {"enabled": true, "stats": {"checked_in_today": false, "records": []}}
+                    }))
+                }
+                other => {
+                    record_violation(&violations, format!("unexpected {other:?} {}", request.url));
+                    MockResponse::text(404, "not found")
+                }
+            }
+        });
+        let browser_session = json!({
+            "cookie": "session=browser-session",
+            "cfClearance": "clear-cookie",
+            "userAgent": "BrowserUA/1.0",
+            "localStorage": {"user": "{\"id\":77,\"username\":\"browser-user\"}"},
+            "captureMode": "status"
+        });
+        let result = run_task_js_with_browser_session(
+            host.clone(),
+            base_form("cookie"),
+            "action",
+            Some("sync_browser_session"),
+            browser_session,
+        )
+        .await
+        .expect("cookie browser sync");
+        expect_no_violations(&violations);
+        assert_eq!(result["level"], "success");
+        assert_eq!(result["status"]["account"], "browser-user · ID 77");
+        assert_eq!(result["status"]["quota"], "$2.00");
+        assert_eq!(result["status"]["todayCheckin"], "未签到");
+        assert_eq!(result["patchForm"]["cookie"], "session=browser-session");
+        assert_eq!(result["patchForm"]["cookieUserId"], "77");
+
+        let session = stored_session(&host);
+        assert_eq!(session["authType"], "cookie");
+        assert_eq!(session["mode"], "cookie");
+        assert_eq!(session["cookie"], "session=browser-session");
+        assert_eq!(session["sourceCookie"], "session=browser-session");
+        assert_eq!(session["userId"], "77");
+        assert_eq!(session["username"], "browser-user");
+        assert_eq!(session["userAgent"], "BrowserUA/1.0");
+        assert_eq!(session["source"], "browser");
+
+        let clearance: Value = serde_json::from_str(
+            host.storage_map()
+                .get("newapi_cf_clearance_v1")
+                .expect("cf_clearance state"),
+        )
+        .unwrap();
+        assert_eq!(clearance["baseUrl"], "https://site.example");
+        assert_eq!(clearance["cookie"], "cf_clearance=clear-cookie");
+        assert_eq!(clearance["userAgent"], "BrowserUA/1.0");
+        assert!(clearance["updatedAt"].as_i64().is_some());
+    }
+
+    #[tokio::test]
+    async fn sync_browser_session_password_mode_reuses_captured_cookie_without_credentials() {
+        let violations = new_violations();
+        let host = MockHost::new({
+            let violations = violations.clone();
+            move |request| match (request.method.as_str(), request.path_without_query().as_str()) {
+                ("GET", "/api/status") => MockResponse::ok(json!({
+                    "success": true,
+                    "data": {"system_name": "New API", "quota_per_unit": 1_000_000}
+                })),
+                ("GET", "/api/user/self") => {
+                    expect_header(&violations, request, "cookie", "session=pass-browser");
+                    expect_header(&violations, request, "user-agent", "BrowserUA/2.0");
+                    expect_no_header(&violations, request, "authorization");
+                    MockResponse::ok(json!({
+                        "success": true,
+                        "data": {
+                            "id": 88,
+                            "username": "pass-user",
+                            "quota": 1_000_000,
+                            "used_quota": 0
+                        }
+                    }))
+                }
+                ("GET", "/api/user/checkin") => MockResponse::ok(json!({
+                    "success": true,
+                    "data": {"enabled": true, "stats": {"checked_in_today": true, "records": []}}
+                })),
+                other => {
+                    record_violation(&violations, format!("unexpected {other:?} {}", request.url));
+                    MockResponse::text(404, "not found")
+                }
+            }
+        });
+        let browser_session = json!({
+            "cookie": "session=pass-browser",
+            "cfClearance": null,
+            "userAgent": "BrowserUA/2.0",
+            "localStorage": {"user": "{\"id\":88,\"username\":\"pass-user\"}"},
+            "captureMode": "status"
+        });
+        let result = run_task_js_with_browser_session(
+            host.clone(),
+            password_form(),
+            "action",
+            Some("sync_browser_session"),
+            browser_session,
+        )
+        .await
+        .expect("password browser sync");
+        expect_no_violations(&violations);
+        assert_eq!(result["level"], "success");
+        assert_eq!(result["status"]["account"], "pass-user · ID 88");
+        assert_eq!(result["status"]["quota"], "$1.00");
+        assert_eq!(result["status"]["todayCheckin"], "今日已签");
+        assert!(result.get("patchForm").is_none());
+
+        let session = stored_session(&host);
+        assert_eq!(session["authType"], "password");
+        assert_eq!(session["mode"], "cookie");
+        assert_eq!(session["cookie"], "session=pass-browser");
+        assert_eq!(session["userId"], "88");
+        assert_eq!(session["username"], "pass-user");
+        assert_eq!(session["userAgent"], "BrowserUA/2.0");
+        assert_eq!(session["source"], "browser");
+    }
+
+    #[tokio::test]
+    async fn sync_browser_session_token_mode_keeps_token_auth_when_valid() {
+        let violations = new_violations();
+        let host = MockHost::new({
+            let violations = violations.clone();
+            move |request| match (request.method.as_str(), request.path_without_query().as_str()) {
+                ("GET", "/api/status") => MockResponse::ok(json!({
+                    "success": true,
+                    "data": {"system_name": "New API", "quota_per_unit": 1_000_000}
+                })),
+                ("GET", "/api/user/self") => {
+                    expect_header(&violations, request, "authorization", "Bearer tok-ok");
+                    expect_header(&violations, request, "user-agent", "BrowserUA/4.0");
+                    expect_no_header(&violations, request, "cookie");
+                    MockResponse::ok(json!({
+                        "success": true,
+                        "data": {
+                            "id": 55,
+                            "username": "token-user",
+                            "quota": 4_000_000,
+                            "used_quota": 0
+                        }
+                    }))
+                }
+                ("GET", "/api/user/checkin") => {
+                    expect_header(&violations, request, "authorization", "Bearer tok-ok");
+                    MockResponse::ok(json!({
+                        "success": true,
+                        "data": {"enabled": true, "stats": {"checked_in_today": true, "records": []}}
+                    }))
+                }
+                other => {
+                    record_violation(&violations, format!("unexpected {other:?} {}", request.url));
+                    MockResponse::text(404, "not found")
+                }
+            }
+        });
+        let mut form = base_form("token");
+        form["accessToken"] = json!("tok-ok");
+        form["userId"] = json!("55");
+        let browser_session = json!({
+            "cookie": "session=ignored-browser",
+            "userAgent": "BrowserUA/4.0",
+            "localStorage": {},
+            "captureMode": "status"
+        });
+        let result = run_task_js_with_browser_session(
+            host.clone(),
+            form,
+            "action",
+            Some("sync_browser_session"),
+            browser_session,
+        )
+        .await
+        .expect("token browser sync");
+        expect_no_violations(&violations);
+        assert_eq!(result["level"], "success");
+        assert_eq!(result["status"]["account"], "token-user · ID 55");
+        assert_eq!(result["status"]["quota"], "$4.00");
+        assert_eq!(result["status"]["todayCheckin"], "今日已签");
+        assert!(result.get("patchForm").is_none());
+        assert_eq!(
+            stored_session(&host),
+            Value::Null,
+            "token mode must not overwrite the stored session"
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_browser_session_token_mode_falls_back_to_captured_cookie_for_status() {
+        let violations = new_violations();
+        let host = MockHost::new({
+            let violations = violations.clone();
+            move |request| match (request.method.as_str(), request.path_without_query().as_str()) {
+                ("GET", "/api/status") => {
+                    expect_header(&violations, request, "cookie", "cf_clearance=cf-token");
+                    expect_header(&violations, request, "user-agent", "BrowserUA/3.0");
+                    MockResponse::ok(json!({
+                        "success": true,
+                        "data": {"system_name": "New API", "quota_per_unit": 1_000_000}
+                    }))
+                }
+                ("GET", "/api/user/self") => {
+                    if request.header("authorization") == Some("Bearer tok-123") {
+                        expect_header(&violations, request, "user-agent", "BrowserUA/3.0");
+                        MockResponse::ok(json!({
+                            "success": false,
+                            "message": "token auth is not supported"
+                        }))
+                    } else {
+                        expect_header(
+                            &violations,
+                            request,
+                            "cookie",
+                            "session=token-browser; cf_clearance=cf-token",
+                        );
+                        expect_header(&violations, request, "user-agent", "BrowserUA/3.0");
+                        expect_no_header(&violations, request, "authorization");
+                        MockResponse::ok(json!({
+                            "success": true,
+                            "data": {
+                                "id": 99,
+                                "username": "token-user",
+                                "quota": 3_000_000,
+                                "used_quota": 0
+                            }
+                        }))
+                    }
+                }
+                ("GET", "/api/user/checkin") => {
+                    expect_header(
+                        &violations,
+                        request,
+                        "cookie",
+                        "session=token-browser; cf_clearance=cf-token",
+                    );
+                    expect_no_header(&violations, request, "authorization");
+                    MockResponse::ok(json!({
+                        "success": true,
+                        "data": {"enabled": true, "stats": {"checked_in_today": false, "records": []}}
+                    }))
+                }
+                other => {
+                    record_violation(&violations, format!("unexpected {other:?} {}", request.url));
+                    MockResponse::text(404, "not found")
+                }
+            }
+        });
+        let mut form = base_form("token");
+        form["accessToken"] = json!("tok-123");
+        form["userId"] = json!("99");
+        let browser_session = json!({
+            "cookie": "session=token-browser",
+            "cfClearance": "cf-token",
+            "userAgent": "BrowserUA/3.0",
+            "localStorage": {"user": "{\"id\":99,\"username\":\"token-user\"}"},
+            "captureMode": "status"
+        });
+        let result = run_task_js_with_browser_session(
+            host.clone(),
+            form,
+            "action",
+            Some("sync_browser_session"),
+            browser_session,
+        )
+        .await
+        .expect("token fallback browser sync");
+        expect_no_violations(&violations);
+        assert_eq!(result["level"], "success");
+        assert!(result["message"]
+            .as_str()
+            .unwrap()
+            .contains("访问令牌验证未通过"));
+        assert_eq!(result["status"]["account"], "token-user · ID 99");
+        assert_eq!(result["status"]["quota"], "$3.00");
+        assert_eq!(result["status"]["todayCheckin"], "未签到");
+        assert!(result.get("patchForm").is_none());
+        assert_eq!(
+            stored_session(&host),
+            Value::Null,
+            "token fallback must stay transient and never overwrite the stored session"
+        );
+        let clearance: Value = serde_json::from_str(
+            host.storage_map()
+                .get("newapi_cf_clearance_v1")
+                .expect("cf_clearance state"),
+        )
+        .unwrap();
+        assert_eq!(clearance["cookie"], "cf_clearance=cf-token");
+        assert_eq!(clearance["userAgent"], "BrowserUA/3.0");
+    }
+
+    #[tokio::test]
+    async fn sync_browser_session_checkin_mode_runs_checkin_with_captured_cookie() {
+        let violations = new_violations();
+        let quota = Arc::new(Mutex::new(1_000_000i64));
+        let checked_in = Arc::new(AtomicBool::new(false));
+        let host = MockHost::new({
+            let violations = violations.clone();
+            let quota = quota.clone();
+            let checked_in = checked_in.clone();
+            move |request| match (request.method.as_str(), request.path_without_query().as_str()) {
+                ("GET", "/api/status") => MockResponse::ok(json!({
+                    "success": true,
+                    "data": {"system_name": "New API", "quota_per_unit": 1_000_000, "checkin_enabled": true}
+                })),
+                ("GET", "/api/user/self") => {
+                    expect_header(&violations, request, "cookie", "session=checkin-browser");
+                    MockResponse::ok(json!({
+                        "success": true,
+                        "data": {
+                            "id": 66,
+                            "username": "checkin-user",
+                            "quota": *quota.lock().unwrap(),
+                            "used_quota": 0
+                        }
+                    }))
+                }
+                ("GET", "/api/user/checkin") => MockResponse::ok(json!({
+                    "success": true,
+                    "data": {
+                        "enabled": true,
+                        "stats": {
+                            "checked_in_today": checked_in.load(Ordering::SeqCst),
+                            "records": []
+                        }
+                    }
+                })),
+                ("POST", "/api/user/checkin") => {
+                    expect_header(&violations, request, "cookie", "session=checkin-browser");
+                    checked_in.store(true, Ordering::SeqCst);
+                    *quota.lock().unwrap() += 250_000;
+                    MockResponse::ok(json!({
+                        "success": true,
+                        "message": "签到成功",
+                        "data": {"quota_awarded": 250000}
+                    }))
+                }
+                other => {
+                    record_violation(&violations, format!("unexpected {other:?} {}", request.url));
+                    MockResponse::text(404, "not found")
+                }
+            }
+        });
+        let browser_session = json!({
+            "cookie": "session=checkin-browser",
+            "userAgent": "BrowserUA/5.0",
+            "localStorage": {"user": "{\"id\":66,\"username\":\"checkin-user\"}"},
+            "captureMode": "checkin"
+        });
+        let result = run_task_js_with_browser_session(
+            host.clone(),
+            base_form("cookie"),
+            "action",
+            Some("sync_browser_session"),
+            browser_session,
+        )
+        .await
+        .expect("checkin browser sync");
+        expect_no_violations(&violations);
+        assert_eq!(result["level"], "success");
+        assert_eq!(host.requests_matching("POST", "/api/user/checkin").len(), 1);
+        assert_eq!(result["status"]["account"], "checkin-user · ID 66");
+        assert_eq!(result["status"]["quota"], "$1.25 (+$0.25)");
+        assert_eq!(result["status"]["todayCheckin"], "签到 +$0.25");
+        assert_eq!(result["patchForm"]["cookie"], "session=checkin-browser");
+        assert_eq!(result["patchForm"]["cookieUserId"], "66");
+    }
+
+    #[tokio::test]
+    async fn sync_browser_session_without_cookie_returns_clear_error() {
+        let host = MockHost::new(|request| {
+            panic!("no request expected, got {} {}", request.method, request.url);
+        });
+        let error = run_task_js_with_browser_session(
+            host,
+            base_form("cookie"),
+            "action",
+            Some("sync_browser_session"),
+            json!({"cookie": "", "localStorage": {}, "captureMode": "status"}),
+        )
+        .await
+        .expect_err("missing cookie must fail");
+        assert!(
+            error.contains("未在内置浏览器中检测到站点 Cookie"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn browser_capture_patch_form_encrypts_secret_cookie_and_redacts_response() {
+        use crate::plugins::paths::PluginPaths;
+        use crate::plugins::tasks::store;
+        use crate::plugins::tasks::types::{
+            validate_and_normalize_script, ScheduledTaskUpsertInput, TaskExecutionOutcome,
+            TaskFieldDef, TaskScriptRecord, TaskSource,
+        };
+
+        let db = crate::db::SqliteDbState::in_memory_for_test().expect("in-memory db");
+        let dir = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(dir.path().to_path_buf());
+        let mut script = TaskScriptRecord {
+            id: "browser-capture".to_string(),
+            name: "Browser Capture".to_string(),
+            fields: vec![
+                TaskFieldDef {
+                    key: "cookie".to_string(),
+                    label: "Cookie".to_string(),
+                    field_type: "password".to_string(),
+                    ..Default::default()
+                },
+                TaskFieldDef {
+                    key: "cookieUserId".to_string(),
+                    label: "User ID".to_string(),
+                    field_type: "text".to_string(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        validate_and_normalize_script(&mut script).unwrap();
+        let script = store::upsert_script(&db, script).unwrap();
+        let task = store::save_task(
+            &db,
+            &paths,
+            ScheduledTaskUpsertInput {
+                source: TaskSource::Script,
+                script_id: Some(script.id.clone()),
+                name: "Browser capture task".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut outcome = TaskExecutionOutcome {
+            success: true,
+            status: "success".to_string(),
+            patch_form: Some(BTreeMap::from([
+                ("cookie".to_string(), json!("session=secret-value")),
+                ("cookieUserId".to_string(), json!("77")),
+            ])),
+            ..Default::default()
+        };
+        store::apply_task_patch_form(&db, &paths, &task.id, &mut outcome).unwrap();
+
+        let returned = outcome.patch_form.clone().expect("remaining patchForm");
+        assert!(
+            !returned.contains_key("cookie"),
+            "secret cookie must be stripped from the IPC response"
+        );
+        assert_eq!(returned.get("cookieUserId"), Some(&json!("77")));
+
+        let record = store::get_task_record(&db, &task.id).unwrap().unwrap();
+        assert_eq!(record.values.get("cookieUserId"), Some(&json!("77")));
+        assert!(!record.values.contains_key("cookie"));
+        assert!(
+            !record.secrets_enc.contains("session=secret-value"),
+            "secret must not be stored in plaintext"
+        );
+        let secrets = store::decrypt_task_secrets(&paths, &record).unwrap();
+        assert_eq!(
+            secrets.get("cookie").map(String::as_str),
+            Some("session=secret-value")
+        );
+        let view = store::get_task_view(&db, &paths, &task.id).unwrap().unwrap();
+        assert_eq!(view.saved_secrets.get("cookie"), Some(&true));
+        assert!(!view.values.contains_key("cookie"));
     }
 }

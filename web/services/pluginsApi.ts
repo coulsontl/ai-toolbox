@@ -467,6 +467,7 @@ export interface PluginTaskManifest {
   fields: PluginTaskFieldDef[];
   actions: PluginTaskActionDef[];
   statusFields: PluginTaskStatusFieldDef[];
+  browserCapture?: PluginTaskBrowserCaptureConfig | null;
 }
 
 export interface InstalledPluginRecord {
@@ -3724,6 +3725,29 @@ export interface PluginTaskStatusFieldDef {
   label: string;
 }
 
+/** Declarative contract for a task's persistent built-in browser session. */
+export interface PluginTaskBrowserCaptureConfig {
+  /** Form field key holding the target site base URL (default `baseUrl`). */
+  urlField: string;
+  /** Relative path opened in the built-in browser (default `/console`). */
+  entryPath: string;
+  /** `localStorage` keys captured from the target origin. */
+  localStorageKeys: string[];
+  /** Task action invoked automatically after the user closes the browser window. */
+  onCaptureAction: string;
+}
+
+/** Status of one task's built-in browser session. */
+export interface PluginTaskBrowserStatus {
+  open: boolean;
+  hasProfile: boolean;
+  supported: boolean;
+  url: string | null;
+}
+
+/** Capture mode requested from the task's built-in browser session. */
+export type PluginTaskBrowserCaptureMode = 'status' | 'checkin' | 'cookie_only';
+
 /** A local or imported single-file task script. */
 export interface PluginTaskScript {
   id: string;
@@ -3741,6 +3765,7 @@ export interface PluginTaskScript {
   fields?: PluginTaskFieldDef[];
   actions?: PluginTaskActionDef[];
   statusFields?: PluginTaskStatusFieldDef[];
+  browserCapture?: PluginTaskBrowserCaptureConfig | null;
   scriptBody?: string;
   createdAt?: number;
   updatedAt?: number;
@@ -4101,6 +4126,53 @@ export const previewPluginTaskCron = (
     count: count ?? null,
     timezone: timezone ?? null,
   });
+
+// Task built-in browser session
+
+export const openPluginTaskBrowser = (
+  taskId: string,
+  draftBaseUrl?: string | null,
+  entryPath?: string | null,
+  draftValues?: Record<string, unknown> | null,
+  captureMode?: 'status' | 'cookie_only' | null,
+): Promise<PluginTaskBrowserStatus> =>
+  invoke<PluginTaskBrowserStatus>('plugins_tasks_browser_open', {
+    taskId,
+    draftBaseUrl: draftBaseUrl ?? null,
+    entryPath: entryPath ?? null,
+    draftValues: draftValues ?? null,
+    captureMode: captureMode ?? null,
+  });
+
+export const capturePluginTaskBrowser = (
+  taskId: string,
+  mode?: PluginTaskBrowserCaptureMode | null,
+  closeWindow?: boolean | null,
+  draftValues?: Record<string, unknown> | null,
+): Promise<PluginTaskRunResult> =>
+  invoke<PluginTaskRunResult>('plugins_tasks_browser_capture', {
+    taskId,
+    mode: mode ?? null,
+    closeWindow: closeWindow ?? null,
+    draftValues: draftValues ?? null,
+  });
+
+export const closePluginTaskBrowser = (
+  taskId: string,
+  autoSync?: boolean | null,
+): Promise<void> =>
+  invoke<void>('plugins_tasks_browser_close', {
+    taskId,
+    autoSync: autoSync ?? null,
+  });
+
+export const clearPluginTaskBrowser = (taskId: string): Promise<void> =>
+  invoke<void>('plugins_tasks_browser_clear', { taskId });
+
+export const getPluginTaskBrowserStatus = (
+  taskId: string,
+): Promise<PluginTaskBrowserStatus> =>
+  invoke<PluginTaskBrowserStatus>('plugins_tasks_browser_status', { taskId });
 
 // Notification settings
 

@@ -592,6 +592,48 @@
   line-height: 1.45;
 }
 
+// ---- task browser session modal -------------------------------------------
+
+.browserModalContent {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.browserModalActions {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.browserModalSecondaryActions {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.browserLoginBlock {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.browserLoginHint {
+  margin: 0;
+  color: var(--pl-text-muted);
+  font-size: 11px;
+  line-height: 1.45;
+  word-break: break-word;
+}
+
 // ---- notification channels -------------------------------------------------
 
 // antd writes the default 520px width as an inline style on `.ant-modal`, so

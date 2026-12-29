@@ -129,7 +129,7 @@ test('task config target supports creating from a plugin manifest task', () => {
 test('new-manifest resolution uses the manifest task fields and plugin', () => {
   assert.match(
     drawerSource,
-    /if \(activeTarget\?\.kind === 'new-manifest'\) \{\s*const \{ manifestTask, plugin \} = activeTarget;\s*return \{\s*fields: manifestTask\.fields \?\? \[\],\s*actions: manifestTask\.actions \?\? \[\],\s*statusFields: manifestTask\.statusFields \?\? \[\],\s*script: null,\s*plugin,\s*manifestTask,\s*\};/,
+    /if \(activeTarget\?\.kind === 'new-manifest'\) \{\s*const \{ manifestTask, plugin \} = activeTarget;\s*return \{\s*fields: manifestTask\.fields \?\? \[\],\s*actions: manifestTask\.actions \?\? \[\],\s*statusFields: manifestTask\.statusFields \?\? \[\],\s*browserCapture: manifestTask\.browserCapture \?\? null,\s*script: null,\s*plugin,\s*manifestTask,\s*\};/,
   );
 });
 
@@ -370,5 +370,42 @@ test('reverting an edited secret to the revealed plaintext clears its draft so h
   assert.match(
     matchesRevealedBranch,
     /if \(matchesRevealed\) \{[\s\S]*?setSecretValues\(\(current\) => \{\s*const next = \{ \.\.\.current \};\s*delete next\[key\];\s*return next;\s*\}\);\s*setEditedSecretKeys\(\(current\) => current\.filter\(\(item\) => item !== key\)\);\s*return;\s*\}/,
+  );
+});
+
+test('config drawer mounts the cookie-only browser login flow for supported saved tasks', () => {
+  assert.match(
+    drawerSource,
+    /import \{ isWebRuntime \} from '@\/platform\/runtimeCapabilities';/,
+  );
+  assert.match(
+    drawerSource,
+    /openPluginTaskBrowser\(\s*editingTask\.id,\s*draftBaseUrl,\s*null,\s*values,\s*'cookie_only',\s*\)/,
+  );
+  assert.match(
+    drawerSource,
+    /const showBrowserLogin = desktopRuntime\s*&& Boolean\(editingTask\)\s*&& Boolean\(browserCapture\)\s*&& \(!hasAuthTypeField \|\| String\(values\.authType \?\? ''\) === 'cookie'\);/,
+  );
+  assert.match(
+    drawerSource,
+    /<TaskBrowserSessionModal\s+open=\{browserModalOpen\}\s+taskId=\{editingTask\?\.id \?\? null\}[\s\S]*?captureMode="cookie_only"\s+draftValues=\{values\}/,
+  );
+  assert.match(drawerSource, /t\('plugins\.tasks\.config\.browserLogin'\)/);
+  assert.match(drawerSource, /t\('plugins\.tasks\.config\.browserLoginHint'\)/);
+  assert.match(
+    drawerSource,
+    /const handleBrowserCaptured = \(result: PluginTaskRunResult\) => \{\s*applyBrowserSyncedTask\(\s*result\.task,\s*result\.outcome\.patchForm \?\? null,\s*result\.outcome,\s*\);\s*\};/,
+  );
+  assert.match(
+    drawerSource,
+    /setClearSecrets\(\(current\) => current\.filter\(\(key\) => key !== 'cookie'\)\);/,
+  );
+  assert.match(
+    drawerSource,
+    /setEditedSecretKeys\(\(current\) => current\.filter\(\(key\) => key !== 'cookie'\)\);/,
+  );
+  assert.match(
+    drawerSource,
+    /clearBrowserCookieDraft\(\);\s*onSaved\(task\);/,
   );
 });

@@ -117,6 +117,9 @@ pub struct SandboxInput {
     pub script_body: String,
     pub notify: SandboxNotifyContext,
     pub captcha: SandboxCaptchaContext,
+    /// Read-only browser capture payload exposed as `ctx.browserSession`.
+    /// Never logged and never returned to the frontend.
+    pub browser_session: Option<Value>,
     pub abort: Arc<AtomicBool>,
     pub abort_notify: Arc<Notify>,
 }
@@ -144,6 +147,7 @@ impl Default for SandboxInput {
             script_body: String::new(),
             notify: SandboxNotifyContext::default(),
             captcha: SandboxCaptchaContext::default(),
+            browser_session: None,
             abort: Arc::new(AtomicBool::new(false)),
             abort_notify: Arc::new(Notify::new()),
         }
@@ -1478,6 +1482,17 @@ const JS_BOOTSTRAP: &str = r#"
 
   globalThis.__buildCtx = (metaJson) => {
     const meta = JSON.parse(metaJson);
+    const rawBrowserSession = meta.browserSession;
+    const browserSession = rawBrowserSession && typeof rawBrowserSession === 'object'
+      ? Object.freeze({
+          ...rawBrowserSession,
+          localStorage: Object.freeze(
+            rawBrowserSession.localStorage && typeof rawBrowserSession.localStorage === 'object'
+              ? { ...rawBrowserSession.localStorage }
+              : {}
+          ),
+        })
+      : null;
     const clientCtx = {
       form: Object.freeze({ ...(meta.form || {}) }),
       task: Object.freeze({ ...(meta.task || {}) }),
@@ -1494,6 +1509,12 @@ const JS_BOOTSTRAP: &str = r#"
     if (meta.captcha === true) {
       clientCtx.captcha = captchaHelper;
     }
+    Object.defineProperty(clientCtx, 'browserSession', {
+      value: browserSession,
+      writable: false,
+      enumerable: true,
+      configurable: false,
+    });
     return clientCtx;
   };
 })();
@@ -1592,6 +1613,7 @@ pub async fn execute_sandbox(input: SandboxInput) -> TaskExecutionOutcome {
         "channelsQuota": input.declares_channels_quota_write,
         "captcha": input.declares_captcha,
         "form": input.form_values,
+        "browserSession": input.browser_session.clone().unwrap_or(Value::Null),
         "task": {
             "id": input.task_id,
             "name": input.task_name,
@@ -2098,6 +2120,66 @@ mod tests {
     fn fast_timeout(mut value: SandboxInput) -> SandboxInput {
         value.timeout_secs = 5;
         value
+    }
+
+    #[tokio::test]
+    async fn browser_session_is_exposed_read_only_and_defaults_to_null() {
+        let mut task = fast_timeout(input(
+            r#"
+export async function onSchedule(ctx) {
+  const session = ctx.browserSession;
+  const status = {
+    isNull: String(session === null),
+    cookie: session && session.cookie,
+    cfClearance: session && session.cfClearance,
+    userAgent: session && session.userAgent,
+    user: session && session.localStorage && session.localStorage.user,
+    captureMode: session && session.captureMode,
+    frozen: String(Object.isFrozen(session)),
+    localStorageFrozen: String(session && Object.isFrozen(session.localStorage)),
+  };
+  let reassigned = 'blocked';
+  try {
+    ctx.browserSession = null;
+  } catch (error) {
+    reassigned = 'read-only';
+  }
+  status.reassigned = reassigned;
+  return { message: 'ok', status };
+}
+"#,
+        ));
+        task.browser_session = Some(json!({
+            "cookie": "session=abc",
+            "cfClearance": "cf-value",
+            "userAgent": "BrowserUA/1.0",
+            "localStorage": {"user": "{\"id\":1}"},
+            "captureMode": "status",
+        }));
+        let outcome = execute_sandbox(task).await;
+        assert!(outcome.success, "{:?}", outcome.error);
+        let status = outcome.status_patch.expect("status patch");
+        assert_eq!(status.get("isNull").map(String::as_str), Some("false"));
+        assert_eq!(status.get("cookie").map(String::as_str), Some("session=abc"));
+        assert_eq!(status.get("cfClearance").map(String::as_str), Some("cf-value"));
+        assert_eq!(status.get("userAgent").map(String::as_str), Some("BrowserUA/1.0"));
+        assert_eq!(status.get("user").map(String::as_str), Some("{\"id\":1}"));
+        assert_eq!(status.get("captureMode").map(String::as_str), Some("status"));
+        assert_eq!(status.get("frozen").map(String::as_str), Some("true"));
+        assert_eq!(status.get("localStorageFrozen").map(String::as_str), Some("true"));
+        assert_eq!(status.get("reassigned").map(String::as_str), Some("read-only"));
+
+        let default_outcome = execute_sandbox(fast_timeout(input(
+            r#"
+export async function onSchedule(ctx) {
+  return { message: 'ok', status: { isNull: String(ctx.browserSession === null) } };
+}
+"#,
+        )))
+        .await;
+        assert!(default_outcome.success, "{:?}", default_outcome.error);
+        let default_status = default_outcome.status_patch.expect("status patch");
+        assert_eq!(default_status.get("isNull").map(String::as_str), Some("true"));
     }
 
     #[tokio::test]

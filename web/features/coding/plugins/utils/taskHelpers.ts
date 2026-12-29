@@ -11,6 +11,7 @@ import type { TFunction } from 'i18next';
 import type {
   InstalledPluginRecord,
   PluginTaskActionDef,
+  PluginTaskBrowserCaptureConfig,
   PluginTaskFieldDef,
   PluginTaskManifest,
   PluginTaskRunner,
@@ -349,32 +350,20 @@ export const sortTaskInstances = <T extends { id: string }>(
 /**
  * Whether a task instance may be deleted from the task table.
  *
- * Script and dynamic tasks are always deletable. Manifest tasks are owned by
- * the plugin manifest, but duplicating one creates extra instances under the
- * same `(pluginId, pluginTaskId)`; deleting is allowed only while more than
- * one instance remains so the manifest keeps at least one managed task.
- * Manifest records missing either id are orphans and may always be deleted.
+ * Every task instance is deletable, including the last manifest instance:
+ * deleting it records a manifest-task dismissal in the backend so manifest
+ * sync keeps that template at zero instances instead of recreating it.
  */
 export const canDeletePluginTask = (
-  task: PluginTaskView,
-  allTasks: PluginTaskView[],
-): boolean => {
-  if (task.source !== 'manifest') return true;
-  const pluginId = (task.pluginId ?? '').trim();
-  const pluginTaskId = (task.pluginTaskId ?? '').trim();
-  if (!pluginId || !pluginTaskId) return true;
-  const siblingCount = allTasks.filter((candidate) => (
-    candidate.source === 'manifest'
-    && (candidate.pluginId ?? '').trim() === pluginId
-    && (candidate.pluginTaskId ?? '').trim() === pluginTaskId
-  )).length;
-  return siblingCount > 1;
-};
+  _task: PluginTaskView,
+  _allTasks: PluginTaskView[],
+): boolean => true;
 
 export interface ResolvedTaskDefinition {
   fields: PluginTaskFieldDef[];
   actions: PluginTaskActionDef[];
   statusFields: PluginTaskStatusFieldDef[];
+  browserCapture: PluginTaskBrowserCaptureConfig | null;
   script: PluginTaskScript | null;
   plugin: InstalledPluginRecord | null;
 }
@@ -583,6 +572,7 @@ export const resolveTaskFieldsAndActions = (
       fields: script?.fields ?? [],
       actions: script?.actions ?? [],
       statusFields: script?.statusFields ?? [],
+      browserCapture: script?.browserCapture ?? null,
       script,
       plugin: null,
     };
@@ -592,12 +582,36 @@ export const resolveTaskFieldsAndActions = (
       fields: manifestTask?.fields ?? [],
       actions: manifestTask?.actions ?? [],
       statusFields: manifestTask?.statusFields ?? [],
+      browserCapture: manifestTask?.browserCapture ?? null,
       script: null,
       plugin,
     };
   }
-  return { fields: [], actions: [], statusFields: [], script: null, plugin };
+  return {
+    fields: [],
+    actions: [],
+    statusFields: [],
+    browserCapture: null,
+    script: null,
+    plugin,
+  };
 };
+
+/** Whether the resolved task definition declares a built-in browser capture contract. */
+export const taskSupportsBrowserCapture = (
+  task: PluginTaskView,
+  scripts: PluginTaskScript[],
+  installedPlugins: InstalledPluginRecord[],
+): boolean => resolveTaskFieldsAndActions(task, scripts, installedPlugins).browserCapture !== null;
+
+/** Whether the resolved task definition declares an action with the given id. */
+export const taskHasAction = (
+  task: PluginTaskView,
+  actionId: string,
+  scripts: PluginTaskScript[],
+  installedPlugins: InstalledPluginRecord[],
+): boolean => resolveTaskFieldsAndActions(task, scripts, installedPlugins)
+  .actions.some((action) => action.id === actionId);
 
 export const taskSourceLabel = (source: PluginTaskSource, t: TFunction): string => {
   switch (source) {

@@ -10097,11 +10097,31 @@
         "duplicate": "复制任务",
         "deleteTask": "删除任务",
         "deleteManifest": "随插件管理删除",
+        "browserLogin": "内置浏览器登录 / 手动签到",
+        "checkStatus": "查询余额与状态",
+        "clearBrowser": "清除浏览器登录态",
         "manifestTemplates": "插件任务模板",
         "taskScripts": "任务脚本",
         "writeNewScript": "编写新脚本…",
         "createTask": "建任务",
         "cfSolve": "CF 求解"
+      },
+      "browser": {
+        "sessionTitle": "内置浏览器登录",
+        "sessionTitleWithTask": "内置浏览器登录 · {{name}}",
+        "sessionNoticeTitle": "任务独享的持久化登录会话",
+        "sessionNoticeDescription": "内置浏览器使用该任务独立的持久化 Cookie；直接关闭窗口会自动同步登录态，也可以在下方手动同步。",
+        "syncStatus": "同步并刷新状态",
+        "syncCheckin": "同步并自动签到",
+        "syncCookieOnly": "同步 Cookie 并验证",
+        "focusWindow": "置顶浏览器窗口",
+        "closeOnly": "仅关闭",
+        "actionFailed": "操作失败：{{error}}",
+        "clearConfirmTitle": "清除浏览器登录态",
+        "clearConfirmContent": "将关闭「{{name}}」的内置浏览器并删除该任务保存的浏览器登录数据，下次需要重新登录。",
+        "cleared": "浏览器登录态已清除",
+        "clearFailed": "清除浏览器登录态失败：{{error}}",
+        "unsupported": "内置浏览器仅在桌面端可用"
       },
       "filters": {
         "taskSearchPlaceholder": "搜索任务名称、来源或脚本",
@@ -10264,7 +10284,9 @@
         "proxyProfileRequired": "请选择有效的已启用代理节点，或改用跟随应用 / 系统代理 / 直连。",
         "saveProxyBeforeAction": "请先保存代理设置变更后再执行操作",
         "revealSecretFailed": "读取已保存密钥失败：{{error}}",
-        "revealSecretMissing": "任务中没有保存这个密钥。"
+        "revealSecretMissing": "任务中没有保存这个密钥。",
+        "browserLogin": "内置浏览器登录获取",
+        "browserLoginHint": "在内置浏览器中完成站点登录，关闭窗口后会自动把 Cookie 同步到当前任务。"
       },
       "form": {
         "advanced": "高级参数",
@@ -10401,7 +10423,13 @@
         "exportSuccess": "已导出 {{filename}}",
         "exportFailed": "导出脚本失败：{{error}}",
         "scriptDeleted": "脚本已删除",
-        "scriptDeleteFailed": "删除脚本失败：{{error}}"
+        "scriptDeleteFailed": "删除脚本失败：{{error}}",
+        "checkStatusSuccess": "状态已刷新",
+        "checkStatusFailed": "查询状态失败",
+        "checkStatusError": "查询状态失败：{{error}}",
+        "browserOpenFailed": "打开内置浏览器失败：{{error}}",
+        "browserSyncSuccess": "内置浏览器登录态已同步",
+        "browserSyncFailed": "内置浏览器登录态同步失败"
       },
       "captcha": {
         "title": "CF 求解",

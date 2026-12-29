@@ -10100,11 +10100,31 @@
         "duplicate": "Duplicate task",
         "deleteTask": "Delete task",
         "deleteManifest": "Managed by the plugin",
+        "browserLogin": "Built-in browser login / manual check-in",
+        "checkStatus": "Check balance & status",
+        "clearBrowser": "Clear browser login state",
         "manifestTemplates": "Plugin task templates",
         "taskScripts": "Task scripts",
         "writeNewScript": "New script...",
         "createTask": "New task",
         "cfSolve": "CF Solve"
+      },
+      "browser": {
+        "sessionTitle": "Built-in browser login",
+        "sessionTitleWithTask": "Built-in browser login · {{name}}",
+        "sessionNoticeTitle": "Persistent login session per task",
+        "sessionNoticeDescription": "The built-in browser uses a persistent profile isolated to this task. Closing the window syncs automatically; you can also sync below.",
+        "syncStatus": "Sync and refresh status",
+        "syncCheckin": "Sync and check in",
+        "syncCookieOnly": "Sync cookie and verify",
+        "focusWindow": "Bring browser to front",
+        "closeOnly": "Close only",
+        "actionFailed": "Action failed: {{error}}",
+        "clearConfirmTitle": "Clear browser login state",
+        "clearConfirmContent": "This closes the built-in browser for \"{{name}}\" and deletes its saved browser data; you will need to sign in again next time.",
+        "cleared": "Browser login state cleared",
+        "clearFailed": "Failed to clear the browser login state: {{error}}",
+        "unsupported": "The built-in browser is only available on desktop"
       },
       "filters": {
         "taskSearchPlaceholder": "Search task name, source or script",
@@ -10267,7 +10287,9 @@
         "proxyProfileRequired": "Select an enabled proxy profile, or switch to inherit, system proxy or direct.",
         "saveProxyBeforeAction": "Save the proxy change before running an action",
         "revealSecretFailed": "Failed to read the saved secret: {{error}}",
-        "revealSecretMissing": "This task has no saved value for this secret."
+        "revealSecretMissing": "This task has no saved value for this secret.",
+        "browserLogin": "Sign in with built-in browser",
+        "browserLoginHint": "Sign in to the site in the built-in browser; closing the window automatically syncs the cookie to this task."
       },
       "form": {
         "advanced": "Advanced parameters",
@@ -10404,7 +10426,13 @@
         "exportSuccess": "Exported {{filename}}",
         "exportFailed": "Failed to export the script: {{error}}",
         "scriptDeleted": "Script deleted",
-        "scriptDeleteFailed": "Failed to delete the script: {{error}}"
+        "scriptDeleteFailed": "Failed to delete the script: {{error}}",
+        "checkStatusSuccess": "Status refreshed",
+        "checkStatusFailed": "Failed to check status",
+        "checkStatusError": "Failed to check status: {{error}}",
+        "browserOpenFailed": "Failed to open the built-in browser: {{error}}",
+        "browserSyncSuccess": "Built-in browser session synced",
+        "browserSyncFailed": "Failed to sync the built-in browser session"
       },
       "captcha": {
         "title": "CF Solve",

@@ -15,7 +15,8 @@ use crate::plugins::custom_channels::CustomChannelView;
 use crate::plugins::search_hub::types::PluginSearchConfig;
 use crate::settings::proxy_pool::ProxySelection;
 use crate::plugins::tasks::types::{
-    TaskActionDef, TaskFieldDef, TaskRunner, TaskSchedule, TaskStatusFieldDef,
+    TaskActionDef, TaskBrowserCaptureConfig, TaskFieldDef, TaskRunner, TaskSchedule,
+    TaskStatusFieldDef,
 };
 
 /// What a plugin contributes to the gateway.
@@ -366,6 +367,9 @@ pub struct PluginTaskManifest {
     /// When empty, manifest tasks inherit `aiToolbox.net.allowHosts`.
     #[serde(default)]
     pub domains: Vec<String>,
+    /// Optional task-level persistent built-in browser capture contract.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_capture: Option<TaskBrowserCaptureConfig>,
 }
 
 fn default_task_timeout_secs() -> u32 {
@@ -389,6 +393,7 @@ impl Default for PluginTaskManifest {
             actions: Vec::new(),
             status_fields: Vec::new(),
             domains: Vec::new(),
+            browser_capture: None,
         }
     }
 }
@@ -1708,6 +1713,11 @@ pub struct PluginSettings {
     /// `store::set_task_template_sort`; preserved by the generic settings save.
     #[serde(default)]
     pub task_template_order: Vec<String>,
+    /// Manifest task template keys (`"{plugin_id}:{plugin_task_id}"`) whose
+    /// last scheduled-task instance was deleted by the user. Written only by
+    /// the manifest dismissal helpers; the generic settings save preserves it.
+    #[serde(default)]
+    pub dismissed_manifest_tasks: Vec<String>,
 }
 
 impl Default for PluginSettings {
@@ -1743,6 +1753,7 @@ impl Default for PluginSettings {
             task_order: Vec::new(),
             task_template_sort_mode: default_list_sort_mode(),
             task_template_order: Vec::new(),
+            dismissed_manifest_tasks: Vec::new(),
         }
     }
 }

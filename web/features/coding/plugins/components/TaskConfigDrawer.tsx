@@ -1,6 +1,7 @@
 import React from 'react';
 import {
   App,
+  AppButton,
   Drawer,
   Input,
   InputNumber,
@@ -8,12 +9,14 @@ import {
   TimePicker,
 } from '@/ui';
 import dayjs from 'dayjs';
-import { Save, X } from 'lucide-react';
+import { Globe, Save, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import InlineNotice from '@/components/common/InlineNotice';
 import { SegmentedTabs } from '@/components/common/SegmentedTabs';
 import { AppSwitch } from '@/components/common/AppSwitch';
 import {
+  getPluginTask,
+  openPluginTaskBrowser,
   patchPluginTask,
   previewPluginTaskCron,
   revealPluginTaskSecret,
@@ -22,12 +25,14 @@ import {
   type InstalledPluginRecord,
   type PluginTaskCronPreview,
   type PluginTaskManifest,
+  type PluginTaskRunResult,
   type PluginTaskSchedule,
   type PluginTaskScript,
   type PluginTaskView,
   type ProxySelection,
 } from '@/services';
 import { useProxyProfiles } from '@/features/settings/hooks/useProxyProfiles';
+import { isWebRuntime } from '@/platform/runtimeCapabilities';
 import { formatPluginError } from '../utils/pluginFormatters';
 import {
   TASK_CRON_PRESETS,
@@ -48,6 +53,9 @@ import {
   type TaskCronPresetId,
 } from '../utils/taskHelpers';
 import ChannelProxySelect from './ChannelProxySelect';
+import TaskBrowserSessionModal, {
+  type TaskBrowserChangedPayload,
+} from './TaskBrowserSessionModal';
 import TaskDeclarativeForm, { type TaskActionFeedback } from './TaskDeclarativeForm';
 import styles from './TaskOverlays.module.less';
 
@@ -146,6 +154,8 @@ const TaskConfigDrawer: React.FC<TaskConfigDrawerProps> = ({
   const [previewLoading, setPreviewLoading] = React.useState(false);
   const [feedback, setFeedback] = React.useState<TaskActionFeedback | null>(null);
   const [actionBusyId, setActionBusyId] = React.useState<string | null>(null);
+  const [browserModalOpen, setBrowserModalOpen] = React.useState(false);
+  const [browserOpening, setBrowserOpening] = React.useState(false);
   const [formError, setFormError] = React.useState<string | null>(null);
   const [saving, setSaving] = React.useState(false);
 
@@ -165,6 +175,7 @@ const TaskConfigDrawer: React.FC<TaskConfigDrawerProps> = ({
         fields: activeTarget.script.fields ?? [],
         actions: activeTarget.script.actions ?? [],
         statusFields: activeTarget.script.statusFields ?? [],
+        browserCapture: activeTarget.script.browserCapture ?? null,
         script: activeTarget.script,
         plugin: null,
       };
@@ -175,13 +186,29 @@ const TaskConfigDrawer: React.FC<TaskConfigDrawerProps> = ({
         fields: manifestTask.fields ?? [],
         actions: manifestTask.actions ?? [],
         statusFields: manifestTask.statusFields ?? [],
+        browserCapture: manifestTask.browserCapture ?? null,
         script: null,
         plugin,
         manifestTask,
       };
     }
-    return { fields: [], actions: [], statusFields: [], script: null, plugin: null };
+    return {
+      fields: [],
+      actions: [],
+      statusFields: [],
+      browserCapture: null,
+      script: null,
+      plugin: null,
+    };
   }, [activeTarget, installedPlugins, scripts]);
+
+  const desktopRuntime = !isWebRuntime();
+  const browserCapture = resolution.browserCapture;
+  const hasAuthTypeField = resolution.fields.some((field) => field.key === 'authType');
+  const showBrowserLogin = desktopRuntime
+    && Boolean(editingTask)
+    && Boolean(browserCapture)
+    && (!hasAuthTypeField || String(values.authType ?? '') === 'cookie');
 
   React.useEffect(() => {
     if (!open) {
@@ -190,6 +217,8 @@ const TaskConfigDrawer: React.FC<TaskConfigDrawerProps> = ({
       setRevealedSecrets({});
       setRevealingSecretKeys({});
       setEditedSecretKeys([]);
+      setBrowserModalOpen(false);
+      setBrowserOpening(false);
       return;
     }
     if (!target || initializedKeyRef.current === targetKey) return;
@@ -198,6 +227,8 @@ const TaskConfigDrawer: React.FC<TaskConfigDrawerProps> = ({
     setRevealedSecrets({});
     setRevealingSecretKeys({});
     setEditedSecretKeys([]);
+    setBrowserModalOpen(false);
+    setBrowserOpening(false);
 
     const task = target.kind === 'edit' ? target.task : null;
     const script = target.kind === 'new' ? target.script : null;
@@ -210,6 +241,7 @@ const TaskConfigDrawer: React.FC<TaskConfigDrawerProps> = ({
           fields: manifestTarget.manifestTask.fields ?? [],
           actions: manifestTarget.manifestTask.actions ?? [],
           statusFields: manifestTarget.manifestTask.statusFields ?? [],
+          browserCapture: manifestTarget.manifestTask.browserCapture ?? null,
           script: null,
           plugin: manifestTarget.plugin,
         }
@@ -217,6 +249,7 @@ const TaskConfigDrawer: React.FC<TaskConfigDrawerProps> = ({
           fields: script?.fields ?? [],
           actions: script?.actions ?? [],
           statusFields: script?.statusFields ?? [],
+          browserCapture: script?.browserCapture ?? null,
           script,
           plugin: null,
         };
@@ -503,6 +536,103 @@ const TaskConfigDrawer: React.FC<TaskConfigDrawerProps> = ({
     }
   };
 
+  const clearBrowserCookieDraft = () => {
+    setSecretValues((current) => {
+      if (!('cookie' in current)) return current;
+      const next = { ...current };
+      delete next.cookie;
+      return next;
+    });
+    setClearSecrets((current) => current.filter((key) => key !== 'cookie'));
+    setEditedSecretKeys((current) => current.filter((key) => key !== 'cookie'));
+    setRevealedSecrets((current) => {
+      if (!('cookie' in current)) return current;
+      const next = { ...current };
+      delete next.cookie;
+      return next;
+    });
+  };
+
+  const applyBrowserSyncedTask = (
+    task: PluginTaskView,
+    patchForm: Record<string, unknown> | null,
+    outcome?: TaskActionFeedback['outcome'] | null,
+  ) => {
+    const previousValues = editingTask?.values ?? {};
+    const changedValues: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(task.values ?? {})) {
+      if (JSON.stringify(value) !== JSON.stringify(previousValues[key])) {
+        changedValues[key] = value;
+      }
+    }
+    setValues((current) => ({
+      ...current,
+      ...changedValues,
+      ...(patchForm ?? {}),
+    }));
+    setStatusSummary((current) => ({
+      ...current,
+      ...(outcome?.statusPatch ?? {}),
+      ...(task.statusSummary ?? {}),
+    }));
+    if (outcome) setFeedback({ outcome });
+    clearBrowserCookieDraft();
+    onSaved(task);
+  };
+
+  const handleBrowserCaptured = (result: PluginTaskRunResult) => {
+    applyBrowserSyncedTask(
+      result.task,
+      result.outcome.patchForm ?? null,
+      result.outcome,
+    );
+  };
+
+  const handleBrowserExternalSync = async (payload: TaskBrowserChangedPayload) => {
+    if (!editingTask || !payload.captured || !payload.success) return;
+    try {
+      const latest = await getPluginTask(editingTask.id);
+      if (!latest) return;
+      applyBrowserSyncedTask(latest, null, {
+        success: true,
+        status: 'success',
+        message: payload.message ?? null,
+      });
+    } catch {
+      // The global task view listener already reports the sync failure toast.
+    }
+  };
+
+  const handleOpenBrowserLogin = async () => {
+    if (!editingTask || !browserCapture || browserOpening) return;
+    setBrowserOpening(true);
+    setFormError(null);
+    try {
+      const rawBaseUrl = values[browserCapture.urlField];
+      const draftBaseUrl = typeof rawBaseUrl === 'string'
+        ? rawBaseUrl.trim() || null
+        : null;
+      const status = await openPluginTaskBrowser(
+        editingTask.id,
+        draftBaseUrl,
+        null,
+        values,
+        'cookie_only',
+      );
+      if (!status.supported) {
+        message.error(t('plugins.tasks.browser.unsupported'));
+        return;
+      }
+      setBrowserModalOpen(true);
+    } catch (error) {
+      message.error(
+        t('plugins.tasks.toast.browserOpenFailed', { error: formatPluginError(error) }),
+      );
+    } finally {
+      setBrowserOpening(false);
+    }
+  };
+
   const handleSave = async () => {
     if (!target) return;
     const trimmedName = name.trim();
@@ -649,8 +779,9 @@ const TaskConfigDrawer: React.FC<TaskConfigDrawerProps> = ({
   };
 
   return (
-    <Drawer
-      open={open}
+    <>
+      <Drawer
+        open={open}
       size={720}
       onClose={handleClose}
       rootClassName={styles.drawerRoot}
@@ -985,9 +1116,37 @@ const TaskConfigDrawer: React.FC<TaskConfigDrawerProps> = ({
             statusSummary={statusSummary}
             feedback={feedback}
           />
+          {showBrowserLogin ? (
+            <div className={styles.browserLoginBlock}>
+              <AppButton
+                variant="default"
+                size="md"
+                loading={browserOpening}
+                disabled={saving || browserOpening}
+                icon={<Globe size={14} aria-hidden="true" />}
+                onClick={() => void handleOpenBrowserLogin()}
+              >
+                {t('plugins.tasks.config.browserLogin')}
+              </AppButton>
+              <p className={styles.browserLoginHint}>
+                {t('plugins.tasks.config.browserLoginHint')}
+              </p>
+            </div>
+          ) : null}
         </section>
       </div>
-    </Drawer>
+      </Drawer>
+      <TaskBrowserSessionModal
+        open={browserModalOpen}
+        taskId={editingTask?.id ?? null}
+        taskName={name.trim() || editingTask?.name}
+        captureMode="cookie_only"
+        draftValues={values}
+        onClose={() => setBrowserModalOpen(false)}
+        onCaptured={handleBrowserCaptured}
+        onExternalSync={handleBrowserExternalSync}
+      />
+    </>
   );
 };
 

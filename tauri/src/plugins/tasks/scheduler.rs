@@ -253,7 +253,7 @@ pub async fn execute_scheduled_task(
 ) -> Result<TaskExecutionOutcome, String> {
     let record = store::get_task_record(manager.db(), task_id)?
         .ok_or_else(|| format!("Scheduled task '{task_id}' was not found"))?;
-    execute_record(manager, app, record, trigger, action_id, None).await
+    execute_record(manager, app, record, trigger, action_id, None, None).await
 }
 
 /// Run one custom action button of a sandbox or event task.
@@ -268,6 +268,27 @@ pub async fn execute_task_action(
     action_id: &str,
     draft_values: BTreeMap<String, Value>,
 ) -> Result<TaskExecutionOutcome, String> {
+    execute_task_action_with_browser_session(
+        manager,
+        app,
+        task_id,
+        action_id,
+        draft_values,
+        None,
+    )
+    .await
+}
+
+/// Run one custom action with an optional read-only `ctx.browserSession`
+/// payload captured from the task's built-in browser.
+pub async fn execute_task_action_with_browser_session(
+    manager: PluginManagerState,
+    app: Option<&crate::host::AppHandle>,
+    task_id: &str,
+    action_id: &str,
+    draft_values: BTreeMap<String, Value>,
+    browser_session: Option<Value>,
+) -> Result<TaskExecutionOutcome, String> {
     let record = store::get_task_record(manager.db(), task_id)?
         .ok_or_else(|| format!("Scheduled task '{task_id}' was not found"))?;
     if record.runner == TaskRunner::Host {
@@ -280,6 +301,7 @@ pub async fn execute_task_action(
         "action",
         Some(action_id.to_string()),
         Some(draft_values),
+        browser_session,
     )
     .await
 }
@@ -292,6 +314,7 @@ async fn execute_record(
     trigger: &str,
     action_id: Option<String>,
     draft_values: Option<BTreeMap<String, Value>>,
+    browser_session: Option<Value>,
 ) -> Result<TaskExecutionOutcome, String> {
     let task_id = record.id.clone();
     let (_guard, abort, notify) = manager.tasks().acquire_run(&task_id)?;
@@ -313,7 +336,7 @@ async fn execute_record(
     };
 
     let started = Instant::now();
-    let outcome = dispatch_runner(
+    let mut outcome = dispatch_runner(
         app,
         &manager,
         &record,
@@ -322,6 +345,7 @@ async fn execute_record(
         trigger,
         action_id.as_deref(),
         draft_values.as_ref(),
+        browser_session,
         abort,
         notify,
     )
@@ -349,6 +373,11 @@ async fn execute_record(
     };
     if let Err(error) = runs::append_run(manager.paths(), run) {
         log::warn!("Failed to write the run log for scheduled task {task_id}: {error}");
+    }
+    if let Err(error) =
+        store::apply_task_patch_form(manager.db(), manager.paths(), &task_id, &mut outcome)
+    {
+        log::warn!("Failed to persist patchForm for scheduled task {task_id}: {error}");
     }
     let post = store::record_task_execution_result(manager.db(), &task_id, trigger, &outcome)?;
     if trigger == "schedule"
@@ -959,6 +988,7 @@ async fn dispatch_runner(
     trigger: &str,
     action_id: Option<&str>,
     draft_values: Option<&BTreeMap<String, Value>>,
+    browser_session: Option<Value>,
     abort: Arc<AtomicBool>,
     notify: Arc<Notify>,
 ) -> TaskExecutionOutcome {
@@ -1053,6 +1083,7 @@ async fn dispatch_runner(
                     gateway_addrs: captcha_gateway_addrs,
                     task_deadline,
                 },
+                browser_session,
                 abort,
                 abort_notify: notify,
             };

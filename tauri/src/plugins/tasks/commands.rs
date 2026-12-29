@@ -25,6 +25,7 @@ use crate::plugins::store as plugin_store;
 use crate::plugins::types::InstalledPluginRecord;
 use crate::plugins::PluginManagerState;
 
+use super::browser::{self, TaskBrowserStatusView};
 use super::captcha;
 use super::cron;
 use super::event_runner;
@@ -325,6 +326,7 @@ pub async fn plugins_task_scripts_preview(
             gateway_addrs: captcha_gateway_addrs,
             task_deadline: None,
         },
+        browser_session: None,
         abort: Default::default(),
         abort_notify: Default::default(),
     })
@@ -469,6 +471,76 @@ pub async fn plugins_tasks_action(
         }),
     );
     Ok(TaskRunResponse { outcome, task })
+}
+
+#[ai_toolbox_rpc_macros::command]
+pub async fn plugins_tasks_browser_open(
+    app: AppHandle,
+    manager: State<'_, PluginManagerState>,
+    task_id: String,
+    draft_base_url: Option<String>,
+    entry_path: Option<String>,
+    draft_values: Option<BTreeMap<String, Value>>,
+    capture_mode: Option<String>,
+) -> Result<TaskBrowserStatusView, String> {
+    browser::open(
+        &app,
+        manager.inner(),
+        task_id,
+        draft_base_url,
+        entry_path,
+        draft_values,
+        capture_mode,
+    )
+    .await
+}
+
+#[ai_toolbox_rpc_macros::command]
+pub async fn plugins_tasks_browser_capture(
+    app: AppHandle,
+    manager: State<'_, PluginManagerState>,
+    task_id: String,
+    mode: Option<String>,
+    close_window: Option<bool>,
+    draft_values: Option<BTreeMap<String, Value>>,
+) -> Result<TaskRunResponse, String> {
+    browser::capture(
+        &app,
+        manager.inner(),
+        task_id,
+        mode,
+        close_window,
+        draft_values,
+    )
+    .await
+}
+
+#[ai_toolbox_rpc_macros::command]
+pub async fn plugins_tasks_browser_close(
+    app: AppHandle,
+    manager: State<'_, PluginManagerState>,
+    task_id: String,
+    auto_sync: Option<bool>,
+) -> Result<(), String> {
+    browser::close(&app, manager.inner(), task_id, auto_sync).await
+}
+
+#[ai_toolbox_rpc_macros::command]
+pub async fn plugins_tasks_browser_clear(
+    app: AppHandle,
+    manager: State<'_, PluginManagerState>,
+    task_id: String,
+) -> Result<(), String> {
+    browser::clear(&app, manager.inner(), task_id).await
+}
+
+#[ai_toolbox_rpc_macros::command]
+pub async fn plugins_tasks_browser_status(
+    app: AppHandle,
+    manager: State<'_, PluginManagerState>,
+    task_id: String,
+) -> Result<TaskBrowserStatusView, String> {
+    browser::status(&app, manager.inner(), task_id).await
 }
 
 #[ai_toolbox_rpc_macros::command]

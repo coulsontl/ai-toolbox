@@ -633,6 +633,18 @@ pub fn save_task(
         updated_at: now,
     };
     insert_record(db, PluginEntityKind::ScheduledTask, &task_id, &record)?;
+    if existing.is_none() && record.source == TaskSource::Manifest {
+        if let (Some(plugin_id), Some(plugin_task_id)) = (
+            record.plugin_id.as_deref(),
+            record.plugin_task_id.as_deref(),
+        ) {
+            crate::plugins::store::clear_manifest_task_dismissed(
+                db,
+                plugin_id,
+                plugin_task_id,
+            )?;
+        }
+    }
     get_task_view(db, paths, &task_id)?
         .ok_or_else(|| format!("Scheduled task '{task_id}' disappeared after write"))
 }
@@ -756,14 +768,63 @@ pub fn patch_task(
         .ok_or_else(|| format!("Scheduled task '{id}' disappeared after update"))
 }
 
-pub fn delete_task(db: &SqliteDbState, paths: &PluginPaths, id: &str) -> Result<bool, String> {
+fn remove_task_browser_profile_best_effort(paths: &PluginPaths, task_id: &str) {
+    let dir = paths.task_browser_profile_dir(task_id);
+    match fs::remove_dir_all(&dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            log::warn!(
+                "Failed to delete built-in browser profile {} for task {}: {error}",
+                dir.display(),
+                task_id
+            );
+        }
+    }
+}
+
+fn delete_task_record(
+    db: &SqliteDbState,
+    paths: &PluginPaths,
+    id: &str,
+    mark_manifest_dismissed: bool,
+) -> Result<bool, String> {
+    let record = get_task_record(db, id)?;
     let deleted =
         db.with_conn(|conn| db_delete(conn, table(PluginEntityKind::ScheduledTask), id))?;
     if deleted {
+        if mark_manifest_dismissed {
+            if let Some(record) = record {
+                if record.source == TaskSource::Manifest {
+                    if let (Some(plugin_id), Some(plugin_task_id)) = (
+                        record.plugin_id.as_deref(),
+                        record.plugin_task_id.as_deref(),
+                    ) {
+                        let has_sibling = list_task_records(db)?.into_iter().any(|task| {
+                            task.source == TaskSource::Manifest
+                                && task.plugin_id.as_deref() == Some(plugin_id)
+                                && task.plugin_task_id.as_deref() == Some(plugin_task_id)
+                        });
+                        if !has_sibling {
+                            crate::plugins::store::mark_manifest_task_dismissed(
+                                db,
+                                plugin_id,
+                                plugin_task_id,
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+        remove_task_browser_profile_best_effort(paths, id);
         runs::delete_runs_file(paths, id)?;
         delete_task_storage(paths, id)?;
     }
     Ok(deleted)
+}
+
+pub fn delete_task(db: &SqliteDbState, paths: &PluginPaths, id: &str) -> Result<bool, String> {
+    delete_task_record(db, paths, id, true)
 }
 
 /// Remove every task owned by one plugin.
@@ -795,8 +856,10 @@ pub fn delete_tasks_for_plugin(
             if let Err(error) = delete_task_storage(paths, &task.id) {
                 log::warn!("Failed to delete task storage for {}: {error}", task.id);
             }
+            remove_task_browser_profile_best_effort(paths, &task.id);
         }
     }
+    crate::plugins::store::clear_dismissed_manifest_tasks_for_plugin(db, plugin_id)?;
     Ok(deleted)
 }
 
@@ -814,6 +877,8 @@ pub fn sync_manifest_tasks_for_plugin(
     plugin: &InstalledPluginRecord,
 ) -> Result<(), String> {
     let now = now_ms();
+    let dismissed_manifest_tasks =
+        crate::plugins::store::get_plugin_settings(db)?.dismissed_manifest_tasks;
     let mut existing: Vec<ScheduledTaskRecord> = list_task_records(db)?
         .into_iter()
         .filter(|task| {
@@ -889,6 +954,14 @@ pub fn sync_manifest_tasks_for_plugin(
             continue;
         }
 
+        let dismissal_key = format!("{}:{}", plugin.id, manifest_task.id);
+        if dismissed_manifest_tasks
+            .iter()
+            .any(|key| key == &dismissal_key)
+        {
+            continue;
+        }
+
         let task_id = uuid::Uuid::new_v4().simple().to_string();
         let enabled = manifest_task.default_enabled;
         let next_run_at = if enabled {
@@ -938,7 +1011,7 @@ pub fn sync_manifest_tasks_for_plugin(
 
     // Anything still here was removed from the manifest.
     for record in existing {
-        delete_task(db, paths, &record.id)?;
+        delete_task_record(db, paths, &record.id, false)?;
     }
     Ok(())
 }
@@ -1128,6 +1201,76 @@ pub fn record_task_execution_result(
         )?;
         Ok(post)
     })
+}
+
+/// Persist the `patchForm` returned by a run onto the task record.
+///
+/// Keys declared as secret by the owning script or manifest are merged into the
+/// encrypted secrets map and always stripped from the in-memory outcome so
+/// they never reach the IPC response; other keys are written to `values`.
+pub fn apply_task_patch_form(
+    db: &SqliteDbState,
+    paths: &PluginPaths,
+    task_id: &str,
+    outcome: &mut TaskExecutionOutcome,
+) -> Result<(), String> {
+    let Some(patch) = outcome.patch_form.as_mut() else {
+        return Ok(());
+    };
+    if patch.is_empty() {
+        outcome.patch_form = None;
+        return Ok(());
+    }
+    let Some(record) = get_task_record(db, task_id)? else {
+        return Err(format!("Scheduled task '{task_id}' was not found"));
+    };
+    let mut secret_keys = script_secret_keys(db, record.script_id.as_deref())?;
+    secret_keys.extend(manifest_secret_keys(
+        db,
+        record.plugin_id.as_deref(),
+        record.plugin_task_id.as_deref(),
+    )?);
+
+    let mut secret_patch = BTreeMap::new();
+    let mut plain_patch = BTreeMap::new();
+    for (key, value) in patch.iter() {
+        if secret_keys.contains(key) {
+            if !value.is_null() {
+                let text = match value {
+                    Value::String(text) => text.clone(),
+                    other => other.to_string(),
+                };
+                secret_patch.insert(key.clone(), text);
+            }
+        } else {
+            plain_patch.insert(key.clone(), value.clone());
+        }
+    }
+    // Strip secret keys before any fallible persistence step so a failure can
+    // never leak plaintext secrets back through the IPC response.
+    for key in &secret_keys {
+        patch.remove(key);
+    }
+    if patch.is_empty() {
+        outcome.patch_form = None;
+    }
+    if secret_patch.is_empty() && plain_patch.is_empty() {
+        return Ok(());
+    }
+
+    let mut record = record;
+    if !secret_patch.is_empty() {
+        let mut secrets = decrypt_task_secrets(paths, &record)?;
+        for (key, value) in secret_patch {
+            secrets.insert(key, value);
+        }
+        record.secrets_enc = crypto::seal_json(paths, &secrets)?;
+    }
+    for (key, value) in plain_patch {
+        record.values.insert(key, value);
+    }
+    record.updated_at = now_ms();
+    insert_record(db, PluginEntityKind::ScheduledTask, &record.id, &record)
 }
 
 // ---- encrypted per-task storage -------------------------------------------
@@ -2902,6 +3045,132 @@ mod tests {
 
         // A failed save must not persist anything.
         assert!(get_notify_settings_record(&db).unwrap().channels.is_empty());
+    }
+
+    #[test]
+    fn deleting_the_last_manifest_task_instance_suppresses_manifest_resurrection() {
+        use crate::plugins::store::{
+            clear_manifest_task_dismissed, get_plugin_settings, mark_manifest_task_dismissed,
+            save_plugin_settings,
+        };
+        use crate::plugins::types::{
+            InstalledPluginRecord, PluginKind, PluginTaskManifest, PluginSettings,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(temp.path());
+        let db = test_db();
+        let plugin = InstalledPluginRecord {
+            id: "demo-plugin".to_string(),
+            spec: "demo-plugin".to_string(),
+            package_name: "demo-plugin".to_string(),
+            display_name: "Demo Plugin".to_string(),
+            version: "1.0.0".to_string(),
+            kind: PluginKind::Extension,
+            enabled: true,
+            source_type: "local".to_string(),
+            tasks: vec![PluginTaskManifest {
+                id: "checkin".to_string(),
+                title: "Check-in".to_string(),
+                runner: TaskRunner::Sandbox,
+                entry: "tasks/checkin.js".to_string(),
+                default_schedule: TaskSchedule::Interval { minutes: 30 },
+                timeout_secs: 60,
+                ..PluginTaskManifest::default()
+            }],
+            ..InstalledPluginRecord::default()
+        };
+        let manifest_input = |name: &str| ScheduledTaskUpsertInput {
+            source: TaskSource::Manifest,
+            runner: TaskRunner::Sandbox,
+            plugin_id: Some("demo-plugin".to_string()),
+            plugin_task_id: Some("checkin".to_string()),
+            entry: Some("tasks/checkin.js".to_string()),
+            name: name.to_string(),
+            schedule: TaskSchedule::Interval { minutes: 30 },
+            ..Default::default()
+        };
+
+        sync_manifest_tasks_for_plugin(&db, &paths, &plugin).unwrap();
+        let tasks = list_tasks_for_plugin(&db, &paths, "demo-plugin").unwrap();
+        assert_eq!(tasks.len(), 1);
+        let second = save_task(&db, &paths, manifest_input("Check-in copy")).unwrap();
+        assert_eq!(list_tasks_for_plugin(&db, &paths, "demo-plugin").unwrap().len(), 2);
+
+        // Removing one of two siblings keeps the template alive.
+        assert!(delete_task(&db, &paths, &tasks[0].id).unwrap());
+        assert_eq!(list_tasks_for_plugin(&db, &paths, "demo-plugin").unwrap().len(), 1);
+        assert!(get_plugin_settings(&db)
+            .unwrap()
+            .dismissed_manifest_tasks
+            .is_empty());
+
+        // Removing the last sibling dismisses the manifest template.
+        assert!(delete_task(&db, &paths, &second.id).unwrap());
+        assert!(list_tasks_for_plugin(&db, &paths, "demo-plugin").unwrap().is_empty());
+        assert_eq!(
+            get_plugin_settings(&db).unwrap().dismissed_manifest_tasks,
+            vec!["demo-plugin:checkin".to_string()]
+        );
+
+        // A generic settings save must preserve the dismissal list.
+        save_plugin_settings(&db, &PluginSettings::default()).unwrap();
+        assert_eq!(
+            get_plugin_settings(&db).unwrap().dismissed_manifest_tasks,
+            vec!["demo-plugin:checkin".to_string()]
+        );
+
+        // Sync/restart must not resurrect the dismissed template.
+        sync_manifest_tasks_for_plugin(&db, &paths, &plugin).unwrap();
+        sync_manifest_tasks_for_plugin(&db, &paths, &plugin).unwrap();
+        assert!(list_tasks_for_plugin(&db, &paths, "demo-plugin").unwrap().is_empty());
+
+        // Helpers dedupe while preserving insertion order.
+        mark_manifest_task_dismissed(&db, "other-plugin", "task-b").unwrap();
+        mark_manifest_task_dismissed(&db, "other-plugin", "task-a").unwrap();
+        mark_manifest_task_dismissed(&db, "other-plugin", "task-b").unwrap();
+        assert_eq!(
+            get_plugin_settings(&db).unwrap().dismissed_manifest_tasks,
+            vec![
+                "demo-plugin:checkin".to_string(),
+                "other-plugin:task-b".to_string(),
+                "other-plugin:task-a".to_string(),
+            ]
+        );
+        clear_manifest_task_dismissed(&db, "other-plugin", "task-b").unwrap();
+        assert_eq!(
+            get_plugin_settings(&db).unwrap().dismissed_manifest_tasks,
+            vec![
+                "demo-plugin:checkin".to_string(),
+                "other-plugin:task-a".to_string(),
+            ]
+        );
+
+        // Manually recreating an instance clears its dismissal; sync then keeps it.
+        let recreated = save_task(&db, &paths, manifest_input("Check-in")).unwrap();
+        assert_eq!(
+            get_plugin_settings(&db).unwrap().dismissed_manifest_tasks,
+            vec!["other-plugin:task-a".to_string()]
+        );
+        sync_manifest_tasks_for_plugin(&db, &paths, &plugin).unwrap();
+        let tasks = list_tasks_for_plugin(&db, &paths, "demo-plugin").unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].id, recreated.id);
+
+        // Uninstall clears every dismissal for the plugin so a reinstall initializes again.
+        assert!(delete_task(&db, &paths, &recreated.id).unwrap());
+        sync_manifest_tasks_for_plugin(&db, &paths, &plugin).unwrap();
+        assert!(list_tasks_for_plugin(&db, &paths, "demo-plugin").unwrap().is_empty());
+        assert_eq!(
+            delete_tasks_for_plugin(&db, &paths, "demo-plugin", true).unwrap(),
+            0
+        );
+        assert_eq!(
+            get_plugin_settings(&db).unwrap().dismissed_manifest_tasks,
+            vec!["other-plugin:task-a".to_string()]
+        );
+        sync_manifest_tasks_for_plugin(&db, &paths, &plugin).unwrap();
+        assert_eq!(list_tasks_for_plugin(&db, &paths, "demo-plugin").unwrap().len(), 1);
     }
 
     #[test]
