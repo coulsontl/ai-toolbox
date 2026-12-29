@@ -938,7 +938,8 @@ export type RateLimitWindowMode = 'fixed' | 'sliding';
 
 /** Per-model rate limit rule layered on top of the channel default (both apply when set). */
 export interface ChannelModelRateLimitRule {
-  modelId: string;
+  /** Models sharing this rule's limits; each model counts independently at runtime. */
+  modelIds: string[];
   scope: RateLimitScope;
   windowMode: RateLimitWindowMode;
   rpm?: number | null;

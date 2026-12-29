@@ -143,11 +143,11 @@ fn create_custom_channel_with_models(
 }
 
 fn model_rate_limit_rule(
-    model_id: &str,
+    model_ids: &[&str],
     configure: impl FnOnce(&mut ChannelModelRateLimitRule),
 ) -> ChannelModelRateLimitRule {
     let mut rule = ChannelModelRateLimitRule {
-        model_id: model_id.to_string(),
+        model_ids: model_ids.iter().map(|id| (*id).to_string()).collect(),
         ..ChannelModelRateLimitRule::default()
     };
     configure(&mut rule);
@@ -1240,7 +1240,7 @@ fn connectivity_test_and_models_listing_do_not_consume_rate_limit_counts() {
 fn model_rule_limits_one_model_without_blocking_sibling_model() {
     let (_dir, db, context) = setup();
     let config = channel_rate_limit_config(RateLimitScope::Channel, |config| {
-        config.model_rules = vec![model_rate_limit_rule("public-a", |rule| {
+        config.model_rules = vec![model_rate_limit_rule(&["public-a"], |rule| {
             rule.rpm = Some(1);
         })];
     });
@@ -1310,7 +1310,7 @@ fn model_rule_limits_one_model_without_blocking_sibling_model() {
 fn model_router_fails_over_when_model_rule_exhausted_and_keeps_other_model_primary() {
     let (_dir, db, context) = setup();
     let primary_config = channel_rate_limit_config(RateLimitScope::Channel, |config| {
-        config.model_rules = vec![model_rate_limit_rule("public-a", |rule| {
+        config.model_rules = vec![model_rate_limit_rule(&["public-a"], |rule| {
             rule.rpm = Some(1);
         })];
     });
@@ -1384,7 +1384,7 @@ fn layered_channel_and_model_rph_limits_share_channel_quota_atomically() {
     let config = channel_rate_limit_config(RateLimitScope::Channel, |config| {
         config.window_mode = RateLimitWindowMode::Fixed;
         config.rph = Some(5);
-        config.model_rules = vec![model_rate_limit_rule("public-a", |rule| {
+        config.model_rules = vec![model_rate_limit_rule(&["public-a"], |rule| {
             rule.window_mode = RateLimitWindowMode::Fixed;
             rule.rph = Some(2);
         })];
@@ -1470,7 +1470,7 @@ fn layered_channel_and_model_rph_limits_share_channel_quota_atomically() {
 fn per_credential_model_rule_rotates_custom_keys_and_keeps_key_one_for_other_model() {
     let (_dir, db, context) = setup();
     let config = channel_rate_limit_config(RateLimitScope::Channel, |config| {
-        config.model_rules = vec![model_rate_limit_rule("public-a", |rule| {
+        config.model_rules = vec![model_rate_limit_rule(&["public-a"], |rule| {
             rule.scope = RateLimitScope::PerCredential;
             rule.rpm = Some(1);
         })];
@@ -1548,7 +1548,7 @@ fn per_credential_model_rule_rotates_plugin_accounts_and_keeps_first_for_other_m
     let plugin_manager = manager(&context);
     seed_plugin_auth(plugin_manager, &[("demo", "sk-a"), ("demo#2", "sk-b")]);
     let config = channel_rate_limit_config(RateLimitScope::Channel, |config| {
-        config.model_rules = vec![model_rate_limit_rule("vendor-model", |rule| {
+        config.model_rules = vec![model_rate_limit_rule(&["vendor-model"], |rule| {
             rule.scope = RateLimitScope::PerCredential;
             rule.rpm = Some(1);
         })];
@@ -1593,7 +1593,7 @@ fn layered_tpm_write_back_records_both_channel_and_model_buckets() {
     let (_dir, db, context) = setup();
     let config = channel_rate_limit_config(RateLimitScope::Channel, |config| {
         config.tpm = Some(200);
-        config.model_rules = vec![model_rate_limit_rule("public-model", |rule| {
+        config.model_rules = vec![model_rate_limit_rule(&["public-model"], |rule| {
             rule.tpm = Some(100);
         })];
     });
@@ -1658,7 +1658,7 @@ fn custom_channel_model_removal_keeps_model_rate_limit_rules_without_error() {
     let (_dir, db, context) = setup();
     let config = channel_rate_limit_config(RateLimitScope::Channel, |config| {
         config.rpm = Some(10);
-        config.model_rules = vec![model_rate_limit_rule("public-a", |rule| {
+        config.model_rules = vec![model_rate_limit_rule(&["public-a"], |rule| {
             rule.rpm = Some(1);
         })];
     });
@@ -1682,7 +1682,10 @@ fn custom_channel_model_removal_keeps_model_rate_limit_rules_without_error() {
         .expect("model removal must not fail because of rate limit rules");
     let kept_rate_limit = updated.rate_limit.clone().expect("rate limit kept");
     assert_eq!(kept_rate_limit.model_rules.len(), 1);
-    assert_eq!(kept_rate_limit.model_rules[0].model_id, "public-a");
+    assert_eq!(
+        kept_rate_limit.model_rules[0].model_ids,
+        vec!["public-a".to_string()]
+    );
     assert_eq!(kept_rate_limit.model_rules[0].rpm, Some(1));
     manager(&context)
         .rate_limiter()
@@ -1721,4 +1724,185 @@ fn custom_channel_model_removal_keeps_model_rate_limit_rules_without_error() {
     ));
     assert_local_rate_limit_response(&second_a, "channel_rpm_exhausted");
     assert_eq!(captured.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn multi_model_rule_isolates_quota_per_model() {
+    let (_dir, db, context) = setup();
+    let config = channel_rate_limit_config(RateLimitScope::Channel, |config| {
+        config.window_mode = RateLimitWindowMode::Sliding;
+        config.model_rules = vec![model_rate_limit_rule(&["model-a", "model-b"], |rule| {
+            rule.window_mode = RateLimitWindowMode::Sliding;
+            rule.rph = Some(1);
+        })];
+    });
+    let (base_url, captured) = spawn_scripted_chat_upstream(scripted_ok_replies(4));
+    let channel_id = create_custom_channel_with_models(
+        &db,
+        &base_url,
+        "sk-test",
+        vec![("model-a", "vendor-a"), ("model-b", "vendor-b")],
+        Some(config.clone()),
+    );
+    let path = format!("/plugin/{channel_id}/v1/chat/completions");
+
+    let first_a = crate::host::async_runtime::block_on(route_request(
+        &chat_request(&path, "model-a", false),
+        &context,
+    ));
+    assert_eq!(first_a.status_code, 200, "{:?}", first_a.body);
+
+    let second_a = crate::host::async_runtime::block_on(route_request(
+        &chat_request(&path, "model-a", false),
+        &context,
+    ));
+    assert_local_rate_limit_response(&second_a, "channel_rph_exhausted");
+    let body: Value = serde_json::from_slice(&second_a.body).expect("json body");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Model 'model-a'"),
+        "rejection must identify model-a: {}",
+        body["error"]["message"]
+    );
+    assert_eq!(captured.lock().unwrap().len(), 1);
+
+    // Model B shares the rule parameters but has its own independent quota.
+    let first_b = crate::host::async_runtime::block_on(route_request(
+        &chat_request(&path, "model-b", false),
+        &context,
+    ));
+    assert_eq!(first_b.status_code, 200, "{:?}", first_b.body);
+    assert_eq!(captured.lock().unwrap().len(), 2);
+
+    let second_b = crate::host::async_runtime::block_on(route_request(
+        &chat_request(&path, "model-b", false),
+        &context,
+    ));
+    assert_local_rate_limit_response(&second_b, "channel_rph_exhausted");
+    let body: Value = serde_json::from_slice(&second_b.body).expect("json body");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Model 'model-b'"),
+        "rejection must identify model-b: {}",
+        body["error"]["message"]
+    );
+    assert_eq!(captured.lock().unwrap().len(), 2);
+
+    let status = channel_status(&context, &channel_id, &config);
+    assert_eq!(status.models.len(), 2);
+    assert_eq!(status.models[0].model_id, "model-a");
+    assert!(status.models[0].exhausted);
+    assert_eq!(
+        status.models[0]
+            .overall
+            .as_ref()
+            .expect("model-a overall")
+            .rph
+            .as_ref()
+            .expect("model-a rph")
+            .current,
+        1
+    );
+    assert_eq!(status.models[1].model_id, "model-b");
+    assert!(status.models[1].exhausted);
+    assert_eq!(
+        status.models[1]
+            .overall
+            .as_ref()
+            .expect("model-b overall")
+            .rph
+            .as_ref()
+            .expect("model-b rph")
+            .current,
+        1
+    );
+}
+
+#[test]
+fn model_router_failover_is_per_model_for_multi_model_rule() {
+    let (_dir, db, context) = setup();
+    let primary_config = channel_rate_limit_config(RateLimitScope::Channel, |config| {
+        config.window_mode = RateLimitWindowMode::Sliding;
+        config.model_rules = vec![model_rate_limit_rule(&["model-a", "model-b"], |rule| {
+            rule.window_mode = RateLimitWindowMode::Sliding;
+            rule.rph = Some(1);
+        })];
+    });
+    let (primary_url, primary_captured) = spawn_scripted_chat_upstream(scripted_ok_replies(4));
+    let (backup_url, backup_captured) = spawn_scripted_chat_upstream(scripted_ok_replies(4));
+    let primary_id = create_custom_channel_with_models(
+        &db,
+        &primary_url,
+        "sk-primary",
+        vec![("model-a", "vendor-a"), ("model-b", "vendor-b")],
+        Some(primary_config.clone()),
+    );
+    let backup_id = create_custom_channel_with_models(
+        &db,
+        &backup_url,
+        "sk-backup",
+        vec![("model-a", "vendor-a"), ("model-b", "vendor-b")],
+        None,
+    );
+    install_route(
+        &db,
+        "smart-a",
+        "failover",
+        vec![
+            target_for_custom_model("target-primary-a", &primary_id, "model-a", 0),
+            target_for_custom_model("target-backup-a", &backup_id, "model-a", 1),
+        ],
+    );
+    install_route(
+        &db,
+        "smart-b",
+        "failover",
+        vec![
+            target_for_custom_model("target-primary-b", &primary_id, "model-b", 0),
+            target_for_custom_model("target-backup-b", &backup_id, "model-b", 1),
+        ],
+    );
+    let router_path = "/plugin/model-router/v1/chat/completions";
+
+    let first_a = crate::host::async_runtime::block_on(route_request(
+        &chat_request(router_path, "smart-a", false),
+        &context,
+    ));
+    assert_eq!(first_a.status_code, 200, "{:?}", first_a.body);
+    assert_eq!(first_a.provider_id.as_deref(), Some(primary_id.as_str()));
+
+    // Primary's model-A bucket is exhausted: fail over to backup for model A.
+    let second_a = crate::host::async_runtime::block_on(route_request(
+        &chat_request(router_path, "smart-a", false),
+        &context,
+    ));
+    assert_eq!(second_a.status_code, 200, "{:?}", second_a.body);
+    assert_eq!(second_a.provider_id.as_deref(), Some(backup_id.as_str()));
+    assert_eq!(primary_captured.lock().unwrap().len(), 1);
+    assert_eq!(backup_captured.lock().unwrap().len(), 1);
+
+    // Model B shares the same rule but still prefers primary because its own
+    // bucket has its own quota.
+    let first_b = crate::host::async_runtime::block_on(route_request(
+        &chat_request(router_path, "smart-b", false),
+        &context,
+    ));
+    assert_eq!(first_b.status_code, 200, "{:?}", first_b.body);
+    assert_eq!(first_b.provider_id.as_deref(), Some(primary_id.as_str()));
+    assert_eq!(primary_captured.lock().unwrap().len(), 2);
+    assert_eq!(backup_captured.lock().unwrap().len(), 1);
+
+    // Model B then exhausts its own bucket and fails over independently.
+    let second_b = crate::host::async_runtime::block_on(route_request(
+        &chat_request(router_path, "smart-b", false),
+        &context,
+    ));
+    assert_eq!(second_b.status_code, 200, "{:?}", second_b.body);
+    assert_eq!(second_b.provider_id.as_deref(), Some(backup_id.as_str()));
+    assert_eq!(primary_captured.lock().unwrap().len(), 2);
+    assert_eq!(backup_captured.lock().unwrap().len(), 2);
 }

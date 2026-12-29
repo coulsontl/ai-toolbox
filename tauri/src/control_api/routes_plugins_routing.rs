@@ -2130,13 +2130,13 @@ mod tests {
             "rpm": 100,
             "modelRules": [
                 {
-                    "modelId": " gpt-4 ",
+                    "modelIds": [" gpt-4 ", "opus"],
                     "scope": "per_credential",
                     "windowMode": "sliding",
                     "rpm": 5,
                 },
                 {
-                    "modelId": "claude",
+                    "modelIds": ["claude"],
                     "rph": 20,
                     "maxConcurrent": 1,
                     "queueSize": 2,
@@ -2147,7 +2147,10 @@ mod tests {
         let config = input.rate_limit.expect("layered rateLimit parsed");
         assert_eq!(config.rpm, Some(100));
         assert_eq!(config.model_rules.len(), 2);
-        assert_eq!(config.model_rules[0].model_id, "gpt-4");
+        assert_eq!(
+            config.model_rules[0].model_ids,
+            vec!["gpt-4".to_string(), "opus".to_string()]
+        );
         assert_eq!(
             config.model_rules[0].scope,
             crate::plugins::channel_rate_limit::RateLimitScope::PerCredential
@@ -2157,7 +2160,10 @@ mod tests {
             crate::plugins::channel_rate_limit::RateLimitWindowMode::Sliding
         );
         assert_eq!(config.model_rules[0].rpm, Some(5));
-        assert_eq!(config.model_rules[1].model_id, "claude");
+        assert_eq!(
+            config.model_rules[1].model_ids,
+            vec!["claude".to_string()]
+        );
         assert_eq!(config.model_rules[1].rph, Some(20));
         assert_eq!(config.model_rules[1].max_concurrent, Some(1));
         assert_eq!(config.model_rules[1].queue_size, Some(2));
@@ -2191,11 +2197,14 @@ mod tests {
             json!({"queueSize": 5}),
             json!({"queueTimeoutMs": 1000}),
             json!({"modelRules": {"modelId": "gpt-4", "rpm": 5}}),
-            json!({"modelRules": [{"modelId": "gpt-4", "rps": 5}]}),
-            json!({"modelRules": [{"modelId": "", "rpm": 5}]}),
-            json!({"modelRules": [{"modelId": "gpt-4", "queueSize": 1}]}),
-            json!({"modelRules": [{"modelId": "gpt-4"}]}),
-            json!({"modelRules": [{"modelId": "GPT-4", "rpm": 1}, {"modelId": "gpt-4", "rpm": 2}]}),
+            json!({"modelRules": [{"modelId": "gpt-4", "rpm": 5}]}),
+            json!({"modelRules": [{"modelIds": [], "rpm": 5}]}),
+            json!({"modelRules": [{"modelIds": ["gpt-4", 1], "rpm": 5}]}),
+            json!({"modelRules": [{"modelIds": ["gpt-4"], "rps": 5}]}),
+            json!({"modelRules": [{"modelIds": [""], "rpm": 5}]}),
+            json!({"modelRules": [{"modelIds": ["gpt-4"], "queueSize": 1}]}),
+            json!({"modelRules": [{"modelIds": ["gpt-4"]}]}),
+            json!({"modelRules": [{"modelIds": ["GPT-4"], "rpm": 1}, {"modelIds": ["gpt-4"], "rpm": 2}]}),
             json!([]),
             json!("rpm=10"),
             json!(10),
@@ -2249,8 +2258,8 @@ mod tests {
             &json!({
                 "rateLimit": {
                     "modelRules": [
-                        {"modelId": "gpt-4", "rpm": 5},
-                        {"modelId": "claude", "scope": "per_credential", "rpd": 50},
+                        {"modelIds": ["gpt-4", "gpt-4-mini"], "rpm": 5},
+                        {"modelIds": ["claude"], "scope": "per_credential", "rpd": 50},
                     ],
                 },
             }),
@@ -2261,7 +2270,10 @@ mod tests {
         let updated_config = updated.rate_limit.as_ref().expect("model rules stored");
         assert!(updated_config.rpm.is_none());
         assert_eq!(updated_config.model_rules.len(), 2);
-        assert_eq!(updated_config.model_rules[0].model_id, "gpt-4");
+        assert_eq!(
+            updated_config.model_rules[0].model_ids,
+            vec!["gpt-4".to_string(), "gpt-4-mini".to_string()]
+        );
         assert_eq!(updated_config.model_rules[0].rpm, Some(5));
         assert_eq!(
             updated_config.model_rules[1].scope,
@@ -2270,7 +2282,11 @@ mod tests {
         assert_eq!(updated_config.model_rules[1].rpd, Some(50));
         let value = public_custom_channel_value(updated).unwrap();
         assert!(value["rateLimit"]["rpm"].is_null());
-        assert_eq!(value["rateLimit"]["modelRules"][0]["modelId"], "gpt-4");
+        assert_eq!(
+            value["rateLimit"]["modelRules"][0]["modelIds"],
+            json!(["gpt-4", "gpt-4-mini"])
+        );
+        assert!(value["rateLimit"]["modelRules"][0].get("modelId").is_none());
         assert_eq!(value["rateLimit"]["modelRules"][0]["rpm"], 5);
         assert_eq!(
             value["rateLimit"]["modelRules"][1]["scope"],

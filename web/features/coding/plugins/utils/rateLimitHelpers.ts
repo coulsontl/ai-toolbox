@@ -32,7 +32,8 @@ export type RateLimitNumericField =
 export interface ChannelModelRateLimitDraft {
   /** Stable client-side key for React lists (never persisted). */
   id: string;
-  modelId: string;
+  /** Models sharing this rule's limits; each model counts independently at runtime. */
+  modelIds: string[];
   scope: RateLimitScope;
   windowMode: RateLimitWindowMode;
   rpm: string;
@@ -62,8 +63,8 @@ export type RateLimitValidationIssue =
   | { code: 'negative'; field: RateLimitNumericField; ruleIndex?: number }
   | { code: 'invalid_integer'; field: RateLimitNumericField; ruleIndex?: number }
   | { code: 'requires_max_concurrent'; field: 'queueSize' | 'queueTimeoutMs'; ruleIndex?: number }
-  | { code: 'model_id_required'; ruleIndex: number }
-  | { code: 'duplicate_model_id'; ruleIndex: number }
+  | { code: 'model_ids_required'; ruleIndex: number }
+  | { code: 'duplicate_model_id'; ruleIndex: number; modelId: string }
   | { code: 'model_rule_limit_required'; ruleIndex: number };
 
 export type RateLimitSeverity = 'none' | 'normal' | 'warning' | 'exhausted';
@@ -72,8 +73,9 @@ export interface RateLimitSummaryChipLabels {
   /** Localized label for the concurrency chip; defaults to `并发`. */
   concurrency?: string;
   /**
-   * Localized template for the per-model rule count chip; `{{count}}` is
-   * replaced with the number of model rules. Defaults to `{{count}} 个模型限流`.
+   * Localized template for the model count chip; `{{count}}` is replaced with
+   * the number of distinct models covered by model rules. Defaults to
+   * `{{count}} 个模型限流`.
    */
   modelRules?: string;
 }
@@ -119,13 +121,37 @@ function nextModelRuleDraftId(): string {
   return `new-model-rule-${modelRuleDraftSequence}`;
 }
 
+/** Trim, drop blanks and dedupe model IDs case-insensitively, keeping first-seen order. */
+export function normalizeModelIds(
+  ids: readonly string[] | null | undefined,
+): string[] {
+  const normalized: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of ids ?? []) {
+    if (typeof raw !== 'string') {
+      continue;
+    }
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      continue;
+    }
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) {
+      continue;
+    }
+    seen.add(key);
+    normalized.push(trimmed);
+  }
+  return normalized;
+}
+
 /** Create one blank per-model rule draft (new rules get a fresh stable id). */
 export function createEmptyModelRateLimitDraft(
   overrides: Partial<ChannelModelRateLimitDraft> = {},
 ): ChannelModelRateLimitDraft {
   return {
     id: overrides.id ?? nextModelRuleDraftId(),
-    modelId: '',
+    modelIds: [],
     scope: 'channel',
     windowMode: 'fixed',
     rpm: '',
@@ -169,12 +195,16 @@ export function rateLimitConfigToDraft(
   }
   const modelRules: ChannelModelRateLimitDraft[] = [];
   (config.modelRules ?? []).forEach((rule, index) => {
-    if (!rule || typeof rule.modelId !== 'string' || !rule.modelId.trim()) {
+    if (!rule) {
+      return;
+    }
+    const modelIds = normalizeModelIds(rule.modelIds);
+    if (modelIds.length === 0) {
       return;
     }
     modelRules.push({
       id: `saved-model-rule-${index}`,
-      modelId: rule.modelId.trim(),
+      modelIds,
       scope: rule.scope === 'per_credential' ? 'per_credential' : 'channel',
       windowMode: rule.windowMode === 'sliding' ? 'sliding' : 'fixed',
       rpm: positiveNumberText(rule.rpm),
@@ -259,8 +289,8 @@ function normalizeLimitFields(source: RateLimitNumericSource): NormalizedLimitFi
 function modelRuleDraftToRule(
   draft: ChannelModelRateLimitDraft,
 ): ChannelModelRateLimitRule | null {
-  const modelId = draft.modelId.trim();
-  if (!modelId) {
+  const modelIds = normalizeModelIds(draft.modelIds);
+  if (modelIds.length === 0) {
     return null;
   }
   const fields = normalizeLimitFields(draft);
@@ -268,7 +298,7 @@ function modelRuleDraftToRule(
     return null;
   }
   return {
-    modelId,
+    modelIds,
     scope: draft.scope,
     windowMode: draft.windowMode,
     rpm: fields.rpm,
@@ -283,7 +313,7 @@ function modelRuleDraftToRule(
 
 /**
  * Convert a draft into a persisted config. Zero and blank values collapse to
- * `null`; per-model rules without a model id or any effective limit are
+ * `null`; per-model rules without any model id or any effective limit are
  * dropped. Returns `null` only when neither the channel defaults nor any model
  * rule enables a limit.
  */
@@ -381,8 +411,9 @@ function hasEffectiveLimit(source: RateLimitNumericSource): boolean {
 
 /**
  * Validate one per-model rule against its siblings (duplicate detection is
- * case-insensitive within the same channel). `ruleIndex` is attached to every
- * returned issue so callers can expand and annotate the offending card.
+ * case-insensitive across rules within the same channel). `ruleIndex` is
+ * attached to every returned issue so callers can expand and annotate the
+ * offending card; duplicate issues also carry the offending model id.
  */
 export function validateModelRateLimitRule(
   draft: ChannelRateLimitDraft,
@@ -392,15 +423,21 @@ export function validateModelRateLimitRule(
   if (!rule) {
     return null;
   }
-  const modelId = rule.modelId.trim();
-  if (!modelId) {
-    return { code: 'model_id_required', ruleIndex };
+  const modelIds = normalizeModelIds(rule.modelIds);
+  if (modelIds.length === 0) {
+    return { code: 'model_ids_required', ruleIndex };
   }
-  const normalizedModelId = modelId.toLowerCase();
+  const priorModelIds = new Set<string>();
   for (let index = 0; index < ruleIndex; index += 1) {
-    if (draft.modelRules[index].modelId.trim().toLowerCase() === normalizedModelId) {
-      return { code: 'duplicate_model_id', ruleIndex };
+    for (const modelId of normalizeModelIds(draft.modelRules[index].modelIds)) {
+      priorModelIds.add(modelId.toLowerCase());
     }
+  }
+  const duplicateModelId = modelIds.find((modelId) => (
+    priorModelIds.has(modelId.toLowerCase())
+  ));
+  if (duplicateModelId) {
+    return { code: 'duplicate_model_id', ruleIndex, modelId: duplicateModelId };
   }
   const numericIssue = validateLimitFields(rule);
   if (numericIssue) {
@@ -449,7 +486,7 @@ export function hasActiveRateLimit(
     || (config.rpd ?? 0) > 0
     || (config.tpm ?? 0) > 0
     || (config.maxConcurrent ?? 0) > 0
-    || (config.modelRules?.length ?? 0) > 0;
+    || (config.modelRules ?? []).some((rule) => normalizeModelIds(rule.modelIds).length > 0);
 }
 
 /**
@@ -471,6 +508,23 @@ export function isModelRuleMissingFromChannel(
   return !availableModels.some((model) => (
     model.id.trim().toLowerCase() === normalizedModelId
     || (model.apiId ?? '').trim().toLowerCase() === normalizedModelId
+  ));
+}
+
+/**
+ * Model IDs of a rule that are no longer present in the channel's current
+ * model list. Returns `[]` when the available list is empty or not loaded yet
+ * so existing rules are never flagged spuriously.
+ */
+export function findMissingModelIds(
+  modelIds: readonly string[] | null | undefined,
+  availableModels?: Array<{ id: string; apiId?: string }>,
+): string[] {
+  if (!availableModels || availableModels.length === 0) {
+    return [];
+  }
+  return normalizeModelIds(modelIds).filter((modelId) => (
+    isModelRuleMissingFromChannel(modelId, availableModels)
   ));
 }
 
@@ -503,11 +557,13 @@ export function formatRateLimitValidationError(
   if (!issue) {
     return null;
   }
-  if (issue.code === 'model_id_required') {
-    return t('plugins.accounts.rateLimit.errors.modelIdRequired');
+  if (issue.code === 'model_ids_required') {
+    return t('plugins.accounts.rateLimit.errors.modelIdsRequired');
   }
   if (issue.code === 'duplicate_model_id') {
-    return t('plugins.accounts.rateLimit.errors.duplicateModelId');
+    return t('plugins.accounts.rateLimit.errors.duplicateModelId', {
+      modelId: issue.modelId,
+    });
   }
   if (issue.code === 'model_rule_limit_required') {
     return t('plugins.accounts.rateLimit.errors.modelRuleLimitRequired');
@@ -693,8 +749,8 @@ function evaluateStatusSubjects(
 /**
  * Compact summary chips for a channel row. Uses live `overall` counters when
  * the status carries them (channel scope), otherwise shows configured limits.
- * Appends one count chip whenever per-model rules are configured, so a channel
- * with only model rules is never presented as unconfigured.
+ * Appends one count chip whenever per-model rules are configured, counting the
+ * distinct models they cover so it matches the per-model live usage entries.
  */
 export function formatRateLimitSummaryChips(
   config: ChannelRateLimitConfig | null | undefined,
@@ -705,9 +761,15 @@ export function formatRateLimitSummaryChips(
   const overall = status?.overall ?? null;
   const chips = formatSubjectRateLimitChips(effectiveConfig, overall, labels);
 
-  const configRuleCount = effectiveConfig?.modelRules?.length ?? 0;
+  const configuredModelIds = new Set<string>();
+  for (const rule of effectiveConfig?.modelRules ?? []) {
+    for (const modelId of normalizeModelIds(rule.modelIds)) {
+      configuredModelIds.add(modelId.toLowerCase());
+    }
+  }
+  const configModelCount = configuredModelIds.size;
   const statusModelCount = status?.models?.length ?? 0;
-  const totalModelRules = configRuleCount > 0 ? configRuleCount : statusModelCount;
+  const totalModelRules = configModelCount > 0 ? configModelCount : statusModelCount;
   if (totalModelRules > 0) {
     const template = labels?.modelRules ?? DEFAULT_MODEL_RULES_CHIP_TEMPLATE;
     const text = template.replace('{{count}}', String(totalModelRules));

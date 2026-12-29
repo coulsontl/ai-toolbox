@@ -105,10 +105,14 @@ pub struct ChannelRateLimitConfig {
 }
 
 /// Per-model rate limit rule layered on top of the channel default.
+///
+/// A rule may list several models in `model_ids`. Every listed model applies
+/// the same limit parameters, but each model keeps its own independent runtime
+/// bucket (`model:<modelId>`), so exhausting one model never consumes another.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChannelModelRateLimitRule {
-    pub model_id: String,
+    pub model_ids: Vec<String>,
     #[serde(default)]
     pub scope: RateLimitScope,
     #[serde(default)]
@@ -255,18 +259,26 @@ impl ChannelRateLimitConfig {
     }
 
     /// Return the first model rule matching any candidate model alias
-    /// (case-insensitive exact match). Empty candidates are ignored.
-    pub fn find_model_rule<'a>(
+    /// (case-insensitive exact match) together with the matched rule model id.
+    /// Empty candidates are ignored.
+    pub fn find_model_rule_match<'a>(
         &'a self,
         candidate_models: &[&str],
-    ) -> Option<&'a ChannelModelRateLimitRule> {
-        self.model_rules.iter().find(|rule| {
-            let rule_id = rule.model_id.trim();
-            !rule_id.is_empty()
-                && candidate_models.iter().any(|candidate| {
-                    let candidate = candidate.trim();
-                    !candidate.is_empty() && candidate.eq_ignore_ascii_case(rule_id)
-                })
+    ) -> Option<(&'a str, &'a ChannelModelRateLimitRule)> {
+        self.model_rules.iter().find_map(|rule| {
+            rule.model_ids.iter().find_map(|rule_model_id| {
+                let rule_id = rule_model_id.trim();
+                if rule_id.is_empty() {
+                    return None;
+                }
+                candidate_models
+                    .iter()
+                    .any(|candidate| {
+                        let candidate = candidate.trim();
+                        !candidate.is_empty() && candidate.eq_ignore_ascii_case(rule_id)
+                    })
+                    .then_some((rule_id, rule))
+            })
         })
     }
 
@@ -274,8 +286,8 @@ impl ChannelRateLimitConfig {
     pub fn has_per_credential_limits(&self, candidate_models: &[&str]) -> bool {
         (self.has_channel_default_limits() && self.scope == RateLimitScope::PerCredential)
             || self
-                .find_model_rule(candidate_models)
-                .is_some_and(|rule| rule.scope == RateLimitScope::PerCredential)
+                .find_model_rule_match(candidate_models)
+                .is_some_and(|(_, rule)| rule.scope == RateLimitScope::PerCredential)
     }
 
     /// Resolve the active layers for one credential, in fixed order: channel
@@ -296,11 +308,11 @@ impl ChannelRateLimitConfig {
                 limits: self.limits(),
             });
         }
-        if let Some(rule) = self.find_model_rule(candidate_models) {
+        if let Some((matched_model_id, rule)) = self.find_model_rule_match(candidate_models) {
             let subject_key = match rule.scope {
-                RateLimitScope::Channel => model_channel_subject_key(&rule.model_id),
+                RateLimitScope::Channel => model_channel_subject_key(matched_model_id),
                 RateLimitScope::PerCredential => {
-                    model_credential_subject_key(&rule.model_id, credential_subject_key)
+                    model_credential_subject_key(matched_model_id, credential_subject_key)
                 }
             };
             layers.push(ResolvedRateLimitLayer {
@@ -340,32 +352,45 @@ pub fn normalize_rate_limit_config(
     let mut normalized_rules = Vec::with_capacity(config.model_rules.len());
     let mut seen_model_ids = HashSet::new();
     for rule in config.model_rules {
-        let model_id = rule.model_id.trim().to_string();
-        if model_id.is_empty() {
-            return Err("modelRules[].modelId cannot be empty".to_string());
+        let mut model_ids: Vec<String> = Vec::with_capacity(rule.model_ids.len());
+        let mut rule_seen_model_ids = HashSet::new();
+        for raw_model_id in &rule.model_ids {
+            let model_id = raw_model_id.trim().to_string();
+            if model_id.is_empty() {
+                return Err("modelRules[].modelIds cannot be empty".to_string());
+            }
+            if model_id.chars().any(char::is_control) {
+                return Err("modelRules[].modelIds cannot contain control characters".to_string());
+            }
+            let model_key = model_id.to_ascii_lowercase();
+            if !rule_seen_model_ids.insert(model_key.clone()) {
+                continue;
+            }
+            if !seen_model_ids.insert(model_key) {
+                return Err(format!("Duplicate rate limit modelId '{model_id}'"));
+            }
+            model_ids.push(model_id);
         }
-        if model_id.chars().any(char::is_control) {
-            return Err("modelRules[].modelId cannot contain control characters".to_string());
+        if model_ids.is_empty() {
+            return Err("modelRules[].modelIds cannot be empty".to_string());
         }
-        if !seen_model_ids.insert(model_id.to_ascii_lowercase()) {
-            return Err(format!("Duplicate rate limit modelId '{model_id}'"));
-        }
+        let rule_label = model_ids.join(", ");
         let mut limits = rule.limits();
         limits.normalize_fields();
         if limits.max_concurrent.is_none()
             && (limits.queue_size.is_some() || limits.queue_timeout_ms.is_some())
         {
             return Err(format!(
-                "modelRules['{model_id}'] queueSize and queueTimeoutMs require maxConcurrent to be set"
+                "modelRules['{rule_label}'] queueSize and queueTimeoutMs require maxConcurrent to be set"
             ));
         }
         if !limits.is_active() {
             return Err(format!(
-                "modelRules['{model_id}'] must configure at least one rate limit"
+                "modelRules['{rule_label}'] must configure at least one rate limit"
             ));
         }
         normalized_rules.push(ChannelModelRateLimitRule {
-            model_id,
+            model_ids,
             scope: limits.scope,
             window_mode: limits.window_mode,
             rpm: limits.rpm,
@@ -1439,7 +1464,12 @@ impl ChannelRateLimitRuntime {
         let model_rules: Vec<(String, RateLimitRuleLimits)> = config
             .model_rules
             .iter()
-            .map(|rule| (rule.model_id.trim().to_ascii_lowercase(), rule.limits()))
+            .flat_map(|rule| {
+                let limits = rule.limits();
+                rule.model_ids
+                    .iter()
+                    .map(move |model_id| (model_id.trim().to_ascii_lowercase(), limits.clone()))
+            })
             .collect();
         let mut desired_channel_scoped: HashMap<String, RateLimitRuleLimits> = HashMap::new();
         if let Some(limits) = channel_limits.as_ref() {
@@ -1871,8 +1901,8 @@ impl RuntimeShared {
         let channel_limits = config
             .has_channel_default_limits()
             .then(|| config.limits());
-        let model_rule = config.find_model_rule(candidate_models);
-        let model_limits = model_rule.map(ChannelModelRateLimitRule::limits);
+        let model_rule_match = config.find_model_rule_match(candidate_models);
+        let model_limits = model_rule_match.map(|(_, rule)| rule.limits());
 
         // Channel-scoped layers apply to every credential and are evaluated once.
         let mut fixed_max_ratio = 0.0_f64;
@@ -1888,13 +1918,13 @@ impl RuntimeShared {
                 fixed_rejections.push(rejection);
             }
         }
-        if let (Some(rule), Some(limits)) = (
-            model_rule.filter(|rule| rule.scope == RateLimitScope::Channel),
+        if let (Some((matched_model_id, _)), Some(limits)) = (
+            model_rule_match.filter(|(_, rule)| rule.scope == RateLimitScope::Channel),
             model_limits
                 .as_ref()
                 .filter(|limits| limits.scope == RateLimitScope::Channel),
         ) {
-            let subject_key = model_channel_subject_key(&rule.model_id);
+            let subject_key = model_channel_subject_key(matched_model_id);
             let evaluation =
                 self.evaluate_subject_limits_at(channel_id, &subject_key, limits, now);
             fixed_max_ratio = fixed_max_ratio.max(evaluation.max_ratio);
@@ -1922,8 +1952,8 @@ impl RuntimeShared {
         let channel_per_credential = channel_limits
             .as_ref()
             .filter(|limits| limits.scope == RateLimitScope::PerCredential);
-        let model_per_credential = model_rule
-            .filter(|rule| rule.scope == RateLimitScope::PerCredential)
+        let model_per_credential = model_rule_match
+            .filter(|(_, rule)| rule.scope == RateLimitScope::PerCredential)
             .zip(
                 model_limits
                     .as_ref()
@@ -1968,8 +1998,8 @@ impl RuntimeShared {
                     credential_rejections.push(rejection);
                 }
             }
-            if let Some((rule, limits)) = model_per_credential {
-                let subject_key = model_credential_subject_key(&rule.model_id, credential);
+            if let Some(((matched_model_id, _rule), limits)) = model_per_credential {
+                let subject_key = model_credential_subject_key(matched_model_id, credential);
                 let evaluation =
                     self.evaluate_subject_limits_at(channel_id, &subject_key, limits, now);
                 credential_ratio = credential_ratio.max(evaluation.max_ratio);
@@ -2185,14 +2215,14 @@ impl RuntimeShared {
             (None, Vec::new(), false)
         };
 
-        let models: Vec<ModelRateLimitStatus> = config
-            .model_rules
-            .iter()
-            .map(|rule| {
-                let limits = rule.limits();
-                match rule.scope {
+        let mut models: Vec<ModelRateLimitStatus> = Vec::new();
+        for rule in &config.model_rules {
+            let limits = rule.limits();
+            for model_id in &rule.model_ids {
+                let model_id = model_id.trim();
+                let status = match rule.scope {
                     RateLimitScope::Channel => {
-                        let subject_key = model_channel_subject_key(&rule.model_id);
+                        let subject_key = model_channel_subject_key(model_id);
                         let overall = self.subject_status_at(
                             channel_id,
                             &subject_key,
@@ -2202,7 +2232,7 @@ impl RuntimeShared {
                         );
                         let exhausted = overall.exhausted;
                         ModelRateLimitStatus {
-                            model_id: rule.model_id.clone(),
+                            model_id: model_id.to_string(),
                             scope: rule.scope,
                             window_mode: rule.window_mode,
                             exhausted,
@@ -2214,7 +2244,7 @@ impl RuntimeShared {
                         let model_subjects: Vec<SubjectRateLimitStatus> = subjects
                             .iter()
                             .map(|(subject_key, label)| {
-                                let key = model_credential_subject_key(&rule.model_id, subject_key);
+                                let key = model_credential_subject_key(model_id, subject_key);
                                 self.subject_status_at(
                                     channel_id,
                                     &key,
@@ -2227,7 +2257,7 @@ impl RuntimeShared {
                         let exhausted = !model_subjects.is_empty()
                             && model_subjects.iter().all(|subject| subject.exhausted);
                         ModelRateLimitStatus {
-                            model_id: rule.model_id.clone(),
+                            model_id: model_id.to_string(),
                             scope: rule.scope,
                             window_mode: rule.window_mode,
                             exhausted,
@@ -2235,9 +2265,10 @@ impl RuntimeShared {
                             subjects: model_subjects,
                         }
                     }
-                }
-            })
-            .collect();
+                };
+                models.push(status);
+            }
+        }
         let all_models_exhausted = !models.is_empty() && models.iter().all(|model| model.exhausted);
         let exhausted =
             channel_default_exhausted || (!has_channel_default && all_models_exhausted);
@@ -3518,18 +3549,29 @@ mod tests {
     fn normalize_rate_limit_config_validates_and_normalizes_model_rules() {
         let error = normalize_rate_limit_config(Some(ChannelRateLimitConfig {
             model_rules: vec![ChannelModelRateLimitRule {
-                model_id: "   ".to_string(),
+                model_ids: vec!["   ".to_string()],
                 rpm: Some(5),
                 ..Default::default()
             }],
             ..Default::default()
         }))
         .unwrap_err();
-        assert_eq!(error, "modelRules[].modelId cannot be empty");
+        assert_eq!(error, "modelRules[].modelIds cannot be empty");
 
         let error = normalize_rate_limit_config(Some(ChannelRateLimitConfig {
             model_rules: vec![ChannelModelRateLimitRule {
-                model_id: "gpt\n4".to_string(),
+                model_ids: Vec::new(),
+                rpm: Some(5),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }))
+        .unwrap_err();
+        assert_eq!(error, "modelRules[].modelIds cannot be empty");
+
+        let error = normalize_rate_limit_config(Some(ChannelRateLimitConfig {
+            model_rules: vec![ChannelModelRateLimitRule {
+                model_ids: vec!["gpt\n4".to_string()],
                 rpm: Some(5),
                 ..Default::default()
             }],
@@ -3541,12 +3583,12 @@ mod tests {
         let error = normalize_rate_limit_config(Some(ChannelRateLimitConfig {
             model_rules: vec![
                 ChannelModelRateLimitRule {
-                    model_id: "GPT-4".to_string(),
+                    model_ids: vec!["GPT-4".to_string()],
                     rpm: Some(1),
                     ..Default::default()
                 },
                 ChannelModelRateLimitRule {
-                    model_id: "gpt-4".to_string(),
+                    model_ids: vec!["claude".to_string(), "gpt-4".to_string()],
                     rpm: Some(2),
                     ..Default::default()
                 },
@@ -3558,7 +3600,7 @@ mod tests {
 
         let error = normalize_rate_limit_config(Some(ChannelRateLimitConfig {
             model_rules: vec![ChannelModelRateLimitRule {
-                model_id: "gpt-4".to_string(),
+                model_ids: vec!["gpt-4".to_string()],
                 queue_size: Some(2),
                 ..Default::default()
             }],
@@ -3569,7 +3611,7 @@ mod tests {
 
         let error = normalize_rate_limit_config(Some(ChannelRateLimitConfig {
             model_rules: vec![ChannelModelRateLimitRule {
-                model_id: "gpt-4".to_string(),
+                model_ids: vec!["gpt-4".to_string()],
                 rpm: Some(0),
                 max_concurrent: Some(0),
                 ..Default::default()
@@ -3585,7 +3627,11 @@ mod tests {
         let normalized = normalize_rate_limit_config(Some(ChannelRateLimitConfig {
             rpm: Some(0),
             model_rules: vec![ChannelModelRateLimitRule {
-                model_id: "  gpt-4  ".to_string(),
+                model_ids: vec![
+                    "  gpt-4  ".to_string(),
+                    "GPT-4".to_string(),
+                    "claude-opus-4-6".to_string(),
+                ],
                 scope: RateLimitScope::PerCredential,
                 window_mode: RateLimitWindowMode::Sliding,
                 rpm: Some(5),
@@ -3603,7 +3649,10 @@ mod tests {
         assert_eq!(normalized.rpm, None);
         assert_eq!(normalized.model_rules.len(), 1);
         let rule = &normalized.model_rules[0];
-        assert_eq!(rule.model_id, "gpt-4");
+        assert_eq!(
+            rule.model_ids,
+            vec!["gpt-4".to_string(), "claude-opus-4-6".to_string()]
+        );
         assert_eq!(rule.scope, RateLimitScope::PerCredential);
         assert_eq!(rule.window_mode, RateLimitWindowMode::Sliding);
         assert_eq!(rule.rpm, Some(5));
@@ -3613,44 +3662,71 @@ mod tests {
 
         let value = serde_json::to_value(&normalized).unwrap();
         assert!(value.get("rpm").is_none() || value["rpm"].is_null());
-        assert_eq!(value["modelRules"][0]["modelId"], "gpt-4");
+        assert_eq!(
+            value["modelRules"][0]["modelIds"],
+            serde_json::json!(["gpt-4", "claude-opus-4-6"])
+        );
+        assert!(value["modelRules"][0].get("modelId").is_none());
         assert_eq!(value["modelRules"][0]["scope"], "per_credential");
         assert_eq!(value["modelRules"][0]["windowMode"], "sliding");
         assert_eq!(value["modelRules"][0]["rpm"], 5);
 
-        // find_model_rule matches case-insensitively across aliases and ignores blanks.
+        // find_model_rule_match matches case-insensitively across aliases and ignores blanks.
         let rules_config = ChannelRateLimitConfig {
             model_rules: vec![
                 ChannelModelRateLimitRule {
-                    model_id: "gpt-4".to_string(),
+                    model_ids: vec!["gpt-4".to_string()],
                     rpm: Some(1),
                     ..Default::default()
                 },
                 ChannelModelRateLimitRule {
-                    model_id: "claude".to_string(),
+                    model_ids: vec!["claude".to_string()],
                     rpd: Some(1),
                     ..Default::default()
                 },
             ],
             ..Default::default()
         };
-        assert_eq!(
-            rules_config
-                .find_model_rule(&["", " ", "GPT-4"])
-                .unwrap()
-                .model_id,
-            "gpt-4"
-        );
-        assert_eq!(
-            rules_config
-                .find_model_rule(&["other", "Claude"])
-                .unwrap()
-                .model_id,
-            "claude"
-        );
-        assert!(rules_config.find_model_rule(&["other"]).is_none());
-        assert!(rules_config.find_model_rule(&[]).is_none());
+        let (matched, rule) = rules_config
+            .find_model_rule_match(&["", " ", "GPT-4"])
+            .unwrap();
+        assert_eq!(matched, "gpt-4");
+        assert_eq!(rule.rpm, Some(1));
+        let (matched, rule) = rules_config
+            .find_model_rule_match(&["other", "Claude"])
+            .unwrap();
+        assert_eq!(matched, "claude");
+        assert_eq!(rule.rpd, Some(1));
+        assert!(rules_config.find_model_rule_match(&["other"]).is_none());
+        assert!(rules_config.find_model_rule_match(&[]).is_none());
         assert!(!rules_config.has_per_credential_limits(&["gpt-4"]));
+
+        // One rule with several modelIds matches each concrete model and
+        // resolves its own independent bucket key.
+        let multi_rule_config = normalize_rate_limit_config(Some(ChannelRateLimitConfig {
+            model_rules: vec![ChannelModelRateLimitRule {
+                model_ids: vec![
+                    "claude-opus-4-6".to_string(),
+                    "claude-sonnet-4-6".to_string(),
+                ],
+                rph: Some(20),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }))
+        .unwrap()
+        .unwrap();
+        let (matched, _) = multi_rule_config
+            .find_model_rule_match(&["CLAUDE-SONNET-4-6"])
+            .unwrap();
+        assert_eq!(matched, "claude-sonnet-4-6");
+        let opus_layers = multi_rule_config.resolve_layers(&["claude-opus-4-6"], "acct:demo");
+        assert_eq!(opus_layers.len(), 1);
+        assert_eq!(opus_layers[0].subject_key, "model:claude-opus-4-6");
+        let sonnet_layers =
+            multi_rule_config.resolve_layers(&["claude-sonnet-4-6"], "acct:demo");
+        assert_eq!(sonnet_layers.len(), 1);
+        assert_eq!(sonnet_layers[0].subject_key, "model:claude-sonnet-4-6");
     }
 
     #[test]
@@ -3658,7 +3734,7 @@ mod tests {
         let (_dir, runtime) = runtime_in_tempdir();
         let config = normalize_rate_limit_config(Some(ChannelRateLimitConfig {
             model_rules: vec![ChannelModelRateLimitRule {
-                model_id: "gpt-4".to_string(),
+                model_ids: vec!["gpt-4".to_string()],
                 rpm: Some(2),
                 ..Default::default()
             }],
@@ -3722,7 +3798,7 @@ mod tests {
         let config = normalize_rate_limit_config(Some(ChannelRateLimitConfig {
             rpm: Some(5),
             model_rules: vec![ChannelModelRateLimitRule {
-                model_id: "gpt-4".to_string(),
+                model_ids: vec!["gpt-4".to_string()],
                 rpm: Some(2),
                 ..Default::default()
             }],
@@ -3821,7 +3897,7 @@ mod tests {
         let second = normalize_rate_limit_config(Some(ChannelRateLimitConfig {
             rpm: Some(1),
             model_rules: vec![ChannelModelRateLimitRule {
-                model_id: "gpt-4".to_string(),
+                model_ids: vec!["gpt-4".to_string()],
                 rpm: Some(5),
                 ..Default::default()
             }],
@@ -3868,7 +3944,7 @@ mod tests {
             scope: RateLimitScope::PerCredential,
             rpm: Some(1),
             model_rules: vec![ChannelModelRateLimitRule {
-                model_id: "gpt-4".to_string(),
+                model_ids: vec!["gpt-4".to_string()],
                 scope: RateLimitScope::PerCredential,
                 rpm: Some(1),
                 ..Default::default()
@@ -3944,7 +4020,7 @@ mod tests {
         let config = normalize_rate_limit_config(Some(ChannelRateLimitConfig {
             max_concurrent: Some(1),
             model_rules: vec![ChannelModelRateLimitRule {
-                model_id: "gpt-4".to_string(),
+                model_ids: vec!["gpt-4".to_string()],
                 max_concurrent: Some(1),
                 queue_size: Some(1),
                 queue_timeout_ms: Some(5000),
@@ -4026,12 +4102,12 @@ mod tests {
             rph: Some(5),
             model_rules: vec![
                 ChannelModelRateLimitRule {
-                    model_id: "gpt-4".to_string(),
+                    model_ids: vec!["gpt-4".to_string()],
                     rph: Some(2),
                     ..Default::default()
                 },
                 ChannelModelRateLimitRule {
-                    model_id: "claude".to_string(),
+                    model_ids: vec!["claude".to_string()],
                     scope: RateLimitScope::PerCredential,
                     rpm: Some(1),
                     rph: Some(1),
@@ -4143,7 +4219,7 @@ mod tests {
         let config = ChannelRateLimitConfig {
             max_concurrent: Some(1),
             model_rules: vec![ChannelModelRateLimitRule {
-                model_id: "gpt-4".to_string(),
+                model_ids: vec!["gpt-4".to_string()],
                 max_concurrent: Some(1),
                 ..Default::default()
             }],
@@ -4180,5 +4256,258 @@ mod tests {
         // Removing every concurrency limit drops the channel entry entirely.
         runtime.sync_channel_config("ch", None);
         assert!(lock_mutex(&runtime.shared.state).concurrency.is_empty());
+    }
+
+    #[test]
+    fn multi_model_rule_isolates_quota_per_model_and_status() {
+        let (_dir, runtime) = runtime_in_tempdir();
+        let config = normalize_rate_limit_config(Some(ChannelRateLimitConfig {
+            model_rules: vec![ChannelModelRateLimitRule {
+                model_ids: vec![
+                    "claude-opus-4-6".to_string(),
+                    "claude-sonnet-4-6".to_string(),
+                ],
+                rph: Some(1),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }))
+        .unwrap()
+        .unwrap();
+        let base = local_at(1_800_000_000);
+
+        let opus_layers = config.resolve_layers(&["claude-opus-4-6"], "acct:demo");
+        assert_eq!(opus_layers.len(), 1);
+        assert_eq!(opus_layers[0].subject_key, "model:claude-opus-4-6");
+        let opus_refs = layer_refs(&opus_layers);
+        runtime
+            .shared
+            .try_acquire_rate_layers_at("ch", &opus_refs, &base)
+            .unwrap();
+        let rejection = runtime
+            .shared
+            .try_acquire_rate_layers_at("ch", &opus_refs, &base)
+            .unwrap_err();
+        assert_eq!(rejection.dimension, RateLimitDimension::Rph);
+        assert!(
+            rejection.message.contains("Model 'claude-opus-4-6'"),
+            "{}",
+            rejection.message
+        );
+
+        // Exhausting opus does not consume sonnet's independent quota.
+        let sonnet_layers = config.resolve_layers(&["claude-sonnet-4-6"], "acct:demo");
+        assert_eq!(sonnet_layers.len(), 1);
+        assert_eq!(sonnet_layers[0].subject_key, "model:claude-sonnet-4-6");
+        let sonnet_refs = layer_refs(&sonnet_layers);
+        runtime
+            .shared
+            .try_acquire_rate_layers_at("ch", &sonnet_refs, &base)
+            .unwrap();
+
+        let status = runtime
+            .shared
+            .get_channel_status_at("ch", Some(&config), &[], &base);
+        assert_eq!(status.models.len(), 2);
+        assert_eq!(status.models[0].model_id, "claude-opus-4-6");
+        assert!(status.models[0].exhausted);
+        assert_eq!(
+            status.models[0]
+                .overall
+                .as_ref()
+                .unwrap()
+                .rph
+                .as_ref()
+                .unwrap()
+                .current,
+            1
+        );
+        assert_eq!(status.models[1].model_id, "claude-sonnet-4-6");
+        assert!(status.models[1].exhausted);
+        assert_eq!(
+            status.models[1]
+                .overall
+                .as_ref()
+                .unwrap()
+                .rph
+                .as_ref()
+                .unwrap()
+                .current,
+            1
+        );
+        assert!(status.exhausted, "all model buckets are exhausted");
+
+        // Resetting one model bucket leaves the sibling untouched.
+        runtime
+            .reset_channel("ch", Some("model:claude-opus-4-6"))
+            .unwrap();
+        let status = runtime
+            .shared
+            .get_channel_status_at("ch", Some(&config), &[], &base);
+        assert!(!status.models[0].exhausted);
+        assert!(status.models[1].exhausted);
+        assert!(!status.exhausted);
+
+        // Evaluation follows the concrete matched model only.
+        let opus_eval = runtime
+            .shared
+            .evaluate_channel_for_models_at("ch", &config, &[], &["claude-opus-4-6"], &base);
+        assert!(!opus_eval.exhausted);
+        let sonnet_eval = runtime
+            .shared
+            .evaluate_channel_for_models_at("ch", &config, &[], &["claude-sonnet-4-6"], &base);
+        assert!(sonnet_eval.exhausted);
+    }
+
+    #[tokio::test]
+    async fn multi_model_rule_syncs_independent_concurrency_limiters() {
+        let (_dir, runtime) = runtime_in_tempdir();
+        let config = normalize_rate_limit_config(Some(ChannelRateLimitConfig {
+            model_rules: vec![ChannelModelRateLimitRule {
+                model_ids: vec!["model-a".to_string(), "model-b".to_string()],
+                max_concurrent: Some(1),
+                queue_timeout_ms: Some(10),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }))
+        .unwrap()
+        .unwrap();
+        runtime.sync_channel_config("ch", Some(&config));
+        {
+            let guard = lock_mutex(&runtime.shared.state);
+            let mut keys: Vec<String> = guard.concurrency["ch"].keys().cloned().collect();
+            keys.sort();
+            assert_eq!(
+                keys,
+                vec!["model:model-a".to_string(), "model:model-b".to_string()]
+            );
+        }
+
+        let layers_a = config.resolve_layers(&["model-a"], "");
+        let refs_a = layer_refs(&layers_a);
+        let permit_a = runtime
+            .acquire_concurrency_layers("ch", &refs_a)
+            .await
+            .unwrap();
+        let rejection = runtime
+            .acquire_concurrency_layers("ch", &refs_a)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            rejection.dimension,
+            RateLimitDimension::ConcurrencyQueueTimeout
+        );
+
+        // Model B has its own limiter and is not blocked by model A.
+        let layers_b = config.resolve_layers(&["model-b"], "");
+        let refs_b = layer_refs(&layers_b);
+        let permit_b = runtime
+            .acquire_concurrency_layers("ch", &refs_b)
+            .await
+            .unwrap();
+        drop(permit_a);
+        drop(permit_b);
+
+        let status = runtime.get_channel_status("ch", Some(&config), &[]);
+        assert_eq!(status.models.len(), 2);
+        assert_eq!(status.models[0].model_id, "model-a");
+        assert_eq!(status.models[1].model_id, "model-b");
+
+        // Removing the rule cleans up every model limiter entry.
+        runtime.sync_channel_config("ch", None);
+        assert!(lock_mutex(&runtime.shared.state).concurrency.is_empty());
+    }
+
+    #[test]
+    fn multi_model_rule_persistence_and_reset_are_independent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("channel-rate-limit-state.json");
+        let runtime = ChannelRateLimitRuntime::new(path.clone());
+        let config = normalize_rate_limit_config(Some(ChannelRateLimitConfig {
+            model_rules: vec![ChannelModelRateLimitRule {
+                model_ids: vec!["model-a".to_string(), "model-b".to_string()],
+                window_mode: RateLimitWindowMode::Sliding,
+                rph: Some(2),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }))
+        .unwrap()
+        .unwrap();
+        let now = Local::now();
+        let layers_a = config.resolve_layers(&["model-a"], "");
+        let refs_a = layer_refs(&layers_a);
+        for _ in 0..2 {
+            runtime
+                .shared
+                .try_acquire_rate_layers_at("ch", &refs_a, &now)
+                .unwrap();
+        }
+        let layers_b = config.resolve_layers(&["model-b"], "");
+        let refs_b = layer_refs(&layers_b);
+        runtime
+            .shared
+            .try_acquire_rate_layers_at("ch", &refs_b, &now)
+            .unwrap();
+        runtime.flush().unwrap();
+
+        let reloaded = ChannelRateLimitRuntime::new(path.clone());
+        let status = reloaded.get_channel_status("ch", Some(&config), &[]);
+        assert_eq!(status.models.len(), 2);
+        assert_eq!(
+            status.models[0]
+                .overall
+                .as_ref()
+                .unwrap()
+                .rph
+                .as_ref()
+                .unwrap()
+                .current,
+            2
+        );
+        assert!(status.models[0].exhausted);
+        assert_eq!(
+            status.models[1]
+                .overall
+                .as_ref()
+                .unwrap()
+                .rph
+                .as_ref()
+                .unwrap()
+                .current,
+            1
+        );
+        assert!(!status.models[1].exhausted);
+
+        // Single-subject reset clears only model-a and persists.
+        reloaded
+            .reset_channel("ch", Some("model:model-a"))
+            .unwrap();
+        let reloaded_again = ChannelRateLimitRuntime::new(path);
+        let status = reloaded_again.get_channel_status("ch", Some(&config), &[]);
+        assert_eq!(
+            status.models[0]
+                .overall
+                .as_ref()
+                .unwrap()
+                .rph
+                .as_ref()
+                .unwrap()
+                .current,
+            0
+        );
+        assert_eq!(
+            status.models[1]
+                .overall
+                .as_ref()
+                .unwrap()
+                .rph
+                .as_ref()
+                .unwrap()
+                .current,
+            1
+        );
+        assert!(!status.models[1].exhausted);
     }
 }

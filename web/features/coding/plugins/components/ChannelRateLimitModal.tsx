@@ -282,15 +282,17 @@ const ChannelRateLimitModal: React.FC<ChannelRateLimitModalProps> = ({
     modelStatus: ModelRateLimitStatus,
   ): ChannelModelRateLimitRule => {
     const normalizedModelId = modelStatus.modelId.trim().toLowerCase();
-    const matched = modelRules.find(
-      (rule) => rule.modelId.trim().toLowerCase() === normalizedModelId,
-    );
+    const matched = modelRules.find((rule) => (
+      (rule.modelIds ?? []).some(
+        (modelId) => modelId.trim().toLowerCase() === normalizedModelId,
+      )
+    ));
     if (matched) {
       return matched;
     }
     const subject = modelStatus.overall ?? modelStatus.subjects[0] ?? null;
     return {
-      modelId: modelStatus.modelId,
+      modelIds: [modelStatus.modelId],
       scope: modelStatus.scope,
       windowMode: modelStatus.windowMode,
       rpm: subject?.rpm?.limit ?? null,

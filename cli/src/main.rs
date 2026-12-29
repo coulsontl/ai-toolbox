@@ -6911,11 +6911,21 @@ fn format_rate_limit_config_lines(prefix: &str, config: &Map<String, Value>) -> 
     )];
     if let Some(rules) = config.get("modelRules").and_then(Value::as_array) {
         for rule in rules.iter().filter_map(Value::as_object) {
-            let model_id = text(rule.get("modelId"));
+            let model_ids = rule
+                .get("modelIds")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
             let rule_scope = text(rule.get("scope"));
             let rule_window = text(rule.get("windowMode"));
             lines.push(format!(
-                "  model {model_id}: {} (scope={rule_scope}, window={rule_window})",
+                "  model {model_ids}: {} (scope={rule_scope}, window={rule_window})",
                 format_rate_limit_config_dimensions(rule)
             ));
         }
@@ -18915,7 +18925,10 @@ mod tests {
 
         let model_rules_response = json!({
             "channelId": "custom-1",
-            "rateLimit": { "rpm": 60, "modelRules": [{ "modelId": "gpt-4", "rpm": 5 }] }
+            "rateLimit": {
+                "rpm": 60,
+                "modelRules": [{ "modelIds": ["gpt-4", "claude-opus-4-6"], "rpm": 5 }]
+            }
         });
         let (value, request) = run_plugin_mock(
             &[
@@ -18925,7 +18938,7 @@ mod tests {
                 "--rpm",
                 "60",
                 "--model-rules-json",
-                r#"[{"modelId":"gpt-4","rpm":5}]"#,
+                r#"[{"modelIds":["gpt-4","claude-opus-4-6"],"rpm":5}]"#,
             ],
             model_rules_response.clone(),
         );
@@ -18937,7 +18950,7 @@ mod tests {
             body,
             json!({
                 "rpm": 60,
-                "modelRules": [{ "modelId": "gpt-4", "rpm": 5 }]
+                "modelRules": [{ "modelIds": ["gpt-4", "claude-opus-4-6"], "rpm": 5 }]
             })
         );
 
@@ -19012,7 +19025,7 @@ mod tests {
                 "set",
                 "custom-1",
                 "--model-rules-json",
-                r#"[{"modelId":"gpt-4","rpm":5}]"#,
+                r#"[{"modelIds":["gpt-4","claude-opus-4-6"],"rpm":5}]"#,
             ],
             vec!["set", "custom-1", "--rpm", "10", "--model-rules-json", "[]"],
         ] {
@@ -19033,11 +19046,17 @@ mod tests {
                 "rpm": 60,
                 "modelRules": [
                     {
-                        "modelId": "gpt-4",
+                        "modelIds": ["gpt-4"],
                         "scope": "per_credential",
                         "windowMode": "sliding",
                         "rpm": 5,
                         "maxConcurrent": 2
+                    },
+                    {
+                        "modelIds": ["gpt-5.4", "claude-opus-4-6"],
+                        "scope": "channel",
+                        "windowMode": "fixed",
+                        "rpm": 10
                     }
                 ]
             },
@@ -19072,6 +19091,12 @@ mod tests {
         assert!(text.contains("config:         rpm=60 (scope=channel, window=fixed)"), "{text}");
         assert!(
             text.contains("model gpt-4: rpm=5 maxConcurrent=2 (scope=per_credential, window=sliding)"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "model gpt-5.4, claude-opus-4-6: rpm=10 (scope=channel, window=fixed)"
+            ),
             "{text}"
         );
         assert!(text.contains("overall:        channel: rpm=1/60"), "{text}");

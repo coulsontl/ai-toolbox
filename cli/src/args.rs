@@ -463,7 +463,7 @@ pub enum PluginRateLimitCommand {
         /// Per-request queue wait timeout in milliseconds
         #[arg(long, value_name = "MS")]
         queue_timeout_ms: Option<u64>,
-        /// Per-model rate limit rules as a JSON array, e.g. '[{"modelId":"gpt-4","rpm":5}]'
+        /// Per-model rate limit rules as a JSON array, e.g. '[{"modelIds":["gpt-4","claude"],"rpm":5}]'
         #[arg(long, value_name = "JSON")]
         model_rules_json: Option<String>,
         /// Clear the channel's rate limit configuration
@@ -7505,7 +7505,7 @@ mod tests {
             "--queue-timeout-ms",
             "30000",
             "--model-rules-json",
-            r#"[{"modelId":"gpt-4","rpm":5}]"#,
+            r#"[{"modelIds":["gpt-4","claude"],"rpm":5}]"#,
         ])
         else {
             panic!("expected `plugin rate-limit set`");
@@ -7522,7 +7522,7 @@ mod tests {
         assert_eq!(queue_timeout_ms, Some(30000));
         assert_eq!(
             model_rules_json.as_deref(),
-            Some(r#"[{"modelId":"gpt-4","rpm":5}]"#)
+            Some(r#"[{"modelIds":["gpt-4","claude"],"rpm":5}]"#)
         );
         assert!(!clear);
 

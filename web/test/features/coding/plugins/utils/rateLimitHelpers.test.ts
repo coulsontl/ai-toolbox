@@ -14,6 +14,7 @@ import {
   createEmptyRateLimitDraft,
   draftToRateLimitConfig,
   draftToRateLimitPayload,
+  findMissingModelIds,
   formatModelRuleSummaryChips,
   formatRateLimitSummaryChips,
   formatRateLimitValidationError,
@@ -22,22 +23,29 @@ import {
   getRateLimitSeverity,
   hasActiveRateLimit,
   isModelRuleMissingFromChannel,
+  normalizeModelIds,
   rateLimitConfigToDraft,
   validateModelRateLimitRule,
   validateRateLimitDraft,
   type ChannelModelRateLimitDraft,
 } from '../../../../../features/coding/plugins/utils/rateLimitHelpers.ts';
 
-const fakeT = ((key: string, options?: { field?: string }) => (
-  options?.field ? `${key}|${options.field}` : key
-)) as unknown as Parameters<typeof formatRateLimitValidationError>[0];
+const fakeT = ((key: string, options?: { field?: string; modelId?: string }) => {
+  if (options?.field) {
+    return `${key}|${options.field}`;
+  }
+  if (options?.modelId) {
+    return `${key}|${options.modelId}`;
+  }
+  return key;
+}) as unknown as Parameters<typeof formatRateLimitValidationError>[0];
 
 function modelRuleDraft(
   patch: Partial<ChannelModelRateLimitDraft> = {},
 ): ChannelModelRateLimitDraft {
   return {
     id: patch.id ?? 'rule-1',
-    modelId: 'gpt-4o',
+    modelIds: ['gpt-4o'],
     scope: 'channel',
     windowMode: 'fixed',
     rpm: '',
@@ -95,22 +103,32 @@ test('createEmptyModelRateLimitDraft creates unique ids and accepts overrides', 
   const first = createEmptyModelRateLimitDraft();
   const second = createEmptyModelRateLimitDraft();
   assert.notEqual(first.id, second.id);
-  assert.equal(first.modelId, '');
+  assert.deepEqual(first.modelIds, []);
   assert.equal(first.scope, 'channel');
   assert.equal(first.windowMode, 'fixed');
   assert.equal(first.rpm, '');
   const custom = createEmptyModelRateLimitDraft({
     id: 'fixed-id',
-    modelId: 'gpt-4o',
+    modelIds: ['gpt-4o'],
     scope: 'per_credential',
     windowMode: 'sliding',
     rpm: '5',
   });
   assert.equal(custom.id, 'fixed-id');
-  assert.equal(custom.modelId, 'gpt-4o');
+  assert.deepEqual(custom.modelIds, ['gpt-4o']);
   assert.equal(custom.scope, 'per_credential');
   assert.equal(custom.windowMode, 'sliding');
   assert.equal(custom.rpm, '5');
+});
+
+test('normalizeModelIds trims, drops blanks and dedupes case-insensitively preserving order', () => {
+  assert.deepEqual(
+    normalizeModelIds([' gpt-4o ', '', 'GPT-4O', 'claude', '   ', 'claude']),
+    ['gpt-4o', 'claude'],
+  );
+  assert.deepEqual(normalizeModelIds([]), []);
+  assert.deepEqual(normalizeModelIds(null), []);
+  assert.deepEqual(normalizeModelIds(undefined), []);
 });
 
 test('rateLimitConfigToDraft maps numbers to strings and zero/null to blank', () => {
@@ -138,13 +156,13 @@ test('rateLimitConfigToDraft maps numbers to strings and zero/null to blank', ()
   assert.deepEqual(draft.modelRules, []);
 });
 
-test('rateLimitConfigToDraft maps model rules and skips blank model ids', () => {
+test('rateLimitConfigToDraft maps model rules and skips empty model ids', () => {
   const draft = rateLimitConfigToDraft({
     scope: 'channel',
     windowMode: 'fixed',
     modelRules: [
       {
-        modelId: ' gpt-4o ',
+        modelIds: [' gpt-4o ', 'GPT-4O', 'claude'],
         scope: 'per_credential',
         windowMode: 'sliding',
         rpm: 5,
@@ -155,13 +173,13 @@ test('rateLimitConfigToDraft maps model rules and skips blank model ids', () => 
         queueSize: 3,
         queueTimeoutMs: 500,
       },
-      { modelId: '   ', scope: 'channel', windowMode: 'fixed', rpm: 10 },
+      { modelIds: ['   ', ''], scope: 'channel', windowMode: 'fixed', rpm: 10 },
     ],
   });
   assert.equal(draft.modelRules.length, 1);
   const [rule] = draft.modelRules;
   assert.equal(rule.id, 'saved-model-rule-0');
-  assert.equal(rule.modelId, 'gpt-4o');
+  assert.deepEqual(rule.modelIds, ['gpt-4o', 'claude']);
   assert.equal(rule.scope, 'per_credential');
   assert.equal(rule.windowMode, 'sliding');
   assert.equal(rule.rpm, '5');
@@ -218,18 +236,18 @@ test('draftToRateLimitConfig keeps valid model rules when channel defaults are e
     modelRules: [
       modelRuleDraft({
         id: 'rule-1',
-        modelId: ' gpt-4o ',
+        modelIds: [' gpt-4o '],
         rpm: '5',
         rph: '0',
         maxConcurrent: '2',
         queueSize: '3',
         queueTimeoutMs: '500',
       }),
-      modelRuleDraft({ id: 'rule-2', modelId: '', rpm: '10' }),
-      modelRuleDraft({ id: 'rule-3', modelId: 'claude', rpm: '0' }),
+      modelRuleDraft({ id: 'rule-2', modelIds: [], rpm: '10' }),
+      modelRuleDraft({ id: 'rule-3', modelIds: ['claude'], rpm: '0' }),
       modelRuleDraft({
         id: 'rule-4',
-        modelId: 'gemini',
+        modelIds: ['gemini', 'GEMINI', 'claude-sonnet'],
         scope: 'per_credential',
         windowMode: 'sliding',
         tpm: '12000',
@@ -250,7 +268,7 @@ test('draftToRateLimitConfig keeps valid model rules when channel defaults are e
     queueTimeoutMs: null,
     modelRules: [
       {
-        modelId: 'gpt-4o',
+        modelIds: ['gpt-4o'],
         scope: 'channel',
         windowMode: 'fixed',
         rpm: 5,
@@ -262,7 +280,7 @@ test('draftToRateLimitConfig keeps valid model rules when channel defaults are e
         queueTimeoutMs: 500,
       },
       {
-        modelId: 'gemini',
+        modelIds: ['gemini', 'claude-sonnet'],
         scope: 'per_credential',
         windowMode: 'sliding',
         rpm: null,
@@ -279,7 +297,7 @@ test('draftToRateLimitConfig keeps valid model rules when channel defaults are e
 
 test('draftToRateLimitConfig round-trips a config with channel defaults and model rules', () => {
   const rule: ChannelModelRateLimitRule = {
-    modelId: 'gpt-4o',
+    modelIds: ['gpt-4o', 'claude'],
     scope: 'channel',
     windowMode: 'fixed',
     rpm: 5,
@@ -336,11 +354,11 @@ test('draftToRateLimitPayload always returns an object so updates can clear', ()
 
   const modelOnly = draftToRateLimitPayload({
     ...createEmptyRateLimitDraft(),
-    modelRules: [modelRuleDraft({ modelId: 'gpt-4o', rpm: '5' })],
+    modelRules: [modelRuleDraft({ modelIds: ['gpt-4o', 'claude'], rpm: '5' })],
   });
   assert.equal(modelOnly.rpm, null);
   assert.equal(modelOnly.modelRules?.length, 1);
-  assert.equal(modelOnly.modelRules?.[0].modelId, 'gpt-4o');
+  assert.deepEqual(modelOnly.modelRules?.[0].modelIds, ['gpt-4o', 'claude']);
   assert.equal(modelOnly.modelRules?.[0].rpm, 5);
 });
 
@@ -403,19 +421,32 @@ test('validateRateLimitDraft validates model rules and points at the rule index'
   });
 
   assert.deepEqual(
-    validateRateLimitDraft(withRules(modelRuleDraft({ modelId: '   ', rpm: '5' }))),
-    { code: 'model_id_required', ruleIndex: 0 },
+    validateRateLimitDraft(withRules(modelRuleDraft({ modelIds: ['   '], rpm: '5' }))),
+    { code: 'model_ids_required', ruleIndex: 0 },
   );
   assert.deepEqual(
-    validateRateLimitDraft(withRules(modelRuleDraft({ modelId: '' }))),
-    { code: 'model_id_required', ruleIndex: 0 },
+    validateRateLimitDraft(withRules(modelRuleDraft({ modelIds: [] }))),
+    { code: 'model_ids_required', ruleIndex: 0 },
   );
   assert.deepEqual(
     validateRateLimitDraft(withRules(
-      modelRuleDraft({ id: 'r1', modelId: 'gpt-4o', rpm: '5' }),
-      modelRuleDraft({ id: 'r2', modelId: 'GPT-4O', rpm: '5' }),
+      modelRuleDraft({ id: 'r1', modelIds: ['gpt-4o'], rpm: '5' }),
+      modelRuleDraft({ id: 'r2', modelIds: ['GPT-4O'], rpm: '5' }),
     )),
-    { code: 'duplicate_model_id', ruleIndex: 1 },
+    { code: 'duplicate_model_id', ruleIndex: 1, modelId: 'GPT-4O' },
+  );
+  assert.deepEqual(
+    validateRateLimitDraft(withRules(
+      modelRuleDraft({ id: 'r1', modelIds: ['gpt-4o', 'claude'], rpm: '5' }),
+      modelRuleDraft({ id: 'r2', modelIds: ['gemini', 'CLAUDE'], rpm: '5' }),
+    )),
+    { code: 'duplicate_model_id', ruleIndex: 1, modelId: 'CLAUDE' },
+  );
+  assert.equal(
+    validateRateLimitDraft(withRules(
+      modelRuleDraft({ id: 'r1', modelIds: ['gpt-4o', 'GPT-4O'], rpm: '5' }),
+    )),
+    null,
   );
   assert.deepEqual(
     validateRateLimitDraft(withRules(modelRuleDraft({ rpm: '-2' }))),
@@ -443,15 +474,15 @@ test('validateRateLimitDraft validates model rules and points at the rule index'
   );
   assert.equal(
     validateRateLimitDraft(withRules(
-      modelRuleDraft({ id: 'r1', modelId: 'gpt-4o', rpm: '5' }),
-      modelRuleDraft({ id: 'r2', modelId: 'claude', maxConcurrent: '2', queueSize: '3' }),
+      modelRuleDraft({ id: 'r1', modelIds: ['gpt-4o', 'claude'], rpm: '5' }),
+      modelRuleDraft({ id: 'r2', modelIds: ['gemini'], maxConcurrent: '2', queueSize: '3' }),
     )),
     null,
   );
 
   const draft = withRules(
-    modelRuleDraft({ id: 'r1', modelId: 'gpt-4o', rpm: '5' }),
-    modelRuleDraft({ id: 'r2', modelId: 'claude', rpm: '' }),
+    modelRuleDraft({ id: 'r1', modelIds: ['gpt-4o'], rpm: '5' }),
+    modelRuleDraft({ id: 'r2', modelIds: ['claude'], rpm: '' }),
   );
   assert.equal(validateModelRateLimitRule(draft, 0), null);
   assert.deepEqual(validateModelRateLimitRule(draft, 1), {
@@ -488,9 +519,30 @@ test('hasActiveRateLimit detects any positive limiter', () => {
     hasActiveRateLimit({
       scope: 'channel',
       windowMode: 'fixed',
-      modelRules: [{ modelId: 'gpt-4o', scope: 'channel', windowMode: 'fixed', rpm: 5 }],
+      modelRules: [{
+        modelIds: ['gpt-4o', 'claude'],
+        scope: 'channel',
+        windowMode: 'fixed',
+        rpm: 5,
+      }],
     }),
     true,
+  );
+  assert.equal(
+    hasActiveRateLimit({
+      scope: 'channel',
+      windowMode: 'fixed',
+      modelRules: [{ modelIds: [], scope: 'channel', windowMode: 'fixed', rpm: 5 }],
+    }),
+    false,
+  );
+  assert.equal(
+    hasActiveRateLimit({
+      scope: 'channel',
+      windowMode: 'fixed',
+      modelRules: [{ modelIds: ['   '], scope: 'channel', windowMode: 'fixed', rpm: 5 }],
+    }),
+    false,
   );
   assert.equal(
     hasActiveRateLimit({ scope: 'channel', windowMode: 'fixed', modelRules: [] }),
@@ -517,6 +569,28 @@ test('isModelRuleMissingFromChannel matches id and apiId case-insensitively', ()
   assert.equal(isModelRuleMissingFromChannel('gpt-4o-mini', models), true);
   assert.equal(isModelRuleMissingFromChannel('x', [{ id: 'a', apiId: '' }]), true);
   assert.equal(isModelRuleMissingFromChannel('api-model', [{ id: 'a', apiId: 'api-model' }]), false);
+});
+
+test('findMissingModelIds returns no missing ids when the model list is unknown or empty', () => {
+  assert.deepEqual(findMissingModelIds(['gpt-4o']), []);
+  assert.deepEqual(findMissingModelIds(['gpt-4o'], []), []);
+  assert.deepEqual(findMissingModelIds([], [{ id: 'gpt-4o' }]), []);
+  assert.deepEqual(findMissingModelIds(['  ', ''], [{ id: 'gpt-4o' }]), []);
+});
+
+test('findMissingModelIds reports only the subset absent from the channel models', () => {
+  const models = [
+    { id: 'gpt-4o', apiId: 'openai/gpt-4o' },
+    { id: 'claude-sonnet', apiId: '' },
+  ];
+  assert.deepEqual(
+    findMissingModelIds([' GPT-4O ', 'openai/gpt-4o', 'claude-sonnet'], models),
+    [],
+  );
+  assert.deepEqual(
+    findMissingModelIds(['gpt-4o', 'removed-model', 'CLAUDE-SONNET', 'gone'], models),
+    ['removed-model', 'gone'],
+  );
 });
 
 test('formatResetCountdown renders compact s/m/h/d durations', () => {
@@ -622,9 +696,9 @@ test('formatRateLimitSummaryChips falls back to config for per-credential scope'
   assert.deepEqual(subjectChips.map((chip) => chip.text), ['RPM 3/10']);
 });
 
-test('formatRateLimitSummaryChips appends a model rule count chip', () => {
+test('formatRateLimitSummaryChips appends a model count chip', () => {
   const rule: ChannelModelRateLimitRule = {
-    modelId: 'gpt-4o',
+    modelIds: ['gpt-4o', 'claude'],
     scope: 'channel',
     windowMode: 'fixed',
     rpm: 5,
@@ -632,20 +706,22 @@ test('formatRateLimitSummaryChips appends a model rule count chip', () => {
   const modelOnlyConfig: ChannelRateLimitConfig = {
     scope: 'channel',
     windowMode: 'fixed',
-    modelRules: [rule, { ...rule, modelId: 'claude' }],
+    modelRules: [rule, { ...rule, modelIds: ['gemini'] }],
   };
   const modelOnlyChips = formatRateLimitSummaryChips(modelOnlyConfig, null);
-  assert.deepEqual(modelOnlyChips.map((chip) => chip.text), ['2 个模型限流']);
+  assert.deepEqual(modelOnlyChips.map((chip) => chip.text), ['3 个模型限流']);
   assert.equal(modelOnlyChips[0].key, 'modelRules');
+  assert.equal(modelOnlyChips[0].limit, 3);
   assert.equal(modelOnlyChips[0].warning, false);
   assert.deepEqual(
-    formatRateLimitSummaryChips(modelOnlyConfig, null, { modelRules: '{{count}} model rules' })
-      .map((chip) => chip.text),
-    ['2 model rules'],
+    formatRateLimitSummaryChips(modelOnlyConfig, null, {
+      modelRules: '{{count}} models limited',
+    }).map((chip) => chip.text),
+    ['3 models limited'],
   );
 
   const combined = formatRateLimitSummaryChips({ ...modelOnlyConfig, rpm: 30 }, null);
-  assert.deepEqual(combined.map((chip) => chip.text), ['RPM 30', '2 个模型限流']);
+  assert.deepEqual(combined.map((chip) => chip.text), ['RPM 30', '3 个模型限流']);
 
   const statusOnly: ChannelRateLimitStatus = {
     channelId: 'custom-a',
@@ -688,7 +764,7 @@ test('formatRateLimitSummaryChips appends a model rule count chip', () => {
 
 test('formatModelRuleSummaryChips shows config limits and live model counters', () => {
   const rule: ChannelModelRateLimitRule = {
-    modelId: 'gpt-4o',
+    modelIds: ['gpt-4o'],
     scope: 'channel',
     windowMode: 'fixed',
     rpm: 5,
@@ -798,7 +874,7 @@ test('getRateLimitSeverity classifies none, normal, warning and exhausted', () =
 
 test('getRateLimitSeverity inspects per-model live statuses', () => {
   const rule: ChannelModelRateLimitRule = {
-    modelId: 'gpt-4o',
+    modelIds: ['gpt-4o'],
     scope: 'channel',
     windowMode: 'fixed',
     rpm: 5,
@@ -924,12 +1000,16 @@ test('formatRateLimitValidationError maps issues to localized keys and field lab
     'plugins.accounts.rateLimit.errors.queueTimeoutRequiresConcurrency',
   );
   assert.equal(
-    formatRateLimitValidationError(fakeT, { code: 'model_id_required', ruleIndex: 0 }),
-    'plugins.accounts.rateLimit.errors.modelIdRequired',
+    formatRateLimitValidationError(fakeT, { code: 'model_ids_required', ruleIndex: 0 }),
+    'plugins.accounts.rateLimit.errors.modelIdsRequired',
   );
   assert.equal(
-    formatRateLimitValidationError(fakeT, { code: 'duplicate_model_id', ruleIndex: 1 }),
-    'plugins.accounts.rateLimit.errors.duplicateModelId',
+    formatRateLimitValidationError(fakeT, {
+      code: 'duplicate_model_id',
+      ruleIndex: 1,
+      modelId: 'gpt-4o',
+    }),
+    'plugins.accounts.rateLimit.errors.duplicateModelId|gpt-4o',
   );
   assert.equal(
     formatRateLimitValidationError(fakeT, { code: 'model_rule_limit_required', ruleIndex: 0 }),

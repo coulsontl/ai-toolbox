@@ -39,7 +39,7 @@ const RATE_LIMIT_FIELDS: [&str; 10] = [
 ];
 
 const MODEL_RATE_LIMIT_RULE_FIELDS: [&str; 10] = [
-    "modelId",
+    "modelIds",
     "scope",
     "windowMode",
     "rpm",
@@ -321,13 +321,33 @@ fn parse_model_rule_item(value: &Value, index: usize) -> ApiResult<ChannelModelR
         )));
     };
     reject_unknown_fields(object, &MODEL_RATE_LIMIT_RULE_FIELDS, "rate limit model rule")?;
-    let model_id = match object.get("modelId") {
-        None | Some(Value::Null) => String::new(),
-        Some(Value::String(raw)) => raw.clone(),
+    let model_ids = match object.get("modelIds") {
+        Some(Value::Array(items)) if !items.is_empty() => {
+            let mut model_ids = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(raw) = item.as_str() else {
+                    return Err(ApiError::bad_request(format!(
+                        "'modelRules[{index}].modelIds' must be an array of strings"
+                    )));
+                };
+                model_ids.push(raw.to_string());
+            }
+            model_ids
+        }
+        Some(Value::Array(_)) => {
+            return Err(ApiError::bad_request(format!(
+                "'modelRules[{index}].modelIds' must not be empty"
+            )));
+        }
         Some(_) => {
             return Err(ApiError::bad_request(format!(
-                "'modelRules[{index}].modelId' must be a string"
-            )))
+                "'modelRules[{index}].modelIds' must be a non-empty array of strings"
+            )));
+        }
+        None => {
+            return Err(ApiError::bad_request(format!(
+                "'modelRules[{index}].modelIds' is required"
+            )));
         }
     };
     let scope = parse_scope_field(object.get("scope"), &format!("modelRules[{index}].scope"))?;
@@ -336,7 +356,7 @@ fn parse_model_rule_item(value: &Value, index: usize) -> ApiResult<ChannelModelR
         &format!("modelRules[{index}].windowMode"),
     )?;
     Ok(ChannelModelRateLimitRule {
-        model_id,
+        model_ids,
         scope,
         window_mode,
         rpm: parse_optional_u64(object, "rpm")?,
@@ -589,7 +609,7 @@ mod tests {
         let parsed = parse_rate_limit_body(&json!({
             "modelRules": [
                 {
-                    "modelId": "  gpt-4  ",
+                    "modelIds": ["  gpt-4  ", "claude-opus", "GPT-4"],
                     "scope": "per_credential",
                     "windowMode": "sliding",
                     "rpm": 5,
@@ -599,7 +619,7 @@ mod tests {
                     "queueTimeoutMs": 3000,
                 },
                 {
-                    "modelId": "claude",
+                    "modelIds": ["claude"],
                     "rpd": 100,
                 },
             ],
@@ -612,7 +632,7 @@ mod tests {
         assert_eq!(
             parsed.model_rules[0],
             ChannelModelRateLimitRule {
-                model_id: "gpt-4".to_string(),
+                model_ids: vec!["gpt-4".to_string(), "claude-opus".to_string()],
                 scope: RateLimitScope::PerCredential,
                 window_mode: RateLimitWindowMode::Sliding,
                 rpm: Some(5),
@@ -627,7 +647,7 @@ mod tests {
         assert_eq!(
             parsed.model_rules[1],
             ChannelModelRateLimitRule {
-                model_id: "claude".to_string(),
+                model_ids: vec!["claude".to_string()],
                 scope: RateLimitScope::Channel,
                 window_mode: RateLimitWindowMode::Fixed,
                 rpm: None,
@@ -667,35 +687,40 @@ mod tests {
             json!({ "modelRules": [1] }),
             json!({ "modelRules": ["gpt-4"] }),
             json!({ "modelRules": [null] }),
-            json!({ "modelRules": [{"modelId": "gpt-4", "rps": 5}] }),
-            json!({ "modelRules": [{"modelId": "gpt-4", "unknown": 1}] }),
-            json!({ "modelRules": [{"modelId": 1, "rpm": 5}] }),
-            json!({ "modelRules": [{"modelId": null, "rpm": 5}] }),
+            json!({ "modelRules": [{"modelId": "gpt-4", "rpm": 5}] }),
+            json!({ "modelRules": [{"modelIds": [], "rpm": 5}] }),
+            json!({ "modelRules": [{"modelIds": "gpt-4", "rpm": 5}] }),
+            json!({ "modelRules": [{"modelIds": null, "rpm": 5}] }),
+            json!({ "modelRules": [{"modelIds": ["gpt-4", 1], "rpm": 5}] }),
+            json!({ "modelRules": [{"modelIds": ["gpt-4"], "rps": 5}] }),
+            json!({ "modelRules": [{"modelIds": ["gpt-4"], "unknown": 1}] }),
+            json!({ "modelRules": [{"modelIds": 1, "rpm": 5}] }),
             json!({ "modelRules": [{"rpm": 5}] }),
-            json!({ "modelRules": [{"modelId": "", "rpm": 5}] }),
-            json!({ "modelRules": [{"modelId": "   ", "rpm": 5}] }),
-            json!({ "modelRules": [{"modelId": "gpt\n4", "rpm": 5}] }),
-            json!({ "modelRules": [{"modelId": "GPT-4", "rpm": 1}, {"modelId": "gpt-4", "rpm": 2}] }),
-            json!({ "modelRules": [{"modelId": "gpt-4", "scope": "global", "rpm": 5}] }),
-            json!({ "modelRules": [{"modelId": "gpt-4", "scope": null, "rpm": 5}] }),
-            json!({ "modelRules": [{"modelId": "gpt-4", "windowMode": "rolling", "rpm": 5}] }),
-            json!({ "modelRules": [{"modelId": "gpt-4", "windowMode": 1, "rpm": 5}] }),
-            json!({ "modelRules": [{"modelId": "gpt-4", "rpm": -1}] }),
-            json!({ "modelRules": [{"modelId": "gpt-4", "rpm": 1.5}] }),
-            json!({ "modelRules": [{"modelId": "gpt-4", "rpm": "5"}] }),
-            json!({ "modelRules": [{"modelId": "gpt-4", "rph": -1}] }),
-            json!({ "modelRules": [{"modelId": "gpt-4", "rpd": 2.0}] }),
-            json!({ "modelRules": [{"modelId": "gpt-4", "tpm": "100"}] }),
-            json!({ "modelRules": [{"modelId": "gpt-4", "maxConcurrent": -1}] }),
-            json!({ "modelRules": [{"modelId": "gpt-4", "maxConcurrent": 1.5}] }),
-            json!({ "modelRules": [{"modelId": "gpt-4", "maxConcurrent": 4294967296_u64}] }),
-            json!({ "modelRules": [{"modelId": "gpt-4", "queueSize": -1, "maxConcurrent": 1}] }),
-            json!({ "modelRules": [{"modelId": "gpt-4", "queueTimeoutMs": 1.5, "maxConcurrent": 1}] }),
-            json!({ "modelRules": [{"modelId": "gpt-4", "queueSize": 2}] }),
-            json!({ "modelRules": [{"modelId": "gpt-4", "queueTimeoutMs": 1000}] }),
-            json!({ "modelRules": [{"modelId": "gpt-4", "queueSize": 2, "maxConcurrent": 0}] }),
-            json!({ "modelRules": [{"modelId": "gpt-4"}] }),
-            json!({ "modelRules": [{"modelId": "gpt-4", "rpm": 0, "tpm": 0}] }),
+            json!({ "modelRules": [{"modelIds": [""], "rpm": 5}] }),
+            json!({ "modelRules": [{"modelIds": ["   "], "rpm": 5}] }),
+            json!({ "modelRules": [{"modelIds": ["gpt-4", "  "], "rpm": 5}] }),
+            json!({ "modelRules": [{"modelIds": ["gpt\n4"], "rpm": 5}] }),
+            json!({ "modelRules": [{"modelIds": ["GPT-4"], "rpm": 1}, {"modelIds": ["gpt-4"], "rpm": 2}] }),
+            json!({ "modelRules": [{"modelIds": ["gpt-4"], "scope": "global", "rpm": 5}] }),
+            json!({ "modelRules": [{"modelIds": ["gpt-4"], "scope": null, "rpm": 5}] }),
+            json!({ "modelRules": [{"modelIds": ["gpt-4"], "windowMode": "rolling", "rpm": 5}] }),
+            json!({ "modelRules": [{"modelIds": ["gpt-4"], "windowMode": 1, "rpm": 5}] }),
+            json!({ "modelRules": [{"modelIds": ["gpt-4"], "rpm": -1}] }),
+            json!({ "modelRules": [{"modelIds": ["gpt-4"], "rpm": 1.5}] }),
+            json!({ "modelRules": [{"modelIds": ["gpt-4"], "rpm": "5"}] }),
+            json!({ "modelRules": [{"modelIds": ["gpt-4"], "rph": -1}] }),
+            json!({ "modelRules": [{"modelIds": ["gpt-4"], "rpd": 2.0}] }),
+            json!({ "modelRules": [{"modelIds": ["gpt-4"], "tpm": "100"}] }),
+            json!({ "modelRules": [{"modelIds": ["gpt-4"], "maxConcurrent": -1}] }),
+            json!({ "modelRules": [{"modelIds": ["gpt-4"], "maxConcurrent": 1.5}] }),
+            json!({ "modelRules": [{"modelIds": ["gpt-4"], "maxConcurrent": 4294967296_u64}] }),
+            json!({ "modelRules": [{"modelIds": ["gpt-4"], "queueSize": -1, "maxConcurrent": 1}] }),
+            json!({ "modelRules": [{"modelIds": ["gpt-4"], "queueTimeoutMs": 1.5, "maxConcurrent": 1}] }),
+            json!({ "modelRules": [{"modelIds": ["gpt-4"], "queueSize": 2}] }),
+            json!({ "modelRules": [{"modelIds": ["gpt-4"], "queueTimeoutMs": 1000}] }),
+            json!({ "modelRules": [{"modelIds": ["gpt-4"], "queueSize": 2, "maxConcurrent": 0}] }),
+            json!({ "modelRules": [{"modelIds": ["gpt-4"]}] }),
+            json!({ "modelRules": [{"modelIds": ["gpt-4"], "rpm": 0, "tpm": 0}] }),
         ] {
             let error = parse_rate_limit_body(&body).unwrap_err();
             assert_eq!(error.status, 400, "{body}");

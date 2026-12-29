@@ -2,11 +2,11 @@ import React from 'react';
 import {
   AppButton,
   AppIconButton,
-  AutoComplete,
   Dropdown,
   InlineNotice,
   Input,
   Radio,
+  Select,
   Tooltip,
   type InputRef,
   type MenuProps,
@@ -17,9 +17,10 @@ import type { RateLimitScope, RateLimitWindowMode } from '@/services';
 import {
   createEmptyModelRateLimitDraft,
   draftToRateLimitConfig,
+  findMissingModelIds,
   formatRateLimitValidationError,
   formatSubjectRateLimitChips,
-  isModelRuleMissingFromChannel,
+  normalizeModelIds,
   validateModelRateLimitRule,
   type ChannelModelRateLimitDraft,
   type ChannelRateLimitDraft,
@@ -595,8 +596,7 @@ const ChannelRateLimitFields: React.FC<ChannelRateLimitFieldsProps> = ({
     const usedByOthers = new Set(
       value.modelRules
         .filter((other) => other.id !== rule.id)
-        .map((other) => other.modelId.trim().toLowerCase())
-        .filter(Boolean),
+        .flatMap((other) => normalizeModelIds(other.modelIds).map((id) => id.toLowerCase())),
     );
     const seen = new Set<string>();
     const options: Array<{ value: string; label: string }> = [];
@@ -617,6 +617,38 @@ const ChannelRateLimitFields: React.FC<ChannelRateLimitFieldsProps> = ({
       });
     }
     return options;
+  };
+
+  const renderRuleModelIds = (modelIds: string[]) => {
+    if (modelIds.length === 0) {
+      return (
+        <span className={styles.modelRuleIdPlaceholder}>
+          {t('plugins.accounts.rateLimit.modelRuleSelectModel')}
+        </span>
+      );
+    }
+    const visibleModelIds = modelIds.slice(0, 2);
+    const overflowCount = modelIds.length - visibleModelIds.length;
+    return (
+      <span className={styles.modelRuleIds}>
+        {visibleModelIds.map((modelId) => (
+          <span key={modelId} className={styles.modelRuleModelChip} title={modelId}>
+            {modelId}
+          </span>
+        ))}
+        {overflowCount > 0 ? (
+          <Tooltip
+            title={(
+              <span className={styles.modelRuleTooltipList}>
+                {modelIds.join('\n')}
+              </span>
+            )}
+          >
+            <span className={styles.modelRuleMoreChip}>+{overflowCount}</span>
+          </Tooltip>
+        ) : null}
+      </span>
+    );
   };
 
   return (
@@ -674,13 +706,10 @@ const ChannelRateLimitFields: React.FC<ChannelRateLimitFieldsProps> = ({
               {value.modelRules.map((rule) => {
                 const expanded = expandedRuleIds.has(rule.id);
                 const ruleError = modelRuleErrors.get(rule.id) ?? null;
-                const trimmedModelId = rule.modelId.trim();
+                const modelIds = normalizeModelIds(rule.modelIds);
                 const summary = summarizeModelRule(rule);
                 const modelOptions = buildModelOptions(rule);
-                const missingFromChannel = isModelRuleMissingFromChannel(
-                  rule.modelId,
-                  availableModels,
-                );
+                const missingModelIds = findMissingModelIds(modelIds, availableModels);
                 return (
                   <div key={rule.id} className={styles.modelRuleCard}>
                     <div className={styles.modelRuleHeader}>
@@ -690,20 +719,17 @@ const ChannelRateLimitFields: React.FC<ChannelRateLimitFieldsProps> = ({
                         aria-expanded={expanded}
                         onClick={() => toggleModelRule(rule.id)}
                       >
-                        <span
-                          className={`${styles.modelRuleId} ${
-                            trimmedModelId ? '' : styles.modelRuleIdPlaceholder
-                          }`}
-                          title={trimmedModelId || undefined}
-                        >
-                          {trimmedModelId || t('plugins.accounts.rateLimit.modelRuleSelectModel')}
-                        </span>
-                        {missingFromChannel ? (
+                        {renderRuleModelIds(modelIds)}
+                        {missingModelIds.length > 0 ? (
                           <Tooltip
-                            title={t('plugins.accounts.rateLimit.modelRuleMissingTooltip')}
+                            title={t('plugins.accounts.rateLimit.modelRuleMissingTooltip', {
+                              models: missingModelIds.join(', '),
+                            })}
                           >
                             <span className={styles.modelRuleMissingBadge}>
-                              {t('plugins.accounts.rateLimit.modelRuleMissingBadge')}
+                              {t('plugins.accounts.rateLimit.modelRuleMissingBadge', {
+                                count: missingModelIds.length,
+                              })}
                             </span>
                           </Tooltip>
                         ) : null}
@@ -727,15 +753,17 @@ const ChannelRateLimitFields: React.FC<ChannelRateLimitFieldsProps> = ({
                       <div className={styles.modelRuleBody}>
                         <div className={styles.formRow}>
                           <span className={styles.rowLabel}>
-                            {t('plugins.accounts.rateLimit.modelIdLabel')}
+                            {t('plugins.accounts.rateLimit.modelIdsLabel')}
                           </span>
                           <div className={styles.rowControl}>
-                            <AutoComplete
+                            <Select<string[]>
+                              mode="tags"
+                              optionLabelProp="value"
                               className={styles.modelRuleModelInput}
-                              value={rule.modelId}
+                              value={modelIds}
                               options={modelOptions}
                               onChange={(nextValue) => updateModelRule(rule.id, {
-                                modelId: typeof nextValue === 'string' ? nextValue : '',
+                                modelIds: normalizeModelIds(nextValue ?? []),
                               })}
                               showSearch={{
                                 filterOption: (inputValue, option) => {
@@ -749,10 +777,21 @@ const ChannelRateLimitFields: React.FC<ChannelRateLimitFieldsProps> = ({
                                     || optionLabel.includes(query);
                                 },
                               }}
-                              placeholder={t('plugins.accounts.rateLimit.modelIdPlaceholder')}
-                              aria-label={t('plugins.accounts.rateLimit.modelIdLabel')}
+                              placeholder={t('plugins.accounts.rateLimit.modelIdsPlaceholder')}
+                              aria-label={t('plugins.accounts.rateLimit.modelIdsLabel')}
                               allowClear
                             />
+                            <span className={styles.fieldHint}>
+                              {t('plugins.accounts.rateLimit.modelIdsHint')}
+                            </span>
+                            {missingModelIds.length > 0 ? (
+                              <InlineNotice
+                                type="warning"
+                                title={t('plugins.accounts.rateLimit.modelIdsMissingNotice', {
+                                  models: missingModelIds.join(', '),
+                                })}
+                              />
+                            ) : null}
                           </div>
                         </div>
                         <div className={styles.formRow}>
