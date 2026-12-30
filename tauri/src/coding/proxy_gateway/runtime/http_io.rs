@@ -933,6 +933,24 @@ pub(super) async fn write_response(
     stream.flush().await
 }
 
+/// Wait for the downstream client socket to close (EOF) or reset while we
+/// are idle waiting for the next upstream streaming chunk.
+///
+/// Returns `Some(error)` when the client disconnected, or `None` if the
+/// client unexpectedly sent buffered bytes (caller stops watching to avoid
+/// busy-spinning on unread data).
+async fn wait_for_client_disconnect(stream: &TcpStream) -> Option<std::io::Error> {
+    let mut buf = [0_u8; 1];
+    match stream.peek(&mut buf).await {
+        Ok(0) => Some(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "client closed streaming connection",
+        )),
+        Ok(_) => None,
+        Err(error) => Some(error),
+    }
+}
+
 async fn write_streaming_body(
     stream: &mut TcpStream,
     response: &mut DebugHttpResponse,
@@ -1040,8 +1058,34 @@ async fn write_streaming_body(
     // True only when the upstream body stream ended in a clean EOF (`None`),
     // not on a timeout, transport error or client write failure.
     let mut natural_upstream_eof = false;
+    // While idle waiting for the next upstream chunk, watch the downstream
+    // client socket so a client abort releases the concurrency leases (API key
+    // + channel `LeaseBoundStream`) and the upstream connection promptly
+    // instead of waiting for the next chunk or the idle timeout.
+    let mut watch_client_disconnect = true;
     loop {
-        let next_chunk = match time::timeout(idle_timeout, body_stream.next()).await {
+        let next_chunk = if watch_client_disconnect {
+            tokio::select! {
+                biased;
+                next_chunk = time::timeout(idle_timeout, body_stream.next()) => next_chunk,
+                disconnect = wait_for_client_disconnect(stream) => {
+                    match disconnect {
+                        Some(error) => {
+                            client_write_failed = true;
+                            write_result = Err(error);
+                            break;
+                        }
+                        None => {
+                            watch_client_disconnect = false;
+                            continue;
+                        }
+                    }
+                }
+            }
+        } else {
+            time::timeout(idle_timeout, body_stream.next()).await
+        };
+        let next_chunk = match next_chunk {
             Ok(next_chunk) => next_chunk,
             Err(_) => {
                 response.error_category = Some("stream_idle_timeout".to_string());
@@ -1156,6 +1200,10 @@ async fn write_streaming_body(
             terminal_kind_delivered = usage_collector.terminal_kind();
         }
     }
+    // Drop the body stream immediately after the loop so both concurrency
+    // leases and the upstream HTTP connection are released before any
+    // post-stream bookkeeping runs.
+    drop(body_stream);
 
     if !client_write_failed && !is_binary_response {
         // Always inspect the residual block: even when a terminal event was
@@ -2502,5 +2550,214 @@ mod tests {
             Some("client_disconnected")
         );
         assert!(reader.await.unwrap().is_empty());
+    }
+
+    struct DropFlagStream {
+        inner: DebugBodyStream,
+        dropped: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Stream for DropFlagStream {
+        type Item = Result<Vec<u8>, String>;
+
+        fn poll_next(
+            mut self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            self.inner.as_mut().poll_next(cx)
+        }
+    }
+
+    impl Drop for DropFlagStream {
+        fn drop(&mut self) {
+            self.dropped
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    struct PollCountStream {
+        inner: DebugBodyStream,
+        polls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Stream for PollCountStream {
+        type Item = Result<Vec<u8>, String>;
+
+        fn poll_next(
+            mut self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            self.polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.as_mut().poll_next(cx)
+        }
+    }
+
+    /// A client that aborts while the upstream is silent (e.g. slow model
+    /// thinking) must release the body stream — and with it both
+    /// `LeaseBoundStream` concurrency leases and the upstream connection —
+    /// immediately instead of waiting for the next chunk or the idle timeout.
+    #[tokio::test]
+    async fn streaming_client_disconnect_while_idle_releases_body_stream_immediately() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut remote_client = TcpStream::connect(addr).await.unwrap();
+        let (mut gateway_stream, _) = listener.accept().await.unwrap();
+
+        let first_chunk =
+            b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n".to_vec();
+        let body_dropped = Arc::new(AtomicBool::new(false));
+        let upstream: DebugBodyStream = Box::pin(
+            futures_util::stream::iter(vec![Ok::<Vec<u8>, String>(first_chunk)])
+                .chain(futures_util::stream::pending::<Result<Vec<u8>, String>>()),
+        );
+        let mut response = test_streaming_response(Vec::new());
+        response.body_stream = Some(Box::pin(DropFlagStream {
+            inner: upstream,
+            dropped: body_dropped.clone(),
+        }));
+
+        let client_task = tokio::spawn(async move {
+            let mut received = Vec::new();
+            let mut buffer = [0_u8; 1024];
+            while !received.windows(5).any(|window| window == b"delta") {
+                let read = remote_client.read(&mut buffer).await.unwrap();
+                assert!(read > 0, "client closed before the first chunk arrived");
+                received.extend_from_slice(&buffer[..read]);
+            }
+            // Abort the connection while the upstream stays silent.
+            drop(remote_client);
+        });
+
+        let started = Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            write_streaming_body(
+                &mut gateway_stream,
+                &mut response,
+                Instant::now(),
+                &ProxyGatewaySettings::default(),
+            ),
+        )
+        .await
+        .expect("write_streaming_body must return promptly after client disconnect");
+        let elapsed = started.elapsed();
+        client_task.await.unwrap();
+
+        assert!(result.is_err(), "client disconnect must fail the write");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "disconnect took {elapsed:?}, expected prompt return"
+        );
+        assert!(
+            body_dropped.load(Ordering::SeqCst),
+            "body stream must be dropped on disconnect"
+        );
+        assert!(is_client_disconnect_error(result.as_ref().unwrap_err()));
+        assert_eq!(response.stream_outcome, GatewayStreamOutcome::Canceled);
+        assert_eq!(
+            response.error_category.as_deref(),
+            Some("client_disconnected")
+        );
+    }
+
+    /// Buffered bytes from the client (`peek` returns `Ok(n > 0)`) must not be
+    /// mistaken for a disconnect: the stream keeps forwarding to completion and
+    /// disconnect watching turns off instead of busy-spinning on unread data.
+    #[tokio::test]
+    async fn client_buffered_bytes_disable_disconnect_watching_without_false_disconnect() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut remote_client = TcpStream::connect(addr).await.unwrap();
+        let (mut gateway_stream, _) = listener.accept().await.unwrap();
+        remote_client
+            .write_all(b"extra-client-bytes")
+            .await
+            .unwrap();
+        remote_client.flush().await.unwrap();
+
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel::<Result<Vec<u8>, String>>();
+        let inner: DebugBodyStream = Box::pin(futures_util::stream::unfold(
+            receiver,
+            |mut receiver| async move { receiver.recv().await.map(|item| (item, receiver)) },
+        ));
+        let polls = Arc::new(AtomicUsize::new(0));
+        let mut response = test_streaming_response(Vec::new());
+        response.body_stream = Some(Box::pin(PollCountStream {
+            inner,
+            polls: polls.clone(),
+        }));
+
+        sender
+            .send(Ok(
+                b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n".to_vec(),
+            ))
+            .unwrap();
+        let settings = ProxyGatewaySettings::default();
+        let write_future = write_streaming_body(
+            &mut gateway_stream,
+            &mut response,
+            Instant::now(),
+            &settings,
+        );
+        let client_future = async {
+            let mut buffer = [0_u8; 1024];
+            let mut received = Vec::new();
+            loop {
+                let read = remote_client.read(&mut buffer).await.unwrap();
+                assert!(read > 0, "gateway closed before the first chunk arrived");
+                received.extend_from_slice(&buffer[..read]);
+                if received.windows(5).any(|window| window == b"delta") {
+                    break;
+                }
+            }
+            // Let the stream sit idle while the client's extra bytes remain
+            // buffered in the gateway's receive queue.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let polls_while_idle = polls.load(Ordering::SeqCst);
+            assert!(
+                polls_while_idle <= 6,
+                "disconnect watching must turn off instead of busy-spinning: {polls_while_idle} polls"
+            );
+            sender
+                .send(Ok(
+                    b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"
+                        .to_vec(),
+                ))
+                .unwrap();
+            drop(sender);
+            let mut tail = Vec::new();
+            loop {
+                let read = remote_client.read(&mut buffer).await.unwrap();
+                assert!(read > 0, "gateway closed before the terminal chunk arrived");
+                tail.extend_from_slice(&buffer[..read]);
+                if tail.ends_with(b"0\r\n\r\n") {
+                    break;
+                }
+            }
+            (polls_while_idle, tail)
+        };
+
+        let (result, (polls_while_idle, tail)) =
+            tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::join!(write_future, client_future)
+            })
+            .await
+            .expect("stream must complete after buffered client bytes");
+        drop(gateway_stream);
+
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(response.stream_outcome, GatewayStreamOutcome::Completed);
+        assert!(
+            String::from_utf8_lossy(&tail).contains("response.completed"),
+            "the terminal event must reach the client"
+        );
+        assert!(
+            polls_while_idle <= 6,
+            "disconnect watching must turn off: {polls_while_idle} polls"
+        );
     }
 }

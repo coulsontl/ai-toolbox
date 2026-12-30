@@ -17,7 +17,7 @@ use super::http_io::{write_response, DebugHttpRequest, DebugHttpResponse};
 use super::upstream::{route_request, route_request_with_options, GatewayRequestOptions};
 use super::GatewayRuntimeContext;
 use crate::coding::proxy_gateway::paths::ProxyGatewayPaths;
-use crate::coding::proxy_gateway::types::ProxyGatewaySettings;
+use crate::coding::proxy_gateway::types::{GatewayStreamOutcome, ProxyGatewaySettings};
 use crate::db::helpers::db_put;
 use crate::db::schema::DbTable;
 use crate::db::SqliteDbState;
@@ -472,6 +472,12 @@ const CHAT_STREAM_LARGE_USAGE_BODY: &str = concat!(
     "data: [DONE]\n\n"
 );
 
+const CHAT_STREAM_SMALL_USAGE_BODY: &str = concat!(
+    "data: {\"id\":\"chatcmpl-test\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"public-model\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+    "data: {\"id\":\"chatcmpl-test\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"public-model\",\"choices\":[],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}\n\n",
+    "data: [DONE]\n\n"
+);
+
 fn header_end_index(bytes: &[u8]) -> Option<usize> {
     bytes
         .windows(4)
@@ -626,6 +632,63 @@ fn spawn_gated_chat_upstream(gate: Arc<ResponseGate>) -> (String, Arc<Mutex<Vec<
         }
     });
     (format!("http://{addr}"), captured)
+}
+
+/// Local upstream whose first connection writes SSE headers plus one chunk
+/// and then stays silent until the gateway drops the upstream connection
+/// (recording when that happens); later connections receive a normal complete
+/// SSE reply.
+fn spawn_silent_first_stream_upstream(
+    first_chunk: &'static str,
+    later_body: &'static str,
+) -> (String, Arc<Mutex<Vec<String>>>, Arc<Mutex<Option<Instant>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock upstream");
+    let addr = listener.local_addr().expect("mock address");
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let closed_at = Arc::new(Mutex::new(None));
+    let sink = captured.clone();
+    let closed_sink = closed_at.clone();
+    std::thread::spawn(move || {
+        let mut first_connection = true;
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else {
+                return;
+            };
+            let sink = sink.clone();
+            let closed_sink = closed_sink.clone();
+            let is_first = first_connection;
+            first_connection = false;
+            std::thread::spawn(move || {
+                let Some(request) = read_http_request(&mut stream) else {
+                    return;
+                };
+                sink.lock().unwrap().push(request);
+                if is_first {
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:X}\r\n{}\r\n",
+                        first_chunk.len(),
+                        first_chunk
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.flush();
+                    // Hold the connection open until the gateway drops it.
+                    let mut buffer = [0_u8; 64];
+                    while stream.read(&mut buffer).is_ok_and(|read| read > 0) {}
+                    *closed_sink.lock().unwrap() = Some(Instant::now());
+                } else {
+                    write_http_reply(
+                        &mut stream,
+                        &mock_reply(
+                            "200 OK",
+                            later_body,
+                            &[("Content-Type", "text/event-stream")],
+                        ),
+                    );
+                }
+            });
+        }
+    });
+    (format!("http://{addr}"), captured, closed_at)
 }
 
 fn scripted_ok_replies(count: usize) -> Vec<MockReply> {
@@ -3660,6 +3723,171 @@ async fn api_key_concurrency_queue_and_channel_lease_release_without_leaks() {
         &channel_config,
         (0, 0),
         "channel slot released after mid-stream drop",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn streaming_client_disconnect_releases_api_key_and_channel_slots_promptly() {
+    use tokio::io::AsyncReadExt;
+
+    let (_dir, db, context) = setup();
+    let channel_config = channel_rate_limit_config(RateLimitScope::Channel, |config| {
+        config.max_concurrent = Some(1);
+        config.tpm = Some(100);
+    });
+    let first_chunk = "data: {\"id\":\"chatcmpl-test\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"public-model\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\n";
+    let (base_url, captured, upstream_closed_at) =
+        spawn_silent_first_stream_upstream(first_chunk, CHAT_STREAM_SMALL_USAGE_BODY);
+    let channel_id =
+        create_custom_channel(&db, &base_url, "sk-upstream", Some(channel_config.clone()));
+    let key_rate_limit = api_key_rate_limit_config(|config| {
+        config.max_concurrent = Some(1);
+        config.tpm = Some(100);
+    });
+    let (key_id, secret) = create_test_api_key(
+        &db,
+        "Abort key",
+        ApiKeyAccessScope::All,
+        &[],
+        Some(key_rate_limit.clone()),
+        None,
+        None,
+    );
+    enable_api_key_auth(&db, &context);
+    let key_config = key_rate_limit.to_channel_rate_limit_config();
+    let path = format!("/plugin/{channel_id}/v1/chat/completions");
+
+    let mut response = route_request(
+        &with_api_key(chat_request(&path, "public-model", true), &secret),
+        &context,
+    )
+    .await;
+    assert_eq!(response.status_code, 200, "{:?}", response.body);
+    assert!(response.is_streaming);
+    assert_eq!(
+        api_key_concurrency_counts(&context, &key_id, &key_config),
+        (1, 0)
+    );
+    wait_for_overall_concurrency(
+        &context,
+        &channel_id,
+        &channel_config,
+        (1, 0),
+        "channel slot held by streaming request",
+    )
+    .await;
+
+    // The gateway writes the streaming body into `gateway_side`; the remote
+    // client reads the first chunk and then aborts while the upstream is silent.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr = listener.local_addr().expect("loopback addr");
+    let mut remote_client = tokio::net::TcpStream::connect(addr)
+        .await
+        .expect("connect loopback");
+    let (mut gateway_side, _) = listener.accept().await.expect("accept loopback");
+    let settings = context.settings_snapshot();
+    let write_task = tokio::spawn(async move {
+        let result =
+            write_response(&mut gateway_side, &mut response, Instant::now(), &settings).await;
+        (result, response)
+    });
+
+    let mut received = Vec::new();
+    let mut buffer = [0_u8; 1024];
+    while !received.windows(5).any(|window| window == b"delta") {
+        let read = remote_client
+            .read(&mut buffer)
+            .await
+            .expect("read first chunk");
+        assert!(read > 0, "gateway closed before the first chunk arrived");
+        received.extend_from_slice(&buffer[..read]);
+    }
+    let disconnect_at = Instant::now();
+    drop(remote_client);
+
+    let (result, response) = tokio::time::timeout(Duration::from_secs(1), write_task)
+        .await
+        .expect("streaming write must return promptly after client disconnect")
+        .expect("write task join");
+    let release_elapsed = disconnect_at.elapsed();
+    assert!(result.is_err(), "client disconnect must fail the write");
+    assert!(
+        release_elapsed < Duration::from_secs(1),
+        "streaming write returned {release_elapsed:?} after client disconnect"
+    );
+    assert_eq!(response.stream_outcome, GatewayStreamOutcome::Canceled);
+
+    wait_for_api_key_concurrency(
+        &context,
+        &key_id,
+        &key_config,
+        (0, 0),
+        "API key slot released after client disconnect",
+    )
+    .await;
+    wait_for_overall_concurrency(
+        &context,
+        &channel_id,
+        &channel_config,
+        (0, 0),
+        "channel slot released after client disconnect",
+    )
+    .await;
+    assert_eq!(api_key_tpm_current(&context, &key_id, &key_config), 0);
+    assert_eq!(
+        channel_status(&context, &channel_id, &channel_config)
+            .overall
+            .expect("overall")
+            .tpm
+            .expect("tpm status")
+            .current,
+        0
+    );
+
+    // The upstream connection must be dropped right after the client abort.
+    let upstream_closed = loop {
+        if let Some(closed_at) = *upstream_closed_at.lock().unwrap() {
+            break closed_at;
+        }
+        assert!(
+            disconnect_at.elapsed() < Duration::from_secs(1),
+            "upstream connection was not closed after client disconnect"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    let upstream_close_elapsed = upstream_closed.duration_since(disconnect_at);
+    assert!(
+        upstream_close_elapsed < Duration::from_secs(1),
+        "upstream closed {upstream_close_elapsed:?} after client disconnect"
+    );
+
+    // The next normal streaming request is admitted immediately.
+    let next = route_request(
+        &with_api_key(chat_request(&path, "public-model", true), &secret),
+        &context,
+    )
+    .await;
+    assert_eq!(next.status_code, 200, "{:?}", next.body);
+    assert!(next.is_streaming);
+    assert_eq!(captured.lock().unwrap().len(), 2);
+    drop(next);
+    wait_for_api_key_concurrency(
+        &context,
+        &key_id,
+        &key_config,
+        (0, 0),
+        "API key slot released after next request dropped",
+    )
+    .await;
+    wait_for_overall_concurrency(
+        &context,
+        &channel_id,
+        &channel_config,
+        (0, 0),
+        "channel slot released after next request dropped",
     )
     .await;
 }
