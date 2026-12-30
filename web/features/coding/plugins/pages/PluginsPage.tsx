@@ -3,7 +3,7 @@ import { App, Spin } from '@/ui';
 import { listen } from '@tauri-apps/api/event';
 import { useTranslation } from 'react-i18next';
 import { useLocation, useNavigate } from 'react-router-dom';
-import { useKeepAlive } from '@/components/layout/KeepAliveOutlet';
+import { KeepAliveScope, useKeepAlive } from '@/components/layout/KeepAliveOutlet';
 import { useSettingsStore } from '@/stores';
 import { buildPluginPageTabKey } from '@/utils/codingTabOrder';
 import {
@@ -1405,157 +1405,175 @@ const PluginsPage: React.FC = () => {
 
           {visitedTabs.has('installed') ? (
             <div style={{ display: activeTab === 'installed' ? undefined : 'none' }}>
-              <InstalledPluginsView
-                plugins={installedPlugins}
-                accounts={accounts}
-                middlewareStates={middlewareStates}
-                bunStatus={bunStatus}
-                updateItems={updateItems}
-                checkingUpdates={checkingUpdates}
-                loading={loading}
-                refreshing={installedRefreshing}
-                refreshKey={refreshKey}
-                marketRefreshKey={marketRefreshKey}
-                onRefresh={() => void handleRefreshInstalled()}
-                onCheckUpdates={handleCheckUpdates}
-                onUpdateSummary={handleUpdateSummary}
-                onDataChanged={reloadSharedDataAfterPluginChange}
-                onOpenInstall={() => openInstallModal()}
-                onBrowseMarket={() => handleSelectTab('market')}
-                onOpenRuntime={() => handleSelectTab('runtime')}
-                onManageAccounts={(providerId) => navigate(getPluginsAccountsPath(providerId))}
-                onEditOptions={setOptionsTarget}
-                onOpenPage={(pluginId, pageId) => navigate(
-                  getPluginsCustomPagePath(pluginId, pageId),
-                  {
-                    state: buildPluginPageReturnState(
-                      getPluginsPathForTab('installed'),
-                      'installed',
-                    ),
-                  },
-                )}
-                onOpenTab={(pluginId, tabId) => navigate(getPluginsWorkbenchPath(pluginId, tabId))}
-                onCreateTask={handleCreatePluginTask}
-              />
+              <KeepAliveScope active={!isPageRoute && activeTab === 'installed'}>
+                <InstalledPluginsView
+                  plugins={installedPlugins}
+                  accounts={accounts}
+                  middlewareStates={middlewareStates}
+                  bunStatus={bunStatus}
+                  updateItems={updateItems}
+                  checkingUpdates={checkingUpdates}
+                  loading={loading}
+                  refreshing={installedRefreshing}
+                  refreshKey={refreshKey}
+                  marketRefreshKey={marketRefreshKey}
+                  onRefresh={() => void handleRefreshInstalled()}
+                  onCheckUpdates={handleCheckUpdates}
+                  onUpdateSummary={handleUpdateSummary}
+                  onDataChanged={reloadSharedDataAfterPluginChange}
+                  onOpenInstall={() => openInstallModal()}
+                  onBrowseMarket={() => handleSelectTab('market')}
+                  onOpenRuntime={() => handleSelectTab('runtime')}
+                  onManageAccounts={(providerId) => navigate(getPluginsAccountsPath(providerId))}
+                  onEditOptions={setOptionsTarget}
+                  onOpenPage={(pluginId, pageId) => navigate(
+                    getPluginsCustomPagePath(pluginId, pageId),
+                    {
+                      state: buildPluginPageReturnState(
+                        getPluginsPathForTab('installed'),
+                        'installed',
+                      ),
+                    },
+                  )}
+                  onOpenTab={(pluginId, tabId) => navigate(getPluginsWorkbenchPath(pluginId, tabId))}
+                  onCreateTask={handleCreatePluginTask}
+                />
+              </KeepAliveScope>
             </div>
           ) : null}
           {visitedTabs.has('accounts') ? (
             <div style={{ display: activeTab === 'accounts' ? undefined : 'none' }}>
-              <PluginAccountsView
-                active={keepAliveActive && !isPageRoute && activeTab === 'accounts'}
-                refreshKey={refreshKey}
-                installedPlugins={installedPlugins}
-                installedPluginsLoaded={installedPluginsLoaded}
-                providersPrefetchedSeq={providersPrefetchedSeq}
-                onActivePluginAccountCountChange={setActivePluginAccountCount}
-                hasProviderPlugins={hasProviderPlugins}
-                providerActions={providerActions}
-                onTriggerAction={(action, provider) =>
-                  handleTriggerPluginAction(action, { provider })}
-                panels={pluginPanels}
-                onPanelOptionsChanged={handlePageOptionsChanged}
-                onOpenInstall={(packageName) => openInstallModal(packageName)}
-                onDataChanged={reloadSharedData}
-                onCustomChannelsChanged={handleCustomChannelsChanged}
-                onBrowseMarket={() => handleSelectTab('market')}
-                onOpenRuntime={() => handleSelectTab('runtime')}
-                channelSortMode={pluginSettings?.channelSortMode}
-                channelOrder={pluginSettings?.channelOrder}
-                onChannelSortChange={handleChannelSortChange}
-              />
+              <KeepAliveScope active={!isPageRoute && activeTab === 'accounts'}>
+                <PluginAccountsView
+                  active={keepAliveActive && !isPageRoute && activeTab === 'accounts'}
+                  refreshKey={refreshKey}
+                  installedPlugins={installedPlugins}
+                  installedPluginsLoaded={installedPluginsLoaded}
+                  providersPrefetchedSeq={providersPrefetchedSeq}
+                  onActivePluginAccountCountChange={setActivePluginAccountCount}
+                  hasProviderPlugins={hasProviderPlugins}
+                  providerActions={providerActions}
+                  onTriggerAction={(action, provider) =>
+                    handleTriggerPluginAction(action, { provider })}
+                  panels={pluginPanels}
+                  onPanelOptionsChanged={handlePageOptionsChanged}
+                  onOpenInstall={(packageName) => openInstallModal(packageName)}
+                  onDataChanged={reloadSharedData}
+                  onCustomChannelsChanged={handleCustomChannelsChanged}
+                  onBrowseMarket={() => handleSelectTab('market')}
+                  onOpenRuntime={() => handleSelectTab('runtime')}
+                  channelSortMode={pluginSettings?.channelSortMode}
+                  channelOrder={pluginSettings?.channelOrder}
+                  onChannelSortChange={handleChannelSortChange}
+                />
+              </KeepAliveScope>
             </div>
           ) : null}
           {visitedTabs.has('routes') ? (
             <div style={{ display: activeTab === 'routes' ? undefined : 'none' }}>
-              <PluginModelRoutesView
-                active={keepAliveActive && !isPageRoute && activeTab === 'routes'}
-                refreshKey={refreshKey}
-                hasProviderPlugins={hasProviderPlugins}
-                installedPlugins={installedPlugins}
-                installedPluginsLoaded={installedPluginsLoaded}
-                providersPrefetchedSeq={providersPrefetchedSeq}
-                accounts={accounts}
-                onModelRoutesCountChange={setModelRoutesCount}
-              />
+              <KeepAliveScope active={!isPageRoute && activeTab === 'routes'}>
+                <PluginModelRoutesView
+                  active={keepAliveActive && !isPageRoute && activeTab === 'routes'}
+                  refreshKey={refreshKey}
+                  hasProviderPlugins={hasProviderPlugins}
+                  installedPlugins={installedPlugins}
+                  installedPluginsLoaded={installedPluginsLoaded}
+                  providersPrefetchedSeq={providersPrefetchedSeq}
+                  accounts={accounts}
+                  onModelRoutesCountChange={setModelRoutesCount}
+                />
+              </KeepAliveScope>
             </div>
           ) : null}
           {visitedTabs.has('tools') ? (
             <div style={{ display: activeTab === 'tools' ? undefined : 'none' }}>
-              <PluginToolsCenterView
-                active={keepAliveActive && !isPageRoute && activeTab === 'tools'}
-                toolTab={resolvePluginToolTabFromPath(location.pathname)}
-                refreshKey={refreshKey}
-                installedPlugins={installedPlugins}
-                onEditOptions={handleOpenPageOptions}
-                onPluginsChanged={refreshAfterPluginUpdate}
-              />
+              <KeepAliveScope active={!isPageRoute && activeTab === 'tools'}>
+                <PluginToolsCenterView
+                  active={keepAliveActive && !isPageRoute && activeTab === 'tools'}
+                  toolTab={resolvePluginToolTabFromPath(location.pathname)}
+                  refreshKey={refreshKey}
+                  installedPlugins={installedPlugins}
+                  onEditOptions={handleOpenPageOptions}
+                  onPluginsChanged={refreshAfterPluginUpdate}
+                />
+              </KeepAliveScope>
             </div>
           ) : null}
           {visitedTabs.has('api-keys') ? (
             <div style={{ display: activeTab === 'api-keys' ? undefined : 'none' }}>
-              <PluginApiKeysView
-                active={keepAliveActive && !isPageRoute && activeTab === 'api-keys'}
-                refreshKey={refreshKey}
-                hasProviderPlugins={hasProviderPlugins}
-                installedPlugins={installedPlugins}
-                installedPluginsLoaded={installedPluginsLoaded}
-                onApiKeysCountChange={setApiKeysCount}
-              />
+              <KeepAliveScope active={!isPageRoute && activeTab === 'api-keys'}>
+                <PluginApiKeysView
+                  active={keepAliveActive && !isPageRoute && activeTab === 'api-keys'}
+                  refreshKey={refreshKey}
+                  hasProviderPlugins={hasProviderPlugins}
+                  installedPlugins={installedPlugins}
+                  installedPluginsLoaded={installedPluginsLoaded}
+                  onApiKeysCountChange={setApiKeysCount}
+                />
+              </KeepAliveScope>
             </div>
           ) : null}
           {visitedTabs.has('personas') ? (
             <div style={{ display: activeTab === 'personas' ? undefined : 'none' }}>
-              <PluginPersonasView
-                active={keepAliveActive && !isPageRoute && activeTab === 'personas'}
-                refreshKey={refreshKey}
-                onPersonasCountChange={setPersonasCount}
-              />
+              <KeepAliveScope active={!isPageRoute && activeTab === 'personas'}>
+                <PluginPersonasView
+                  active={keepAliveActive && !isPageRoute && activeTab === 'personas'}
+                  refreshKey={refreshKey}
+                  onPersonasCountChange={setPersonasCount}
+                />
+              </KeepAliveScope>
             </div>
           ) : null}
           {visitedTabs.has('tasks') ? (
             <div style={{ display: activeTab === 'tasks' ? undefined : 'none' }}>
-              <PluginTasksView
-                active={keepAliveActive && !isPageRoute && activeTab === 'tasks'}
-                installedPlugins={installedPlugins}
-                refreshKey={refreshKey + tasksRefreshKey}
-                onCountChange={setTasksCount}
-                pendingNewTask={pendingNewTask}
-                onPendingNewTaskConsumed={handlePendingNewTaskConsumed}
-              />
+              <KeepAliveScope active={!isPageRoute && activeTab === 'tasks'}>
+                <PluginTasksView
+                  active={keepAliveActive && !isPageRoute && activeTab === 'tasks'}
+                  installedPlugins={installedPlugins}
+                  refreshKey={refreshKey + tasksRefreshKey}
+                  onCountChange={setTasksCount}
+                  pendingNewTask={pendingNewTask}
+                  onPendingNewTaskConsumed={handlePendingNewTaskConsumed}
+                />
+              </KeepAliveScope>
             </div>
           ) : null}
           {visitedTabs.has('market') ? (
             <div style={{ display: activeTab === 'market' ? undefined : 'none' }}>
-              <PluginMarketView
-                refreshKey={refreshKey}
-                marketRefreshKey={marketEventRefreshKey}
-                pluginSettings={pluginSettings}
-                chinaMirrorBusy={chinaMirrorBusy}
-                onToggleChinaMirror={(enabled) => void handleToggleChinaMirror(enabled)}
-                onDataChanged={reloadSharedDataAfterPluginChange}
-                onListingCountChange={setMarketCount}
-                onMarketsRefreshed={() => setMarketRefreshKey((current) => current + 1)}
-              />
+              <KeepAliveScope active={!isPageRoute && activeTab === 'market'}>
+                <PluginMarketView
+                  refreshKey={refreshKey}
+                  marketRefreshKey={marketEventRefreshKey}
+                  pluginSettings={pluginSettings}
+                  chinaMirrorBusy={chinaMirrorBusy}
+                  onToggleChinaMirror={(enabled) => void handleToggleChinaMirror(enabled)}
+                  onDataChanged={reloadSharedDataAfterPluginChange}
+                  onListingCountChange={setMarketCount}
+                  onMarketsRefreshed={() => setMarketRefreshKey((current) => current + 1)}
+                />
+              </KeepAliveScope>
             </div>
           ) : null}
           {visitedTabs.has('runtime') ? (
             <div style={{ display: activeTab === 'runtime' ? undefined : 'none' }}>
-              <PluginRuntimeView
-                active={keepAliveActive && !isPageRoute && activeTab === 'runtime'}
-                refreshKey={refreshKey}
-                pluginSettings={pluginSettings}
-                chinaMirrorBusy={chinaMirrorBusy}
-                checkingUpdates={checkingUpdates}
-                installedPlugins={installedPlugins}
-                panels={pluginPanels}
-                onPanelOptionsChanged={handlePageOptionsChanged}
-                onOpenInstall={(packageName) => openInstallModal(packageName)}
-                onToggleChinaMirror={(enabled) => void handleToggleChinaMirror(enabled)}
-                onCheckUpdates={handleCheckUpdates}
-                onSettingsSaved={setPluginSettings}
-                onBunStatusChange={setBunStatus}
-                onPluginsReordered={setInstalledPlugins}
-              />
+              <KeepAliveScope active={!isPageRoute && activeTab === 'runtime'}>
+                <PluginRuntimeView
+                  active={keepAliveActive && !isPageRoute && activeTab === 'runtime'}
+                  refreshKey={refreshKey}
+                  pluginSettings={pluginSettings}
+                  chinaMirrorBusy={chinaMirrorBusy}
+                  checkingUpdates={checkingUpdates}
+                  installedPlugins={installedPlugins}
+                  panels={pluginPanels}
+                  onPanelOptionsChanged={handlePageOptionsChanged}
+                  onOpenInstall={(packageName) => openInstallModal(packageName)}
+                  onToggleChinaMirror={(enabled) => void handleToggleChinaMirror(enabled)}
+                  onCheckUpdates={handleCheckUpdates}
+                  onSettingsSaved={setPluginSettings}
+                  onBunStatusChange={setBunStatus}
+                  onPluginsReordered={setInstalledPlugins}
+                />
+              </KeepAliveScope>
             </div>
           ) : null}
           {visitedTabs.has('logs') ? (
@@ -1563,10 +1581,12 @@ const PluginsPage: React.FC = () => {
               className={styles.stageTabFill}
               style={{ display: activeTab === 'logs' ? undefined : 'none' }}
             >
-              <PluginLogsView
-                active={keepAliveActive && !isPageRoute && activeTab === 'logs'}
-                refreshKey={refreshKey}
-              />
+              <KeepAliveScope active={!isPageRoute && activeTab === 'logs'}>
+                <PluginLogsView
+                  active={keepAliveActive && !isPageRoute && activeTab === 'logs'}
+                  refreshKey={refreshKey}
+                />
+              </KeepAliveScope>
             </div>
           ) : null}
         </div>

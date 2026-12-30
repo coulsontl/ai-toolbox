@@ -2,24 +2,15 @@ import React from 'react';
 import { useLocation } from 'react-router-dom';
 import type { RouteEntry } from '@/app/routeConfig';
 import { getRouteScrollKey, matchRouteEntry } from '@/app/routeMatching';
+import { KeepAliveContext } from './context';
+
+export { KeepAliveScope, shouldCloseOnKeepAliveDeactivate, useKeepAlive } from './context';
 
 interface Props {
   routes: RouteEntry[];
   max?: number;
   scrollContainerRef?: React.RefObject<HTMLElement | null>;
 }
-
-interface KeepAliveContextValue {
-  isActive: boolean;
-  getScrollTop: () => number;
-  rememberScrollPosition: () => number;
-}
-
-const KeepAliveContext = React.createContext<KeepAliveContextValue>({
-  isActive: true,
-  getScrollTop: () => 0,
-  rememberScrollPosition: () => 0,
-});
 
 interface CachedRouteItemProps {
   path: string;
@@ -28,12 +19,6 @@ interface CachedRouteItemProps {
   getScrollTop: () => number;
   rememberScrollPosition: () => number;
 }
-
-/**
- * 页面组件可通过此 hook 感知当前是否处于活跃状态（可见）。
- * 典型用法：页面从隐藏切回可见时触发数据刷新。
- */
-export const useKeepAlive = () => React.useContext(KeepAliveContext);
 
 const CachedRouteItem: React.FC<CachedRouteItemProps> = React.memo(
   ({ component: Component, isActive, getScrollTop, rememberScrollPosition }) => {

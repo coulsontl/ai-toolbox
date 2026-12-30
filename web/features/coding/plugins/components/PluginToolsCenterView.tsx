@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
 import type { InstalledPluginRecord } from '@/services';
 import { SegmentedTabs } from '@/components/common/SegmentedTabs';
+import { KeepAliveScope } from '@/components/layout/KeepAliveOutlet';
 import {
   getPluginsToolTabPath,
   type PluginToolTabKey,
@@ -114,13 +115,15 @@ const PluginToolsCenterView: React.FC<PluginToolsCenterViewProps> = ({
             className={styles.tabPanel}
             style={{ display: toolTab === 'search' ? undefined : 'none' }}
           >
-            <PluginSearchToolsTab
-              active={active && toolTab === 'search'}
-              refreshKey={refreshKey}
-              installedPlugins={installedPlugins}
-              onEditOptions={onEditOptions}
-              onPluginsChanged={onPluginsChanged}
-            />
+            <KeepAliveScope active={toolTab === 'search'}>
+              <PluginSearchToolsTab
+                active={active && toolTab === 'search'}
+                refreshKey={refreshKey}
+                installedPlugins={installedPlugins}
+                onEditOptions={onEditOptions}
+                onPluginsChanged={onPluginsChanged}
+              />
+            </KeepAliveScope>
           </div>
         ) : null}
         {visitedTabs.has('mcp') ? (
@@ -130,11 +133,13 @@ const PluginToolsCenterView: React.FC<PluginToolsCenterViewProps> = ({
             className={styles.tabPanel}
             style={{ display: toolTab === 'mcp' ? undefined : 'none' }}
           >
-            <PluginMcpToolsTab
-              active={active && toolTab === 'mcp'}
-              refreshKey={refreshKey}
-              installedPlugins={installedPlugins}
-            />
+            <KeepAliveScope active={toolTab === 'mcp'}>
+              <PluginMcpToolsTab
+                active={active && toolTab === 'mcp'}
+                refreshKey={refreshKey}
+                installedPlugins={installedPlugins}
+              />
+            </KeepAliveScope>
           </div>
         ) : null}
       </div>

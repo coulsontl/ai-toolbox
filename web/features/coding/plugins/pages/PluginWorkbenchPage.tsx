@@ -4,7 +4,7 @@ import { PanelsTopLeft } from 'lucide-react';
 import { listen } from '@tauri-apps/api/event';
 import { useTranslation } from 'react-i18next';
 import { useLocation, useNavigate } from 'react-router-dom';
-import { useKeepAlive } from '@/components/layout/KeepAliveOutlet';
+import { KeepAliveScope, useKeepAlive } from '@/components/layout/KeepAliveOutlet';
 import {
   closePluginTab,
   destroyPluginExtensionWebviewsForPlugin,
@@ -283,18 +283,19 @@ const PluginWorkbenchPage: React.FC = () => {
             && entry.key === activeTabKey,
           );
           return (
-            <ExtensionTabFrame
-              key={entry.key}
-              tab={entry.tab}
-              session={entry.session}
-              sessionLoading={entry.loading}
-              sessionError={entry.error}
-              visible={tabVisible}
-              theme={bridgeTheme}
-              options={optionsForTab(entry)}
-              onRetrySession={() => void openTabSession(entry.tab)}
-              onOptionsChanged={handleOptionsChanged}
-            />
+            <KeepAliveScope key={entry.key} active={tabVisible}>
+              <ExtensionTabFrame
+                tab={entry.tab}
+                session={entry.session}
+                sessionLoading={entry.loading}
+                sessionError={entry.error}
+                visible={tabVisible}
+                theme={bridgeTheme}
+                options={optionsForTab(entry)}
+                onRetrySession={() => void openTabSession(entry.tab)}
+                onOptionsChanged={handleOptionsChanged}
+              />
+            </KeepAliveScope>
           );
         })}
       </div>

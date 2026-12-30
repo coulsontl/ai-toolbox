@@ -77,6 +77,7 @@ interface PersonaEditorDrawerProps {
   frontmatterHint: PersonaFrontmatter | null;
   formError: string | null;
   onClose: () => void;
+  onForceClose?: () => void;
   onDelete: () => void;
   onPush: () => void;
   onPreview: () => void;
@@ -109,6 +110,7 @@ const PersonaEditorDrawer: React.FC<PersonaEditorDrawerProps> = ({
   frontmatterHint,
   formError,
   onClose,
+  onForceClose,
   onDelete,
   onPush,
   onPreview,
@@ -131,6 +133,7 @@ const PersonaEditorDrawer: React.FC<PersonaEditorDrawerProps> = ({
       open={open}
       size={820}
       onClose={onClose}
+      onDeactivateClose={onForceClose}
       rootClassName={styles.drawerRoot}
       styles={{
         body: {

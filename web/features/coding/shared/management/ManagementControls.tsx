@@ -166,10 +166,18 @@ export const ManagementMenu: React.FC<ManagementMenuProps> = ({
   const triggerRef = React.useRef<HTMLButtonElement | null>(null);
   const menuRef = React.useRef<HTMLDivElement | null>(null);
   const tooltipIdPrefix = React.useId();
+  const { isActive } = useKeepAlive();
   const [open, setOpen] = React.useState(false);
   const [position, setPosition] = React.useState({ top: 0, left: 0 });
 
   const closeMenu = React.useCallback(() => setOpen(false), []);
+
+  // A keep-alive tab switch hides the trigger; the portal menu must not linger.
+  React.useEffect(() => {
+    if (!isActive && open) {
+      setOpen(false);
+    }
+  }, [isActive, open]);
 
   const updatePosition = React.useCallback(() => {
     const triggerElement = triggerRef.current;
@@ -285,7 +293,7 @@ export const ManagementMenu: React.FC<ManagementMenuProps> = ({
       >
         {children}
       </button>
-      {open && createPortal(
+      {open && isActive && createPortal(
         <div
           ref={menuRef}
           className={[

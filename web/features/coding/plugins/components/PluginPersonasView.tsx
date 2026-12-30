@@ -606,18 +606,23 @@ const PluginPersonasView: React.FC<PluginPersonasViewProps> = ({
     });
   };
 
+  const closeEditorImmediately = () => {
+    if (saving || deleting) {
+      return;
+    }
+    setEditorOpen(false);
+    setIsNew(false);
+    setSelectedId(null);
+    setDraft(EMPTY_PERSONA_DRAFT);
+    resetFrontmatterHint();
+    setFormError(null);
+  };
+
   const handleEditorClose = () => {
     if (saving || deleting) {
       return;
     }
-    confirmDiscard(() => {
-      setEditorOpen(false);
-      setIsNew(false);
-      setSelectedId(null);
-      setDraft(EMPTY_PERSONA_DRAFT);
-      resetFrontmatterHint();
-      setFormError(null);
-    });
+    confirmDiscard(closeEditorImmediately);
   };
 
   const handleSetActive = async (persona: PersonaRecord) => {
@@ -1370,6 +1375,7 @@ const PluginPersonasView: React.FC<PluginPersonasViewProps> = ({
             frontmatterHint={frontmatterHint}
             formError={formError}
             onClose={handleEditorClose}
+            onForceClose={closeEditorImmediately}
             onDelete={handleDelete}
             onPush={handlePush}
             onPreview={handlePreview}

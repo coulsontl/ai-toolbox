@@ -3659,7 +3659,7 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
       ) : null}
 
       <PluginProviderDetailDrawer
-        open={active && Boolean(selectedPluginProvider)}
+        open={Boolean(selectedPluginProvider)}
         provider={selectedPluginProvider}
         accounts={accounts}
         installedPlugins={installedPlugins}

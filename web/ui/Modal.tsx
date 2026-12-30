@@ -2,6 +2,10 @@ import React from 'react';
 import { Modal as AntdModal, type ModalProps } from 'antd';
 import { CONFIG_PREVIEW_MODAL_WIDTH } from '@/components/common/configPreviewLayout';
 import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';
+import {
+  shouldCloseOnKeepAliveDeactivate,
+  useKeepAlive,
+} from '@/components/layout/KeepAliveOutlet/context';
 
 export type { ModalProps };
 
@@ -36,10 +40,36 @@ const ModalComponent: React.FC<UiModalProps> = ({
   preset,
   centered = true,
   width,
+  open,
+  onCancel,
   ...rest
 }) => {
+  const { isActive } = useKeepAlive();
+  const isOpen = Boolean(open);
+  const previousStateRef = React.useRef({ isActive, open: isOpen });
+  const onCancelRef = React.useRef(onCancel);
+  onCancelRef.current = onCancel;
+
+  React.useEffect(() => {
+    const previousState = previousStateRef.current;
+    if (
+      shouldCloseOnKeepAliveDeactivate(previousState.isActive, isActive, previousState.open)
+    ) {
+      onCancelRef.current?.(undefined as unknown as React.MouseEvent<HTMLButtonElement>);
+    }
+    previousStateRef.current = { isActive, open: isOpen };
+  }, [isActive, isOpen]);
+
   const resolvedWidth = width ?? (preset ? MODAL_PRESET_WIDTH[preset] : undefined);
-  return <AntdModal {...rest} centered={centered} width={resolvedWidth} />;
+  return (
+    <AntdModal
+      {...rest}
+      open={isOpen && isActive}
+      onCancel={onCancel}
+      centered={centered}
+      width={resolvedWidth}
+    />
+  );
 };
 
 ModalComponent.displayName = 'Modal';
