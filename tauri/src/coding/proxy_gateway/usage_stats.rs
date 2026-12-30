@@ -591,7 +591,8 @@ pub fn record_request_summary(
                 stream_outcome, error_category, attempt_count, total_attempt_count, reasoning_effort, transport, request_kind, usage_request_count,
                 service_tier, service_tier_multiplier, compaction_mode, native_tools_used,
                 aux_task, aux_route_source, api_key_id, pricing_model, pricing_tier,
-                upstream_model_name, provider_name
+                upstream_model_name, provider_name, client_ip, user_agent,
+                auth_outcome, api_key_name
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5,
                 ?6, ?7, ?8, ?9,
@@ -600,7 +601,7 @@ pub fn record_request_summary(
                 ?18, ?19, ?20, ?21, ?22,
                 ?23, ?24, ?25, 'proxy', ?26, ?27, ?28, ?29, ?30, ?31,
                 ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42,
-                ?43, ?44, ?45, ?46, ?47, ?48, ?49, ?50
+                ?43, ?44, ?45, ?46, ?47, ?48, ?49, ?50, ?51, ?52, ?53, ?54
             )"
         );
         let affected_rows = conn
@@ -660,6 +661,10 @@ pub fn record_request_summary(
                     pricing_tier,
                     upstream_model_name,
                     provider_name,
+                    summary.client_ip,
+                    summary.user_agent,
+                    summary.auth_outcome,
+                    summary.api_key_name,
                 ],
             )
             .map_err(|error| format!("Failed to record proxy gateway request summary: {error}"))?;
@@ -1132,7 +1137,8 @@ pub fn request_logs_with_plugin_rows(
                     route_name, method, path, stream_outcome, reasoning_effort,
                     COALESCE(data_source, 'proxy'), json(usage_metadata), extra_tokens, transport, request_kind,
                     service_tier, compaction_mode, native_tools_used, aux_task, aux_route_source,
-                    pricing_tier, upstream_model_name, provider_name, error_category
+                    pricing_tier, upstream_model_name, provider_name, error_category,
+                    client_ip, user_agent, auth_outcome, api_key_name
              FROM proxy_request_logs l
              {where_clause}
              ORDER BY created_at DESC
@@ -1204,6 +1210,10 @@ pub fn request_logs_with_plugin_rows(
                     },
                     error_message: row.get(14)?,
                     error_category: row.get(35)?,
+                    client_ip: row.get(36)?,
+                    user_agent: row.get(37)?,
+                    auth_outcome: row.get(38)?,
+                    api_key_name: row.get(39)?,
                     created_at: timestamp_to_utc(row.get(15)?),
                     duration_ms: row.get::<_, i64>(12)?.max(0) as u64,
                     input_tokens,
@@ -3164,6 +3174,22 @@ fn build_detail_where(
         }
         conditions.push(format!("({})", parts.join(" OR ")));
     }
+    if let Some(search) = filters
+        .search
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let needle = search.to_ascii_lowercase();
+        let pattern = format!("%{needle}%");
+        params.push(Box::new(pattern.clone()));
+        let client_ip_placeholder = params.len();
+        params.push(Box::new(pattern));
+        let api_key_name_placeholder = params.len();
+        conditions.push(format!(
+            "(LOWER(COALESCE(l.client_ip, '')) LIKE ?{client_ip_placeholder} OR LOWER(COALESCE(l.api_key_name, '')) LIKE ?{api_key_name_placeholder})"
+        ));
+    }
     if filters.exclude_model_list.unwrap_or(false) {
         conditions.push(format!("NOT {}", model_list_request_sql_condition("l")));
     }
@@ -4409,7 +4435,8 @@ pub fn request_log_detail_from_summary_with_plugin_rows(
                     COALESCE(data_source, 'proxy'), json(usage_metadata), extra_tokens, transport, request_kind,
                     service_tier, service_tier_multiplier, compaction_mode, native_tools_used,
                     aux_task, aux_route_source, pricing_model, pricing_tier,
-                    upstream_model_name, provider_name
+                    upstream_model_name, provider_name, client_ip, user_agent,
+                    auth_outcome, api_key_name
              FROM proxy_request_logs
              WHERE request_id = ?1",
             [trace_id],
@@ -4545,6 +4572,10 @@ pub fn request_log_detail_from_summary_with_plugin_rows(
                             .get::<_, Option<i64>>(21)?
                             .map(|value| value.max(0) as u64),
                         api_key_id: None,
+                        client_ip: row.get(46)?,
+                        user_agent: row.get(47)?,
+                        auth_outcome: row.get(48)?,
+                        api_key_name: row.get(49)?,
                     },
                     request_headers: None,
                     request_body: None,
@@ -5060,6 +5091,10 @@ mod tests {
                 detail_file: None,
                 detail_offset: None,
                 api_key_id: None,
+                client_ip: None,
+                user_agent: None,
+                auth_outcome: None,
+                api_key_name: None,
             },
             request_headers: Some(request_headers),
             request_body: Some(

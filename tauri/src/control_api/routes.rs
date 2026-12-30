@@ -90,6 +90,7 @@ pub async fn approve_write(
     let settings = context.settings();
     let approval = ApprovalContext {
         app: &context.app,
+        db: &context.db,
         hub: &context.approval,
         settings,
     };

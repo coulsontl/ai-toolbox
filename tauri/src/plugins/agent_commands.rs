@@ -212,10 +212,27 @@ fn emit_config_changed(app: &crate::host::AppHandle) {
 /// (`/plugin/<provider_id>/...`). Such providers only exist inside the gateway
 /// bridge, so a direct projection would point the CLI at nothing.
 fn base_url_targets_plugin_route(base_url: &str, gateway_addrs: &[SocketAddr]) -> bool {
+    base_url_targets_plugin_route_with_root_compat(base_url, gateway_addrs, false)
+}
+
+/// Root-compat aware variant of [`base_url_targets_plugin_route`].
+fn base_url_targets_plugin_route_with_root_compat(
+    base_url: &str,
+    gateway_addrs: &[SocketAddr],
+    root_compat_enabled: bool,
+) -> bool {
     if gateway_addrs.is_empty() {
-        return self_loop::is_loopback_plugin_route_url(base_url);
+        return self_loop::is_loopback_plugin_route_url_with_root_compat(
+            base_url,
+            root_compat_enabled,
+        );
     }
-    self_loop::extract_local_gateway_plugin_provider_id(base_url, gateway_addrs).is_some()
+    self_loop::extract_local_gateway_plugin_provider_id_with_root_compat(
+        base_url,
+        gateway_addrs,
+        root_compat_enabled,
+    )
+    .is_some()
 }
 
 fn agent_gateway_addrs(
@@ -338,6 +355,16 @@ pub(crate) fn agent_provider_needs_gateway(
     provider: &AgentProviderRecord,
     gateway_addrs: &[SocketAddr],
 ) -> bool {
+    agent_provider_needs_gateway_with_root_compat(agent, provider, gateway_addrs, false)
+}
+
+/// Root-compat aware variant of [`agent_provider_needs_gateway`].
+pub(crate) fn agent_provider_needs_gateway_with_root_compat(
+    agent: &AgentManifest,
+    provider: &AgentProviderRecord,
+    gateway_addrs: &[SocketAddr],
+    root_compat_enabled: bool,
+) -> bool {
     if agent.providers.mode == "gateway_only" {
         return true;
     }
@@ -353,7 +380,11 @@ pub(crate) fn agent_provider_needs_gateway(
             .plugin_provider_id
             .as_deref()
             .is_some_and(|id| !id.trim().is_empty())
-        || base_url_targets_plugin_route(&provider.base_url, gateway_addrs)
+        || base_url_targets_plugin_route_with_root_compat(
+            &provider.base_url,
+            gateway_addrs,
+            root_compat_enabled,
+        )
     {
         return true;
     }
@@ -663,7 +694,12 @@ pub(crate) fn save_agent_provider_internal(
         meta: input.meta.clone().or_else(|| existing.meta.clone()),
         ..AgentProviderRecord::default()
     };
-    let next_needs_gateway = agent_provider_needs_gateway(&agent, &predicted, &gateway_addrs);
+    let next_needs_gateway = agent_provider_needs_gateway_with_root_compat(
+        &agent,
+        &predicted,
+        &gateway_addrs,
+        crate::plugins::store::get_model_router_root_compat(manager.db()),
+    );
     let (running, origin) = gateway_origin(gateway_state)?;
     let status = existing.is_applied.then(|| {
         agent_proxy::agent_status(
@@ -1110,7 +1146,12 @@ pub(crate) fn apply_agent_provider_internal_with_mode(
         return Err("This provider is disabled".to_string());
     }
     let gateway_addrs = agent_gateway_addrs(manager, gateway_state);
-    let needs_gateway = agent_provider_needs_gateway(agent, &provider, &gateway_addrs);
+    let needs_gateway = agent_provider_needs_gateway_with_root_compat(
+        agent,
+        &provider,
+        &gateway_addrs,
+        crate::plugins::store::get_model_router_root_compat(manager.db()),
+    );
     if use_gateway == Some(false) && needs_gateway {
         return Err(
             "This provider must be applied through the proxy gateway (plugin-backed or requires protocol conversion); start the gateway and apply it there"
@@ -1218,7 +1259,12 @@ pub fn plugins_cli_preview_config(
                 agent.takeover_scope(),
             )
             .unwrap_or_else(|| {
-                agent_provider_needs_gateway(&agent, &provider, &gateway_addrs)
+                agent_provider_needs_gateway_with_root_compat(
+                    &agent,
+                    &provider,
+                    &gateway_addrs,
+                    crate::plugins::store::get_model_router_root_compat(manager.db()),
+                )
             });
             let model = if provider.default_model.trim().is_empty() {
                 provider
@@ -2195,5 +2241,72 @@ mod tests {
             record_default_model_thinking(&existing_before, "missing"),
             (false, Vec::new(), None)
         );
+    }
+
+    #[test]
+    fn root_compat_makes_local_short_root_urls_require_the_gateway() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let manager = crate::plugins::PluginManager::new(db, temp.path().join("app-data"));
+        let antigravity = find_agent(&manager, "antigravity_app").unwrap();
+        let addrs: Vec<SocketAddr> = vec!["127.0.0.1:37123".parse().unwrap()];
+
+        for url in [
+            "http://127.0.0.1:37123",
+            "http://127.0.0.1:37123/v1",
+            "http://127.0.0.1:37123/v1beta",
+        ] {
+            let provider = provider_record(url, "openai_chat");
+            assert!(
+                !agent_provider_needs_gateway(&antigravity, &provider, &addrs),
+                "{url}"
+            );
+            assert!(
+                agent_provider_needs_gateway_with_root_compat(
+                    &antigravity,
+                    &provider,
+                    &addrs,
+                    true
+                ),
+                "{url}"
+            );
+            assert!(
+                base_url_targets_plugin_route_with_root_compat(url, &addrs, true),
+                "{url}"
+            );
+        }
+
+        for rejected in [
+            "http://127.0.0.1:37123/openai/v1",
+            "http://127.0.0.1:37123/anthropic",
+            "http://127.0.0.1:37123/mcp",
+            "http://127.0.0.1:37123/v1/chat/completions",
+        ] {
+            let provider = provider_record(rejected, "openai_chat");
+            assert!(
+                !agent_provider_needs_gateway_with_root_compat(
+                    &antigravity,
+                    &provider,
+                    &addrs,
+                    true
+                ),
+                "{rejected}"
+            );
+            assert!(
+                !base_url_targets_plugin_route_with_root_compat(rejected, &addrs, true),
+                "{rejected}"
+            );
+        }
+
+        assert!(base_url_targets_plugin_route_with_root_compat(
+            "http://localhost:47123/v1beta",
+            &[],
+            true
+        ));
+        assert!(!base_url_targets_plugin_route_with_root_compat(
+            "http://localhost:47123/v1beta",
+            &[],
+            false
+        ));
     }
 }

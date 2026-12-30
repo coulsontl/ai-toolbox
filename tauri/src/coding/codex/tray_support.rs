@@ -72,17 +72,21 @@ pub async fn get_codex_tray_data<R: Runtime>(
     let gateway_running = gateway_running(app);
     let db_state = app.state::<crate::db::SqliteDbState>();
     let gateway_addrs = self_loop::configured_and_active_gateway_addrs(db_state.inner(), Some(app));
+    let root_compat_enabled =
+        crate::plugins::store::get_model_router_root_compat(db_state.inner());
     let mut items: Vec<TrayProviderItem> = providers
         .into_iter()
         .filter(|provider| provider.id != CODEX_LOCAL_PROVIDER_ID)
         .map(|provider| {
-            let provider_needs_proxy = provider_protocol::provider_needs_gateway_proxy_with_addrs(
-                GatewayCliKey::Codex,
-                &provider.category,
-                provider.meta.as_ref(),
-                &provider.settings_config,
-                &gateway_addrs,
-            );
+            let provider_needs_proxy =
+                provider_protocol::provider_needs_gateway_proxy_with_addrs_and_root_compat(
+                    GatewayCliKey::Codex,
+                    &provider.category,
+                    provider.meta.as_ref(),
+                    &provider.settings_config,
+                    &gateway_addrs,
+                    root_compat_enabled,
+                );
             TrayProviderItem {
                 id: provider.id,
                 display_name: provider.name,

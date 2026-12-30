@@ -8,7 +8,9 @@ use zip::ZipArchive;
 use super::filename::backup_sort_key;
 use super::generate::generate_backup_file;
 use super::plugins::PluginConflictPolicy;
-use super::restore::{prepare_backup_bytes, restore_from_archive, PendingRestoreSource};
+use super::restore::{
+    prepare_backup_bytes, restore_from_archive, PendingRestoreSource, RestoreSourceKind,
+};
 use super::utils::RestoreResult;
 use crate::db::SqliteDbState;
 use crate::http_client;
@@ -533,6 +535,7 @@ pub async fn restore_from_webdav(
         &mut archive,
         skip_cli_custom_roots,
         plugin_conflict_policy,
+        RestoreSourceKind::WebDav,
         PendingRestoreSource::Bytes(zip_data),
     )
     .await?;

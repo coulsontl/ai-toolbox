@@ -508,6 +508,7 @@ fn parse_router_settings_input(
         load_balancer_strategy: current.load_balancer_strategy.clone(),
         sticky_mode: current.sticky_mode.clone(),
         sticky_ttl_secs: current.sticky_ttl_secs,
+        root_compat_enabled: Some(current.root_compat_enabled),
     };
     let mut changed = false;
     if let Some(value) = object.get("loadBalancerStrategy") {
@@ -532,9 +533,15 @@ fn parse_router_settings_input(
         input.sticky_ttl_secs = ttl;
         changed = true;
     }
+    if let Some(value) = object.get("rootCompatEnabled") {
+        input.root_compat_enabled = Some(value.as_bool().ok_or_else(|| {
+            ApiError::bad_request("'rootCompatEnabled' must be a boolean")
+        })?);
+        changed = true;
+    }
     if !changed {
         return Err(ApiError::bad_request(
-            "Provide at least one of 'loadBalancerStrategy', 'stickyMode' or 'stickyTtlSecs'",
+            "Provide at least one of 'loadBalancerStrategy', 'stickyMode', 'stickyTtlSecs' or 'rootCompatEnabled'",
         ));
     }
     Ok(input)
@@ -2771,6 +2778,7 @@ mod tests {
             load_balancer_strategy: "adaptive".to_string(),
             sticky_mode: "prefer_previous_channel".to_string(),
             sticky_ttl_secs: 1800,
+            root_compat_enabled: false,
             endpoint_url: "http://127.0.0.1:37123/plugin/model-router/v1".to_string(),
             gateway_running: true,
         };
@@ -2789,6 +2797,14 @@ mod tests {
         assert_eq!(input.sticky_mode, "disabled");
         assert_eq!(input.sticky_ttl_secs, 1800);
 
+        let input = parse_router_settings_input(&current, &json!({"rootCompatEnabled": true})).unwrap();
+        assert_eq!(input.root_compat_enabled, Some(true));
+        assert_eq!(input.sticky_ttl_secs, 1800);
+
+        let input = parse_router_settings_input(&current, &json!({"stickyTtlSecs": 900})).unwrap();
+        assert_eq!(input.root_compat_enabled, Some(false));
+        assert_eq!(input.sticky_ttl_secs, 900);
+
         for body in [
             json!({}),
             json!({"unknown": 1}),
@@ -2797,6 +2813,8 @@ mod tests {
             json!({"stickyTtlSecs": 0}),
             json!({"stickyTtlSecs": -1}),
             json!({"stickyTtlSecs": "600"}),
+            json!({"rootCompatEnabled": "true"}),
+            json!({"rootCompatEnabled": 1}),
         ] {
             let error = parse_router_settings_input(&current, &body).unwrap_err();
             assert_eq!(error.status, 400, "{body}");
@@ -2809,6 +2827,7 @@ mod tests {
             load_balancer_strategy: "adaptive".to_string(),
             sticky_mode: "prefer_previous_channel".to_string(),
             sticky_ttl_secs: 1800,
+            root_compat_enabled: false,
             endpoint_url: "http://127.0.0.1:37123/plugin/model-router/v1".to_string(),
             gateway_running: true,
         };

@@ -415,6 +415,10 @@ fn record_gateway_observability_inner(
                 detail_file: None,
                 detail_offset: None,
                 api_key_id: response.api_key_id.clone(),
+                client_ip: response.client_ip.clone(),
+                user_agent: response.user_agent.clone(),
+                auth_outcome: response.auth_outcome.clone(),
+                api_key_name: response.api_key_name.clone(),
             },
             request_headers: None,
             request_body: None,
@@ -1215,6 +1219,8 @@ mod tests {
             transport: GatewayRequestTransport::Http,
             phase: GatewayLiveRequestPhase::Waiting,
             is_streaming: false,
+            client_ip: None,
+            user_agent: None,
         });
         let mut response = response_with_upstream_body(json!({"ok": true}));
         response.live_request = Some(live.clone());

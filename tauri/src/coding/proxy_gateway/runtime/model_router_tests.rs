@@ -25,7 +25,9 @@ use crate::db::helpers::{db_create, db_put};
 use crate::db::schema::{Cli, DbTable};
 use crate::db::SqliteDbState;
 use crate::plugins::api_keys::store::create_api_key;
-use crate::plugins::api_keys::types::{ApiKeyAccessScope, CreatePluginApiKeyInput};
+use crate::plugins::api_keys::types::{
+    ApiKeyAccessScope, ApiKeyRateLimitConfig, CreatePluginApiKeyInput,
+};
 use crate::plugins::custom_channels;
 use crate::plugins::gateway_bridge::{PluginModelInfo, PluginProviderRow};
 use crate::plugins::model_router::{
@@ -6283,4 +6285,506 @@ fn takeover_openai_models_filters_catalog_by_stored_key_scope() {
         invalid_channel.error_category.as_deref(),
         Some("invalid_api_key")
     );
+}
+
+
+// ---- Root compatibility mode ------------------------------------------------
+
+#[inline(never)]
+fn send_root_request(
+    context: &GatewayRuntimeContext,
+    request: &DebugHttpRequest,
+) -> DebugHttpResponse {
+    send_root_request_with_options(context, request, &GatewayRequestOptions::default())
+}
+
+#[inline(never)]
+fn send_root_request_with_options(
+    context: &GatewayRuntimeContext,
+    request: &DebugHttpRequest,
+    options: &GatewayRequestOptions,
+) -> DebugHttpResponse {
+    crate::host::async_runtime::block_on(route_request_with_options(request, context, options))
+}
+
+
+fn enable_root_compat(db: &SqliteDbState, context: &GatewayRuntimeContext) {
+    crate::plugins::store::set_model_router_settings_with_root_compat(
+        db,
+        "adaptive",
+        "disabled",
+        1800,
+        Some(true),
+    )
+    .expect("enable root compat setting");
+    context
+        .plugin_manager
+        .as_ref()
+        .expect("plugin manager")
+        .model_router()
+        .set_root_compat_enabled(true);
+}
+
+fn with_host_token(mut request: DebugHttpRequest, token: &str) -> DebugHttpRequest {
+    request
+        .headers
+        .retain(|(name, _)| !name.eq_ignore_ascii_case("authorization"));
+    request.headers.push((
+        "x-ai-toolbox-host-token".to_string(),
+        token.to_string(),
+    ));
+    request
+}
+
+#[test]
+fn plugin_manager_sync_applies_the_stored_root_compat_switch() {
+    let (_dir, db, context) = setup(Vec::new());
+    let manager = context.plugin_manager.as_ref().expect("plugin manager");
+    assert!(!manager.model_router().root_compat_enabled());
+
+    crate::plugins::store::set_model_router_settings_with_root_compat(
+        &db,
+        "adaptive",
+        "disabled",
+        1800,
+        Some(true),
+    )
+    .unwrap();
+    assert!(manager.sync_model_router_root_compat());
+    assert!(manager.model_router().root_compat_enabled());
+
+    crate::plugins::store::set_model_router_settings_with_root_compat(
+        &db,
+        "adaptive",
+        "disabled",
+        1800,
+        Some(false),
+    )
+    .unwrap();
+    assert!(!manager.sync_model_router_root_compat());
+    assert!(!manager.model_router().root_compat_enabled());
+}
+
+#[test]
+fn root_compat_disabled_keeps_magpie_root_and_rejects_short_gemini_and_mcp() {
+    let (_dir, db, context) = setup(vec![provider_row("channel-a")]);
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![target("channel-a", 100, 0)],
+    );
+    let (base_url, captured) = spawn_mock_chat_upstream();
+    let channel_id = create_test_custom_channel(&db, &base_url);
+
+    let catalog = send_root_request(&context, &debug_request("GET", "/v1/models", b""));
+    assert_eq!(catalog.status_code, 200);
+    let payload: Value = serde_json::from_slice(&catalog.body).expect("json body");
+    let ids: Vec<&str> = payload["data"]
+        .as_array()
+        .expect("data array")
+        .iter()
+        .filter_map(|item| item["id"].as_str())
+        .collect();
+    assert!(ids.contains(&"channel-a/vendor-model"), "{payload}");
+    assert!(
+        !ids.contains(&"smart-model"),
+        "disabled root compat keeps the Magpie catalog: {payload}"
+    );
+
+    let magpie_body = chat_body(json!({
+        "model": format!("{channel_id}/public-model"),
+        "messages": [{"role": "user", "content": "hi"}],
+    }));
+    let chat = send_root_request(
+        &context,
+        &debug_request("POST", "/v1/chat/completions", &magpie_body),
+    );
+    assert_eq!(chat.status_code, 200);
+    assert_eq!(chat.route_name, "magpie");
+    assert_eq!(chat.provider_id.as_deref(), Some(channel_id.as_str()));
+    let upstream_request = captured.lock().unwrap().clone();
+    assert!(
+        upstream_request.starts_with("POST /v1/chat/completions "),
+        "{upstream_request}"
+    );
+
+    for (method, path, body) in [
+        ("GET", "/v1beta/models", b"".as_slice()),
+        (
+            "POST",
+            "/v1beta/models/vendor-model:generateContent",
+            br#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#.as_slice(),
+        ),
+        (
+            "POST",
+            "/mcp",
+            br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#.as_slice(),
+        ),
+    ] {
+        let response = send_root_request(&context, &debug_request(method, path, body));
+        assert_eq!(response.status_code, 404, "{method} {path}");
+        assert_eq!(response.route_name, "unknown", "{method} {path}");
+    }
+}
+
+#[test]
+fn root_compat_routes_models_inference_and_attributes_api_keys() {
+    let (_dir, db, context) = setup(vec![provider_row("channel-a")]);
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![target("channel-a", 100, 0)],
+    );
+    let (allowed_key_id, allowed_secret) =
+        create_test_plugin_key(&db, "channel-a key", &["channel-a"], true);
+    let (_denied_key_id, denied_secret) =
+        create_test_plugin_key(&db, "channel-b key", &["channel-b"], true);
+    enable_plugin_api_key_auth(&db, &context);
+    enable_root_compat(&db, &context);
+
+    let seen = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let log = seen.clone();
+    let _guard = install_test_sender(
+        move |provider_id, upstream_model_id, _protocol, _base_url| {
+            log.lock()
+                .unwrap()
+                .push((provider_id.clone(), upstream_model_id.clone()));
+            Box::pin(async move { Ok(ok_response(&provider_id, &upstream_model_id)) })
+        },
+    );
+
+    let catalog = send_root_request(&context, &with_api_key(debug_request("GET", "/v1/models", b""), &allowed_secret));
+    assert_eq!(catalog.status_code, 200);
+    let payload: Value = serde_json::from_slice(&catalog.body).expect("json body");
+    let data = payload["data"].as_array().expect("data array");
+    assert_eq!(data.len(), 1, "{payload}");
+    assert_eq!(data[0]["id"], "smart-model");
+    assert_eq!(data[0]["owned_by"], "model-router");
+
+    let filtered_catalog = send_root_request(&context, &with_api_key(debug_request("GET", "/v1/models", b""), &denied_secret));
+    assert_eq!(filtered_catalog.status_code, 200);
+    let payload: Value = serde_json::from_slice(&filtered_catalog.body).expect("json body");
+    assert_eq!(payload["data"], json!([]));
+
+    let unauthorized = send_root_request(&context, &without_api_key(debug_request("GET", "/v1/models", b"")));
+    assert_eq!(unauthorized.status_code, 401);
+    let payload: Value = serde_json::from_slice(&unauthorized.body).expect("json body");
+    assert_eq!(payload["error"], "invalid_api_key");
+
+    for (path, body) in [
+        (
+            "/v1/chat/completions",
+            br#"{"model":"smart-model","messages":[{"role":"user","content":"hi"}]}"#
+                .as_slice(),
+        ),
+        (
+            "/v1/responses",
+            br#"{"model":"smart-model","input":"hello"}"#.as_slice(),
+        ),
+        (
+            "/v1/messages",
+            br#"{"model":"smart-model","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}"#
+                .as_slice(),
+        ),
+    ] {
+        let response = send_root_request_with_options(
+            &context,
+            &with_api_key(debug_request("POST", path, body), &allowed_secret),
+            &GatewayRequestOptions::default(),
+        );
+        assert_eq!(
+            response.status_code,
+            200,
+            "{path}: {}",
+            String::from_utf8_lossy(&response.body)
+        );
+        assert_eq!(response.provider_id.as_deref(), Some("channel-a"), "{path}");
+        assert_eq!(
+            response.upstream_model_id.as_deref(),
+            Some("vendor-model"),
+            "{path}"
+        );
+        assert_eq!(
+            response.api_key_id.as_deref(),
+            Some(allowed_key_id.as_str()),
+            "{path}"
+        );
+    }
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        3,
+        "every inference route reached the model router target"
+    );
+
+    let unknown = send_root_request_with_options(&context, &with_api_key(
+            debug_request(
+                "POST",
+                "/v1/chat/completions",
+                br#"{"model":"missing-model","messages":[{"role":"user","content":"hi"}]}"#,
+            ),
+            &allowed_secret,
+        ), &GatewayRequestOptions::default());
+    assert_eq!(unknown.status_code, 404);
+    let payload: Value = serde_json::from_slice(&unknown.body).expect("json body");
+    assert_eq!(payload["error"], "model_not_found");
+
+    // A key with an RPM limit is enforced on the root compatibility surface.
+    let (limited_key_id, limited_secret) = create_api_key(
+        &db,
+        CreatePluginApiKeyInput {
+            name: "limited root compat key".to_string(),
+            allowed_channel_ids: Some(vec!["channel-a".to_string()]),
+            rate_limit: Some(ApiKeyRateLimitConfig {
+                rpm: Some(1),
+                ..ApiKeyRateLimitConfig::default()
+            }),
+            ..CreatePluginApiKeyInput::default()
+        },
+    )
+    .expect("create limited key");
+    context
+        .plugin_manager
+        .as_ref()
+        .expect("plugin manager")
+        .api_keys()
+        .refresh(&db)
+        .expect("refresh plugin API keys");
+    let limited_request = || {
+        with_api_key(
+            debug_request(
+                "POST",
+                "/v1/chat/completions",
+                br#"{"model":"smart-model","messages":[{"role":"user","content":"hi"}]}"#,
+            ),
+            &limited_secret,
+        )
+    };
+    let first = send_root_request_with_options(&context, &limited_request(), &GatewayRequestOptions::default());
+    assert_eq!(first.status_code, 200);
+    assert_eq!(first.api_key_id.as_deref(), Some(limited_key_id.id.as_str()));
+    let second = send_root_request_with_options(&context, &limited_request(), &GatewayRequestOptions::default());
+    assert_eq!(second.status_code, 429);
+}
+
+#[test]
+fn root_compat_serves_gemini_catalog_generate_and_count_tokens() {
+    let mut anthropic_row = provider_row("channel-anthropic");
+    anthropic_row.npm = "@ai-sdk/anthropic".to_string();
+    anthropic_row.models[0].npm = "@ai-sdk/anthropic".to_string();
+    let (_dir, db, context) = setup(vec![provider_row("channel-openai"), anthropic_row]);
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![
+            target_with_id("target-openai", "channel-openai", 100, 0),
+            target_with_id("target-anthropic", "channel-anthropic", 100, 1),
+        ],
+    );
+    let (key_id, secret) = create_test_plugin_key(
+        &db,
+        "root compat channels",
+        &["channel-openai", "channel-anthropic"],
+        true,
+    );
+    enable_plugin_api_key_auth(&db, &context);
+    enable_root_compat(&db, &context);
+    let _guard = install_test_sender(
+        move |provider_id, upstream_model_id, _protocol, _base_url| {
+            Box::pin(async move { Ok(ok_response(&provider_id, &upstream_model_id)) })
+        },
+    );
+
+    let catalog = send_root_request_with_options(&context, &with_api_key(debug_request("GET", "/v1beta/models", b""), &secret), &GatewayRequestOptions::default());
+    assert_eq!(catalog.status_code, 200);
+    let payload: Value = serde_json::from_slice(&catalog.body).expect("json body");
+    assert_eq!(payload["models"][0]["name"], "models/smart-model", "{payload}");
+
+    let generate = send_root_request_with_options(&context, &with_api_key(
+            debug_request(
+                "POST",
+                "/v1beta/models/smart-model:generateContent",
+                br#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#,
+            ),
+            &secret,
+        ), &GatewayRequestOptions::default());
+    assert_eq!(
+        generate.status_code,
+        200,
+        "{}",
+        String::from_utf8_lossy(&generate.body)
+    );
+    assert_eq!(generate.provider_id.as_deref(), Some("channel-openai"));
+    assert_eq!(generate.requested_model.as_deref(), Some("smart-model"));
+    assert_eq!(generate.upstream_model_id.as_deref(), Some("vendor-model"));
+    assert_eq!(generate.api_key_id.as_deref(), Some(key_id.as_str()));
+
+    let count_tokens = send_root_request_with_options(&context, &with_api_key(
+            debug_request(
+                "POST",
+                "/v1/messages/count_tokens",
+                br#"{"model":"smart-model","messages":[{"role":"user","content":"hi"}]}"#,
+            ),
+            &secret,
+        ), &GatewayRequestOptions::default());
+    assert_eq!(count_tokens.status_code, 200);
+    assert_eq!(
+        count_tokens.provider_id.as_deref(),
+        Some("channel-anthropic")
+    );
+    assert_eq!(count_tokens.api_key_id.as_deref(), Some(key_id.as_str()));
+
+    let unauthorized = send_root_request_with_options(&context, &without_api_key(debug_request("GET", "/v1beta/models", b"")), &GatewayRequestOptions::default());
+    assert_eq!(unauthorized.status_code, 401);
+}
+
+#[test]
+fn root_compat_keeps_magpie_quotas_and_trusted_host_token_on_the_magpie_surface() {
+    let (_dir, db, context) = setup(vec![provider_row("channel-a")]);
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![target("channel-a", 100, 0)],
+    );
+    let (_key_id, secret) = create_test_plugin_key(&db, "channel-a key", &["channel-a"], true);
+    enable_plugin_api_key_auth(&db, &context);
+    enable_root_compat(&db, &context);
+    let (base_url, captured) = spawn_mock_chat_upstream();
+    let channel_id = create_test_custom_channel(&db, &base_url);
+
+    let quotas = send_root_request_with_options(&context, &with_api_key(debug_request("GET", "/v1/magpie/quotas", b""), &secret), &GatewayRequestOptions::default());
+    assert_eq!(quotas.status_code, 200);
+    assert_eq!(quotas.route_name, "magpie");
+
+    let router_catalog = send_root_request_with_options(&context, &with_api_key(debug_request("GET", "/v1/models", b""), &secret), &GatewayRequestOptions::default());
+    assert_eq!(router_catalog.status_code, 200);
+    let payload: Value = serde_json::from_slice(&router_catalog.body).expect("json body");
+    assert_eq!(payload["data"][0]["id"], "smart-model", "{payload}");
+
+    let token = crate::plugins::gateway_host_token();
+    let magpie_catalog = send_root_request_with_options(&context, &with_host_token(debug_request("GET", "/v1/models", b""), token), &GatewayRequestOptions::default());
+    assert_eq!(magpie_catalog.status_code, 200);
+    let payload: Value = serde_json::from_slice(&magpie_catalog.body).expect("json body");
+    let ids: Vec<&str> = payload["data"]
+        .as_array()
+        .expect("data array")
+        .iter()
+        .filter_map(|item| item["id"].as_str())
+        .collect();
+    assert!(ids.contains(&"channel-a/vendor-model"), "{payload}");
+    assert!(!ids.contains(&"smart-model"), "{payload}");
+
+    let magpie_body = chat_body(json!({
+        "model": format!("{channel_id}/public-model"),
+        "messages": [{"role": "user", "content": "hi"}],
+    }));
+    let magpie_chat = send_root_request_with_options(
+        &context,
+        &with_host_token(
+            debug_request("POST", "/v1/chat/completions", &magpie_body),
+            token,
+        ),
+        &GatewayRequestOptions::default(),
+    );
+    assert_eq!(magpie_chat.status_code, 200);
+    assert_eq!(magpie_chat.route_name, "magpie");
+    assert_eq!(magpie_chat.provider_id.as_deref(), Some(channel_id.as_str()));
+    let upstream_request = captured.lock().unwrap().clone();
+    assert!(
+        upstream_request.starts_with("POST /v1/chat/completions "),
+        "{upstream_request}"
+    );
+}
+
+#[test]
+fn root_compat_serves_mcp_on_root_mcp_with_tool_scope_and_keeps_mcp_plugins() {
+    let (_dir, db, context) = setup(vec![provider_row("channel-a")]);
+    let (_global_id, global_secret) = create_test_plugin_key(&db, "global", &[], true);
+    let (_search_id, search_secret) = create_test_scoped_plugin_key(
+        &db,
+        "search only",
+        Some(ApiKeyAccessScope::None),
+        &[],
+        Some(ApiKeyAccessScope::Selected),
+        &["web_search", "web_fetch"],
+    );
+    let (_no_tools_id, no_tools_secret) = create_test_scoped_plugin_key(
+        &db,
+        "no tools",
+        Some(ApiKeyAccessScope::All),
+        &[],
+        Some(ApiKeyAccessScope::None),
+        &[],
+    );
+    enable_plugin_api_key_auth(&db, &context);
+    enable_root_compat(&db, &context);
+
+    let body = br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
+    for path in ["/mcp", "/mcp/plugins"] {
+        let allowed = send_root_request_with_options(&context, &with_api_key(debug_request("POST", path, body), &global_secret), &GatewayRequestOptions::default());
+        assert_eq!(allowed.status_code, 200, "{path}");
+
+        let search = send_root_request_with_options(&context, &with_api_key(debug_request("POST", path, body), &search_secret), &GatewayRequestOptions::default());
+        assert_eq!(search.status_code, 200, "{path}");
+
+        let denied = send_root_request_with_options(&context, &with_api_key(debug_request("POST", path, body), &no_tools_secret), &GatewayRequestOptions::default());
+        assert_eq!(denied.status_code, 403, "{path}");
+        assert_eq!(
+            denied.error_category.as_deref(),
+            Some("api_key_tool_forbidden"),
+            "{path}"
+        );
+
+        let missing = send_root_request_with_options(&context, &without_api_key(debug_request("POST", path, body)), &GatewayRequestOptions::default());
+        assert_eq!(missing.status_code, 401, "{path}");
+    }
+
+    let remote = send_root_request_with_options(
+        &context,
+        &with_api_key(debug_request("POST", "/mcp", body), &global_secret),
+        &remote_options("192.168.31.10"),
+    );
+    assert_eq!(remote.status_code, 403);
+    let payload: Value = serde_json::from_slice(&remote.body).expect("json body");
+    assert_eq!(payload["error"], "loopback_only");
+}
+
+#[test]
+fn root_compat_probe_paths_pass_fail_closed_guard_but_root_and_mcp_do_not() {
+    let (_dir, _db, context) = setup(vec![provider_row("channel-a")]);
+    let remote = remote_options("192.168.31.10");
+
+    for method in ["GET", "HEAD"] {
+        for path in ["/v1", "/v1/", "/v1beta", "/v1beta/"] {
+            let request = without_api_key(debug_request(method, path, b""));
+            assert!(
+                authorize_server_fail_closed_request_with_mode(true, &request, &context, &remote)
+                    .is_ok(),
+                "{method} {path} must stay a probe"
+            );
+        }
+    }
+
+    for (method, path) in [
+        ("POST", "/v1"),
+        ("GET", "/v1beta/models"),
+        ("GET", "/"),
+        ("GET", "/mcp"),
+        ("POST", "/mcp"),
+        ("GET", "/v1/chat/completions"),
+    ] {
+        let request = without_api_key(debug_request(method, path, b""));
+        let rejected =
+            authorize_server_fail_closed_request_with_mode(true, &request, &context, &remote)
+                .expect_err(&format!("{method} {path} must not be a probe"));
+        assert_eq!(rejected.status_code, 401, "{method} {path}");
+        assert_eq!(
+            rejected.error_category.as_deref(),
+            Some("invalid_api_key"),
+            "{method} {path}"
+        );
+    }
 }

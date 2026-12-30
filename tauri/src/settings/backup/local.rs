@@ -7,7 +7,9 @@ use zip::ZipArchive;
 use super::encryption;
 use super::generate::generate_backup_file;
 use super::plugins::PluginConflictPolicy;
-use super::restore::{prepare_backup_bytes, restore_from_archive, PendingRestoreSource};
+use super::restore::{
+    prepare_backup_bytes, restore_from_archive, PendingRestoreSource, RestoreSourceKind,
+};
 use super::utils::{get_db_path, RestoreResult};
 
 /// Backup database to a zip file in the configured local directory.
@@ -73,6 +75,7 @@ pub async fn restore_database(
             &mut archive,
             skip_cli_custom_roots,
             plugin_conflict_policy,
+            RestoreSourceKind::Local,
             PendingRestoreSource::Bytes(bytes),
         )
         .await
@@ -86,6 +89,7 @@ pub async fn restore_database(
             &mut archive,
             skip_cli_custom_roots,
             plugin_conflict_policy,
+            RestoreSourceKind::Local,
             PendingRestoreSource::CopyFrom(Path::new(&zip_path)),
         )
         .await

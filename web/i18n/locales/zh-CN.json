@@ -468,7 +468,11 @@
           "auxRouteError": "辅助路由错误",
           "pricingTier": "上下文计费档位",
           "requestedModel": "请求模型",
-          "upstreamModel": "上游模型"
+          "upstreamModel": "上游模型",
+          "sourceIp": "来源 IP",
+          "authOutcome": "鉴权结果",
+          "apiKey": "API 密钥",
+          "userAgent": "客户端 UA"
         },
         "detailTabs": {
           "record": "请求记录",
@@ -480,6 +484,7 @@
           "allCli": "全部 CLI",
           "providerPlaceholder": "搜索供应商",
           "modelPlaceholder": "搜索模型",
+          "searchPlaceholder": "搜索来源 IP / API 密钥",
           "excludeModelList": "过滤获取模型列表",
           "onlyFailed": "只看失败",
           "dateRange": "时间范围",
@@ -680,6 +685,20 @@
           "waiting": "上游请求已发出，正在等待第一个字节到达（模型的思考时间也在这段）。",
           "streaming": "首帧已到达，上游内容正在持续下发。",
           "retrying": "本轮尝试失败，正在退避等待或切换到下一个渠道。"
+        },
+        "clientIpHint": "来源 IP: {{ip}}",
+        "clientIpHintWithAgent": "来源 IP: {{ip}} · 客户端 UA: {{userAgent}}",
+        "authOutcome": {
+          "apiKey": "网关 API 密钥",
+          "takeoverApiKey": "接管 API 密钥",
+          "hostToken": "宿主令牌",
+          "loopbackOpen": "本机回环免鉴权",
+          "rejectedInvalidKey": "拒绝 · 无效密钥",
+          "rejectedIp": "拒绝 · IP 不在白名单",
+          "rejectedChannel": "拒绝 · 渠道未授权",
+          "rejectedTool": "拒绝 · 工具未授权",
+          "rejectedRemoteAuth": "拒绝 · 远程鉴权失败",
+          "rejectedQuota": "拒绝 · 超出配额"
         }
       },
       "requestRateHint": "RPM 表示所选 CLI 最近 60 秒进入网关的请求数，每 5 秒刷新，不受日期筛选影响；本地会话用量不计入实时网关速率。",
@@ -8765,6 +8784,9 @@
         "endpointAnthropic": "Anthropic Messages（Claude）",
         "endpointGemini": "Gemini 原生",
         "endpointHint": "优先使用「添加到 CLI」自动写入 CLI 配置。",
+        "endpointHintRootCompat": "根路径兼容已开启：原 `/plugin/model-router/*` 地址同样可用；工具 MCP 也可通过 `/mcp` 访问。",
+        "rootCompat": "根路径兼容模式",
+        "rootCompatHelp": "开启后，直连地址会切换为简短的根路径地址（OpenAI `/v1`、Anthropic 根路径、Gemini `/v1beta`），适合只接受根地址的第三方客户端。原 `/plugin/model-router/*` 地址保持可用；工具 MCP 也可通过 `/mcp` 访问，原 `/mcp/plugins` 继续可用。",
         "copyEndpointLabel": "复制 {{label}} 地址",
         "strategy": "默认负载均衡",
         "sticky": "默认会话粘性",
@@ -9159,7 +9181,84 @@
       "loadFailed": "加载日志失败：{{error}}",
       "clearConfirmTitle": "清空诊断日志",
       "clearConfirmContent": "将清空当前内存中的插件宿主日志，确定继续吗？",
-      "autoRefreshHint": "页面可见时每 5 秒自动刷新诊断日志"
+      "autoRefreshHint": "页面可见时每 5 秒自动刷新诊断日志",
+      "tabs": {
+        "ariaLabel": "诊断日志视图",
+        "runtime": "运行日志",
+        "security": "安全审计"
+      },
+      "security": {
+        "count": "{{count}} 条",
+        "refresh": "刷新审计日志",
+        "copy": "复制审计日志",
+        "copied": "审计日志已复制",
+        "copyFailed": "复制审计日志失败：{{error}}",
+        "loadFailed": "加载安全审计失败：{{error}}",
+        "searchPlaceholder": "搜索 IP / 操作者 / 事件 / 目标",
+        "empty": "暂无安全审计记录",
+        "emptyFiltered": "没有符合筛选条件的安全审计记录",
+        "autoRefreshHint": "安全审计只读，页面可见时每 15 秒静默刷新",
+        "categoryAriaLabel": "事件分类",
+        "categories": {
+          "all": "全部",
+          "panel": "面板登录",
+          "access": "访问控制",
+          "keys_gateway": "密钥与网关",
+          "system": "系统与插件"
+        },
+        "columns": {
+          "time": "时间",
+          "outcome": "结果",
+          "event": "事件",
+          "clientIp": "来源 IP",
+          "subject": "操作者 / 目标与摘要"
+        },
+        "events": {
+          "panel": {
+            "setup": "初始化面板密码",
+            "login": "面板登录",
+            "loginLocked": "面板登录锁定",
+            "logout": "退出面板登录",
+            "changePassword": "修改面板密码"
+          },
+          "security": {
+            "ipWhitelistUpdated": "更新 IP 白名单",
+            "ipWhitelistDenied": "拒绝访问（IP 白名单）",
+            "panelEntryUpdated": "更新面板入口路径",
+            "panelEntryDenied": "拒绝访问（面板入口）"
+          },
+          "apiKey": {
+            "create": "创建 API 密钥",
+            "update": "更新 API 密钥",
+            "rotate": "轮换 API 密钥",
+            "delete": "删除 API 密钥",
+            "reveal": "查看 API 密钥明文",
+            "authToggled": "切换 API 密钥鉴权",
+            "networkAccessUpdated": "更新网络访问策略"
+          },
+          "gateway": {
+            "rootCompatUpdated": "更新网关根路径兼容"
+          },
+          "backup": {
+            "restore": "恢复备份"
+          },
+          "plugin": {
+            "install": "安装插件",
+            "uninstall": "卸载插件"
+          },
+          "controlApi": {
+            "approval": "Control API 审批"
+          }
+        },
+        "outcomes": {
+          "success": "成功",
+          "approved": "已批准",
+          "failed": "失败",
+          "denied": "拒绝",
+          "locked": "锁定",
+          "timeout": "超时"
+        }
+      }
     },
     "providerCard": {
       "badge": "插件",
@@ -9445,6 +9544,7 @@
         "mcpEndpoints": "MCP 工具端点",
         "mcpEndpointLabel": "MCP 工具",
         "mcpEndpointHint": "将该地址配置为 MCP 客户端（Streamable HTTP）端点，并携带上方密钥。桌面端 /mcp/plugins 仅接受本机回环调用；无头服务端部署时可通过公网地址配合 API 密钥调用。",
+        "mcpEndpointHintRootCompat": "根路径兼容已开启：原 `/mcp/plugins` 地址仍兼容可用。",
         "mcpEndpointUnavailable": "暂无可用 MCP 端点，请先启动本机网关。",
         "toolsOnlyNotice": "该密钥仅用于调用 MCP 工具，未开放模型路由端点。",
         "noScopeNotice": "该密钥当前未开放模型或工具访问权限，可在编辑密钥时调整访问范围。",
@@ -9455,6 +9555,7 @@
         "endpointLoadFailed": "加载端点失败：{{error}}",
         "endpointUnavailable": "暂无可用端点，请先在「模型路由」页配置并启用模型。",
         "endpointHint": "在第三方客户端中填入对应端点与上方密钥即可使用。",
+        "endpointHintRootCompat": "根路径兼容已开启：原 `/plugin/model-router/*` 地址仍兼容可用。",
         "lanEndpoints": "局域网接入地址",
         "lanEndpointHint": "仅当开启非本机访问时可用；本机 127.0.0.1 / ::1 始终可用。",
         "copyEndpoint": "复制 {{label}} 端点",
@@ -11357,6 +11458,64 @@
       "emptyUrl": "请先粘贴回调 URL",
       "success": "回调 URL 已提交，正在完成授权。",
       "failed": "提交回调 URL 失败"
+    },
+    "security": {
+      "title": "面板与访问安全",
+      "subtitle": "配置来源 IP 白名单与管理面板专属安全入口。",
+      "refresh": "刷新",
+      "loadFailed": "加载安全设置失败：{{error}}",
+      "loadRetry": "重试",
+      "saveFailed": "保存失败",
+      "statusEnabled": "已启用",
+      "statusDisabled": "已关闭",
+      "statusDisabledByEnv": "环境变量已临时解除",
+      "ipWhitelist": {
+        "title": "全局 IP 白名单",
+        "enableLabel": "启用全局 IP 白名单",
+        "enableHint": "启用后仅允许白名单规则中的来源 IP 访问所选范围；可豁免本机回环地址。",
+        "exemptLoopbackLabel": "豁免本机回环地址 (127.0.0.1 / ::1)",
+        "exemptLoopbackHint": "反向代理请先配置 AI_TOOLBOX_TRUSTED_PROXIES，否则识别到的来源 IP 可能只是代理地址。",
+        "trustedProxiesNotConfigured": "未配置 AI_TOOLBOX_TRUSTED_PROXIES：如通过反向代理访问，白名单可能把代理地址当作来源 IP。",
+        "scopeLabel": "生效范围",
+        "scopeAll": "管理面板与网关 API 全部限制",
+        "scopePanel": "仅限制管理面板",
+        "scopeGateway": "仅限制网关 API",
+        "rulesTitle": "添加白名单规则",
+        "currentIp": "当前识别 IP：",
+        "addCurrentIp": "添加当前 IP",
+        "cidrPlaceholder": "IP 或 CIDR（如 192.168.1.0/24）",
+        "remarkPlaceholder": "备注（可选）",
+        "addRule": "添加",
+        "ruleCidrRequired": "请输入 IP 或 CIDR",
+        "ruleDuplicate": "该规则已在白名单中",
+        "ruleDelete": "删除规则",
+        "rulesEmpty": "尚未添加白名单规则",
+        "rulesEmptyWarning": "白名单已启用但尚未添加任何规则，保存后将拒绝所有未豁免的访问。",
+        "envDisableHint": "应急解除：设置环境变量 AI_TOOLBOX_IP_WHITELIST_DISABLE=1 并重启服务后，白名单会临时失效。",
+        "save": "保存白名单设置",
+        "saved": "白名单设置已保存。",
+        "wouldLockOut": "保存被拒绝：当前 IP 不在新的白名单中，保存后将无法再访问面板。请先添加当前 IP 或开启回环豁免。"
+      },
+      "panelEntry": {
+        "title": "管理面板安全入口",
+        "enableLabel": "启用登录安全入口",
+        "enableHint": "未通过专属入口访问面板或登录接口时返回 404，不影响大模型 API 与 /health。",
+        "pathLabel": "安全入口路径",
+        "pathPlaceholder": "6-64 位字母、数字、下划线或短横线",
+        "pathHint": "仅支持 6–64 位字母、数字、下划线 (_) 和短横线 (-)，不能使用保留路径。",
+        "generate": "随机生成",
+        "save": "保存",
+        "saved": "安全入口设置已保存。",
+        "emptyPath": "请输入安全入口路径",
+        "invalidFormat": "路径需为 6–64 位字母、数字、下划线或短横线",
+        "reservedPath": "该路径为系统保留路径，请更换",
+        "previewLabel": "专属入口地址",
+        "previewHint": "启用后请通过此地址访问管理面板。",
+        "copy": "复制入口地址",
+        "copied": "已复制",
+        "copyFailed": "复制入口地址失败",
+        "envDisableHint": "应急解除：设置环境变量 AI_TOOLBOX_PANEL_ENTRY_DISABLE=1 并重启服务后，安全入口会临时失效。"
+      }
     }
   },
   "desktopApp": {

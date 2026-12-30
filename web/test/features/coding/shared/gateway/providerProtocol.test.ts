@@ -288,3 +288,109 @@ test('grok still gates Gemini Native and now gates plugin routes', () => {
     true,
   );
 });
+
+test('extractPluginProviderIdFromUrl recognizes root-compat model router endpoints on local hosts', () => {
+  for (const localUrl of [
+    'http://127.0.0.1:37123/',
+    'http://127.0.0.1:37123',
+    'http://127.0.0.1:37123/v1',
+    'http://127.0.0.1:37123/v1/',
+    'http://localhost:37123/v1beta',
+    'http://[::1]:37123/v1',
+    'http://0.0.0.0:37123/v1beta',
+    '/v1',
+    '/v1beta',
+    '/',
+  ]) {
+    assert.equal(
+      extractPluginProviderIdFromUrl(localUrl, { rootCompatEnabled: true }),
+      'model-router',
+      localUrl,
+    );
+  }
+
+  // Root compat is opt-in: without it root paths are not model-router routes.
+  for (const localUrl of [
+    'http://127.0.0.1:37123/',
+    'http://127.0.0.1:37123/v1',
+    'http://127.0.0.1:37123/v1beta',
+  ]) {
+    assert.equal(extractPluginProviderIdFromUrl(localUrl), null, localUrl);
+    assert.equal(
+      extractPluginProviderIdFromUrl(localUrl, { rootCompatEnabled: false }),
+      null,
+      localUrl,
+    );
+  }
+});
+
+test('extractPluginProviderIdFromUrl root compat rejects remote hosts and non-root paths', () => {
+  for (const remoteUrl of [
+    'http://192.0.2.10:37123/v1',
+    'http://192.0.2.10:37123/',
+    'https://box.example.com/v1beta',
+    'https://box.example.com/ai-toolbox/v1',
+  ]) {
+    assert.equal(
+      extractPluginProviderIdFromUrl(remoteUrl, { rootCompatEnabled: true }),
+      null,
+      remoteUrl,
+    );
+  }
+  for (const nonRootPath of [
+    'http://127.0.0.1:37123/openai/v1',
+    'http://127.0.0.1:37123/anthropic',
+    'http://127.0.0.1:37123/v1/chat/completions',
+    'http://127.0.0.1:37123/v1beta/models',
+    'http://127.0.0.1:37123/other',
+  ]) {
+    assert.equal(
+      extractPluginProviderIdFromUrl(nonRootPath, { rootCompatEnabled: true }),
+      null,
+      nonRootPath,
+    );
+  }
+  // The gateway port check still applies in root compat mode.
+  assert.equal(
+    extractPluginProviderIdFromUrl('http://127.0.0.1:47123/v1', {
+      gatewayPort: 37123,
+      rootCompatEnabled: true,
+    }),
+    null,
+  );
+  assert.equal(
+    extractPluginProviderIdFromUrl('http://127.0.0.1:37123/v1', {
+      gatewayPort: 37123,
+      rootCompatEnabled: true,
+    }),
+    'model-router',
+  );
+  // `/plugin/<id>` keeps precedence over root compat detection.
+  assert.equal(
+    extractPluginProviderIdFromUrl('http://127.0.0.1:37123/plugin/zai/v1', {
+      rootCompatEnabled: true,
+    }),
+    'zai',
+  );
+});
+
+test('root-compat local endpoints route through the gateway only when opted in', () => {
+  const rootCompatSource = {
+    baseUrl: 'http://127.0.0.1:37123/v1',
+    rootCompatEnabled: true,
+  };
+  assert.equal(isPluginRoutedProvider(rootCompatSource), true);
+  assert.equal(
+    providerNeedsGatewayProxy('openai_chat', 'openai_chat', rootCompatSource),
+    true,
+  );
+  assert.equal(grokProviderNeedsGatewayProxy('openai_chat', rootCompatSource), true);
+  assert.equal(isPluginRoutedProvider({ baseUrl: 'http://127.0.0.1:37123/v1' }), false);
+  assert.equal(
+    isPluginRoutedProvider({
+      baseUrl: 'http://192.0.2.10:37123/v1',
+      rootCompatEnabled: true,
+    }),
+    false,
+  );
+});

@@ -21,6 +21,8 @@ pub const ENV_ADMIN_PASSWORD_HASH: &str = "AI_TOOLBOX_ADMIN_PASSWORD_HASH";
 pub const ENV_ALLOW_NO_KEY: &str = "AI_TOOLBOX_ALLOW_NO_KEY";
 pub const ENV_TRUSTED_PROXIES: &str = "AI_TOOLBOX_TRUSTED_PROXIES";
 pub const ENV_CONTROL_API_MODE: &str = "AI_TOOLBOX_CONTROL_API_MODE";
+pub const ENV_IP_WHITELIST_DISABLE: &str = "AI_TOOLBOX_IP_WHITELIST_DISABLE";
+pub const ENV_PANEL_ENTRY_DISABLE: &str = "AI_TOOLBOX_PANEL_ENTRY_DISABLE";
 
 pub const DEFAULT_HOST: &str = "0.0.0.0";
 pub const DEFAULT_GATEWAY_PORT: u16 = 37123;
@@ -91,6 +93,12 @@ pub struct ServerConfig {
     pub allow_no_key: bool,
     pub trusted_proxies_raw: String,
     pub control_api_mode: ControlApiMode,
+    /// Emergency switch: disables the global IP allowlist (both panel and
+    /// gateway scope) without touching the persisted configuration.
+    pub ip_whitelist_disabled_by_env: bool,
+    /// Emergency switch: disables the dedicated panel entry path without
+    /// touching the persisted configuration.
+    pub panel_entry_disabled_by_env: bool,
 }
 
 impl ServerConfig {
@@ -178,6 +186,10 @@ impl ServerConfig {
             .map(|value| value.trim().to_string())
             .unwrap_or_default();
         let control_api_mode = ControlApiMode::parse(lookup(ENV_CONTROL_API_MODE).as_deref())?;
+        let ip_whitelist_disabled_by_env =
+            parse_bool_flag(lookup(ENV_IP_WHITELIST_DISABLE).as_deref()).unwrap_or(false);
+        let panel_entry_disabled_by_env =
+            parse_bool_flag(lookup(ENV_PANEL_ENTRY_DISABLE).as_deref()).unwrap_or(false);
 
         Ok(Self {
             data_dir,
@@ -193,6 +205,8 @@ impl ServerConfig {
             allow_no_key,
             trusted_proxies_raw,
             control_api_mode,
+            ip_whitelist_disabled_by_env,
+            panel_entry_disabled_by_env,
         })
     }
 

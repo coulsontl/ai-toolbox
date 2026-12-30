@@ -154,6 +154,13 @@ pub async fn run(config: ServerConfig) -> Result<(), String> {
     );
     let _ = app.manage(plugin_manager.clone());
 
+    let panel_security = Arc::new(crate::security::PanelSecurityState::new(
+        db.clone(),
+        config.ip_whitelist_disabled_by_env,
+        config.panel_entry_disabled_by_env,
+    ));
+    crate::security::sync_gateway_whitelist(&db, Some(&plugin_manager), &panel_security);
+
     let middleware_for_startup = plugin_manager.middleware().clone();
     tokio::spawn(async move {
         middleware_for_startup.reload().await;
@@ -335,6 +342,7 @@ pub async fn run(config: ServerConfig) -> Result<(), String> {
         app: app.clone(),
         db: db.clone(),
         auth: auth.clone(),
+        security: panel_security,
         ui_dir,
         uploads_dir,
         shutdown_tx,

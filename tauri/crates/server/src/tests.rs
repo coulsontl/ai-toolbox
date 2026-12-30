@@ -81,6 +81,8 @@ struct TestServerOptions {
     missing_ui: bool,
     auth_timing: Option<AuthTiming>,
     admin_seed: Option<AdminSeed>,
+    ip_whitelist_disabled_by_env: bool,
+    panel_entry_disabled_by_env: bool,
 }
 
 struct TestServer {
@@ -154,6 +156,8 @@ impl TestServer {
             allow_no_key: options.allow_no_key,
             trusted_proxies_raw: options.trusted_proxies_raw.clone(),
             control_api_mode: ControlApiMode::ReadOnly,
+            ip_whitelist_disabled_by_env: options.ip_whitelist_disabled_by_env,
+            panel_entry_disabled_by_env: options.panel_entry_disabled_by_env,
         };
         let (trusted_proxies, _) = TrustedProxies::parse(&config.trusted_proxies_raw);
         let auth = Arc::new(match options.auth_timing {
@@ -163,6 +167,12 @@ impl TestServer {
         if let Some(seed) = options.admin_seed.as_ref() {
             auth.seed_admin_from_env(seed).expect("seed admin");
         }
+        let security = Arc::new(crate::security::PanelSecurityState::new(
+            db.clone(),
+            config.ip_whitelist_disabled_by_env,
+            config.panel_entry_disabled_by_env,
+        ));
+        crate::security::sync_gateway_whitelist(&db, Some(&plugin_manager), &security);
         let internal_peer_secret = if config.single_port() {
             Some(TEST_INTERNAL_PEER_SECRET.to_string())
         } else {
@@ -175,6 +185,7 @@ impl TestServer {
             app: app.clone(),
             db: db.clone(),
             auth,
+            security,
             ui_dir: ui_dir.clone(),
             uploads_dir,
             shutdown_tx,
@@ -364,6 +375,8 @@ fn config_parses_defaults_and_env_overrides() {
     assert_eq!(defaults.ui_dir.file_name(), Some(std::ffi::OsStr::new("ui")));
     assert_eq!(defaults.public_url, None);
     assert_eq!(defaults.allow_no_key, false);
+    assert_eq!(defaults.ip_whitelist_disabled_by_env, false);
+    assert_eq!(defaults.panel_entry_disabled_by_env, false);
     assert_eq!(defaults.control_api_mode, ControlApiMode::ReadOnly);
     assert_eq!(
         defaults.control_api_mode.approval_mode(),
@@ -391,6 +404,8 @@ fn config_parses_defaults_and_env_overrides() {
         ("AI_TOOLBOX_ALLOW_NO_KEY", "true"),
         ("AI_TOOLBOX_TRUSTED_PROXIES", "10.0.0.1, 192.168.0.0/16"),
         ("AI_TOOLBOX_CONTROL_API_MODE", "web_approve"),
+        ("AI_TOOLBOX_IP_WHITELIST_DISABLE", "1"),
+        ("AI_TOOLBOX_PANEL_ENTRY_DISABLE", "on"),
     ]);
     let custom = ServerConfig::from_lookup(
         |key| values.get(key).map(|value| (*value).to_string()),
@@ -422,6 +437,8 @@ fn config_parses_defaults_and_env_overrides() {
     assert!(custom.allow_no_key);
     assert_eq!(custom.trusted_proxies_raw, "10.0.0.1, 192.168.0.0/16");
     assert_eq!(custom.control_api_mode, ControlApiMode::WebApprove);
+    assert!(custom.ip_whitelist_disabled_by_env);
+    assert!(custom.panel_entry_disabled_by_env);
     assert_eq!(
         custom.control_api_mode.approval_mode(),
         ai_toolbox_lib::control_api::settings::ControlApiApprovalMode::AlwaysAsk
@@ -2269,7 +2286,9 @@ async fn static_files_spa_cache_headers_and_security() {
 
     let (status, headers, body) = send(
         &server.router,
-        request_builder(Method::GET, "/").body(Body::empty()).unwrap(),
+        request_builder(Method::GET, "/web/")
+            .body(Body::empty())
+            .unwrap(),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -2295,7 +2314,7 @@ async fn static_files_spa_cache_headers_and_security() {
 
     let (status, headers, body) = send(
         &server.router,
-        request_builder(Method::GET, "/assets/app.js")
+        request_builder(Method::GET, "/web/assets/app.js")
             .body(Body::empty())
             .unwrap(),
     )
@@ -2322,7 +2341,7 @@ async fn static_files_spa_cache_headers_and_security() {
 
     let (status, headers, body) = send(
         &server.router,
-        request_builder(Method::GET, "/assets/app.js")
+        request_builder(Method::GET, "/web/assets/app.js")
             .header(IF_NONE_MATCH, &etag)
             .body(Body::empty())
             .unwrap(),
@@ -2345,7 +2364,7 @@ async fn static_files_spa_cache_headers_and_security() {
 
     let (status, headers, body) = send(
         &server.router,
-        request_builder(Method::HEAD, "/assets/app.js")
+        request_builder(Method::HEAD, "/web/assets/app.js")
             .body(Body::empty())
             .unwrap(),
     )
@@ -2359,10 +2378,10 @@ async fn static_files_spa_cache_headers_and_security() {
         Some("19")
     );
 
-    // Unknown non-reserved paths fall back to index.html for SPA routing.
+    // Unknown paths under /web fall back to index.html for SPA routing.
     let (status, headers, body) = send(
         &server.router,
-        request_builder(Method::GET, "/settings/gateway")
+        request_builder(Method::GET, "/web/settings/gateway")
             .body(Body::empty())
             .unwrap(),
     )
@@ -2378,7 +2397,7 @@ async fn static_files_spa_cache_headers_and_security() {
 
     let (status, _headers, _body) = send(
         &server.router,
-        request_builder(Method::GET, "/assets/missing.js")
+        request_builder(Method::GET, "/web/assets/missing.js")
             .body(Body::empty())
             .unwrap(),
     )
@@ -2387,7 +2406,7 @@ async fn static_files_spa_cache_headers_and_security() {
 
     let (status, _headers, _body) = send(
         &server.router,
-        request_builder(Method::GET, "/%2e%2e/Cargo.toml")
+        request_builder(Method::GET, "/web/%2e%2e/Cargo.toml")
             .body(Body::empty())
             .unwrap(),
     )
@@ -2411,7 +2430,9 @@ async fn static_files_spa_cache_headers_and_security() {
     .await;
     let (status, _headers, _body) = send(
         &missing_ui.router,
-        request_builder(Method::GET, "/").body(Body::empty()).unwrap(),
+        request_builder(Method::GET, "/web/")
+            .body(Body::empty())
+            .unwrap(),
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
@@ -2452,6 +2473,7 @@ fn gateway_path_classifier_matches_expected_prefixes() {
         "/doubao/v3/contents/generations/tasks/task_123",
         "/v1beta/models",
         "/v1beta/models/text-embedding-004:embedContent",
+        "/mcp",
         "/mcp/plugins",
         "/mcp/magpie/tools",
         "/agent/demo/v1/messages",
@@ -2461,10 +2483,6 @@ fn gateway_path_classifier_matches_expected_prefixes() {
     ] {
         assert!(is_gateway_path(path), "{path} should be a gateway path");
     }
-    assert!(
-        !is_gateway_path("/mcp"),
-        "exact /mcp is a frontend SPA route, not a gateway endpoint"
-    );
     assert!(is_gateway_path("/mcp/plugins"));
     assert!(is_gateway_path("/mcp/magpie/tools"));
 
@@ -2476,7 +2494,10 @@ fn gateway_path_classifier_matches_expected_prefixes() {
         "/api/panel/status",
         "/_rpc/invoke/get_runtime_capabilities",
         "/_plugin/token/index.html",
-        "/mcp",
+        "/web",
+        "/web/mcp",
+        "/web/assets/app.js",
+        "/mcpfoo",
         "/pluginx",
         "/anthropicfoo",
         "/jinax",
@@ -2512,7 +2533,41 @@ async fn split_port_router_does_not_proxy_gateway_paths() {
 
     let (status, _headers, body) = send(
         &server.router,
+        request_builder(Method::GET, "/mcp")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body_json(&body)["code"], "not_found");
+
+    let (status, headers, body) = send(
+        &server.router,
         request_builder(Method::GET, "/").body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FOUND);
+    assert_eq!(
+        headers.get(LOCATION).and_then(|value| value.to_str().ok()),
+        Some("/web/")
+    );
+    assert!(body.is_empty());
+
+    let (status, _headers, body) = send(
+        &server.router,
+        request_builder(Method::GET, "/web/")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), b"<html>test index</html>");
+
+    let (status, _headers, body) = send(
+        &server.router,
+        request_builder(Method::GET, "/web/mcp")
+            .body(Body::empty())
+            .unwrap(),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -2530,13 +2585,89 @@ async fn split_port_router_does_not_proxy_gateway_paths() {
 }
 
 #[tokio::test]
-async fn single_port_router_serves_spa_for_exact_mcp_path() {
+async fn panel_root_redirects_web_prefix_and_unknown_root_404() {
+    let server = TestServer::start(TestServerOptions::default()).await;
+
+    for (method, uri, expected_location) in [
+        (Method::GET, "/", "/web/"),
+        (Method::HEAD, "/", "/web/"),
+        (Method::GET, "/?foo=1", "/web/?foo=1"),
+        (Method::GET, "/web", "/web/"),
+        (Method::HEAD, "/web", "/web/"),
+        (Method::GET, "/web?foo=1&bar=2", "/web/?foo=1&bar=2"),
+    ] {
+        let (status, headers, body) = send(
+            &server.router,
+            request_builder(method.clone(), uri)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::FOUND,
+            "{method} {uri} should redirect to the web panel root"
+        );
+        assert_eq!(
+            headers.get(LOCATION).and_then(|value| value.to_str().ok()),
+            Some(expected_location),
+            "{method} {uri} Location"
+        );
+        assert!(body.is_empty(), "{method} {uri} redirect body should be empty");
+    }
+
+    // Non-GET/HEAD requests to the panel root are never redirected.
+    let (status, _headers, _body) = send(
+        &server.router,
+        request_builder(Method::POST, "/")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Unknown root paths are 404 instead of falling back to SPA HTML.
+    for uri in ["/unknown-page", "/webfoo"] {
+        let (status, _headers, body) = send(
+            &server.router,
+            request_builder(Method::GET, uri)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "GET {uri}");
+        assert_eq!(body_json(&body)["code"], "not_found");
+    }
+
+    // Panel routes stay mounted at the root and /web/* serves the SPA.
+    for (uri, expected_status, expected_body) in [
+        ("/health", StatusCode::OK, None),
+        ("/api/panel/status", StatusCode::OK, None),
+        ("/web/", StatusCode::OK, Some(b"<html>test index</html>".as_slice())),
+        ("/web/mcp", StatusCode::OK, Some(b"<html>test index</html>".as_slice())),
+    ] {
+        let (status, _headers, body) = send(
+            &server.router,
+            request_builder(Method::GET, uri)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, expected_status, "GET {uri}");
+        if let Some(expected_body) = expected_body {
+            assert_eq!(body.as_ref(), expected_body, "GET {uri} body");
+        }
+    }
+}
+
+#[tokio::test]
+async fn single_port_router_serves_spa_for_web_mcp_path() {
     let server = TestServer::start(TestServerOptions::default()).await;
     assert!(server.state.config.single_port());
 
     let (status, headers, body) = send(
         &server.router,
-        request_builder(Method::GET, "/mcp")
+        request_builder(Method::GET, "/web/mcp")
             .body(Body::empty())
             .unwrap(),
     )
@@ -2544,7 +2675,7 @@ async fn single_port_router_serves_spa_for_exact_mcp_path() {
     assert_eq!(
         status,
         StatusCode::OK,
-        "GET /mcp must serve the SPA instead of proxying to the gateway: {}",
+        "GET /web/mcp must serve the SPA: {}",
         String::from_utf8_lossy(&body)
     );
     let content_type = headers
@@ -2553,9 +2684,21 @@ async fn single_port_router_serves_spa_for_exact_mcp_path() {
         .unwrap_or_default();
     assert!(
         content_type.contains("text/html"),
-        "GET /mcp expected text/html SPA response, got content-type {content_type:?}"
+        "GET /web/mcp expected text/html SPA response, got content-type {content_type:?}"
     );
     assert_eq!(body.as_ref(), b"<html>test index</html>");
+
+    // Exact `/mcp` is now a gateway path: with the gateway stopped it reports
+    // the proxy state instead of serving SPA HTML.
+    let (status, _headers, body) = send(
+        &server.router,
+        request_builder(Method::GET, "/mcp")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body_json(&body)["code"], "gateway_not_running");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2694,6 +2837,28 @@ async fn single_port_gateway_proxy_routing_and_fail_closed_401() {
         status,
         StatusCode::UNAUTHORIZED,
         "fail-closed body: {}",
+        String::from_utf8_lossy(&body)
+    );
+    let payload = body_json(&body);
+    assert_eq!(payload["error"], "invalid_api_key");
+
+    // Exact `/mcp` is proxied to the gateway and goes through the same
+    // fail-closed pre-authorization as `/mcp/plugins`.
+    let mcp_body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+    let mcp_request = request_builder(Method::POST, "/mcp")
+        .header(CONTENT_TYPE, "application/json")
+        .header(CONTENT_LENGTH, mcp_body.len().to_string())
+        .body(Body::from(mcp_body))
+        .unwrap();
+    let (status, _headers, body) = send(
+        &server.router,
+        with_peer(mcp_request, "203.0.113.10:5000"),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "POST /mcp fail-closed body: {}",
         String::from_utf8_lossy(&body)
     );
     let payload = body_json(&body);
@@ -3815,4 +3980,1144 @@ async fn router_plugin_origin_config_drives_page_and_service_same_origin_policy(
             b"this is a plugin page's service: only its page asks it"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Panel security: global IP allowlist, dedicated panel entry and audit events
+// ---------------------------------------------------------------------------
+
+fn set_cookie_with_prefix(headers: &HeaderMap, prefix: &str) -> Option<String> {
+    headers
+        .get_all(SET_COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .find(|value| value.starts_with(prefix))
+        .map(str::to_string)
+}
+
+fn cookie_pair(raw_set_cookie: &str) -> String {
+    raw_set_cookie
+        .split(';')
+        .next()
+        .expect("cookie pair")
+        .trim()
+        .to_string()
+}
+
+#[tokio::test]
+async fn panel_security_config_requires_admin_login_and_returns_defaults() {
+    let server = TestServer::start(TestServerOptions::default()).await;
+
+    let (status, _headers, _body) = send(
+        &server.router,
+        request_builder(Method::GET, "/api/panel/security")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let session = setup_panel(&server).await;
+
+    let (status, _headers, body) = send(
+        &server.router,
+        request_builder(Method::GET, "/api/panel/security")
+            .header(COOKIE, &session.cookie)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let payload = body_json(&body);
+    assert_eq!(payload["currentIp"], "127.0.0.1");
+    assert_eq!(payload["trustedProxiesConfigured"], json!(false));
+    assert_eq!(payload["ipWhitelist"]["enabled"], json!(false));
+    assert_eq!(payload["ipWhitelist"]["exemptLoopback"], json!(true));
+    assert_eq!(payload["ipWhitelist"]["scope"], "all");
+    assert_eq!(payload["ipWhitelist"]["rules"], json!([]));
+    assert_eq!(payload["ipWhitelist"]["disabledByEnv"], json!(false));
+    assert_eq!(payload["panelEntry"]["enabled"], json!(false));
+    assert_eq!(payload["panelEntry"]["entryPath"], "");
+    assert_eq!(payload["panelEntry"]["disabledByEnv"], json!(false));
+    assert!(!String::from_utf8_lossy(&body).contains("secret"));
+
+    // Trusted proxy requests resolve currentIp from X-Forwarded-For.
+    let proxied = TestServer::start(TestServerOptions {
+        trusted_proxies_raw: "10.0.0.1/32".to_string(),
+        ..Default::default()
+    })
+    .await;
+    let proxied_session = setup_panel(&proxied).await;
+    let request = request_builder(Method::GET, "/api/panel/security")
+        .header(COOKIE, &proxied_session.cookie)
+        .header("x-forwarded-for", "203.0.113.7")
+        .body(Body::empty())
+        .unwrap();
+    let (status, _headers, body) =
+        send(&proxied.router, with_peer(request, "10.0.0.1:5000")).await;
+    assert_eq!(status, StatusCode::OK);
+    let payload = body_json(&body);
+    assert_eq!(payload["currentIp"], "203.0.113.7");
+    assert_eq!(payload["trustedProxiesConfigured"], json!(true));
+}
+
+#[tokio::test]
+async fn panel_security_ip_whitelist_validation_enforcement_and_gateway_sync() {
+    let server = TestServer::start(TestServerOptions::default()).await;
+    let session = setup_panel(&server).await;
+
+    // Enabled without rules is rejected.
+    let (status, _headers, body) = send(
+        &server.router,
+        json_request(
+            Method::PUT,
+            "/api/panel/security/ip-whitelist",
+            Some(&json!({
+                "enabled": true,
+                "exemptLoopback": true,
+                "scope": "all",
+                "rules": []
+            })),
+            Some(&session.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let payload = body_json(&body);
+    assert_eq!(payload["error"], "invalid_input");
+    assert!(payload["message"].as_str().is_some_and(|message| !message.is_empty()));
+
+    // Malformed CIDR entries are rejected.
+    let (status, _headers, body) = send(
+        &server.router,
+        json_request(
+            Method::PUT,
+            "/api/panel/security/ip-whitelist",
+            Some(&json!({
+                "enabled": true,
+                "exemptLoopback": true,
+                "scope": "all",
+                "rules": [{"cidr": "not-an-ip", "remark": "bad"}]
+            })),
+            Some(&session.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(&body)["error"], "invalid_input");
+
+    // Enabling rules that exclude the current IP (loopback exemption off) is
+    // refused with `would_lock_out_current_ip`.
+    let (status, _headers, body) = send(
+        &server.router,
+        json_request(
+            Method::PUT,
+            "/api/panel/security/ip-whitelist",
+            Some(&json!({
+                "enabled": true,
+                "exemptLoopback": false,
+                "scope": "all",
+                "rules": [{"cidr": "10.0.0.0/8", "remark": "lan"}]
+            })),
+            Some(&session.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let payload = body_json(&body);
+    assert_eq!(payload["error"], "would_lock_out_current_ip");
+    assert!(payload["message"].as_str().is_some_and(|message| !message.is_empty()));
+
+    let (status, _headers, body) = send(
+        &server.router,
+        request_builder(Method::GET, "/api/panel/security")
+            .header(COOKIE, &session.cookie)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body_json(&body)["ipWhitelist"]["enabled"], json!(false));
+
+    // Saving rules that include the current IP succeeds; normalization
+    // deduplicates, masks host bits and trims remarks.
+    let (status, _headers, body) = send(
+        &server.router,
+        json_request(
+            Method::PUT,
+            "/api/panel/security/ip-whitelist",
+            Some(&json!({
+                "enabled": true,
+                "exemptLoopback": false,
+                "scope": "all",
+                "rules": [
+                    {"cidr": " 127.0.0.1 ", "remark": "  me  "},
+                    {"cidr": "127.0.0.1", "remark": "duplicate"},
+                    {"cidr": "10.0.0.1/8", "remark": "lan"}
+                ]
+            })),
+            Some(&session.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "save failed: {}",
+        String::from_utf8_lossy(&body)
+    );
+    let payload = body_json(&body);
+    assert_eq!(payload["ipWhitelist"]["enabled"], json!(true));
+    assert_eq!(payload["ipWhitelist"]["exemptLoopback"], json!(false));
+    assert_eq!(payload["ipWhitelist"]["scope"], "all");
+    assert_eq!(
+        payload["ipWhitelist"]["rules"],
+        json!([
+            {"cidr": "127.0.0.1", "remark": "me"},
+            {"cidr": "10.0.0.0/8", "remark": "lan"}
+        ])
+    );
+
+    // Gateway scope is mirrored into the single-source gateway allowlist and
+    // the API key runtime is refreshed.
+    let settings =
+        ai_toolbox_lib::plugins::store::get_plugin_settings(&server.db).expect("plugin settings");
+    assert_eq!(
+        settings.api_key_allowed_ips,
+        vec!["127.0.0.1".to_string(), "10.0.0.0/8".to_string()]
+    );
+    assert!(server
+        .state
+        .security
+        .check_gateway_ip("10.0.0.5".parse().unwrap()));
+    assert!(!server
+        .state
+        .security
+        .check_gateway_ip("203.0.113.10".parse().unwrap()));
+    assert!(server
+        .plugin_manager
+        .api_keys()
+        .allows_global_ip("10.0.0.5".parse().unwrap()));
+    assert!(!server
+        .plugin_manager
+        .api_keys()
+        .allows_global_ip("203.0.113.10".parse().unwrap()));
+
+    // Disallowed remote clients get 403 on panel web and panel API routes.
+    let (status, _headers, body) = send(
+        &server.router,
+        with_peer(
+            request_builder(Method::GET, "/web/")
+                .body(Body::empty())
+                .unwrap(),
+            "203.0.113.10:5000",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let payload = body_json(&body);
+    assert_eq!(payload["error"], "ip_not_allowed");
+    assert_eq!(payload["message"], "Access denied by IP whitelist.");
+
+    let request = request_builder(Method::GET, "/api/panel/status")
+        .header(COOKIE, &session.cookie)
+        .body(Body::empty())
+        .unwrap();
+    let (status, _headers, body) =
+        send(&server.router, with_peer(request, "203.0.113.10:5000")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body_json(&body)["error"], "ip_not_allowed");
+
+    // `/health` is always reachable, and allowed addresses keep access.
+    let (status, _headers, _body) = send(
+        &server.router,
+        with_peer(
+            request_builder(Method::GET, "/health")
+                .body(Body::empty())
+                .unwrap(),
+            "203.0.113.10:5000",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _headers, _body) = send(
+        &server.router,
+        with_peer(
+            request_builder(Method::GET, "/web/")
+                .body(Body::empty())
+                .unwrap(),
+            "10.0.0.5:5000",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Denials from the same IP are throttled to one audit row per 60s.
+    let events = ai_toolbox_lib::db::security_audit::list_recent_security_audit_events(
+        &server.db,
+        200,
+    )
+    .expect("audit events");
+    let denied: Vec<_> = events
+        .iter()
+        .filter(|event| event.event_type == "security.ip_whitelist_denied")
+        .collect();
+    assert_eq!(denied.len(), 1);
+    assert_eq!(denied[0].outcome, "denied");
+    assert_eq!(denied[0].client_ip.as_deref(), Some("203.0.113.10"));
+
+    // The gateway proxy precheck enforces the same whitelist (403
+    // `api_key_ip_forbidden`) and the denial stays throttled.
+    let response = crate::gateway_proxy::preauthorize_gateway_proxy_request(
+        &server.state,
+        "POST",
+        "/v1/chat/completions",
+        &HeaderMap::new(),
+        "203.0.113.10".parse().unwrap(),
+    )
+    .expect("gateway whitelist must reject a disallowed IP");
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("body");
+    let payload = body_json(&body);
+    assert_eq!(payload["error"], "api_key_ip_forbidden");
+    let allowed = crate::gateway_proxy::preauthorize_gateway_proxy_request(
+        &server.state,
+        "POST",
+        "/v1/chat/completions",
+        &HeaderMap::new(),
+        "10.0.0.5".parse().unwrap(),
+    );
+    assert!(allowed
+        .as_ref()
+        .map_or(true, |response| response.status() != StatusCode::FORBIDDEN));
+    let events = ai_toolbox_lib::db::security_audit::list_recent_security_audit_events(
+        &server.db,
+        200,
+    )
+    .expect("audit events");
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.event_type == "security.ip_whitelist_denied")
+            .count(),
+        1
+    );
+
+    // Scope `panel` clears the gateway allowlist but still guards the panel.
+    let (status, _headers, body) = send(
+        &server.router,
+        json_request(
+            Method::PUT,
+            "/api/panel/security/ip-whitelist",
+            Some(&json!({
+                "enabled": true,
+                "exemptLoopback": true,
+                "scope": "panel",
+                "rules": [{"cidr": "192.168.1.0/24"}]
+            })),
+            Some(&session.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body_json(&body)["ipWhitelist"]["scope"], "panel");
+    let settings =
+        ai_toolbox_lib::plugins::store::get_plugin_settings(&server.db).expect("plugin settings");
+    assert!(settings.api_key_allowed_ips.is_empty());
+    assert!(server
+        .plugin_manager
+        .api_keys()
+        .allows_global_ip("203.0.113.10".parse().unwrap()));
+    assert!(server
+        .state
+        .security
+        .check_gateway_ip("203.0.113.10".parse().unwrap()));
+    let (status, _headers, _body) = send(
+        &server.router,
+        with_peer(
+            request_builder(Method::GET, "/web/")
+                .body(Body::empty())
+                .unwrap(),
+            "203.0.113.10:5000",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Disabling the whitelist clears gateway rules again.
+    let (status, _headers, body) = send(
+        &server.router,
+        json_request(
+            Method::PUT,
+            "/api/panel/security/ip-whitelist",
+            Some(&json!({
+                "enabled": false,
+                "exemptLoopback": true,
+                "scope": "all",
+                "rules": [{"cidr": "10.0.0.0/8"}]
+            })),
+            Some(&session.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body_json(&body)["ipWhitelist"]["enabled"], json!(false));
+    let settings =
+        ai_toolbox_lib::plugins::store::get_plugin_settings(&server.db).expect("plugin settings");
+    assert!(settings.api_key_allowed_ips.is_empty());
+}
+
+#[tokio::test]
+async fn panel_security_emergency_env_disables_ip_whitelist_and_preserves_legacy_sync() {
+    let server = TestServer::start(TestServerOptions {
+        ip_whitelist_disabled_by_env: true,
+        ..Default::default()
+    })
+    .await;
+    let session = setup_panel(&server).await;
+
+    let (status, _headers, body) = send(
+        &server.router,
+        json_request(
+            Method::PUT,
+            "/api/panel/security/ip-whitelist",
+            Some(&json!({
+                "enabled": true,
+                "exemptLoopback": false,
+                "scope": "all",
+                "rules": [{"cidr": "127.0.0.1"}]
+            })),
+            Some(&session.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let payload = body_json(&body);
+    assert_eq!(payload["ipWhitelist"]["enabled"], json!(true));
+    assert_eq!(payload["ipWhitelist"]["disabledByEnv"], json!(true));
+
+    // Emergency switch: remote clients pass and the gateway allowlist stays empty.
+    let (status, _headers, _body) = send(
+        &server.router,
+        with_peer(
+            request_builder(Method::GET, "/web/")
+                .body(Body::empty())
+                .unwrap(),
+            "203.0.113.10:5000",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _headers, _body) = send(
+        &server.router,
+        with_peer(
+            request_builder(Method::GET, "/health")
+                .body(Body::empty())
+                .unwrap(),
+            "203.0.113.10:5000",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let settings =
+        ai_toolbox_lib::plugins::store::get_plugin_settings(&server.db).expect("plugin settings");
+    assert!(settings.api_key_allowed_ips.is_empty());
+    assert!(server
+        .state
+        .security
+        .check_gateway_ip("203.0.113.10".parse().unwrap()));
+    let events = ai_toolbox_lib::db::security_audit::list_recent_security_audit_events(
+        &server.db,
+        200,
+    )
+    .expect("audit events");
+    assert!(events
+        .iter()
+        .all(|event| event.event_type != "security.ip_whitelist_denied"));
+
+    // Legacy gateway rules (API key page only, no `panel_security` record) are
+    // preserved on startup sync and shown as a gateway-scoped allowlist.
+    let legacy_server = TestServer::start(TestServerOptions::default()).await;
+    ai_toolbox_lib::plugins::store::set_api_key_network_access(
+        &legacy_server.db,
+        false,
+        vec!["10.0.0.0/8".to_string()],
+    )
+    .expect("seed legacy allowlist");
+    legacy_server
+        .plugin_manager
+        .api_keys()
+        .refresh(&legacy_server.db)
+        .expect("refresh api keys");
+    let security = Arc::new(crate::security::PanelSecurityState::new(
+        legacy_server.db.clone(),
+        false,
+        false,
+    ));
+    crate::security::sync_gateway_whitelist(
+        &legacy_server.db,
+        Some(&legacy_server.plugin_manager),
+        &security,
+    );
+    let settings =
+        ai_toolbox_lib::plugins::store::get_plugin_settings(&legacy_server.db).expect("settings");
+    assert_eq!(settings.api_key_allowed_ips, vec!["10.0.0.0/8".to_string()]);
+    let config = security.config_response("127.0.0.1".parse().unwrap(), false);
+    assert!(config.ip_whitelist.enabled);
+    assert_eq!(
+        config.ip_whitelist.scope,
+        crate::security::PanelIpWhitelistScope::Gateway
+    );
+    assert_eq!(config.ip_whitelist.rules.len(), 1);
+    assert_eq!(config.ip_whitelist.rules[0].cidr, "10.0.0.0/8");
+
+    // Emergency env flag clears even legacy gateway rules at startup sync.
+    let emergency = Arc::new(crate::security::PanelSecurityState::new(
+        legacy_server.db.clone(),
+        true,
+        false,
+    ));
+    crate::security::sync_gateway_whitelist(
+        &legacy_server.db,
+        Some(&legacy_server.plugin_manager),
+        &emergency,
+    );
+    let settings =
+        ai_toolbox_lib::plugins::store::get_plugin_settings(&legacy_server.db).expect("settings");
+    assert!(settings.api_key_allowed_ips.is_empty());
+    assert!(legacy_server
+        .plugin_manager
+        .api_keys()
+        .allows_global_ip("203.0.113.10".parse().unwrap()));
+
+    // Explicitly saving the panel security form takes ownership of the sync.
+    ai_toolbox_lib::plugins::store::set_api_key_network_access(
+        &legacy_server.db,
+        false,
+        vec!["10.0.0.0/8".to_string()],
+    )
+    .expect("seed legacy allowlist");
+    legacy_server
+        .plugin_manager
+        .api_keys()
+        .refresh(&legacy_server.db)
+        .expect("refresh api keys");
+    security
+        .update_ip_whitelist(
+            crate::security::PanelIpWhitelistUpdatePayload {
+                enabled: false,
+                exempt_loopback: true,
+                scope: crate::security::PanelIpWhitelistScope::All,
+                rules: Vec::new(),
+            },
+            "127.0.0.1".parse().unwrap(),
+        )
+        .expect("save whitelist");
+    crate::security::sync_gateway_whitelist(
+        &legacy_server.db,
+        Some(&legacy_server.plugin_manager),
+        &security,
+    );
+    let settings =
+        ai_toolbox_lib::plugins::store::get_plugin_settings(&legacy_server.db).expect("settings");
+    assert!(settings.api_key_allowed_ips.is_empty());
+    assert!(legacy_server
+        .plugin_manager
+        .api_keys()
+        .allows_global_ip("203.0.113.10".parse().unwrap()));
+}
+
+#[tokio::test]
+async fn panel_security_panel_entry_validation_cookie_flow_and_bypasses() {
+    let server = TestServer::start(TestServerOptions::default()).await;
+    let session = setup_panel(&server).await;
+
+    for (payload, needle) in [
+        (json!({"enabled": true, "entryPath": ""}), "required"),
+        (json!({"enabled": true, "entryPath": "web"}), "reserved"),
+        (json!({"enabled": true, "entryPath": "mcp"}), "reserved"),
+        (json!({"enabled": true, "entryPath": "v1"}), "reserved"),
+        (json!({"enabled": true, "entryPath": "ab"}), "6-64"),
+        (json!({"enabled": false, "entryPath": "bad path"}), "6-64"),
+    ] {
+        let (status, _headers, body) = send(
+            &server.router,
+            json_request(
+                Method::PUT,
+                "/api/panel/security/panel-entry",
+                Some(&payload),
+                Some(&session.cookie),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{payload}");
+        let error = body_json(&body);
+        assert_eq!(error["error"], "invalid_input", "{payload}");
+        let message = error["message"].as_str().unwrap_or("").to_lowercase();
+        assert!(message.contains(needle), "{payload}: {error}");
+    }
+
+    // Enabling issues the entry cookie immediately so the admin is not locked out.
+    let (status, headers, body) = send(
+        &server.router,
+        json_request(
+            Method::PUT,
+            "/api/panel/security/panel-entry",
+            Some(&json!({"enabled": true, "entryPath": "/Entry-Path_01/"})),
+            Some(&session.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let payload = body_json(&body);
+    assert_eq!(payload["panelEntry"]["enabled"], json!(true));
+    assert_eq!(payload["panelEntry"]["entryPath"], "Entry-Path_01");
+    assert_eq!(payload["panelEntry"]["disabledByEnv"], json!(false));
+    let set_cookie = set_cookie_with_prefix(&headers, "ai-toolbox-panel-entry=")
+        .expect("panel entry Set-Cookie");
+    assert!(set_cookie.contains("Path=/"));
+    assert!(set_cookie.contains("HttpOnly"));
+    assert!(set_cookie.contains("SameSite=Lax"));
+    assert!(!set_cookie.contains("Secure"));
+    let entry_cookie = cookie_pair(&set_cookie);
+    assert_eq!(
+        entry_cookie.len(),
+        "ai-toolbox-panel-entry=".len() + 64
+    );
+
+    // Without the entry cookie the panel surface answers 404.
+    let (status, _headers, body) = send(
+        &server.router,
+        request_builder(Method::GET, "/web/")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        body_json(&body),
+        json!({"error": "not_found", "message": "Not Found"})
+    );
+    let (status, _headers, _body) = send(
+        &server.router,
+        request_builder(Method::GET, "/")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _headers, body) = send(
+        &server.router,
+        request_builder(Method::GET, "/api/panel/status")
+            .header(COOKIE, &session.cookie)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body_json(&body)["error"], "not_found");
+    let (status, _headers, _body) = send(
+        &server.router,
+        request_builder(Method::GET, "/web/mcp")
+            .header(COOKIE, &session.cookie)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Entry match is case-sensitive; a wrong case never issues a cookie.
+    let (status, headers, _body) = send(
+        &server.router,
+        request_builder(Method::GET, "/entry-path_01")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(set_cookie_with_prefix(&headers, "ai-toolbox-panel-entry=").is_none());
+
+    // Denials are audited once per IP/event within the 60s throttle window.
+    let events = ai_toolbox_lib::db::security_audit::list_recent_security_audit_events(
+        &server.db,
+        200,
+    )
+    .expect("audit events");
+    let denied: Vec<_> = events
+        .iter()
+        .filter(|event| event.event_type == "security.panel_entry_denied")
+        .collect();
+    assert_eq!(denied.len(), 1);
+    assert_eq!(denied[0].outcome, "denied");
+    assert_eq!(denied[0].client_ip.as_deref(), Some("127.0.0.1"));
+
+    // Visiting the entry path issues the cookie and redirects to `/web/`.
+    let (status, headers, _body) = send(
+        &server.router,
+        request_builder(Method::GET, "/Entry-Path_01?foo=1&bar=2")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FOUND);
+    assert_eq!(
+        headers.get(LOCATION).and_then(|value| value.to_str().ok()),
+        Some("/web/?foo=1&bar=2")
+    );
+    assert_eq!(
+        headers
+            .get(CACHE_CONTROL)
+            .and_then(|value| value.to_str().ok()),
+        Some("no-store")
+    );
+    let issued_set_cookie = set_cookie_with_prefix(&headers, "ai-toolbox-panel-entry=")
+        .expect("entry Set-Cookie on entry visit");
+    assert_eq!(cookie_pair(&issued_set_cookie), entry_cookie);
+    let (status, headers, _body) = send(
+        &server.router,
+        request_builder(Method::GET, "/Entry-Path_01/")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FOUND);
+    assert_eq!(
+        headers.get(LOCATION).and_then(|value| value.to_str().ok()),
+        Some("/web/")
+    );
+
+    // With the entry cookie, panel routes work again.
+    let combined_cookie = format!("{}; {entry_cookie}", session.cookie);
+    let (status, _headers, body) = send(
+        &server.router,
+        request_builder(Method::GET, "/web/")
+            .header(COOKIE, &combined_cookie)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), b"<html>test index</html>");
+    let (status, _headers, _body) = send(
+        &server.router,
+        request_builder(Method::GET, "/api/panel/status")
+            .header(COOKIE, &combined_cookie)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Gateway paths and `/health` never require the entry cookie.
+    for path in ["/v1/models", "/mcp"] {
+        let (status, _headers, body) = send(
+            &server.router,
+            request_builder(Method::GET, path)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}");
+        assert_eq!(body_json(&body)["code"], "gateway_not_running", "{path}");
+    }
+    let (status, _headers, _body) = send(
+        &server.router,
+        request_builder(Method::GET, "/health")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Changing the entry path invalidates the old cookie immediately.
+    let (status, headers, _body) = send(
+        &server.router,
+        json_request(
+            Method::PUT,
+            "/api/panel/security/panel-entry",
+            Some(&json!({"enabled": true, "entryPath": "Entry-Path_02"})),
+            Some(&combined_cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let new_set_cookie = set_cookie_with_prefix(&headers, "ai-toolbox-panel-entry=")
+        .expect("new entry Set-Cookie");
+    let new_entry_cookie = cookie_pair(&new_set_cookie);
+    assert_ne!(new_entry_cookie, entry_cookie);
+    let stale_cookie = format!("{}; {entry_cookie}", session.cookie);
+    let (status, _headers, _body) = send(
+        &server.router,
+        request_builder(Method::GET, "/web/")
+            .header(COOKIE, &stale_cookie)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, headers, _body) = send(
+        &server.router,
+        request_builder(Method::GET, "/Entry-Path_02")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FOUND);
+    let issued_new_cookie = set_cookie_with_prefix(&headers, "ai-toolbox-panel-entry=")
+        .expect("new entry Set-Cookie on entry visit");
+    assert_eq!(cookie_pair(&issued_new_cookie), new_entry_cookie);
+    let refreshed_cookie = format!("{}; {new_entry_cookie}", session.cookie);
+    let (status, _headers, _body) = send(
+        &server.router,
+        request_builder(Method::GET, "/web/")
+            .header(COOKIE, &refreshed_cookie)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Disabling clears the cookie and reopens the panel.
+    let (status, headers, _body) = send(
+        &server.router,
+        json_request(
+            Method::PUT,
+            "/api/panel/security/panel-entry",
+            Some(&json!({"enabled": false, "entryPath": "Entry-Path_02"})),
+            Some(&refreshed_cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let clear_cookie = set_cookie_with_prefix(&headers, "ai-toolbox-panel-entry=")
+        .expect("clear entry Set-Cookie");
+    assert!(clear_cookie.contains("Max-Age=0"));
+    let (status, _headers, _body) = send(
+        &server.router,
+        request_builder(Method::GET, "/web/")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _headers, _body) = send(
+        &server.router,
+        request_builder(Method::GET, "/Entry-Path_02")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let events = ai_toolbox_lib::db::security_audit::list_recent_security_audit_events(
+        &server.db,
+        200,
+    )
+    .expect("audit events");
+    let updates: Vec<_> = events
+        .iter()
+        .filter(|event| event.event_type == "security.panel_entry_updated")
+        .collect();
+    assert_eq!(updates.len(), 3);
+    assert!(updates
+        .iter()
+        .all(|event| event.outcome == "success" && event.actor.as_deref() == Some("admin")));
+}
+
+#[tokio::test]
+async fn panel_security_emergency_env_disables_panel_entry_gate() {
+    let server = TestServer::start(TestServerOptions {
+        panel_entry_disabled_by_env: true,
+        ..Default::default()
+    })
+    .await;
+    let session = setup_panel(&server).await;
+
+    let (status, _headers, body) = send(
+        &server.router,
+        json_request(
+            Method::PUT,
+            "/api/panel/security/panel-entry",
+            Some(&json!({"enabled": true, "entryPath": "SecretPath1"})),
+            Some(&session.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let payload = body_json(&body);
+    assert_eq!(payload["panelEntry"]["enabled"], json!(true));
+    assert_eq!(payload["panelEntry"]["disabledByEnv"], json!(true));
+
+    // Panel stays reachable without any entry cookie while the env flag is set.
+    let (status, _headers, _body) = send(
+        &server.router,
+        request_builder(Method::GET, "/web/")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _headers, _body) = send(
+        &server.router,
+        request_builder(Method::GET, "/")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FOUND);
+    let (status, _headers, body) = send(
+        &server.router,
+        request_builder(Method::GET, "/api/panel/status")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body_json(&body)["ok"], json!(true));
+    let (status, _headers, _body) = send(
+        &server.router,
+        request_builder(Method::GET, "/SecretPath1")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn panel_auth_handlers_write_security_audit_events_without_password_values() {
+    let server = TestServer::start(TestServerOptions::default()).await;
+    let session = setup_panel(&server).await;
+
+    let (status, _headers, _body) = send(
+        &server.router,
+        json_request(
+            Method::POST,
+            "/api/panel/login",
+            Some(&json!({"username": "admin", "password": "Passw0rd!"})),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _headers, _body) = send(
+        &server.router,
+        json_request(
+            Method::POST,
+            "/api/panel/login",
+            Some(&json!({"username": "admin", "password": "wrong-login-secret"})),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, _headers, _body) = send(
+        &server.router,
+        json_request(
+            Method::POST,
+            "/api/panel/change-password",
+            Some(&json!({"currentPassword": "wrong-current-secret", "newPassword": "NewPassw0rd!"})),
+            Some(&session.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, _headers, _body) = send(
+        &server.router,
+        json_request(
+            Method::POST,
+            "/api/panel/change-password",
+            Some(&json!({"currentPassword": "Passw0rd!", "newPassword": "NewPassw0rd!"})),
+            Some(&session.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _headers, _body) = send(
+        &server.router,
+        json_request(
+            Method::POST,
+            "/api/panel/logout",
+            Some(&json!({})),
+            Some(&session.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _headers, _body) = send(
+        &server.router,
+        json_request(
+            Method::POST,
+            "/api/panel/setup",
+            Some(&json!({"username": "other", "password": "AnotherPass1!"})),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    let events = ai_toolbox_lib::db::security_audit::list_recent_security_audit_events(
+        &server.db,
+        200,
+    )
+    .expect("audit events");
+    let of_type = |event_type: &str| -> Vec<_> {
+        events
+            .iter()
+            .filter(|event| event.event_type == event_type)
+            .collect()
+    };
+
+    let setup_events = of_type("panel.setup");
+    assert_eq!(
+        setup_events
+            .iter()
+            .filter(|event| event.outcome == "success")
+            .count(),
+        1
+    );
+    assert_eq!(
+        setup_events
+            .iter()
+            .filter(|event| event.outcome == "failed")
+            .count(),
+        1
+    );
+    let login_events = of_type("panel.login");
+    assert_eq!(
+        login_events
+            .iter()
+            .filter(|event| event.outcome == "success")
+            .count(),
+        1
+    );
+    assert_eq!(
+        login_events
+            .iter()
+            .filter(|event| event.outcome == "failed")
+            .count(),
+        1
+    );
+    let change_events = of_type("panel.change_password");
+    assert_eq!(
+        change_events
+            .iter()
+            .filter(|event| event.outcome == "success")
+            .count(),
+        1
+    );
+    assert_eq!(
+        change_events
+            .iter()
+            .filter(|event| event.outcome == "failed")
+            .count(),
+        1
+    );
+    let logout_events = of_type("panel.logout");
+    assert_eq!(logout_events.len(), 1);
+    assert_eq!(logout_events[0].outcome, "success");
+    assert_eq!(logout_events[0].actor.as_deref(), Some("admin"));
+
+    let serialized = serde_json::to_string(&events).expect("serialize audit events");
+    for secret in [
+        "Passw0rd!",
+        "NewPassw0rd!",
+        "wrong-login-secret",
+        "wrong-current-secret",
+        "AnotherPass1!",
+    ] {
+        assert!(
+            !serialized.contains(secret),
+            "audit log must not contain password value {secret}"
+        );
+    }
+
+    // Lockout: the 5th failed login triggers a `panel.login_locked` event and
+    // the 6th attempt hits the lock; change_password also reports locked.
+    let locked_server = TestServer::start(TestServerOptions::default()).await;
+    let locked_session = setup_panel(&locked_server).await;
+    for attempt in 0..5 {
+        let (status, _headers, _body) = send(
+            &locked_server.router,
+            json_request(
+                Method::POST,
+                "/api/panel/login",
+                Some(&json!({"username": "admin", "password": "bad-lockout-secret"})),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "attempt {attempt}");
+    }
+    let (status, headers, body) = send(
+        &locked_server.router,
+        json_request(
+            Method::POST,
+            "/api/panel/login",
+            Some(&json!({"username": "admin", "password": "Passw0rd!"})),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(headers.contains_key("retry-after"));
+    assert_eq!(body_json(&body)["code"], "too_many_attempts");
+
+    let (status, _headers, _body) = send(
+        &locked_server.router,
+        json_request(
+            Method::POST,
+            "/api/panel/change-password",
+            Some(&json!({"currentPassword": "Passw0rd!", "newPassword": "NewPassw0rd!"})),
+            Some(&locked_session.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+
+    let events = ai_toolbox_lib::db::security_audit::list_recent_security_audit_events(
+        &locked_server.db,
+        200,
+    )
+    .expect("audit events");
+    let locked_logins: Vec<_> = events
+        .iter()
+        .filter(|event| event.event_type == "panel.login_locked")
+        .collect();
+    assert!(locked_logins.len() >= 2, "trigger + hit lock events");
+    for event in &locked_logins {
+        assert_eq!(event.outcome, "locked");
+        let retry_after = event
+            .detail_json
+            .as_ref()
+            .and_then(|detail| detail.get("retryAfterSecs"))
+            .and_then(Value::as_u64);
+        assert!(
+            retry_after.is_some_and(|seconds| seconds > 0),
+            "missing retryAfterSecs: {:?}",
+            event.detail_json
+        );
+    }
+    let failed_logins = events
+        .iter()
+        .filter(|event| event.event_type == "panel.login" && event.outcome == "failed")
+        .count();
+    assert_eq!(failed_logins, 5);
+    let locked_changes: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            event.event_type == "panel.change_password" && event.outcome == "locked"
+        })
+        .collect();
+    assert_eq!(locked_changes.len(), 1);
+    let serialized = serde_json::to_string(&events).expect("serialize audit events");
+    assert!(!serialized.contains("bad-lockout-secret"));
+    assert!(!serialized.contains("Passw0rd!"));
 }

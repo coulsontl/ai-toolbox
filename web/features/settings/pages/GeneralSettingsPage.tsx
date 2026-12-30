@@ -47,7 +47,7 @@ import {
 import { CSS } from '@dnd-kit/utilities';
 import { useAppStore, useSettingsStore } from '@/stores';
 import { useRuntimeStore } from '@/stores/runtimeStore';
-import { AdminAccountSection } from '@/features/auth';
+import { AdminAccountSection, PanelSecuritySection } from '@/features/auth';
 import InlineNotice from '@/components/common/InlineNotice';
 import { AppSwitch } from '@/components/common/AppSwitch';
 import { usePluginCustomTabs } from '@/features/coding/shared/plugins/usePluginCustomTabs';
@@ -1642,6 +1642,8 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
         <>
           <Divider />
           <AdminAccountSection />
+          <Divider />
+          <PanelSecuritySection />
         </>
       )}
     </Card>

@@ -224,6 +224,173 @@
   font-size: 11.5px;
 }
 
+.securitySearch {
+  flex: 1 1 200px;
+  min-width: 140px;
+  max-width: 280px;
+}
+
+.securityList {
+  display: flex;
+  min-height: 0;
+  flex: 1;
+  overflow: auto;
+  flex-direction: column;
+  background: var(--pl-surface);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.securityHeader,
+.securityRow {
+  display: grid;
+  min-width: 620px;
+  grid-template-columns: 140px 76px minmax(120px, 200px) 116px minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+  padding: 0 12px;
+}
+
+.securityHeader {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  flex: 0 0 auto;
+  padding-top: 5px;
+  padding-bottom: 5px;
+  border-bottom: 1px solid var(--pl-divider);
+  background: var(--pl-surface);
+  color: var(--pl-text-muted);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 16px;
+
+  > span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}
+
+.securityRow {
+  flex: 0 0 auto;
+  padding-top: 4px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--pl-divider);
+
+  &:last-child {
+    border-bottom: none;
+  }
+
+  &:hover {
+    background: var(--pl-surface-hover);
+  }
+}
+
+.securityTime {
+  color: var(--pl-text-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+.securityOutcomeCell {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+}
+
+.securityOutcome {
+  display: inline-block;
+  max-width: 100%;
+  overflow: hidden;
+  padding: 0 6px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 16px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.securityOutcomeSuccess {
+  border-color: var(--pl-success-border);
+  background: var(--pl-success-bg);
+  color: var(--pl-success);
+}
+
+.securityOutcomeError {
+  border-color: var(--pl-error-border);
+  background: var(--pl-error-bg);
+  color: var(--pl-error);
+}
+
+.securityOutcomeNeutral {
+  border-color: var(--pl-border);
+  background: var(--pl-bg);
+  color: var(--pl-text-secondary);
+}
+
+.securityEvent {
+  overflow: hidden;
+  color: var(--pl-text-primary);
+  font-size: 12px;
+  line-height: 18px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.securityIp {
+  overflow: hidden;
+  color: var(--pl-text-secondary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 18px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.securitySubject {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 8px;
+  line-height: 18px;
+}
+
+.securityActor,
+.securityTarget,
+.securityDetail {
+  overflow: hidden;
+  min-width: 0;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.securityActor {
+  flex: 0 1 auto;
+  max-width: 140px;
+  color: var(--pl-text-secondary);
+  font-size: 11.5px;
+}
+
+.securityTarget {
+  flex: 0 1 auto;
+  max-width: 180px;
+  color: var(--pl-text-primary);
+  font-size: 11.5px;
+}
+
+.securityDetail {
+  flex: 1 1 0;
+  color: var(--pl-text-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
 .spin {
   animation: pluginLogsSpin 0.78s linear infinite;
 }

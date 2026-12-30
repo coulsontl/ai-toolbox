@@ -123,6 +123,11 @@ export const isPluginBackedProvider = (
 export interface ExtractPluginProviderIdOptions {
   /** When provided, an absolute URL must target this gateway port. */
   gatewayPort?: number | null;
+  /**
+   * Recognize the short root endpoints served while the model router's root
+   * compatibility mode is on (`/`, `/v1`, `/v1beta` → `model-router`).
+   */
+  rootCompatEnabled?: boolean;
 }
 
 const LOCAL_GATEWAY_HOSTS = new Set([
@@ -189,6 +194,8 @@ const isValidGatewayPort = (value: number | null | undefined): value is number =
  *
  * When `options.gatewayPort` is a valid port and the input is an absolute URL,
  * the URL's port (explicit, or `http:`→80 / `https:`→443) must match it.
+ * With `options.rootCompatEnabled`, a local gateway root path (`/`, `/v1`,
+ * `/v1beta`) resolves to `model-router`; remote hosts still return `null`.
  * Returns `null` for every other URL.
  */
 export const extractPluginProviderIdFromUrl = (
@@ -227,31 +234,40 @@ export const extractPluginProviderIdFromUrl = (
   }
 
   const segments = parsed.pathname.split('/').filter(Boolean);
-  if (segments[0] !== 'plugin' || !segments[1]) {
-    return null;
-  }
-  let providerId: string;
-  try {
-    providerId = decodeURIComponent(segments[1]).trim();
-  } catch {
-    return null;
+  if (segments[0] === 'plugin' && segments[1]) {
+    let providerId: string;
+    try {
+      providerId = decodeURIComponent(segments[1]).trim();
+    } catch {
+      return null;
+    }
+    if (
+      !providerId
+      || providerId === '.'
+      || providerId === '..'
+      || providerId.includes('/')
+      || providerId.includes('\\')
+    ) {
+      return null;
+    }
+    return providerId;
   }
   if (
-    !providerId
-    || providerId === '.'
-    || providerId === '..'
-    || providerId.includes('/')
-    || providerId.includes('\\')
+    options?.rootCompatEnabled === true
+    && (segments.length === 0
+      || (segments.length === 1 && (segments[0] === 'v1' || segments[0] === 'v1beta')))
   ) {
-    return null;
+    return 'model-router';
   }
-  return providerId;
+  return null;
 };
 
 /** What a provider row can tell us about a plugin origin: its meta or its endpoint. */
 export interface PluginProviderSource {
   meta?: unknown;
   baseUrl?: string | null;
+  /** Recognize root-compat model router endpoints (`/`, `/v1`, `/v1beta`). */
+  rootCompatEnabled?: boolean;
 }
 
 /**
@@ -265,7 +281,9 @@ export const isPluginRoutedProvider = (
     return false;
   }
   return isPluginBackedProvider(asRecord(source.meta))
-    || Boolean(extractPluginProviderIdFromUrl(source.baseUrl));
+    || Boolean(extractPluginProviderIdFromUrl(source.baseUrl, {
+      rootCompatEnabled: source.rootCompatEnabled,
+    }));
 };
 
 /**

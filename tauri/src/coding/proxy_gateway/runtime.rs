@@ -60,8 +60,8 @@ use self::providers::json_object_string;
 #[cfg(test)]
 use self::routes::build_target_url;
 use self::routes::{
-    match_gateway_route, match_magpie_compat_route, AgentRouteKind, MagpieCompatRouteKind,
-    PluginRouteKind,
+    match_gateway_route, match_magpie_compat_route, match_root_model_router_route, AgentRouteKind,
+    MagpieCompatRouteKind, PluginRouteKind,
 };
 #[cfg(test)]
 use self::upstream::build_upstream_headers;
@@ -1629,6 +1629,8 @@ async fn handle_connection_with_body_limit(
                 limit_bytes,
                 "Gateway request body exceeds the maximum allowed size",
             );
+            response.client_ip = peer_ip_addr(stream).map(|ip| ip.to_string());
+            response.user_agent = self::http_io::request_user_agent(&request);
             let write_result =
                 write_response(stream, &mut response, started_instant, &settings).await;
             let _ = stream.shutdown().await;
@@ -1715,6 +1717,9 @@ async fn handle_connection_with_body_limit(
                     context,
                     &gateway_options,
                 ) {
+                    response.client_ip =
+                        effective_peer_ip.map(|ip| crate::plugins::api_keys::unmap_ip(ip).to_string());
+                    response.user_agent = self::http_io::request_user_agent(&request);
                     return write_response(stream, &mut response, started_instant, &settings).await;
                 }
             } else {
@@ -1730,6 +1735,10 @@ async fn handle_connection_with_body_limit(
                     "rejected a non-local WebSocket upgrade",
                 );
                 response.error_category = Some("remote_route_forbidden".to_string());
+                response.auth_outcome = Some("rejected_remote_auth".to_string());
+                response.client_ip =
+                    effective_peer_ip.map(|ip| crate::plugins::api_keys::unmap_ip(ip).to_string());
+                response.user_agent = self::http_io::request_user_agent(&request);
                 return write_response(stream, &mut response, started_instant, &settings).await;
             }
         }
@@ -1745,7 +1754,7 @@ async fn handle_connection_with_body_limit(
     // Decode before routing/JSON parsing so passthrough and conversion both see plain JSON.
     let mut response = match decode_inbound_request_body_with_limit(&mut request, max_body_bytes) {
         Ok(()) => {
-            live_request = begin_live_request(&request, context, &settings);
+            live_request = begin_live_request(&request, context, &settings, effective_peer_ip);
             // The plugin tools MCP endpoint executes local tools, so routing
             // needs to know whether this connection really came from this
             // machine (after any verified internal-proxy override).
@@ -1805,6 +1814,13 @@ async fn handle_connection_with_body_limit(
             response
         }
     };
+    if response.client_ip.is_none() {
+        response.client_ip =
+            effective_peer_ip.map(|ip| crate::plugins::api_keys::unmap_ip(ip).to_string());
+    }
+    if response.user_agent.is_none() {
+        response.user_agent = self::http_io::request_user_agent(&request);
+    }
     if response.live_request.is_none() {
         response.live_request = live_request;
     }
@@ -1845,13 +1861,19 @@ fn begin_live_request(
     request: &DebugHttpRequest,
     context: &GatewayRuntimeContext,
     settings: &ProxyGatewaySettings,
+    peer_ip: Option<IpAddr>,
 ) -> Option<Arc<LiveRequestGuard>> {
     if !settings.request_log_enabled && !settings.metrics_enabled {
         return None;
     }
     let (request_path, _) = self::routes::split_request_target(&request.path);
+    let root_compat_enabled = context
+        .plugin_manager
+        .as_ref()
+        .is_some_and(|manager| manager.model_router().root_compat_enabled());
     if request_path == crate::plugins::tools_mcp::MCP_PATH
         || request_path == crate::plugins::tools_mcp::MCP_ALIAS_PATH
+        || (root_compat_enabled && request_path == "/mcp")
     {
         return None;
     }
@@ -1876,6 +1898,31 @@ fn begin_live_request(
                 ),
             }
         } else if let Some(plugin_route) = self::routes::match_plugin_route(&request.path) {
+            match plugin_route.kind {
+                PluginRouteKind::Probe | PluginRouteKind::Models { .. } => return None,
+                PluginRouteKind::Inference { .. } | PluginRouteKind::NonChat { .. } => {
+                    let app_type = self::observability::app_type_for_request(
+                        request,
+                        context.paths.as_ref(),
+                        context.plugin_manager.as_ref(),
+                    )
+                    .unwrap_or_else(|| GatewayUsageTool::Plugin.as_str().to_string());
+                    let cli_key = super::usage_stats::cli_key_from_app_type(&app_type)
+                        .unwrap_or(GatewayUsageTool::Plugin);
+                    (
+                        cli_key,
+                        "plugin".to_string(),
+                        app_type,
+                        plugin_route.forwarded_path.clone(),
+                    )
+                }
+            }
+        } else if root_compat_enabled
+            && !self::upstream::request_uses_trusted_gateway_host_token(request)
+            && match_root_model_router_route(&request.path).is_some()
+        {
+            let plugin_route = match_root_model_router_route(&request.path)
+                .expect("root model router route checked above");
             match plugin_route.kind {
                 PluginRouteKind::Probe | PluginRouteKind::Models { .. } => return None,
                 PluginRouteKind::Inference { .. } | PluginRouteKind::NonChat { .. } => {
@@ -1952,6 +1999,8 @@ fn begin_live_request(
         transport: GatewayRequestTransport::Http,
         phase: GatewayLiveRequestPhase::Connecting,
         is_streaming: hints.is_streaming,
+        client_ip: peer_ip.map(|ip| crate::plugins::api_keys::unmap_ip(ip).to_string()),
+        user_agent: self::http_io::request_user_agent(request),
     };
     Some(context.live_requests.begin(init))
 }
@@ -4542,6 +4591,10 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
             api_key_rate_limit_lease: None,
             api_key_rate_limit_recorder: None,
             rate_limit_rejection: None,
+            auth_outcome: None,
+            api_key_name: None,
+            client_ip: None,
+            user_agent: None,
         }
     }
 
@@ -5523,7 +5576,7 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
             ("/v1/messages", "magpie"),
         ] {
             let request = debug_request("POST", path, b"{}");
-            let guard = begin_live_request(&request, &context, &settings)
+            let guard = begin_live_request(&request, &context, &settings, None)
                 .unwrap_or_else(|| panic!("{path} must produce a live row"));
             let live = context
                 .live_requests
@@ -5541,7 +5594,8 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
         // A valid caller header overrides the plugin bucket in the live row too.
         let mut codex_request = debug_request("POST", "/plugin/demo/v1/messages", b"{}");
         codex_request.headers = vec![("x-magpie-caller-agent".to_string(), "codex".to_string())];
-        let guard = begin_live_request(&codex_request, &context, &settings).expect("codex live row");
+        let guard =
+            begin_live_request(&codex_request, &context, &settings, None).expect("codex live row");
         let live = context.live_requests.snapshot().into_iter().next().unwrap();
         assert_eq!(live.app_type, "codex");
         assert_eq!(live.cli_key, Some(GatewayUsageTool::Codex));
@@ -5552,7 +5606,8 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
             "x-magpie-caller-agent".to_string(),
             "agent%3Amy-cli".to_string(),
         )];
-        let guard = begin_live_request(&agent_request, &context, &settings).expect("agent live row");
+        let guard =
+            begin_live_request(&agent_request, &context, &settings, None).expect("agent live row");
         let live = context.live_requests.snapshot().into_iter().next().unwrap();
         assert_eq!(live.app_type, "agent:my-cli");
         assert_eq!(live.cli_key, Some(GatewayUsageTool::Agent));

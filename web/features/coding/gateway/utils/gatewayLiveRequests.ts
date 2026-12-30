@@ -79,6 +79,7 @@ export const filterLiveRequests = (
   );
   const providerQuery = filters.provider_name?.trim().toLowerCase() ?? '';
   const modelQuery = filters.model?.trim().toLowerCase() ?? '';
+  const searchQuery = filters.search?.trim().toLowerCase() ?? '';
 
   return liveRequests.filter((request) => {
     const startedAtSecs = Math.floor(request.started_at_ms / 1000);
@@ -103,6 +104,12 @@ export const filterLiveRequests = (
     if (modelQuery) {
       const modelText = `${request.requested_model ?? ''}\n${request.upstream_model ?? ''}`;
       if (!includesNormalized(modelText, modelQuery)) {
+        return false;
+      }
+    }
+    if (searchQuery) {
+      const searchText = `${request.client_ip ?? ''}\n${request.api_key_name ?? ''}`;
+      if (!includesNormalized(searchText, searchQuery)) {
         return false;
       }
     }

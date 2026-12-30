@@ -3240,7 +3240,7 @@ fn v40_migration_adds_api_key_attribution_to_a_real_v39_database() {
             migrations::get_user_version(conn).unwrap(),
             TARGET_SCHEMA_VERSION
         );
-        assert_eq!(TARGET_SCHEMA_VERSION, 43);
+        assert_eq!(TARGET_SCHEMA_VERSION, 44);
 
         // Detail rows keep their history and stay unattributed (`NULL`), which
         // the usage queries read as "not recorded by an API key".
@@ -3447,7 +3447,7 @@ fn v43_migration_reattributes_plugin_and_magpie_rows_in_a_real_v42_database() {
             migrations::get_user_version(conn).unwrap(),
             TARGET_SCHEMA_VERSION
         );
-        assert_eq!(TARGET_SCHEMA_VERSION, 43);
+        assert_eq!(TARGET_SCHEMA_VERSION, 44);
 
         let row = |request_id: &str| -> (String, String) {
             conn.query_row(

@@ -56,12 +56,14 @@ fn ensure_claude_provider_native_for_direct<R: crate::host::Runtime>(
         return Ok(());
     };
     let gateway_addrs = self_loop::configured_and_active_gateway_addrs(db, app);
-    if provider_protocol::provider_needs_gateway_proxy_with_addrs(
+    let root_compat_enabled = crate::plugins::store::get_model_router_root_compat(db);
+    if provider_protocol::provider_needs_gateway_proxy_with_addrs_and_root_compat(
         GatewayCliKey::Claude,
         &provider.category,
         provider.meta.as_ref(),
         &provider.settings_config,
         &gateway_addrs,
+        root_compat_enabled,
     ) {
         return Err(
             "该渠道协议不是 Claude Code 原生协议，请先开启网关后使用“应用并代理”".to_string(),

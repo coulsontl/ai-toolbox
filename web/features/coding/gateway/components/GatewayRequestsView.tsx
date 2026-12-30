@@ -55,6 +55,7 @@ import {
   formatGatewayError,
   formatGatewayUsageToolLabel,
   formatGatewayWebSocketCloseFrame,
+  gatewayClientIpMeta,
   gatewayTransportBadgeKey,
   gatewayWebSocketCloseInitiatorKey,
   gatewayWebSocketStatusKey,
@@ -126,6 +127,24 @@ const REWRITE_KIND_LABEL_KEYS: Record<string, string> = {
   persona_rewrite: 'gateway.page.requests.rewriteKinds.personaRewrite',
 };
 
+/**
+ * Server-mode auth outcomes stay machine values on the wire. Static literal
+ * keys keep every localized label visible to `scripts/i18n-keys.mjs`; unknown
+ * values render verbatim in the detail dialog for diagnosis.
+ */
+const AUTH_OUTCOME_LABEL_KEYS: Record<string, string> = {
+  api_key: 'gateway.page.requests.authOutcome.apiKey',
+  takeover_api_key: 'gateway.page.requests.authOutcome.takeoverApiKey',
+  host_token: 'gateway.page.requests.authOutcome.hostToken',
+  loopback_open: 'gateway.page.requests.authOutcome.loopbackOpen',
+  rejected_invalid_key: 'gateway.page.requests.authOutcome.rejectedInvalidKey',
+  rejected_ip: 'gateway.page.requests.authOutcome.rejectedIp',
+  rejected_channel: 'gateway.page.requests.authOutcome.rejectedChannel',
+  rejected_tool: 'gateway.page.requests.authOutcome.rejectedTool',
+  rejected_remote_auth: 'gateway.page.requests.authOutcome.rejectedRemoteAuth',
+  rejected_quota: 'gateway.page.requests.authOutcome.rejectedQuota',
+};
+
 const EXPORT_NOTICE_DURATION_MS = 3000;
 /** A rebuild is minutes long; one second keeps the phase label responsive. */
 const REBUILD_POLL_INTERVAL_MS = 1000;
@@ -192,6 +211,7 @@ interface RequestFilterDraft {
   statusCode: string;
   providerName: string;
   model: string;
+  search: string;
   range: GatewayRequestRangeSelection;
 }
 
@@ -201,6 +221,7 @@ const defaultDraft: RequestFilterDraft = {
   statusCode: 'all',
   providerName: '',
   model: '',
+  search: '',
   range: { preset: 'all' },
 };
 
@@ -278,6 +299,7 @@ const buildFilters = (draft: RequestFilterDraft): GatewayRequestLogFilters => {
     status_code: draft.statusCode === 'all' ? null : Number(draft.statusCode),
     provider_name: draft.providerName.trim() || null,
     model: draft.model.trim() || null,
+    search: draft.search.trim() || null,
   };
 };
 
@@ -921,6 +943,12 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
         .map((value) => value?.trim())
         .filter((value): value is string => Boolean(value))
         .join(' · ');
+      const detailClientIp = detail.client_ip?.trim() ?? '';
+      const detailUserAgent = detail.user_agent?.trim() ?? '';
+      const authOutcomeValue = detail.auth_outcome?.trim() ?? '';
+      const authOutcomeLabelKey = AUTH_OUTCOME_LABEL_KEYS[authOutcomeValue];
+      const apiKeyName = detail.api_key_name?.trim() ?? '';
+      const apiKeyId = detail.api_key_id?.trim() ?? '';
       return (
         <div className={styles.detailGrid}>
           <span>{t('gateway.page.requests.fields.traceId')}</span>
@@ -933,6 +961,37 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
           <code>{requestLineText(detail, t('gateway.page.requests.requestPathUnavailable'))}</code>
           <span>{t('gateway.page.requests.fields.provider')}</span>
           <strong title={providerDisplayTitle(detailProviderName, detail.provider_id)}>{detailProviderName}</strong>
+          {detailClientIp ? (
+            <>
+              <span>{t('gateway.page.requests.fields.sourceIp')}</span>
+              <code>{detailClientIp}</code>
+            </>
+          ) : null}
+          {authOutcomeValue ? (
+            <>
+              <span>{t('gateway.page.requests.fields.authOutcome')}</span>
+              <strong title={detail.auth_outcome?.trim() || undefined}>
+                {authOutcomeLabelKey ? t(authOutcomeLabelKey) : authOutcomeValue}
+              </strong>
+            </>
+          ) : null}
+          {apiKeyName || apiKeyId ? (
+            <>
+              <span>{t('gateway.page.requests.fields.apiKey')}</span>
+              <strong title={apiKeyId || undefined}>
+                {apiKeyName || apiKeyId}
+                {apiKeyName && apiKeyId && apiKeyId !== apiKeyName ? (
+                  <span className={styles.apiKeyId}> · {apiKeyId}</span>
+                ) : null}
+              </strong>
+            </>
+          ) : null}
+          {detailUserAgent ? (
+            <>
+              <span>{t('gateway.page.requests.fields.userAgent')}</span>
+              <strong title={detailUserAgent}>{detailUserAgent}</strong>
+            </>
+          ) : null}
           {detail.data_source === 'session' && (
             <>
               <span>{t('gateway.page.requests.nativeUsage.provider')}</span>
@@ -1428,6 +1487,16 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
     }
   };
 
+  const clientIpTooltip = (clientIp: string, userAgent?: string | null) => {
+    const trimmedAgent = userAgent?.trim();
+    return trimmedAgent
+      ? t('gateway.page.requests.clientIpHintWithAgent', {
+          ip: clientIp,
+          userAgent: trimmedAgent,
+        })
+      : t('gateway.page.requests.clientIpHint', { ip: clientIp });
+  };
+
   const renderLiveStatus = (live: GatewayLiveRequestItem) => {
     const phaseLabel = livePhaseLabel(live.phase);
     const phaseElapsed = formatLiveElapsedDuration(live.phase_started_at_ms, liveNowMs);
@@ -1465,6 +1534,7 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
         if (row.kind === 'live') {
           const live = row.live;
           const liveProvider = liveProviderLabel(live);
+          const liveClientIp = gatewayClientIpMeta(live.client_ip);
           return (
             <div className={styles.tableMainCell}>
               <strong title={providerDisplayTitle(liveProvider, live.provider_id)}>{liveProvider}</strong>
@@ -1476,6 +1546,14 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
                     : ''}
                   {liveCliLabel(live)}
                 </span>
+                {liveClientIp ? (
+                  <span
+                    className={styles.clientIp}
+                    title={clientIpTooltip(liveClientIp, live.user_agent)}
+                  >
+                    · {liveClientIp}
+                  </span>
+                ) : null}
               </small>
             </div>
           );
@@ -1491,6 +1569,7 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
           record.usage_metadata?.native_provider,
           record.error_category,
         );
+        const recordClientIp = gatewayClientIpMeta(record.client_ip);
         return (
           <div className={styles.tableMainCell}>
             <strong title={providerDisplayTitle(providerName, record.provider_id)}>{providerName}</strong>
@@ -1500,6 +1579,14 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
                 {record.request_kind === 'websocket_warmup' ? `${t('gateway.page.requests.websocket.warmup')} · ` : ''}
                 {providerDisplayMeta(t, i18n.language, record.cli_key, record.app_type, dynamicToolsByKey)}
               </span>
+              {recordClientIp ? (
+                <span
+                  className={styles.clientIp}
+                  title={clientIpTooltip(recordClientIp, record.user_agent)}
+                >
+                  · {recordClientIp}
+                </span>
+              ) : null}
             </small>
           </div>
         );
@@ -1966,6 +2053,17 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
           placeholder={t('gateway.page.requests.filters.modelPlaceholder')}
           value={draft.model}
           onChange={(event) => setDraft((current) => ({ ...current, model: event.target.value }))}
+          onPressEnter={applyFilters}
+        />
+        <div className={styles.filterDivider} />
+        <Input
+          size="small"
+          allowClear
+          variant="borderless"
+          className={`${styles.searchInput} ${styles.ipSearchInput}`}
+          placeholder={t('gateway.page.requests.filters.searchPlaceholder')}
+          value={draft.search}
+          onChange={(event) => setDraft((current) => ({ ...current, search: event.target.value }))}
           onPressEnter={applyFilters}
         />
         <div className={styles.filterDivider} />

@@ -471,6 +471,7 @@ async fn plugins(
 ) -> Result<Value, RpcError> {
     match command {
         "plugins_list_installed" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_list_installed, app, args),
+        "plugins_list_security_audit_logs" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_list_security_audit_logs, app, args),
         "plugins_install" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_install, app, args),
         "plugins_uninstall" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_uninstall, app, args),
         "plugins_reload" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_reload, app, args),

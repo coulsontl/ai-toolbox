@@ -454,6 +454,84 @@ fn match_video_task_item_path(
     Some((GatewayRequestType::Video, inbound_format, task_id))
 }
 
+/// Match the path after a provider prefix (`/plugin/<provider_id>` removed).
+///
+/// Shared by the direct `/plugin/<id>/...` surface and the root compatibility
+/// surface so both always accept exactly the same endpoint table. Returns the
+/// route kind plus the decoded video task id for single-video-task paths.
+pub(super) fn match_plugin_tail(tail: &str) -> Option<(PluginRouteKind, Option<String>)> {
+    let kind = match tail {
+        "" | "/" | "/v1" | "/v1/" | "/v1beta" | "/v1beta/" => PluginRouteKind::Probe,
+        "/v1/models" => PluginRouteKind::Models { gemini: false },
+        "/v1beta/models" => PluginRouteKind::Models { gemini: true },
+        "/v1/chat/completions" => PluginRouteKind::Inference {
+            source_protocol: AiProtocol::OpenAiChat,
+            cli_key: GatewayCliKey::Kimi,
+        },
+        "/v1/responses" | "/v1/responses/compact" => PluginRouteKind::Inference {
+            source_protocol: AiProtocol::OpenAiResponses,
+            cli_key: GatewayCliKey::Grok,
+        },
+        "/v1/messages" | "/v1/messages/count_tokens" => PluginRouteKind::Inference {
+            source_protocol: AiProtocol::AnthropicMessages,
+            cli_key: GatewayCliKey::Claude,
+        },
+        "/jina/v1/embeddings" => PluginRouteKind::NonChat {
+            request_type: GatewayRequestType::Embedding,
+            inbound_format: ChannelEndpointFormat::JinaEmbeddings,
+        },
+        "/jina/v1/rerank" => PluginRouteKind::NonChat {
+            request_type: GatewayRequestType::Rerank,
+            inbound_format: ChannelEndpointFormat::JinaRerank,
+        },
+        "/typesafe/v1/systemone" => PluginRouteKind::NonChat {
+            request_type: GatewayRequestType::SystemOne,
+            inbound_format: ChannelEndpointFormat::TypesafeSystemOne,
+        },
+        "/doubao/v3/contents/generations/tasks" => PluginRouteKind::NonChat {
+            request_type: GatewayRequestType::Video,
+            inbound_format: ChannelEndpointFormat::SeedanceVideo,
+        },
+        tail if match_video_task_item_path(tail).is_some() => {
+            let (request_type, inbound_format, _) =
+                match_video_task_item_path(tail).expect("path matched above");
+            PluginRouteKind::NonChat {
+                request_type,
+                inbound_format,
+            }
+        }
+        tail if match_shared_non_chat_path(tail).is_some() => {
+            let (request_type, inbound_format) =
+                match_shared_non_chat_path(tail).expect("path matched above");
+            PluginRouteKind::NonChat {
+                request_type,
+                inbound_format,
+            }
+        }
+        tail if is_gemini_versioned_path(tail)
+            && (tail.ends_with(":embedContent") || tail.ends_with(":batchEmbedContents")) =>
+        {
+            PluginRouteKind::NonChat {
+                request_type: GatewayRequestType::Embedding,
+                inbound_format: ChannelEndpointFormat::GeminiEmbeddings,
+            }
+        }
+        tail if is_gemini_versioned_path(tail)
+            && (tail.contains(":generateContent") || tail.contains(":streamGenerateContent")) =>
+        {
+            PluginRouteKind::Inference {
+                source_protocol: AiProtocol::GeminiNative,
+                cli_key: GatewayCliKey::Gemini,
+            }
+        }
+        _ => return None,
+    };
+    Some((
+        kind,
+        match_video_task_item_path(tail).map(|(_, _, task_id)| task_id),
+    ))
+}
+
 pub(super) fn match_plugin_route(request_target: &str) -> Option<PluginRoute> {
     let (path, query) = split_request_target(request_target);
     let rest = path.strip_prefix("/plugin/")?;
@@ -464,115 +542,43 @@ pub(super) fn match_plugin_route(request_target: &str) -> Option<PluginRoute> {
     if provider_id.trim().is_empty() {
         return None;
     }
-    let (kind, forwarded_path) = match tail.as_str() {
-        "" | "/" | "/v1" | "/v1/" | "/v1beta" | "/v1beta/" => {
-            (PluginRouteKind::Probe, tail.clone())
-        }
-        "/v1/models" => (PluginRouteKind::Models { gemini: false }, tail.clone()),
-        "/v1beta/models" => (PluginRouteKind::Models { gemini: true }, tail.clone()),
-        "/v1/chat/completions" => (
-            PluginRouteKind::Inference {
-                source_protocol: AiProtocol::OpenAiChat,
-                cli_key: GatewayCliKey::Kimi,
-            },
-            tail.clone(),
-        ),
-        "/v1/responses" | "/v1/responses/compact" => (
-            PluginRouteKind::Inference {
-                source_protocol: AiProtocol::OpenAiResponses,
-                cli_key: GatewayCliKey::Grok,
-            },
-            tail.clone(),
-        ),
-        "/v1/messages" | "/v1/messages/count_tokens" => (
-            PluginRouteKind::Inference {
-                source_protocol: AiProtocol::AnthropicMessages,
-                cli_key: GatewayCliKey::Claude,
-            },
-            tail.clone(),
-        ),
-        "/jina/v1/embeddings" => (
-            PluginRouteKind::NonChat {
-                request_type: GatewayRequestType::Embedding,
-                inbound_format: ChannelEndpointFormat::JinaEmbeddings,
-            },
-            tail.clone(),
-        ),
-        "/jina/v1/rerank" => (
-            PluginRouteKind::NonChat {
-                request_type: GatewayRequestType::Rerank,
-                inbound_format: ChannelEndpointFormat::JinaRerank,
-            },
-            tail.clone(),
-        ),
-        "/typesafe/v1/systemone" => (
-            PluginRouteKind::NonChat {
-                request_type: GatewayRequestType::SystemOne,
-                inbound_format: ChannelEndpointFormat::TypesafeSystemOne,
-            },
-            tail.clone(),
-        ),
-        "/doubao/v3/contents/generations/tasks" => (
-            PluginRouteKind::NonChat {
-                request_type: GatewayRequestType::Video,
-                inbound_format: ChannelEndpointFormat::SeedanceVideo,
-            },
-            tail.clone(),
-        ),
-        tail if match_video_task_item_path(tail).is_some() => {
-            let (request_type, inbound_format, _) =
-                match_video_task_item_path(tail).expect("path matched above");
-            (
-                PluginRouteKind::NonChat {
-                    request_type,
-                    inbound_format,
-                },
-                tail.to_string(),
-            )
-        }
-        tail if match_shared_non_chat_path(tail).is_some() => {
-            let (request_type, inbound_format) = match_shared_non_chat_path(tail)
-                .expect("path matched above");
-            (
-                PluginRouteKind::NonChat {
-                    request_type,
-                    inbound_format,
-                },
-                tail.to_string(),
-            )
-        }
-        tail if is_gemini_versioned_path(tail)
-            && (tail.ends_with(":embedContent") || tail.ends_with(":batchEmbedContents")) =>
-        {
-            (
-                PluginRouteKind::NonChat {
-                    request_type: GatewayRequestType::Embedding,
-                    inbound_format: ChannelEndpointFormat::GeminiEmbeddings,
-                },
-                tail.to_string(),
-            )
-        }
-        tail if is_gemini_versioned_path(tail)
-            && (tail.contains(":generateContent") || tail.contains(":streamGenerateContent")) =>
-        {
-            (
-                PluginRouteKind::Inference {
-                    source_protocol: AiProtocol::GeminiNative,
-                    cli_key: GatewayCliKey::Gemini,
-                },
-                tail.to_string(),
-            )
-        }
-        _ => return None,
-    };
+    let (kind, video_task_id) = match_plugin_tail(&tail)?;
     Some(PluginRoute {
         provider_id: provider_id.to_string(),
-        forwarded_path,
+        forwarded_path: tail,
         query,
         kind,
         account_key: None,
         allow_gateway_host_token: false,
-        video_task_id: match_video_task_item_path(&tail).map(|(_, _, task_id)| task_id),
+        video_task_id,
+    })
+}
+
+/// Match the root compatibility surface (`/v1`, `/v1beta`, `/v1beta/models`,
+/// `/v1/chat/completions`, ...) as a pure model-router plugin route.
+///
+/// `GET /` and `/v1/magpie/*` are deliberately excluded: the root path stays
+/// with the web panel and `/v1/magpie/*` keeps its Magpie semantics. The
+/// caller decides whether the switch is enabled and whether the request must
+/// stay on the Magpie surface (trusted Bun host token).
+pub(super) fn match_root_model_router_route(request_target: &str) -> Option<PluginRoute> {
+    let (path, query) = split_request_target(request_target);
+    if path.is_empty()
+        || path == "/"
+        || path == "/v1/magpie"
+        || path.starts_with("/v1/magpie/")
+    {
+        return None;
+    }
+    let (kind, video_task_id) = match_plugin_tail(&path)?;
+    Some(PluginRoute {
+        provider_id: crate::plugins::model_router::MODEL_ROUTER_PROVIDER_ID.to_string(),
+        forwarded_path: path,
+        query,
+        kind,
+        account_key: None,
+        allow_gateway_host_token: false,
+        video_task_id,
     })
 }
 
@@ -1821,6 +1827,126 @@ mod tests {
                 "{case}"
             );
         }
+    }
+
+    #[test]
+    fn root_model_router_route_covers_short_paths_and_excludes_reserved_ones() {
+        for reserved in [
+            "",
+            "/",
+            "/v1/magpie",
+            "/v1/magpie/quotas",
+            "/mcp",
+            "/mcp/plugins",
+            "/plugin/model-router/v1/models",
+            "/v1/unknown",
+        ] {
+            assert!(
+                match_root_model_router_route(reserved).is_none(),
+                "{reserved} must not match the root model router route"
+            );
+        }
+
+        for (path, forwarded) in [
+            ("/v1", "/v1"),
+            ("/v1/", "/v1/"),
+            ("/v1beta", "/v1beta"),
+            ("/v1beta/", "/v1beta/"),
+        ] {
+            let route = match_root_model_router_route(path).expect(path);
+            assert_eq!(route.provider_id, "model-router", "{path}");
+            assert_eq!(route.kind, PluginRouteKind::Probe, "{path}");
+            assert_eq!(route.forwarded_path, forwarded, "{path}");
+            assert_eq!(route.query, None, "{path}");
+            assert_eq!(route.account_key, None, "{path}");
+            assert!(!route.allow_gateway_host_token, "{path}");
+        }
+
+        let probe_with_query = match_root_model_router_route("/v1?key=abc").expect("probe query");
+        assert_eq!(probe_with_query.kind, PluginRouteKind::Probe);
+        assert_eq!(probe_with_query.query.as_deref(), Some("key=abc"));
+    }
+
+    #[test]
+    fn root_model_router_route_matches_models_inference_and_non_chat_endpoints() {
+        let models = match_root_model_router_route("/v1/models?trace=1").expect("openai models");
+        assert_eq!(models.kind, PluginRouteKind::Models { gemini: false });
+        assert_eq!(models.forwarded_path, "/v1/models");
+        assert_eq!(models.query.as_deref(), Some("trace=1"));
+
+        let gemini_models = match_root_model_router_route("/v1beta/models").expect("gemini models");
+        assert_eq!(gemini_models.kind, PluginRouteKind::Models { gemini: true });
+
+        for (path, protocol, cli_key) in [
+            (
+                "/v1/chat/completions",
+                AiProtocol::OpenAiChat,
+                GatewayCliKey::Kimi,
+            ),
+            (
+                "/v1/responses",
+                AiProtocol::OpenAiResponses,
+                GatewayCliKey::Grok,
+            ),
+            (
+                "/v1/responses/compact",
+                AiProtocol::OpenAiResponses,
+                GatewayCliKey::Grok,
+            ),
+            (
+                "/v1/messages",
+                AiProtocol::AnthropicMessages,
+                GatewayCliKey::Claude,
+            ),
+            (
+                "/v1/messages/count_tokens",
+                AiProtocol::AnthropicMessages,
+                GatewayCliKey::Claude,
+            ),
+        ] {
+            match match_root_model_router_route(path).expect(path).kind {
+                PluginRouteKind::Inference {
+                    source_protocol,
+                    cli_key: route_cli,
+                } => {
+                    assert_eq!(source_protocol, protocol, "{path}");
+                    assert_eq!(route_cli, cli_key, "{path}");
+                }
+                other => panic!("{path} matched {other:?}"),
+            }
+        }
+
+        let gemini_generate =
+            match_root_model_router_route("/v1beta/models/gemini-2.5-pro:generateContent")
+                .expect("gemini generate");
+        assert!(matches!(
+            gemini_generate.kind,
+            PluginRouteKind::Inference {
+                source_protocol: AiProtocol::GeminiNative,
+                ..
+            }
+        ));
+        let gemini_embed =
+            match_root_model_router_route("/v1beta/models/text-embedding-004:embedContent")
+                .expect("gemini embed");
+        assert_eq!(
+            gemini_embed.kind,
+            PluginRouteKind::NonChat {
+                request_type: GatewayRequestType::Embedding,
+                inbound_format: ChannelEndpointFormat::GeminiEmbeddings,
+            }
+        );
+        let openai_embed = match_root_model_router_route("/v1/embeddings").expect("openai embed");
+        assert_eq!(
+            openai_embed.kind,
+            PluginRouteKind::NonChat {
+                request_type: GatewayRequestType::Embedding,
+                inbound_format: ChannelEndpointFormat::OpenAiEmbeddings,
+            }
+        );
+        let video_task =
+            match_root_model_router_route("/v1/videos/task-1").expect("video task item");
+        assert_eq!(video_task.video_task_id.as_deref(), Some("task-1"));
     }
 }
 

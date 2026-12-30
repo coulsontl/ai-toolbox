@@ -754,6 +754,15 @@ export const formatGatewayWebSocketCloseFrame = (
   return null;
 };
 
+/**
+ * Trimmed source IP for the request list's provider sub-line. Returns null for
+ * empty/legacy records so the UI renders no placeholder.
+ */
+export const gatewayClientIpMeta = (clientIp?: string | null): string | null => {
+  const trimmed = clientIp?.trim();
+  return trimmed ? trimmed : null;
+};
+
 export const deriveGatewayRequestDisplay = (
   value: GatewayRequestDisplayInput,
 ): GatewayRequestDisplay => {

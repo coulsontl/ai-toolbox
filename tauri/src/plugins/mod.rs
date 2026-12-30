@@ -221,6 +221,8 @@ impl PluginManager {
             bun.clone(),
             reader_log,
         ));
+        let model_router = ModelRouterRuntime::new();
+        model_router.set_root_compat_enabled(store::get_model_router_root_compat(&db));
         Arc::new(Self {
             db,
             paths,
@@ -228,7 +230,7 @@ impl PluginManager {
             host,
             middleware,
             gateway: PluginGatewayState::new(),
-            model_router: ModelRouterRuntime::new(),
+            model_router,
             agents: agent_rt::AgentRegistry::default(),
             personas,
             api_keys,
@@ -271,6 +273,14 @@ impl PluginManager {
     /// Sticky-session and load-balancer state shared by gateway requests.
     pub fn model_router(&self) -> &ModelRouterRuntime {
         &self.model_router
+    }
+
+    /// Re-read the model router root-compatibility switch from SQLite and
+    /// hot-apply it to the runtime. Returns the effective switch value.
+    pub fn sync_model_router_root_compat(&self) -> bool {
+        let enabled = store::get_model_router_root_compat(&self.db);
+        self.model_router.set_root_compat_enabled(enabled);
+        enabled
     }
 
     /// Cached discovery of built-in and plugin-declared agent CLIs.
@@ -336,6 +346,7 @@ impl PluginManager {
         // A backup restore overwrites plugin rows directly; force the next
         // request to reload rate limit configs from the restored database.
         channel_rate_limit::bump_rate_limit_config_generation();
+        self.sync_model_router_root_compat();
         self.host.stop_for_restore().await;
     }
 
@@ -416,6 +427,7 @@ pub fn invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
     let handler: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
         // Install, markets and settings
         commands::plugins_list_installed,
+        commands::plugins_list_security_audit_logs,
         commands::plugins_install,
         commands::plugins_uninstall,
         commands::plugins_reload,

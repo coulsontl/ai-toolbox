@@ -413,6 +413,16 @@ pub(super) struct DebugHttpResponse {
         Option<Box<super::channel_rate_limit::RateLimitTokenRecorder>>,
     /// Present when this is a locally generated channel rate-limit 429.
     pub(super) rate_limit_rejection: Option<crate::plugins::channel_rate_limit::RateLimitRejection>,
+    /// Security-audit outcome for this request (`api_key`, `loopback_open`,
+    /// `rejected_*`, …). Filled by the auth layer and the request wrapper.
+    pub(super) auth_outcome: Option<String>,
+    /// Name snapshot of the plugin API key that authenticated this request.
+    pub(super) api_key_name: Option<String>,
+    /// Normalized client IP (`IPv4-mapped IPv6` unmapped), filled by the
+    /// transport/route wrapper before observability persistence.
+    pub(super) client_ip: Option<String>,
+    /// Sanitized `User-Agent` request header, filled by the route wrapper.
+    pub(super) user_agent: Option<String>,
 }
 
 impl DebugHttpResponse {
@@ -770,6 +780,10 @@ pub(super) fn json_response(
         api_key_rate_limit_lease: None,
         api_key_rate_limit_recorder: None,
         rate_limit_rejection: None,
+        auth_outcome: None,
+        api_key_name: None,
+        client_ip: None,
+        user_agent: None,
     }
 }
 
@@ -839,6 +853,10 @@ pub(super) fn empty_response(
         api_key_rate_limit_lease: None,
         api_key_rate_limit_recorder: None,
         rate_limit_rejection: None,
+        auth_outcome: None,
+        api_key_name: None,
+        client_ip: None,
+        user_agent: None,
     }
 }
 
@@ -1449,6 +1467,11 @@ pub(super) fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> O
         .map(|(_, value)| value.as_str())
 }
 
+/// Sanitized `User-Agent` header from a gateway request.
+pub(super) fn request_user_agent(request: &DebugHttpRequest) -> Option<String> {
+    crate::db::security_audit::sanitize_user_agent(header_value(&request.headers, "user-agent"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1988,6 +2011,10 @@ mod tests {
             api_key_rate_limit_lease: None,
             api_key_rate_limit_recorder: None,
             rate_limit_rejection: None,
+            auth_outcome: None,
+            api_key_name: None,
+            client_ip: None,
+            user_agent: None,
             note: "streaming forwarded to provider id=provider-1 name=Provider One".to_string(),
         }
     }

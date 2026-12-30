@@ -14,6 +14,7 @@
 //! smooth weighted round-robin cursors) is in-memory only.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -359,6 +360,10 @@ pub struct PluginModelRouterSettings {
     pub load_balancer_strategy: String,
     pub sticky_mode: String,
     pub sticky_ttl_secs: u64,
+    /// Whether the short root paths (`/v1`, `/v1beta`, `/mcp`) serve the
+    /// model router and the plugin tools MCP server.
+    #[serde(default)]
+    pub root_compat_enabled: bool,
     pub endpoint_url: String,
     pub gateway_running: bool,
 }
@@ -370,6 +375,9 @@ pub struct PluginModelRouterSettingsInput {
     pub load_balancer_strategy: String,
     pub sticky_mode: String,
     pub sticky_ttl_secs: u64,
+    /// `None` keeps the stored root-compat switch unchanged.
+    #[serde(default)]
+    pub root_compat_enabled: Option<bool>,
 }
 
 /// One route target a sticky session may be rebound to.
@@ -1515,11 +1523,24 @@ pub struct ModelRouteRateLimitHint {
 #[derive(Default)]
 pub struct ModelRouterRuntime {
     state: Mutex<ModelRouterState>,
+    /// Hot-switchable copy of `PluginSettings.model_router_root_compat`.
+    root_compat_enabled: AtomicBool,
 }
 
 impl ModelRouterRuntime {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Whether the short root compatibility paths are currently served by the
+    /// model router.
+    pub fn root_compat_enabled(&self) -> bool {
+        self.root_compat_enabled.load(Ordering::Relaxed)
+    }
+
+    /// Hot-apply the root compatibility switch without a gateway restart.
+    pub fn set_root_compat_enabled(&self, enabled: bool) {
+        self.root_compat_enabled.store(enabled, Ordering::Relaxed);
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, ModelRouterState> {
@@ -2420,6 +2441,7 @@ fn read_model_router_settings(
         sticky_ttl_secs: settings
             .model_router_sticky_ttl_secs
             .clamp(MIN_STICKY_TTL_SECS, MAX_STICKY_TTL_SECS),
+        root_compat_enabled: settings.model_router_root_compat,
         endpoint_url: format!(
             "{}/v1",
             super::cli_integration::plugin_root_url(&origin, MODEL_ROUTER_PROVIDER_ID)
@@ -2485,15 +2507,59 @@ pub fn plugins_model_router_get_settings(
     read_model_router_settings(manager.inner(), Some(gateway.inner()))
 }
 
+/// Validate, persist and hot-apply model-router settings.
+///
+/// A `gateway.root_compat_updated` security-audit event is written only when
+/// the root-compat switch actually changes value.
+fn apply_model_router_settings(
+    manager: &PluginManagerState,
+    input: PluginModelRouterSettingsInput,
+) -> Result<(), String> {
+    let strategy = normalize_global_strategy(&input.load_balancer_strategy)?;
+    let sticky_mode = normalize_global_sticky_mode(&input.sticky_mode)?;
+    let db = manager.db();
+    let previous_root_compat = store::get_plugin_settings(db)?.model_router_root_compat;
+    let saved = store::set_model_router_settings_with_root_compat(
+        db,
+        &strategy,
+        &sticky_mode,
+        input.sticky_ttl_secs,
+        input.root_compat_enabled,
+    )?;
+    if saved.model_router_root_compat != previous_root_compat {
+        crate::db::security_audit::record_security_audit_event(
+            db,
+            crate::db::security_audit::SecurityAuditEvent {
+                event_type: "gateway.root_compat_updated".to_string(),
+                actor: None,
+                client_ip: None,
+                user_agent: None,
+                target: Some(MODEL_ROUTER_PROVIDER_ID.to_string()),
+                outcome: "success".to_string(),
+                detail_json: Some(serde_json::json!({
+                    "rootCompatEnabled": saved.model_router_root_compat,
+                })),
+            },
+        );
+    }
+    // Hot-apply the root compatibility switch before answering so the next
+    // gateway request observes it without a restart.
+    manager
+        .model_router()
+        .set_root_compat_enabled(saved.model_router_root_compat);
+    Ok(())
+}
+
 #[ai_toolbox_rpc_macros::command]
 pub fn plugins_model_router_save_settings(
     manager: State<'_, PluginManagerState>,
     gateway: State<'_, crate::coding::proxy_gateway::ProxyGatewayState>,
     input: PluginModelRouterSettingsInput,
 ) -> Result<PluginModelRouterSettings, String> {
-    let strategy = normalize_global_strategy(&input.load_balancer_strategy)?;
-    let sticky_mode = normalize_global_sticky_mode(&input.sticky_mode)?;
-    store::set_model_router_settings(manager.db(), &strategy, &sticky_mode, input.sticky_ttl_secs)?;
+    apply_model_router_settings(&manager, input)?;
+    if let Err(error) = gateway.clear_provider_cache() {
+        log::warn!("Failed to clear gateway provider cache after model router settings save: {error}");
+    }
     read_model_router_settings(manager.inner(), Some(gateway.inner()))
 }
 
@@ -6422,5 +6488,94 @@ mod tests {
             .model_router()
             .list_sticky_entries(None)
             .is_empty());
+    }
+
+    #[test]
+    fn root_compat_switch_defaults_off_and_hot_toggles_on_the_runtime() {
+        let runtime = ModelRouterRuntime::new();
+        assert!(!runtime.root_compat_enabled());
+        runtime.set_root_compat_enabled(true);
+        assert!(runtime.root_compat_enabled());
+        runtime.set_root_compat_enabled(false);
+        assert!(!runtime.root_compat_enabled());
+
+        let settings = PluginModelRouterSettings {
+            load_balancer_strategy: "adaptive".to_string(),
+            sticky_mode: "disabled".to_string(),
+            sticky_ttl_secs: 1800,
+            root_compat_enabled: true,
+            endpoint_url: "http://127.0.0.1:37123/plugin/model-router/v1".to_string(),
+            gateway_running: true,
+        };
+        let value = serde_json::to_value(&settings).unwrap();
+        assert_eq!(value["rootCompatEnabled"], true);
+        let legacy: PluginModelRouterSettings = serde_json::from_value(serde_json::json!({
+            "loadBalancerStrategy": "adaptive",
+            "stickyMode": "disabled",
+            "stickyTtlSecs": 1800,
+            "endpointUrl": "http://127.0.0.1:37123/plugin/model-router/v1",
+            "gatewayRunning": true
+        }))
+        .unwrap();
+        assert!(!legacy.root_compat_enabled);
+
+        let input: PluginModelRouterSettingsInput = serde_json::from_value(serde_json::json!({
+            "loadBalancerStrategy": "adaptive",
+            "stickyMode": "disabled",
+            "stickyTtlSecs": 1800,
+            "rootCompatEnabled": true
+        }))
+        .unwrap();
+        assert_eq!(input.root_compat_enabled, Some(true));
+        let input_without: PluginModelRouterSettingsInput =
+            serde_json::from_value(serde_json::json!({
+                "loadBalancerStrategy": "adaptive",
+                "stickyMode": "disabled",
+                "stickyTtlSecs": 1800
+            }))
+            .unwrap();
+        assert_eq!(input_without.root_compat_enabled, None);
+    }
+
+    #[test]
+    fn root_compat_change_records_security_audit_event_only_when_value_changes() {
+        let (_root, db, manager) = sticky_test_manager();
+        let input = |root_compat_enabled: Option<bool>| PluginModelRouterSettingsInput {
+            load_balancer_strategy: "adaptive".to_string(),
+            sticky_mode: "disabled".to_string(),
+            sticky_ttl_secs: 1800,
+            root_compat_enabled,
+        };
+
+        apply_model_router_settings(&manager, input(Some(true)))
+            .expect("enable root compat");
+        assert!(manager.model_router().root_compat_enabled());
+
+        // Re-saving the same value or omitting the field is not a change.
+        apply_model_router_settings(&manager, input(Some(true))).expect("same value");
+        apply_model_router_settings(&manager, input(None)).expect("omitted value");
+
+        let records = crate::db::security_audit::list_recent_security_audit_events(&db, 10)
+            .expect("list security audit events");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].event_type, "gateway.root_compat_updated");
+        assert_eq!(records[0].target.as_deref(), Some("model-router"));
+        assert_eq!(records[0].outcome, "success");
+        assert_eq!(
+            records[0].detail_json,
+            Some(serde_json::json!({ "rootCompatEnabled": true }))
+        );
+
+        // Flipping it back records a second event with the new value.
+        apply_model_router_settings(&manager, input(Some(false))).expect("disable root compat");
+        assert!(!manager.model_router().root_compat_enabled());
+        let records = crate::db::security_audit::list_recent_security_audit_events(&db, 10)
+            .expect("list security audit events");
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].event_type, "gateway.root_compat_updated");
+        assert_eq!(
+            records[0].detail_json,
+            Some(serde_json::json!({ "rootCompatEnabled": false }))
+        );
     }
 }

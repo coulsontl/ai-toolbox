@@ -658,11 +658,13 @@ pub async fn engage_single_cli(
     }
     let primary_provider = load_proxyable_provider(db, cli_key, &primary_provider_id).await?;
     let settings = settings::load_settings_from_sqlite_state(db)?;
-    crate::coding::proxy_gateway::self_loop::ensure_takeover_provider_not_gateway_self_loop(
+    let root_compat_enabled = crate::plugins::store::get_model_router_root_compat(db);
+    crate::coding::proxy_gateway::self_loop::ensure_takeover_provider_not_gateway_self_loop_with_root_compat(
         &primary_provider.base_url,
         primary_provider.plugin_provider.is_some(),
         gateway_status,
         &settings,
+        root_compat_enabled,
     )?;
 
     let mut targets = resolve_targets(db, cli_key).await?;
@@ -744,6 +746,7 @@ pub async fn engage_aggregate_cli(
     // Every selected site must be a proxyable provider right now, otherwise the
     // manifest would name candidates that the runtime rejects on every request.
     let gateway_settings = settings::load_settings_from_sqlite_state(db)?;
+    let root_compat_enabled = crate::plugins::store::get_model_router_root_compat(db);
     let available = load_candidate_providers(db, cli_key).await?;
     let mut ordered_ids = Vec::with_capacity(provider_ids.len());
     let mut ordered_providers = Vec::with_capacity(provider_ids.len());
@@ -760,11 +763,12 @@ pub async fn engage_aggregate_cli(
                 "Site '{id}' is not available for Gateway proxy. {NO_PROXYABLE_PROVIDER_MESSAGE}"
             ));
         };
-        crate::coding::proxy_gateway::self_loop::ensure_takeover_provider_not_gateway_self_loop(
+        crate::coding::proxy_gateway::self_loop::ensure_takeover_provider_not_gateway_self_loop_with_root_compat(
             &provider.base_url,
             provider.plugin_provider.is_some(),
             gateway_status,
             &gateway_settings,
+            root_compat_enabled,
         )?;
         ordered_ids.push(provider.id.clone());
         ordered_providers.push(provider.clone());
@@ -1221,11 +1225,13 @@ pub async fn engage_failover_cli(
         let primary_provider =
             load_proxyable_provider(db, cli_key, &manifest.primary_provider_id).await?;
         let gateway_settings = settings::load_settings_from_sqlite_state(db)?;
-        crate::coding::proxy_gateway::self_loop::ensure_takeover_provider_not_gateway_self_loop(
+        let root_compat_enabled = crate::plugins::store::get_model_router_root_compat(db);
+        crate::coding::proxy_gateway::self_loop::ensure_takeover_provider_not_gateway_self_loop_with_root_compat(
             &primary_provider.base_url,
             primary_provider.plugin_provider.is_some(),
             gateway_status,
             &gateway_settings,
+            root_compat_enabled,
         )?;
         let mut targets = resolve_targets(db, cli_key).await?;
         let codex_auth_backup_content =

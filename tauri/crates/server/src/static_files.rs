@@ -22,6 +22,17 @@ pub async fn serve_static(
     uri: &Uri,
     headers: &HeaderMap,
 ) -> Response {
+    serve_static_path(state, method, uri.path(), headers).await
+}
+
+/// Serve static files or the SPA fallback for an already-stripped request
+/// path (for example `/web/assets/app.js` arrives here as `/assets/app.js`).
+pub async fn serve_static_path(
+    state: &AppState,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+) -> Response {
     if method != Method::GET && method != Method::HEAD {
         return simple_response(
             StatusCode::METHOD_NOT_ALLOWED,
@@ -31,7 +42,7 @@ pub async fn serve_static(
         );
     }
     let head_only = method == Method::HEAD;
-    let decoded = match percent_decode_str(uri.path()).decode_utf8() {
+    let decoded = match percent_decode_str(path).decode_utf8() {
         Ok(value) => value,
         Err(_) => return simple_response(StatusCode::BAD_REQUEST, "Bad Request", "text/plain; charset=utf-8", false),
     };

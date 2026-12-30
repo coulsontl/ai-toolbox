@@ -407,6 +407,14 @@ impl AuthState {
         }
     }
 
+    /// Remaining lockout seconds for an address that is currently locked,
+    /// used by HTTP handlers to emit `panel.login_locked` /
+    /// `panel.change_password` audit events when the failure threshold is
+    /// crossed.
+    pub fn active_lockout_retry_after(&self, client_ip: IpAddr) -> Option<u64> {
+        self.lockout_retry_after(normalize_ip(client_ip), now_unix_secs())
+    }
+
     fn record_login_failure(&self, ip: IpAddr, now: u64) {
         let mut inner = self.lock_inner();
         let threshold = self.timing.lockout_threshold.max(1);

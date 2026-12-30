@@ -5,6 +5,7 @@ pub mod helpers;
 pub mod migrations;
 pub mod model_pricing_seed;
 pub mod schema;
+pub mod security_audit;
 pub mod sqlite_state;
 
 /// Main SQLite database file name within the app data directory.

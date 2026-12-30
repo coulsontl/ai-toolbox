@@ -43,6 +43,8 @@ pub(super) struct LiveRequestInit {
     pub transport: GatewayRequestTransport,
     pub phase: GatewayLiveRequestPhase,
     pub is_streaming: bool,
+    pub client_ip: Option<String>,
+    pub user_agent: Option<String>,
 }
 
 #[derive(Default)]
@@ -95,6 +97,10 @@ impl LiveRequestRegistry {
             first_token_ms: None,
             attempt_count: 0,
             is_streaming: init.is_streaming,
+            client_ip: init.client_ip,
+            user_agent: init.user_agent,
+            auth_outcome: None,
+            api_key_name: None,
         };
         if let Ok(mut state) = self.state.lock() {
             state.entries.insert(trace_id.clone(), item);
@@ -290,6 +296,27 @@ impl LiveRequestGuard {
         });
     }
 
+    /// Record the authentication outcome and API key name snapshot once the
+    /// route layer has resolved them.
+    pub(super) fn note_auth_outcome(
+        &self,
+        auth_outcome: Option<&str>,
+        api_key_name: Option<&str>,
+    ) {
+        self.update(|item| {
+            let mut changed = false;
+            if item.auth_outcome.as_deref() != auth_outcome {
+                item.auth_outcome = auth_outcome.map(str::to_string);
+                changed = true;
+            }
+            if item.api_key_name.as_deref() != api_key_name {
+                item.api_key_name = api_key_name.map(str::to_string);
+                changed = true;
+            }
+            changed
+        });
+    }
+
     /// Remove the entry and publish the new snapshot.
     pub(super) fn finish(&self) {
         if self.finished.swap(true, Ordering::SeqCst) {
@@ -460,6 +487,8 @@ mod tests {
             transport: GatewayRequestTransport::Http,
             phase: started_phase,
             is_streaming: true,
+            client_ip: None,
+            user_agent: None,
         }
     }
 

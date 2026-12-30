@@ -20,6 +20,9 @@ const webShimAliases = isWebRuntime
 
 // https://vite.dev/config/
 export default defineConfig(() => ({
+  // The headless web build is served under `/web/`; desktop Tauri keeps `/`.
+  base: isWebRuntime ? '/web/' : '/',
+
   plugins: [
     react(),
   ],

@@ -17,9 +17,12 @@ use super::http_io::{write_response, DebugHttpRequest, DebugHttpResponse};
 use super::upstream::{route_request, route_request_with_options, GatewayRequestOptions};
 use super::GatewayRuntimeContext;
 use crate::coding::proxy_gateway::paths::ProxyGatewayPaths;
-use crate::coding::proxy_gateway::types::{GatewayStreamOutcome, ProxyGatewaySettings};
+use crate::coding::proxy_gateway::types::{
+    GatewayRequestLogFilters, GatewayStreamOutcome, ProxyGatewaySettings,
+};
 use crate::db::helpers::{db_create, db_put};
 use crate::db::schema::{Cli, DbTable};
+use crate::db::security_audit::sanitize_user_agent;
 use crate::db::SqliteDbState;
 use crate::plugins::api_keys::store::create_api_key;
 use crate::plugins::api_keys::types::{
@@ -3196,6 +3199,11 @@ fn assert_api_key_rate_limit_response(response: &DebugHttpResponse, code: &str) 
         String::from_utf8_lossy(&response.body)
     );
     assert_eq!(response.error_category.as_deref(), Some(code));
+    assert_eq!(
+        response.auth_outcome.as_deref(),
+        Some("rejected_quota"),
+        "API key quota/rate-limit rejections must record rejected_quota"
+    );
     assert!(
         response.api_key_id.is_none(),
         "an API key rejection must not be attributed"
@@ -4578,4 +4586,323 @@ fn takeover_last_candidate_failure_attributes_api_key_and_keeps_quota() {
         (0, 0),
         "the returned last-candidate failure must release its concurrency slot"
     );
+}
+
+// ---- security audit columns (schema v44) -----------------------------------
+
+#[tokio::test]
+async fn security_audit_columns_persist_and_are_searchable_for_plugin_api_key_requests() {
+    let (dir, db, context) = setup_with_paths(Vec::new(), |settings| {
+        settings.request_log_enabled = true;
+        settings.metrics_enabled = true;
+    });
+    let paths = ProxyGatewayPaths::new(dir.path());
+    let second_reply_body = CHAT_COMPLETION_OK_BODY.replace("chatcmpl-test", "chatcmpl-open");
+    let (base_url, _captured) = spawn_scripted_chat_upstream(vec![
+        mock_reply("200 OK", CHAT_COMPLETION_OK_BODY, &[]),
+        mock_reply("200 OK", &second_reply_body, &[]),
+    ]);
+    let channel_id = create_custom_channel(&db, &base_url, "sk-test", None);
+    let (key_id, secret) = create_test_api_key(
+        &db,
+        "审计 Key",
+        ApiKeyAccessScope::Selected,
+        &[channel_id.as_str()],
+        None,
+        None,
+        None,
+    );
+    enable_api_key_auth(&db, &context);
+
+    let raw_user_agent = format!("AuditAgent/1.0\tX-Test\t{}", "b".repeat(300));
+    let expected_user_agent =
+        sanitize_user_agent(Some(&raw_user_agent)).expect("sanitized user agent");
+    assert_eq!(expected_user_agent.chars().count(), 256);
+    assert!(expected_user_agent.starts_with("AuditAgent/1.0 X-Test "));
+
+    let mut request = with_api_key(direct_chat_request(&channel_id, false), &secret);
+    request
+        .headers
+        .retain(|(name, _)| !name.eq_ignore_ascii_case("user-agent"));
+    request
+        .headers
+        .push(("User-Agent".to_string(), raw_user_agent));
+
+    let options = GatewayRequestOptions {
+        is_loopback_peer: true,
+        peer_ip: Some("::ffff:192.0.2.10".parse().expect("peer ip")),
+        ..Default::default()
+    };
+    let response = route_request_with_options(&request, &context, &options).await;
+    assert_eq!(
+        response.status_code,
+        200,
+        "{}",
+        String::from_utf8_lossy(&response.body)
+    );
+    assert_eq!(response.client_ip.as_deref(), Some("192.0.2.10"));
+    assert_eq!(
+        response.user_agent.as_deref(),
+        Some(expected_user_agent.as_str())
+    );
+    assert_eq!(response.auth_outcome.as_deref(), Some("api_key"));
+    assert_eq!(response.api_key_name.as_deref(), Some("审计 Key"));
+    assert_eq!(response.api_key_id.as_deref(), Some(key_id.as_str()));
+
+    super::observability::record_gateway_observability(
+        &request,
+        &response,
+        &context,
+        Utc::now(),
+        Utc::now(),
+    );
+    let persisted = crate::coding::proxy_gateway::usage_stats::request_logs(
+        &db,
+        &GatewayRequestLogFilters::default(),
+        0,
+        10,
+        false,
+    )
+    .expect("request logs");
+    let item = persisted
+        .data
+        .iter()
+        .find(|item| item.client_ip.as_deref() == Some("192.0.2.10"))
+        .expect("persisted row");
+    assert_eq!(
+        item.user_agent.as_deref(),
+        Some(expected_user_agent.as_str())
+    );
+    assert_eq!(item.auth_outcome.as_deref(), Some("api_key"));
+    assert_eq!(item.api_key_name.as_deref(), Some("审计 Key"));
+    let trace_id = item.trace_id.clone();
+
+    let detail = crate::coding::proxy_gateway::usage_stats::request_log_detail_from_summary(
+        &db, &trace_id,
+    )
+    .expect("detail")
+    .expect("detail row");
+    assert_eq!(detail.summary.client_ip.as_deref(), Some("192.0.2.10"));
+    assert_eq!(
+        detail.summary.user_agent.as_deref(),
+        Some(expected_user_agent.as_str())
+    );
+    assert_eq!(detail.summary.auth_outcome.as_deref(), Some("api_key"));
+    assert_eq!(detail.summary.api_key_name.as_deref(), Some("审计 Key"));
+
+    let jsonl_detail = crate::coding::proxy_gateway::request_log::get_request_log_detail(
+        &paths, &trace_id,
+    )
+    .expect("jsonl detail")
+    .expect("jsonl row");
+    assert_eq!(
+        jsonl_detail.summary.client_ip.as_deref(),
+        Some("192.0.2.10")
+    );
+    assert_eq!(
+        jsonl_detail.summary.user_agent.as_deref(),
+        Some(expected_user_agent.as_str())
+    );
+    assert_eq!(jsonl_detail.summary.auth_outcome.as_deref(), Some("api_key"));
+    assert_eq!(jsonl_detail.summary.api_key_name.as_deref(), Some("审计 Key"));
+
+    // Deleting the key keeps the name snapshot on historical rows.
+    crate::plugins::api_keys::store::delete_api_key(&db, &key_id).expect("delete key");
+    manager(&context)
+        .api_keys()
+        .refresh(&db)
+        .expect("refresh keys");
+    let after_delete =
+        crate::coding::proxy_gateway::usage_stats::request_log_detail_from_summary(&db, &trace_id)
+            .expect("detail")
+            .expect("detail row");
+    assert_eq!(
+        after_delete.summary.api_key_name.as_deref(),
+        Some("审计 Key")
+    );
+    assert_eq!(after_delete.summary.auth_outcome.as_deref(), Some("api_key"));
+
+    // Search by client IP and by API key name.
+    let by_ip = crate::coding::proxy_gateway::usage_stats::request_logs(
+        &db,
+        &GatewayRequestLogFilters {
+            search: Some("192.0.2.10".to_string()),
+            ..Default::default()
+        },
+        0,
+        10,
+        false,
+    )
+    .expect("search by ip");
+    assert_eq!(by_ip.total, 1);
+    assert_eq!(by_ip.data[0].trace_id, trace_id);
+    let by_name = crate::coding::proxy_gateway::usage_stats::request_logs(
+        &db,
+        &GatewayRequestLogFilters {
+            search: Some("审计".to_string()),
+            ..Default::default()
+        },
+        0,
+        10,
+        false,
+    )
+    .expect("search by key name");
+    assert_eq!(by_name.total, 1);
+    assert_eq!(by_name.data[0].trace_id, trace_id);
+    let no_match = crate::coding::proxy_gateway::usage_stats::request_logs(
+        &db,
+        &GatewayRequestLogFilters {
+            search: Some("203.0.113.77".to_string()),
+            ..Default::default()
+        },
+        0,
+        10,
+        false,
+    )
+    .expect("search miss");
+    assert_eq!(no_match.total, 0);
+
+    // 401 invalid API key.
+    let unauthorized_request = direct_chat_request(&channel_id, false);
+    let unauthorized_options = GatewayRequestOptions {
+        is_loopback_peer: true,
+        peer_ip: Some("192.0.2.11".parse().expect("peer ip")),
+        ..Default::default()
+    };
+    let unauthorized =
+        route_request_with_options(&unauthorized_request, &context, &unauthorized_options).await;
+    assert_eq!(unauthorized.status_code, 401);
+    assert_eq!(
+        unauthorized.auth_outcome.as_deref(),
+        Some("rejected_invalid_key")
+    );
+    assert!(unauthorized.api_key_name.is_none());
+    super::observability::record_gateway_observability(
+        &unauthorized_request,
+        &unauthorized,
+        &context,
+        Utc::now(),
+        Utc::now(),
+    );
+    let rejected_logs = crate::coding::proxy_gateway::usage_stats::request_logs(
+        &db,
+        &GatewayRequestLogFilters {
+            search: Some("192.0.2.11".to_string()),
+            ..Default::default()
+        },
+        0,
+        10,
+        false,
+    )
+    .expect("rejected logs");
+    assert_eq!(rejected_logs.total, 1);
+    assert_eq!(
+        rejected_logs.data[0].auth_outcome.as_deref(),
+        Some("rejected_invalid_key")
+    );
+    assert!(rejected_logs.data[0].api_key_name.is_none());
+
+    // 403 channel-forbidden API key.
+    let (_restricted_key_id, restricted_secret) = create_test_api_key(
+        &db,
+        "受限 Key",
+        ApiKeyAccessScope::Selected,
+        &["other-channel"],
+        None,
+        None,
+        None,
+    );
+    manager(&context)
+        .api_keys()
+        .refresh(&db)
+        .expect("refresh keys");
+    let forbidden_request = with_api_key(direct_chat_request(&channel_id, false), &restricted_secret);
+    let forbidden_options = GatewayRequestOptions {
+        is_loopback_peer: true,
+        peer_ip: Some("192.0.2.12".parse().expect("peer ip")),
+        ..Default::default()
+    };
+    let forbidden =
+        route_request_with_options(&forbidden_request, &context, &forbidden_options).await;
+    assert_eq!(
+        forbidden.status_code,
+        403,
+        "{}",
+        String::from_utf8_lossy(&forbidden.body)
+    );
+    assert_eq!(forbidden.auth_outcome.as_deref(), Some("rejected_channel"));
+    assert_eq!(forbidden.api_key_name.as_deref(), Some("受限 Key"));
+    super::observability::record_gateway_observability(
+        &forbidden_request,
+        &forbidden,
+        &context,
+        Utc::now(),
+        Utc::now(),
+    );
+    let forbidden_logs = crate::coding::proxy_gateway::usage_stats::request_logs(
+        &db,
+        &GatewayRequestLogFilters {
+            search: Some("192.0.2.12".to_string()),
+            ..Default::default()
+        },
+        0,
+        10,
+        false,
+    )
+    .expect("forbidden logs");
+    assert_eq!(forbidden_logs.total, 1);
+    assert_eq!(
+        forbidden_logs.data[0].auth_outcome.as_deref(),
+        Some("rejected_channel")
+    );
+    assert_eq!(
+        forbidden_logs.data[0].api_key_name.as_deref(),
+        Some("受限 Key")
+    );
+
+    // Loopback request with key authentication disabled.
+    store::set_api_key_auth_enabled(&db, false).expect("disable API key auth");
+    manager(&context)
+        .api_keys()
+        .refresh(&db)
+        .expect("refresh keys");
+    let open_request = direct_chat_request(&channel_id, false);
+    let open_options = GatewayRequestOptions {
+        is_loopback_peer: true,
+        peer_ip: Some("192.0.2.13".parse().expect("peer ip")),
+        ..Default::default()
+    };
+    let open = route_request_with_options(&open_request, &context, &open_options).await;
+    assert_eq!(
+        open.status_code,
+        200,
+        "{}",
+        String::from_utf8_lossy(&open.body)
+    );
+    assert_eq!(open.auth_outcome.as_deref(), Some("loopback_open"));
+    assert!(open.api_key_name.is_none());
+    super::observability::record_gateway_observability(
+        &open_request,
+        &open,
+        &context,
+        Utc::now(),
+        Utc::now(),
+    );
+    let open_logs = crate::coding::proxy_gateway::usage_stats::request_logs(
+        &db,
+        &GatewayRequestLogFilters {
+            search: Some("192.0.2.13".to_string()),
+            ..Default::default()
+        },
+        0,
+        10,
+        false,
+    )
+    .expect("open logs");
+    assert_eq!(open_logs.total, 1);
+    assert_eq!(
+        open_logs.data[0].auth_outcome.as_deref(),
+        Some("loopback_open")
+    );
+    assert!(open_logs.data[0].api_key_name.is_none());
 }

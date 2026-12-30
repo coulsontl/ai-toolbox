@@ -325,9 +325,90 @@ fn restore_workbuddy_family_entry<R: Read>(
 const PENDING_RESTORE_TTL: Duration = Duration::from_secs(5 * 60);
 const PENDING_RESTORE_MAX_SESSIONS: usize = 4;
 
+/// Where a restore's archive came from, recorded as the `backup.restore`
+/// audit-event target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RestoreSourceKind {
+    Local,
+    WebDav,
+    Git,
+}
+
+impl RestoreSourceKind {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            RestoreSourceKind::Local => "local",
+            RestoreSourceKind::WebDav => "webdav",
+            RestoreSourceKind::Git => "git",
+        }
+    }
+}
+
+fn record_backup_restore_audit(
+    db: &SqliteDbState,
+    source_kind: RestoreSourceKind,
+    outcome: &str,
+    detail_json: serde_json::Value,
+) {
+    crate::db::security_audit::record_security_audit_event(
+        db,
+        crate::db::security_audit::SecurityAuditEvent {
+            event_type: "backup.restore".to_string(),
+            actor: None,
+            client_ip: None,
+            user_agent: None,
+            target: Some(source_kind.as_str().to_string()),
+            outcome: outcome.to_string(),
+            detail_json: Some(detail_json),
+        },
+    );
+}
+
+/// Best-effort `backup.restore` audit write. After a successful restore the
+/// live `SqliteDbState` is the restored database, so the event lands in the
+/// new DB; on failure it lands in whatever database is still live (the
+/// original one when the snapshot restore rolled back or never ran).
+fn record_restore_success(
+    app_handle: &crate::host::AppHandle,
+    source_kind: RestoreSourceKind,
+    restored: &RestoreResult,
+) {
+    let Some(sqlite_state) = app_handle.try_state::<SqliteDbState>() else {
+        return;
+    };
+    record_backup_restore_audit(
+        &sqlite_state,
+        source_kind,
+        "success",
+        serde_json::json!({
+            "willReapplyApplied": restored.will_reapply_applied,
+            "warningCount": restored.warnings.len() + restored.plugin_warnings.len(),
+        }),
+    );
+}
+
+fn record_restore_failure(
+    app_handle: &crate::host::AppHandle,
+    source_kind: RestoreSourceKind,
+    error: &str,
+) {
+    let Some(sqlite_state) = app_handle.try_state::<SqliteDbState>() else {
+        return;
+    };
+    record_backup_restore_audit(
+        &sqlite_state,
+        source_kind,
+        "failure",
+        serde_json::json!({
+            "error": error.chars().take(500).collect::<String>(),
+        }),
+    );
+}
+
 struct PendingRestoreSession {
     temp_zip_path: PathBuf,
     skip_cli_custom_roots: bool,
+    source_kind: RestoreSourceKind,
     created_at: Instant,
 }
 
@@ -480,6 +561,7 @@ pub async fn complete_pending_restore(
             &mut archive,
             session.skip_cli_custom_roots,
             PluginConflictPolicy::from_option(Some(&plugin_conflict_policy)),
+            session.source_kind,
             PendingRestoreSource::CopyFrom(&temp_zip_path),
         )
         .await
@@ -584,17 +666,31 @@ pub(crate) async fn restore_from_archive<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     skip_cli_custom_roots: bool,
     plugin_conflict_policy: PluginConflictPolicy,
+    source_kind: RestoreSourceKind,
     pending_source: PendingRestoreSource<'_>,
 ) -> Result<RestoreResult, String> {
-    let plan = build_restore_plan(app_handle, archive)?;
+    let plan = match build_restore_plan(app_handle, archive) {
+        Ok(plan) => plan,
+        Err(error) => {
+            record_restore_failure(app_handle, source_kind, &error);
+            return Err(error);
+        }
+    };
 
     if !plan.plugin_plan.conflicts.is_empty() && plugin_conflict_policy == PluginConflictPolicy::Ask
     {
-        let temp_zip_path = write_pending_restore_zip(&pending_source)?;
+        let temp_zip_path = match write_pending_restore_zip(&pending_source) {
+            Ok(path) => path,
+            Err(error) => {
+                record_restore_failure(app_handle, source_kind, &error);
+                return Err(error);
+            }
+        };
         let token = match generate_session_token() {
             Ok(token) => token,
             Err(error) => {
                 let _ = fs::remove_file(&temp_zip_path);
+                record_restore_failure(app_handle, source_kind, &error);
                 return Err(error);
             }
         };
@@ -603,9 +699,13 @@ pub(crate) async fn restore_from_archive<R: Read + Seek>(
             PendingRestoreSession {
                 temp_zip_path,
                 skip_cli_custom_roots,
+                source_kind,
                 created_at: Instant::now(),
             },
         );
+        // Staged for the conflict dialog: nothing has been restored yet, so
+        // the `backup.restore` audit event is written when the pending session
+        // completes (or fails) instead of here.
         return Err(plugin_conflict_error(&token, &plan.plugin_plan.conflicts));
     }
 
@@ -614,35 +714,46 @@ pub(crate) async fn restore_from_archive<R: Read + Seek>(
     // files open, which makes the restore copy fail.
     stop_plugin_runtimes_for_restore(app_handle).await;
 
-    let mut restore_result = RestoreResult::default();
-    if plugin_conflict_policy == PluginConflictPolicy::OverwriteWithBackup
-        && plan.plugin_plan.restores_content()
-    {
-        let plugin_paths = PluginPaths::new(crate::app_paths::resolved_data_dir());
-        // Must succeed before SQLite or any plugin file is touched.
-        let backup_path =
-            plugins::create_pre_restore_plugin_backup(archive, &plugin_paths, &plan.plugin_plan)?;
-        match plugins::rotate_pre_restore_plugin_backups(&plugin_paths) {
-            Ok(_) => {}
-            Err(error) => {
-                let warning =
-                    format!("Plugin pre-restore backup retention cleanup failed: {error}");
-                log::warn!("{warning}");
-                restore_result.plugin_warnings.push(warning);
+    let result = (|| -> Result<RestoreResult, String> {
+        let mut restore_result = RestoreResult::default();
+        if plugin_conflict_policy == PluginConflictPolicy::OverwriteWithBackup
+            && plan.plugin_plan.restores_content()
+        {
+            let plugin_paths = PluginPaths::new(crate::app_paths::resolved_data_dir());
+            // Must succeed before SQLite or any plugin file is touched.
+            let backup_path = plugins::create_pre_restore_plugin_backup(
+                archive,
+                &plugin_paths,
+                &plan.plugin_plan,
+            )?;
+            match plugins::rotate_pre_restore_plugin_backups(&plugin_paths) {
+                Ok(_) => {}
+                Err(error) => {
+                    let warning =
+                        format!("Plugin pre-restore backup retention cleanup failed: {error}");
+                    log::warn!("{warning}");
+                    restore_result.plugin_warnings.push(warning);
+                }
             }
+            restore_result.plugin_pre_restore_backup_path =
+                Some(backup_path.to_string_lossy().to_string());
         }
-        restore_result.plugin_pre_restore_backup_path =
-            Some(backup_path.to_string_lossy().to_string());
-    }
 
-    restore_from_archive_with_plan(
-        app_handle,
-        archive,
-        skip_cli_custom_roots,
-        plugin_conflict_policy,
-        plan,
-        restore_result,
-    )
+        restore_from_archive_with_plan(
+            app_handle,
+            archive,
+            skip_cli_custom_roots,
+            plugin_conflict_policy,
+            plan,
+            restore_result,
+        )
+    })();
+
+    match &result {
+        Ok(restored) => record_restore_success(app_handle, source_kind, restored),
+        Err(error) => record_restore_failure(app_handle, source_kind, error),
+    }
+    result
 }
 
 fn restore_from_archive_with_plan<R: Read + Seek>(
@@ -1800,6 +1911,13 @@ fn restore_from_archive_with_plan<R: Read + Seek>(
     let need_reapply = should_reapply_applied_runtime(skipped_optional_cli_runtime, backup_meta);
     restore_result.will_reapply_applied = need_reapply;
     write_post_restore_flags(app_handle, need_reapply, &restored_wsl_modules)?;
+    // The restored database may carry a different model router root-compat
+    // switch; hot-apply it and drop cached provider resolution that depended
+    // on the previous value.
+    if let Some(manager) = app_handle.try_state::<crate::plugins::PluginManagerState>() {
+        manager.sync_model_router_root_compat();
+        let _ = manager.gateway().clear_provider_cache();
+    }
 
     Ok(restore_result)
 }
@@ -1836,6 +1954,7 @@ mod pending_restore_tests {
             PendingRestoreSession {
                 temp_zip_path: expired_file.clone(),
                 skip_cli_custom_roots: false,
+                source_kind: RestoreSourceKind::Local,
                 created_at: Instant::now() - PENDING_RESTORE_TTL - Duration::from_secs(1),
             },
         );
@@ -1845,6 +1964,7 @@ mod pending_restore_tests {
             PendingRestoreSession {
                 temp_zip_path: live_file.clone(),
                 skip_cli_custom_roots: true,
+                source_kind: RestoreSourceKind::WebDav,
                 created_at: Instant::now(),
             },
         );
@@ -1858,6 +1978,7 @@ mod pending_restore_tests {
         assert!(store.take("expired").is_none());
         let live = store.take("live").expect("live session");
         assert!(live.skip_cli_custom_roots);
+        assert_eq!(live.source_kind, RestoreSourceKind::WebDav);
         let _ = fs::remove_file(live.temp_zip_path);
     }
 
@@ -1873,6 +1994,7 @@ mod pending_restore_tests {
                 PendingRestoreSession {
                     temp_zip_path: file,
                     skip_cli_custom_roots: false,
+                    source_kind: RestoreSourceKind::Git,
                     created_at: Instant::now() - Duration::from_secs(100 - index as u64),
                 },
             );
@@ -1902,6 +2024,47 @@ mod pending_restore_tests {
         assert_eq!(
             missing["suggestion"],
             "settings.backupSettings.pluginConflict.sessionExpired"
+        );
+    }
+
+    #[test]
+    fn restore_source_kinds_map_to_audit_targets() {
+        assert_eq!(RestoreSourceKind::Local.as_str(), "local");
+        assert_eq!(RestoreSourceKind::WebDav.as_str(), "webdav");
+        assert_eq!(RestoreSourceKind::Git.as_str(), "git");
+    }
+
+    #[test]
+    fn backup_restore_audit_records_source_outcome_and_scrubbed_detail() {
+        let db = SqliteDbState::in_memory_for_test().expect("in-memory database");
+        record_backup_restore_audit(
+            &db,
+            RestoreSourceKind::WebDav,
+            "success",
+            serde_json::json!({ "willReapplyApplied": false, "warningCount": 0 }),
+        );
+        record_backup_restore_audit(
+            &db,
+            RestoreSourceKind::Git,
+            "failure",
+            serde_json::json!({ "error": "boom" }),
+        );
+
+        let records = crate::db::security_audit::list_recent_security_audit_events(&db, 10)
+            .expect("list security audit events");
+        assert_eq!(records.len(), 2);
+        let failure = &records[0];
+        assert_eq!(failure.event_type, "backup.restore");
+        assert_eq!(failure.target.as_deref(), Some("git"));
+        assert_eq!(failure.outcome, "failure");
+        assert_eq!(failure.detail_json, Some(serde_json::json!({ "error": "boom" })));
+        let success = &records[1];
+        assert_eq!(success.event_type, "backup.restore");
+        assert_eq!(success.target.as_deref(), Some("webdav"));
+        assert_eq!(success.outcome, "success");
+        assert_eq!(
+            success.detail_json,
+            Some(serde_json::json!({ "willReapplyApplied": false, "warningCount": 0 }))
         );
     }
 }

@@ -1617,6 +1617,8 @@ export interface PluginModelRouterSettings {
   loadBalancerStrategy: ModelRouterDefaultLoadBalancerStrategy;
   stickyMode: ModelRouterDefaultStickyMode;
   stickyTtlSecs: number;
+  /** Serve the short root endpoints (`/v1`, `/`, `/v1beta`) alongside `/plugin/model-router/*`. */
+  rootCompatEnabled: boolean;
   endpointUrl: string;
   gatewayRunning: boolean;
 }
@@ -1626,6 +1628,7 @@ export interface PluginModelRouterSettingsInput {
   loadBalancerStrategy: ModelRouterDefaultLoadBalancerStrategy;
   stickyMode: ModelRouterDefaultStickyMode;
   stickyTtlSecs: number;
+  rootCompatEnabled?: boolean;
 }
 
 /** One channel rule a sticky session can be force-rebound to. */
@@ -2128,6 +2131,35 @@ export const getPluginRuntimeLogs = (limit = 200): Promise<PluginRuntimeLogEntry
 
 export const clearPluginRuntimeLogs = (): Promise<void> =>
   invoke<void>('plugins_clear_runtime_logs');
+
+// ---- security audit logs ---------------------------------------------------
+
+/** Coarse audit-event groups accepted by `plugins_list_security_audit_logs`. */
+export type SecurityAuditCategory = 'all' | 'panel' | 'access' | 'keys_gateway' | 'system';
+
+/** One row returned by `plugins_list_security_audit_logs`. */
+export interface SecurityAuditRecord {
+  id: number;
+  createdAt: number; // Unix seconds
+  eventType: string;
+  actor?: string | null;
+  clientIp?: string | null;
+  userAgent?: string | null;
+  target?: string | null;
+  outcome: string;
+  detailJson?: string | null;
+}
+
+export const listSecurityAuditLogs = (params?: {
+  limit?: number;
+  category?: SecurityAuditCategory;
+  search?: string;
+}): Promise<SecurityAuditRecord[]> =>
+  invoke<SecurityAuditRecord[]>('plugins_list_security_audit_logs', {
+    limit: params?.limit,
+    category: params?.category && params.category !== 'all' ? params.category : undefined,
+    search: params?.search?.trim() || undefined,
+  });
 
 export const getPluginMiddlewareStates = (): Promise<MiddlewareStateView[]> =>
   invoke<MiddlewareStateView[]>('plugins_middleware_states');

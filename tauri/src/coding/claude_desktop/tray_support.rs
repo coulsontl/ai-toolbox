@@ -68,17 +68,21 @@ pub async fn get_claude_desktop_tray_data<R: Runtime>(
 
     let db_state = app.state::<crate::db::SqliteDbState>();
     let gateway_addrs = self_loop::configured_and_active_gateway_addrs(db_state.inner(), Some(app));
+    let root_compat_enabled =
+        crate::plugins::store::get_model_router_root_compat(db_state.inner());
     let mut items: Vec<TrayProviderItem> = providers
         .into_iter()
         .filter(|provider| provider.id != COMMON_CONFIG_ID)
         .map(|provider| {
-            let needs_gateway = provider_protocol::provider_needs_gateway_proxy_with_addrs(
-                GatewayCliKey::ClaudeDesktop,
-                &provider.category,
-                provider.meta.as_ref(),
-                &provider.settings_config,
-                &gateway_addrs,
-            );
+            let needs_gateway =
+                provider_protocol::provider_needs_gateway_proxy_with_addrs_and_root_compat(
+                    GatewayCliKey::ClaudeDesktop,
+                    &provider.category,
+                    provider.meta.as_ref(),
+                    &provider.settings_config,
+                    &gateway_addrs,
+                    root_compat_enabled,
+                );
             let disabled_while_taken_over = gateway_takeover_active
                 && (!gateway_running || provider.is_applied || provider.category == "official");
             TrayProviderItem {

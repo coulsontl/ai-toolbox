@@ -22,6 +22,7 @@ import {
   nativeToolBadges,
   gatewayProjectName,
   compactionModeKey,
+  gatewayClientIpMeta,
   gatewayRequestDisplayKind,
   gatewayWebSocketCloseInitiatorKey,
   gatewayWebSocketStatusKey,
@@ -972,4 +973,12 @@ test('range keys distinguish presets from custom bounds', () => {
     gatewayUsageRangeKey({ preset: 'custom', customRange: [asDateLike(start), asDateLike(end)] }),
     gatewayUsageRangeKey({ preset: 'custom', customRange: [asDateLike(start), null] }),
   );
+});
+
+test('gatewayClientIpMeta trims the source IP and omits empty/legacy values', () => {
+  assert.equal(gatewayClientIpMeta('192.168.1.23'), '192.168.1.23');
+  assert.equal(gatewayClientIpMeta('  10.0.0.5  '), '10.0.0.5');
+  for (const value of [null, undefined, '', '   ']) {
+    assert.equal(gatewayClientIpMeta(value), null);
+  }
 });

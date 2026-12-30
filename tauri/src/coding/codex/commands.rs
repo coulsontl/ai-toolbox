@@ -937,12 +937,14 @@ pub async fn launch_codex_provider_cli(
     // loop, so a provider that needs the gateway cannot be launched this way.
     let gateway_addrs =
         self_loop::configured_and_active_gateway_addrs::<crate::host::DefaultRuntime>(&db, None);
-    if provider_protocol::provider_needs_gateway_proxy_with_addrs(
+    let root_compat_enabled = crate::plugins::store::get_model_router_root_compat(&db);
+    if provider_protocol::provider_needs_gateway_proxy_with_addrs_and_root_compat(
         GatewayCliKey::Codex,
         &provider.category,
         provider.meta.as_ref(),
         &provider.settings_config,
         &gateway_addrs,
+        root_compat_enabled,
     ) {
         return Err(
             "该渠道协议不是 Codex 原生 Responses，暂不支持直接启动 CLI；请开启网关代理后使用"
@@ -952,8 +954,11 @@ pub async fn launch_codex_provider_cli(
 
     let runtime_location = runtime_location::get_codex_runtime_location_async(&db).await?;
     let resolved_cwd = crate::coding::cli_launch_terminal::resolve_launch_cwd(cwd)?;
-    let catalog_tool_profile =
-        codex_catalog_tool_profile_for_provider(&provider, &gateway_addrs);
+    let catalog_tool_profile = codex_catalog_tool_profile_for_provider_with_root_compat(
+        &provider,
+        &gateway_addrs,
+        root_compat_enabled,
+    );
 
     super::cli_launch::launch_codex_provider_cli_session(
         &runtime_location,
@@ -5422,16 +5427,25 @@ fn codex_catalog_tool_profile_for_provider(
     provider: &CodexProvider,
     gateway_addrs: &[std::net::SocketAddr],
 ) -> CodexCatalogToolProfile {
+    codex_catalog_tool_profile_for_provider_with_root_compat(provider, gateway_addrs, false)
+}
+
+fn codex_catalog_tool_profile_for_provider_with_root_compat(
+    provider: &CodexProvider,
+    gateway_addrs: &[std::net::SocketAddr],
+    root_compat_enabled: bool,
+) -> CodexCatalogToolProfile {
     if provider.category.eq_ignore_ascii_case("official") || provider.id == CODEX_LOCAL_PROVIDER_ID
     {
         return CodexCatalogToolProfile::Full;
     }
-    if provider_protocol::provider_needs_gateway_proxy_with_addrs(
+    if provider_protocol::provider_needs_gateway_proxy_with_addrs_and_root_compat(
         GatewayCliKey::Codex,
         &provider.category,
         provider.meta.as_ref(),
         &provider.settings_config,
         gateway_addrs,
+        root_compat_enabled,
     ) {
         return CodexCatalogToolProfile::Full;
     }
@@ -5565,13 +5579,17 @@ async fn get_managed_codex_config_for_provider(
     let common_toml = get_codex_common_toml(db).await?;
     let gateway_addrs =
         self_loop::configured_and_active_gateway_addrs::<crate::host::DefaultRuntime>(db, None);
+    let root_compat_enabled = crate::plugins::store::get_model_router_root_compat(db);
     build_managed_codex_config(
         &provider.settings_config,
         common_toml.as_deref(),
-        codex_feature_overrides_for_tool_profile(codex_catalog_tool_profile_for_provider(
-            provider,
-            &gateway_addrs,
-        )),
+        codex_feature_overrides_for_tool_profile(
+            codex_catalog_tool_profile_for_provider_with_root_compat(
+                provider,
+                &gateway_addrs,
+                root_compat_enabled,
+            ),
+        ),
     )
 }
 
@@ -6000,6 +6018,7 @@ async fn apply_config_to_file_with_previous_managed_config(
     let provider = query_codex_provider_by_id(db, provider_id).await?;
     let gateway_addrs =
         self_loop::configured_and_active_gateway_addrs::<crate::host::DefaultRuntime>(db, None);
+    let root_compat_enabled = crate::plugins::store::get_model_router_root_compat(db);
 
     // Check if provider is disabled
     if provider.is_disabled {
@@ -6025,10 +6044,13 @@ async fn apply_config_to_file_with_previous_managed_config(
     let managed_config = build_managed_codex_config(
         &provider.settings_config,
         common_toml.as_deref(),
-        codex_feature_overrides_for_tool_profile(codex_catalog_tool_profile_for_provider(
-            &provider,
-            &gateway_addrs,
-        )),
+        codex_feature_overrides_for_tool_profile(
+            codex_catalog_tool_profile_for_provider_with_root_compat(
+                &provider,
+                &gateway_addrs,
+                root_compat_enabled,
+            ),
+        ),
     )?;
     let requires_openai_auth_mode = provider_config
         .as_object()
@@ -6058,7 +6080,11 @@ async fn apply_config_to_file_with_previous_managed_config(
         previous_managed_config_toml.as_deref(),
         &final_config,
         Some(&provider_config),
-        codex_catalog_tool_profile_for_provider(&provider, &gateway_addrs),
+        codex_catalog_tool_profile_for_provider_with_root_compat(
+            &provider,
+            &gateway_addrs,
+            root_compat_enabled,
+        ),
         preserve_official_auth,
         // Same predicate the projection used to strip `env_key` from
         // `final_config`; the live file still needs its own clear for a line

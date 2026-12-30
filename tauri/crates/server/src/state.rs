@@ -11,6 +11,7 @@ use tokio::sync::watch;
 
 use crate::auth::AuthState;
 use crate::config::ServerConfig;
+use crate::security::PanelSecurityState;
 use crate::trusted_proxies::TrustedProxies;
 
 /// Per-request network facts resolved by the request-context middleware.
@@ -28,6 +29,7 @@ pub struct AppState {
     pub app: AppHandle,
     pub db: SqliteDbState,
     pub auth: Arc<AuthState>,
+    pub security: Arc<PanelSecurityState>,
     pub ui_dir: PathBuf,
     pub uploads_dir: PathBuf,
     pub shutdown_tx: watch::Sender<bool>,

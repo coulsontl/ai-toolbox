@@ -1670,6 +1670,13 @@ pub struct PluginSettings {
     /// How long a successful channel stays pinned to its session.
     #[serde(default = "default_model_router_sticky_ttl_secs")]
     pub model_router_sticky_ttl_secs: u64,
+    /// Whether the gateway exposes the built-in model router on the short root
+    /// paths (`/v1`, `/v1beta`) and the plugin tools MCP server on `/mcp`.
+    ///
+    /// Written only by `store::set_model_router_settings_with_root_compat`;
+    /// the generic settings save preserves the stored value.
+    #[serde(default)]
+    pub model_router_root_compat: bool,
     /// Whether plugin gateway routes require a generated API key.
     ///
     /// Off by default so upgrading users keep their current open-loopback
@@ -1762,6 +1769,7 @@ impl Default for PluginSettings {
             model_router_load_balancer_strategy: default_model_router_load_balancer_strategy(),
             model_router_sticky_mode: default_model_router_sticky_mode(),
             model_router_sticky_ttl_secs: default_model_router_sticky_ttl_secs(),
+            model_router_root_compat: false,
             api_key_auth_enabled: false,
             api_key_allow_remote: false,
             api_key_allowed_ips: Vec::new(),

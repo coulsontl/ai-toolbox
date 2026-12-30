@@ -147,6 +147,10 @@
   flex: 0 1 auto;
 }
 
+.ipSearchInput {
+  width: 156px;
+}
+
 .filterActions {
   display: flex;
   min-width: max-content;
@@ -404,6 +408,15 @@
   }
 }
 
+/* Source IP appended after the client tool name; muted mono keeps the
+   provider column scannable without adding another physical column. */
+.clientIp {
+  flex: 0 1 auto;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--color-text-tertiary);
+}
+
 .modelEffort {
   flex: 0 0 auto;
   color: var(--color-text-tertiary);
@@ -518,6 +531,14 @@
     font-weight: 400;
     white-space: normal;
     overflow-wrap: anywhere;
+  }
+
+  .apiKeyId {
+    margin-left: 2px;
+    color: var(--color-text-tertiary);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 400;
   }
 
   .modelRouteDetail {

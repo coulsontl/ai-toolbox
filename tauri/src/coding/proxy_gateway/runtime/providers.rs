@@ -171,11 +171,18 @@ pub(crate) async fn load_candidate_providers_with_settings_and_selection(
         OrderField::json_text("updated_at", OrderDirection::Desc)?,
     ]);
     let records = db.with_conn(|conn| db_list(conn, table, Some(&order)))?;
+    let root_compat_enabled = crate::plugins::store::get_model_router_root_compat(db);
 
     let mut providers = Vec::new();
     let mut parse_errors = Vec::new();
     for record in records {
-        match provider_from_record_with_listen_addr(cli_key, record, settings, listen_addr) {
+        match provider_from_record_with_listen_addr_and_root_compat(
+            cli_key,
+            record,
+            settings,
+            listen_addr,
+            root_compat_enabled,
+        ) {
             Ok(Some(provider)) => providers.push(provider),
             Ok(None) => {}
             Err(error) => parse_errors.push(error),
@@ -221,6 +228,7 @@ pub(crate) async fn load_agent_candidate_providers(
     let mut applied_provider_ids = std::collections::HashSet::new();
     let gateway_addrs =
         super::super::self_loop::gateway_addrs_with_active(listen_addr, settings);
+    let root_compat_enabled = crate::plugins::store::get_model_router_root_compat(db);
     for record in records {
         let record: crate::plugins::agent_rt::store::AgentProviderRecord =
             match serde_json::from_value(record) {
@@ -274,9 +282,10 @@ pub(crate) async fn load_agent_candidate_providers(
             })
             .or_else(|| metadata.plugin_provider.clone())
             .or_else(|| {
-                super::super::self_loop::extract_local_gateway_plugin_provider_id(
+                super::super::self_loop::extract_local_gateway_plugin_provider_id_with_root_compat(
                     &base_url,
                     &gateway_addrs,
+                    root_compat_enabled,
                 )
                 .map(|plugin_provider_id| {
                     crate::plugins::gateway_bridge::PluginProviderRef {
@@ -410,7 +419,13 @@ pub(crate) async fn load_provider_by_id_for_connectivity_test(
                 cli_key.as_str()
             )
         })?;
-    provider_from_record(cli_key, record, settings)?.ok_or_else(|| {
+    provider_from_record_with_root_compat(
+        cli_key,
+        record,
+        settings,
+        crate::plugins::store::get_model_router_root_compat(db),
+    )?
+    .ok_or_else(|| {
         format!(
             "Provider '{provider_id}' is disabled or not eligible for Gateway connectivity testing"
         )
@@ -858,11 +873,42 @@ fn provider_from_record(
     provider_from_record_with_listen_addr(cli_key, record, settings, None)
 }
 
+fn provider_from_record_with_root_compat(
+    cli_key: GatewayCliKey,
+    record: Value,
+    settings: Option<&ProxyGatewaySettings>,
+    root_compat_enabled: bool,
+) -> Result<Option<UpstreamProvider>, String> {
+    provider_from_record_with_listen_addr_and_root_compat(
+        cli_key,
+        record,
+        settings,
+        None,
+        root_compat_enabled,
+    )
+}
+
 fn provider_from_record_with_listen_addr(
     cli_key: GatewayCliKey,
     record: Value,
     settings: Option<&ProxyGatewaySettings>,
     listen_addr: Option<SocketAddr>,
+) -> Result<Option<UpstreamProvider>, String> {
+    provider_from_record_with_listen_addr_and_root_compat(
+        cli_key,
+        record,
+        settings,
+        listen_addr,
+        false,
+    )
+}
+
+fn provider_from_record_with_listen_addr_and_root_compat(
+    cli_key: GatewayCliKey,
+    record: Value,
+    settings: Option<&ProxyGatewaySettings>,
+    listen_addr: Option<SocketAddr>,
+    root_compat_enabled: bool,
 ) -> Result<Option<UpstreamProvider>, String> {
     let mut provider = provider_from_record_inner(cli_key, record, settings)?;
     if let Some(ref mut upstream) = provider {
@@ -870,9 +916,10 @@ fn provider_from_record_with_listen_addr(
             let gateway_addrs =
                 super::super::self_loop::gateway_addrs_with_active(listen_addr, settings);
             if let Some(provider_id) =
-                super::super::self_loop::extract_local_gateway_plugin_provider_id(
+                super::super::self_loop::extract_local_gateway_plugin_provider_id_with_root_compat(
                     &upstream.base_url,
                     &gateway_addrs,
+                    root_compat_enabled,
                 )
             {
                 upstream.plugin_provider =
@@ -4934,5 +4981,67 @@ base_url = "https://api.anthropic.com"
                 .map(|reference| reference.provider_id.as_str()),
             Some("model-router")
         );
+    }
+
+    #[test]
+    fn root_compat_maps_local_root_urls_to_the_model_router_provider() {
+        let settings = gateway_settings_on(37123);
+
+        for url in [
+            "http://127.0.0.1:37123",
+            "http://127.0.0.1:37123/",
+            "http://127.0.0.1:37123/v1",
+            "http://127.0.0.1:37123/v1beta",
+            "http://localhost:37123/v1beta##",
+        ] {
+            let disabled = provider_from_record_with_root_compat(
+                GatewayCliKey::Claude,
+                claude_plugin_route_record(url),
+                Some(&settings),
+                false,
+            )
+            .unwrap()
+            .unwrap();
+            assert!(
+                disabled.plugin_provider.is_none(),
+                "{url}: disabled switch must keep rejecting root paths"
+            );
+
+            let enabled = provider_from_record_with_root_compat(
+                GatewayCliKey::Claude,
+                claude_plugin_route_record(url),
+                Some(&settings),
+                true,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                enabled
+                    .plugin_provider
+                    .as_ref()
+                    .map(|reference| reference.provider_id.as_str()),
+                Some("model-router"),
+                "{url}"
+            );
+            assert!(!enabled.is_full_url, "{url}");
+        }
+
+        for rejected in [
+            "http://127.0.0.1:37123/openai/v1",
+            "http://127.0.0.1:37123/anthropic",
+            "http://127.0.0.1:37123/v1/chat/completions",
+            "http://192.0.2.10:37123/v1",
+            "http://127.0.0.1:47123/v1",
+        ] {
+            let provider = provider_from_record_with_root_compat(
+                GatewayCliKey::Claude,
+                claude_plugin_route_record(rejected),
+                Some(&settings),
+                true,
+            )
+            .unwrap()
+            .unwrap();
+            assert!(provider.plugin_provider.is_none(), "{rejected}");
+        }
     }
 }

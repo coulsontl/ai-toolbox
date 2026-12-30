@@ -372,6 +372,7 @@ pub(super) fn api_key_quota_rejection_response(
     );
     response.cli_key = Some(route.cli_key);
     response.error_category = Some(rejection.error_code().to_string());
+    response.auth_outcome = Some("rejected_quota".to_string());
     response
 }
 
@@ -403,6 +404,7 @@ pub(super) fn api_key_rate_limit_response(
     response.cli_key = Some(route.cli_key);
     response.error_category = Some(code.to_string());
     response.rate_limit_rejection = Some(rejection.clone());
+    response.auth_outcome = Some("rejected_quota".to_string());
     response
 }
 

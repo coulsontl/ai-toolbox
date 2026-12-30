@@ -366,6 +366,11 @@ export interface GatewayLiveRequestItem {
   first_token_ms: number | null;
   attempt_count: number;
   is_streaming: boolean;
+  /** Optional source/audit fields supplied by server-mode gateways. */
+  client_ip?: string | null;
+  user_agent?: string | null;
+  auth_outcome?: string | null;
+  api_key_name?: string | null;
 }
 
 export interface GatewayRequestLogFilters {
@@ -385,6 +390,8 @@ export interface GatewayRequestLogFilters {
    * terminal event to the client is no longer hidden as a clean success.
    */
   only_failed?: boolean | null;
+  /** Case-insensitive fuzzy search across source IP and API key name. */
+  search?: string | null;
 }
 
 export interface GatewayPaginatedRequestLogs {
@@ -453,6 +460,12 @@ export interface GatewayRequestLogItem {
   first_token_ms: number | null;
   detail_file?: string | null;
   detail_offset?: number | null;
+  /** Optional source/audit fields supplied by server-mode gateways. */
+  client_ip?: string | null;
+  user_agent?: string | null;
+  auth_outcome?: string | null;
+  api_key_name?: string | null;
+  api_key_id?: string | null;
 }
 
 export interface GatewayUsageSummary {
@@ -632,6 +645,12 @@ export interface GatewayRequestLogSummary {
   pricing_tier?: string | null;
   is_streaming: boolean;
   first_token_ms: number | null;
+  /** Optional source/audit fields supplied by server-mode gateways. */
+  client_ip?: string | null;
+  user_agent?: string | null;
+  auth_outcome?: string | null;
+  api_key_name?: string | null;
+  api_key_id?: string | null;
 }
 
 export interface GatewayProviderAttempt {

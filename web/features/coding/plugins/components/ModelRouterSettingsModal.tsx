@@ -4,6 +4,7 @@ import { ArrowRight, Copy, Save } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
 import { useRuntimeStore } from '@/stores/runtimeStore';
+import { AppSwitch } from '@/components/common/AppSwitch';
 import FieldHelp from '@/components/common/FieldHelp';
 import {
   getPluginModelRouterSettings,
@@ -54,6 +55,7 @@ const ModelRouterSettingsModal: React.FC<ModelRouterSettingsModalProps> = ({
     'prefer_previous_channel',
   );
   const [stickyTtlSecs, setStickyTtlSecs] = React.useState(1800);
+  const [rootCompatEnabled, setRootCompatEnabled] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
   const [formError, setFormError] = React.useState<string | null>(null);
 
@@ -62,6 +64,7 @@ const ModelRouterSettingsModal: React.FC<ModelRouterSettingsModalProps> = ({
     setStrategy(next.loadBalancerStrategy);
     setStickyMode(next.stickyMode);
     setStickyTtlSecs(next.stickyTtlSecs);
+    setRootCompatEnabled(Boolean(next.rootCompatEnabled));
   };
 
   React.useEffect(() => {
@@ -154,8 +157,8 @@ const ModelRouterSettingsModal: React.FC<ModelRouterSettingsModalProps> = ({
   ], [t]);
 
   const endpoints = React.useMemo(
-    () => deriveModelRouterEndpoints(current?.endpointUrl, publicUrl),
-    [current?.endpointUrl, publicUrl],
+    () => deriveModelRouterEndpoints(current?.endpointUrl, publicUrl, rootCompatEnabled),
+    [current?.endpointUrl, publicUrl, rootCompatEnabled],
   );
 
   const handleCopyEndpoint = async (endpointUrl: string) => {
@@ -198,6 +201,7 @@ const ModelRouterSettingsModal: React.FC<ModelRouterSettingsModalProps> = ({
         loadBalancerStrategy: strategy,
         stickyMode,
         stickyTtlSecs,
+        rootCompatEnabled,
       });
       message.success(t('plugins.routes.settings.saveSuccess'));
       onSaved(saved);
@@ -253,6 +257,19 @@ const ModelRouterSettingsModal: React.FC<ModelRouterSettingsModalProps> = ({
                   : t('plugins.routes.gatewayStopped')}
             </span>
           </div>
+          <div className={styles.rootCompatRow}>
+            <span className={styles.rootCompatLabel}>
+              {t('plugins.routes.settings.rootCompat')}
+              <FieldHelp text={t('plugins.routes.settings.rootCompatHelp')} />
+            </span>
+            <AppSwitch
+              size="sm"
+              checked={rootCompatEnabled}
+              disabled={!current || loading || Boolean(loadError)}
+              ariaLabel={t('plugins.routes.settings.rootCompat')}
+              onChange={setRootCompatEnabled}
+            />
+          </div>
           {endpoints ? (
             <div className={styles.endpointList}>
               {renderEndpointRow(
@@ -274,7 +291,9 @@ const ModelRouterSettingsModal: React.FC<ModelRouterSettingsModalProps> = ({
             </code>
           )}
           <span className={modalStyles.sectionHint}>
-            {t('plugins.routes.settings.endpointHint')}
+            {rootCompatEnabled
+              ? t('plugins.routes.settings.endpointHintRootCompat')
+              : t('plugins.routes.settings.endpointHint')}
           </span>
         </div>
 

@@ -1,8 +1,11 @@
 //! Axum router, request context middleware and panel/OAuth/plugin handlers.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use ai_toolbox_lib::coding::proxy_gateway::ProxyGatewayState;
+use ai_toolbox_lib::db::security_audit::{
+    record_security_audit_event, sanitize_user_agent, SecurityAuditEvent,
+};
 use ai_toolbox_lib::plugins::PluginManagerState;
 use axum::body::Body;
 use axum::extract::{
@@ -10,14 +13,14 @@ use axum::extract::{
 };
 use axum::middleware::{self, Next};
 use axum::response::Response;
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::Router;
 use bytes::Bytes;
 use http::header::{
-    ALLOW, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, RETRY_AFTER,
+    ALLOW, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, LOCATION, RETRY_AFTER,
     SET_COOKIE,
 };
-use http::{HeaderMap, HeaderValue, Method, StatusCode};
+use http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use serde_json::{json, Value};
 
 use crate::auth::{
@@ -26,8 +29,13 @@ use crate::auth::{
 };
 use crate::gateway_proxy;
 use crate::rpc_http;
+use crate::security::{
+    self, PanelEntryUpdatePayload, PanelIpWhitelistUpdatePayload, PanelSecurityUpdateError,
+    DENIED_AUDIT_EVENT_IP_WHITELIST, DENIED_AUDIT_EVENT_PANEL_ENTRY,
+};
 use crate::static_files;
 use crate::state::{AppState, ClientRequestContext};
+use crate::trusted_proxies::normalize_ip;
 
 pub fn build_router(state: AppState) -> Router {
     let protected = Router::new()
@@ -38,6 +46,15 @@ pub fn build_router(state: AppState) -> Router {
         .route("/_rpc/asset", get(rpc_http::asset))
         .route("/api/oauth/complete-url", post(oauth_complete_url))
         .route("/api/panel/change-password", post(change_password))
+        .route("/api/panel/security", get(get_panel_security))
+        .route(
+            "/api/panel/security/ip-whitelist",
+            put(update_panel_security_ip_whitelist),
+        )
+        .route(
+            "/api/panel/security/panel-entry",
+            put(update_panel_security_panel_entry),
+        )
         .layer(DefaultBodyLimit::max(rpc_http::MAX_UPLOAD_BODY_BYTES))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -59,6 +76,10 @@ pub fn build_router(state: AppState) -> Router {
     router
         .merge(protected)
         .fallback(fallback_handler)
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            enforce_panel_security,
+        ))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             attach_request_context,
@@ -106,6 +127,130 @@ async fn attach_request_context(
         is_https,
     });
     next.run(request).await
+}
+
+/// Order: `/health` bypass → panel-scoped IP allowlist → dedicated panel
+/// entry. Gateway paths and `/health` are never affected by the panel entry.
+async fn enforce_panel_security(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let Some(context) = request.extensions().get::<ClientRequestContext>().copied() else {
+        return next.run(request).await;
+    };
+    let method = request.method().clone();
+    let uri = request.uri().clone();
+    let path = uri.path().to_string();
+    if path == "/health" && matches!(method, Method::GET | Method::HEAD) {
+        return next.run(request).await;
+    }
+
+    let active_entry = state.security.active_panel_entry();
+    let active_entry_path = active_entry
+        .as_ref()
+        .map(|entry| entry.entry_path.as_str());
+    if security::is_panel_surface_path(&path, active_entry_path)
+        && !state.security.allows_panel_ip(context.client_ip)
+    {
+        state.security.record_denied_audit(
+            &state.db,
+            DENIED_AUDIT_EVENT_IP_WHITELIST,
+            context.client_ip,
+            request.headers(),
+            Some(json!({ "scope": "panel" })),
+        );
+        return security_error_json(
+            StatusCode::FORBIDDEN,
+            "ip_not_allowed",
+            "Access denied by IP whitelist.",
+        );
+    }
+
+    if let Some(entry) = active_entry {
+        if matches!(method, Method::GET | Method::HEAD) && entry.matches_path(&path) {
+            let cookie = security::build_panel_entry_cookie(&entry.token(), context.is_https);
+            return panel_entry_redirect(&uri, cookie);
+        }
+        if security::is_panel_entry_guarded_path(&path) && !entry.cookie_matches(request.headers())
+        {
+            state.security.record_denied_audit(
+                &state.db,
+                DENIED_AUDIT_EVENT_PANEL_ENTRY,
+                context.client_ip,
+                request.headers(),
+                Some(json!({ "reason": "missing_or_invalid_entry_cookie" })),
+            );
+            return security_error_json(StatusCode::NOT_FOUND, "not_found", "Not Found");
+        }
+    }
+
+    next.run(request).await
+}
+
+/// Error envelope understood by `PanelSecurityError` (`{ error, message }`).
+fn security_error_json(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
+    json_response(
+        status,
+        json!({
+            "error": code,
+            "message": message.into(),
+        }),
+    )
+}
+
+/// Redirect a valid entry-path visit to the panel root, issuing the entry
+/// cookie and preserving the query string.
+fn panel_entry_redirect(uri: &Uri, cookie: String) -> Response {
+    let location = match uri.query() {
+        Some(query) => format!("/web/?{query}"),
+        None => "/web/".to_string(),
+    };
+    let mut builder = Response::builder()
+        .status(StatusCode::FOUND)
+        .header(LOCATION, location)
+        .header(CACHE_CONTROL, "no-store")
+        .header(CONTENT_LENGTH, "0");
+    if let Ok(value) = HeaderValue::from_str(&cookie) {
+        builder = builder.header(SET_COOKIE, value);
+    }
+    builder.body(Body::empty()).unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+fn audit_actor(username: &str) -> Option<&str> {
+    let trimmed = username.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_panel_audit_event(
+    state: &AppState,
+    event_type: &str,
+    actor: Option<&str>,
+    client_ip: IpAddr,
+    headers: &HeaderMap,
+    outcome: &str,
+    detail_json: Option<Value>,
+) {
+    let user_agent = headers
+        .get(http::header::USER_AGENT)
+        .and_then(|value| value.to_str().ok());
+    record_security_audit_event(
+        &state.db,
+        SecurityAuditEvent {
+            event_type: event_type.to_string(),
+            actor: actor.map(str::to_string),
+            client_ip: Some(normalize_ip(client_ip).to_string()),
+            user_agent: sanitize_user_agent(user_agent),
+            target: None,
+            outcome: outcome.to_string(),
+            detail_json,
+        },
+    );
 }
 
 async fn require_panel_auth(
@@ -250,11 +395,23 @@ async fn panel_status(State(state): State<AppState>, headers: HeaderMap) -> Resp
 async fn panel_setup(
     State(state): State<AppState>,
     Extension(request_context): Extension<ClientRequestContext>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     let payload = match parse_json_body(&body) {
         Ok(payload) => payload,
-        Err(response) => return response,
+        Err(response) => {
+            record_panel_audit_event(
+                &state,
+                "panel.setup",
+                None,
+                request_context.client_ip,
+                &headers,
+                "failed",
+                Some(json!({ "reason": "invalid_json" })),
+            );
+            return response;
+        }
     };
     let username = payload
         .get("username")
@@ -264,8 +421,18 @@ async fn panel_setup(
         .get("password")
         .and_then(Value::as_str)
         .unwrap_or("");
+    let actor = audit_actor(username);
     match state.auth.setup_admin(username, password) {
         Ok(SetupOutcome::Issued(session)) => {
+            record_panel_audit_event(
+                &state,
+                "panel.setup",
+                Some(&session.username),
+                request_context.client_ip,
+                &headers,
+                "success",
+                None,
+            );
             let response = json_response(
                 StatusCode::OK,
                 json!({
@@ -283,21 +450,53 @@ async fn panel_setup(
                 ),
             )
         }
-        Ok(SetupOutcome::AlreadyInitialized) => json_error(
-            StatusCode::CONFLICT,
-            "already_initialized",
-            "Panel admin account already exists",
-        ),
+        Ok(SetupOutcome::AlreadyInitialized) => {
+            record_panel_audit_event(
+                &state,
+                "panel.setup",
+                actor,
+                request_context.client_ip,
+                &headers,
+                "failed",
+                Some(json!({ "reason": "already_initialized" })),
+            );
+            json_error(
+                StatusCode::CONFLICT,
+                "already_initialized",
+                "Panel admin account already exists",
+            )
+        }
         Ok(SetupOutcome::InvalidInput(message)) => {
+            record_panel_audit_event(
+                &state,
+                "panel.setup",
+                actor,
+                request_context.client_ip,
+                &headers,
+                "failed",
+                Some(json!({ "reason": "invalid_input" })),
+            );
             json_error(StatusCode::BAD_REQUEST, "invalid_input", message)
         }
-        Err(error) => log_internal_error("failed to initialize panel admin", &error),
+        Err(error) => {
+            record_panel_audit_event(
+                &state,
+                "panel.setup",
+                actor,
+                request_context.client_ip,
+                &headers,
+                "failed",
+                Some(json!({ "reason": "internal_error" })),
+            );
+            log_internal_error("failed to initialize panel admin", &error)
+        }
     }
 }
 
 async fn panel_login(
     State(state): State<AppState>,
     Extension(request_context): Extension<ClientRequestContext>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     let payload = match parse_json_body(&body) {
@@ -312,11 +511,19 @@ async fn panel_login(
         .get("password")
         .and_then(Value::as_str)
         .unwrap_or("");
-    match state
-        .auth
-        .login(request_context.client_ip, username, password)
-    {
+    let actor = audit_actor(username);
+    let client_ip = request_context.client_ip;
+    match state.auth.login(client_ip, username, password) {
         Ok(LoginOutcome::Issued(session)) => {
+            record_panel_audit_event(
+                &state,
+                "panel.login",
+                Some(&session.username),
+                client_ip,
+                &headers,
+                "success",
+                None,
+            );
             let response = json_response(
                 StatusCode::OK,
                 json!({
@@ -334,26 +541,90 @@ async fn panel_login(
                 ),
             )
         }
-        Ok(LoginOutcome::InvalidCredentials) => json_error(
-            StatusCode::UNAUTHORIZED,
-            "invalid_credentials",
-            "Invalid username or password",
-        ),
-        Ok(LoginOutcome::Locked { retry_after_secs }) => json_error_with_retry(
-            StatusCode::TOO_MANY_REQUESTS,
-            "too_many_attempts",
-            "Too many failed login attempts. Try again later.",
-            retry_after_secs,
-        ),
-        Ok(LoginOutcome::NotInitialized) => json_error(
-            StatusCode::BAD_REQUEST,
-            "not_initialized",
-            "Panel admin account is not initialized",
-        ),
+        Ok(LoginOutcome::InvalidCredentials) => {
+            record_panel_audit_event(
+                &state,
+                "panel.login",
+                actor,
+                client_ip,
+                &headers,
+                "failed",
+                Some(json!({ "reason": "invalid_credentials" })),
+            );
+            if let Some(retry_after_secs) = state.auth.active_lockout_retry_after(client_ip) {
+                record_panel_audit_event(
+                    &state,
+                    "panel.login_locked",
+                    actor,
+                    client_ip,
+                    &headers,
+                    "locked",
+                    Some(json!({ "retryAfterSecs": retry_after_secs })),
+                );
+            }
+            json_error(
+                StatusCode::UNAUTHORIZED,
+                "invalid_credentials",
+                "Invalid username or password",
+            )
+        }
+        Ok(LoginOutcome::Locked { retry_after_secs }) => {
+            record_panel_audit_event(
+                &state,
+                "panel.login_locked",
+                actor,
+                client_ip,
+                &headers,
+                "locked",
+                Some(json!({ "retryAfterSecs": retry_after_secs })),
+            );
+            json_error_with_retry(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too_many_attempts",
+                "Too many failed login attempts. Try again later.",
+                retry_after_secs,
+            )
+        }
+        Ok(LoginOutcome::NotInitialized) => {
+            record_panel_audit_event(
+                &state,
+                "panel.login",
+                actor,
+                client_ip,
+                &headers,
+                "failed",
+                Some(json!({ "reason": "not_initialized" })),
+            );
+            json_error(
+                StatusCode::BAD_REQUEST,
+                "not_initialized",
+                "Panel admin account is not initialized",
+            )
+        }
         Ok(LoginOutcome::InvalidInput(message)) => {
+            record_panel_audit_event(
+                &state,
+                "panel.login",
+                actor,
+                client_ip,
+                &headers,
+                "failed",
+                Some(json!({ "reason": "invalid_input" })),
+            );
             json_error(StatusCode::BAD_REQUEST, "invalid_input", message)
         }
-        Err(error) => log_internal_error("panel login failed", &error),
+        Err(error) => {
+            record_panel_audit_event(
+                &state,
+                "panel.login",
+                actor,
+                client_ip,
+                &headers,
+                "failed",
+                Some(json!({ "reason": "internal_error" })),
+            );
+            log_internal_error("panel login failed", &error)
+        }
     }
 }
 
@@ -429,9 +700,35 @@ async fn panel_logout(
     Extension(request_context): Extension<ClientRequestContext>,
     headers: HeaderMap,
 ) -> Response {
+    let actor = state
+        .auth
+        .authenticate_headers(&headers)
+        .map(|session| session.username);
     let response = match state.auth.logout(&headers) {
-        Ok(()) => json_response(StatusCode::OK, json!({ "ok": true })),
-        Err(error) => log_internal_error("panel logout failed", &error),
+        Ok(()) => {
+            record_panel_audit_event(
+                &state,
+                "panel.logout",
+                actor.as_deref(),
+                request_context.client_ip,
+                &headers,
+                "success",
+                None,
+            );
+            json_response(StatusCode::OK, json!({ "ok": true }))
+        }
+        Err(error) => {
+            record_panel_audit_event(
+                &state,
+                "panel.logout",
+                actor.as_deref(),
+                request_context.client_ip,
+                &headers,
+                "failed",
+                Some(json!({ "reason": "internal_error" })),
+            );
+            log_internal_error("panel logout failed", &error)
+        }
     };
     attach_cookie(
         response,
@@ -443,6 +740,7 @@ async fn change_password(
     State(state): State<AppState>,
     Extension(request_context): Extension<ClientRequestContext>,
     Extension(session): Extension<AuthenticatedSession>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     let payload = match parse_json_body(&body) {
@@ -458,36 +756,246 @@ async fn change_password(
         .get("newPassword")
         .and_then(Value::as_str)
         .unwrap_or("");
+    let client_ip = request_context.client_ip;
+    let actor = Some(session.username.as_str());
     match state.auth.change_password(
-        request_context.client_ip,
+        client_ip,
         &session,
         current_password,
         new_password,
     ) {
         Ok(ChangePasswordOutcome::Changed) => {
+            record_panel_audit_event(
+                &state,
+                "panel.change_password",
+                actor,
+                client_ip,
+                &headers,
+                "success",
+                None,
+            );
             json_response(StatusCode::OK, json!({ "ok": true, "changed": true }))
         }
-        Ok(ChangePasswordOutcome::InvalidCurrentPassword) => json_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_current_password",
-            "Current password is incorrect",
-        ),
-        Ok(ChangePasswordOutcome::Locked { retry_after_secs }) => json_error_with_retry(
-            StatusCode::TOO_MANY_REQUESTS,
-            "too_many_attempts",
-            "Too many failed attempts. Try again later.",
-            retry_after_secs,
-        ),
+        Ok(ChangePasswordOutcome::InvalidCurrentPassword) => {
+            record_panel_audit_event(
+                &state,
+                "panel.change_password",
+                actor,
+                client_ip,
+                &headers,
+                "failed",
+                Some(json!({ "reason": "invalid_current_password" })),
+            );
+            if let Some(retry_after_secs) = state.auth.active_lockout_retry_after(client_ip) {
+                record_panel_audit_event(
+                    &state,
+                    "panel.change_password",
+                    actor,
+                    client_ip,
+                    &headers,
+                    "locked",
+                    Some(json!({ "retryAfterSecs": retry_after_secs })),
+                );
+            }
+            json_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_current_password",
+                "Current password is incorrect",
+            )
+        }
+        Ok(ChangePasswordOutcome::Locked { retry_after_secs }) => {
+            record_panel_audit_event(
+                &state,
+                "panel.change_password",
+                actor,
+                client_ip,
+                &headers,
+                "locked",
+                Some(json!({ "retryAfterSecs": retry_after_secs })),
+            );
+            json_error_with_retry(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too_many_attempts",
+                "Too many failed attempts. Try again later.",
+                retry_after_secs,
+            )
+        }
         Ok(ChangePasswordOutcome::InvalidInput(message)) => {
+            record_panel_audit_event(
+                &state,
+                "panel.change_password",
+                actor,
+                client_ip,
+                &headers,
+                "failed",
+                Some(json!({ "reason": "invalid_input" })),
+            );
             json_error(StatusCode::BAD_REQUEST, "invalid_input", message)
         }
-        Ok(ChangePasswordOutcome::NotInitialized) => json_error(
-            StatusCode::BAD_REQUEST,
-            "not_initialized",
-            "Panel admin account is not initialized",
-        ),
-        Err(error) => log_internal_error("change password failed", &error),
+        Ok(ChangePasswordOutcome::NotInitialized) => {
+            record_panel_audit_event(
+                &state,
+                "panel.change_password",
+                actor,
+                client_ip,
+                &headers,
+                "failed",
+                Some(json!({ "reason": "not_initialized" })),
+            );
+            json_error(
+                StatusCode::BAD_REQUEST,
+                "not_initialized",
+                "Panel admin account is not initialized",
+            )
+        }
+        Err(error) => {
+            record_panel_audit_event(
+                &state,
+                "panel.change_password",
+                actor,
+                client_ip,
+                &headers,
+                "failed",
+                Some(json!({ "reason": "internal_error" })),
+            );
+            log_internal_error("change password failed", &error)
+        }
     }
+}
+
+async fn get_panel_security(
+    State(state): State<AppState>,
+    Extension(request_context): Extension<ClientRequestContext>,
+) -> Response {
+    let config = state.security.config_response(
+        request_context.client_ip,
+        !state.trusted_proxies.is_empty(),
+    );
+    json_response(
+        StatusCode::OK,
+        serde_json::to_value(config).unwrap_or(Value::Null),
+    )
+}
+
+fn security_update_error_response(
+    context: &str,
+    error: PanelSecurityUpdateError,
+) -> Response {
+    match error {
+        PanelSecurityUpdateError::InvalidInput(message) => {
+            security_error_json(StatusCode::BAD_REQUEST, "invalid_input", message)
+        }
+        PanelSecurityUpdateError::WouldLockOutCurrentIp => security_error_json(
+            StatusCode::BAD_REQUEST,
+            "would_lock_out_current_ip",
+            "The new IP whitelist would block the current client IP. Add the current IP or exempt loopback before enabling it.",
+        ),
+        PanelSecurityUpdateError::Internal(message) => {
+            log::error!("[server-http] {context}: {message}");
+            security_error_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "Internal server error",
+            )
+        }
+    }
+}
+
+async fn update_panel_security_ip_whitelist(
+    State(state): State<AppState>,
+    Extension(request_context): Extension<ClientRequestContext>,
+    Extension(session): Extension<AuthenticatedSession>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let payload: PanelIpWhitelistUpdatePayload = match serde_json::from_slice(&body) {
+        Ok(payload) => payload,
+        Err(error) => {
+            return security_error_json(
+                StatusCode::BAD_REQUEST,
+                "invalid_input",
+                format!("Invalid IP whitelist payload: {error}"),
+            );
+        }
+    };
+    if let Err(error) = state
+        .security
+        .update_ip_whitelist(payload, request_context.client_ip)
+    {
+        return security_update_error_response("IP whitelist update failed", error);
+    }
+    let plugin_manager = state.app.try_state::<PluginManagerState>();
+    security::sync_gateway_whitelist(
+        &state.db,
+        plugin_manager.as_ref().map(|value| &**value),
+        &state.security,
+    );
+    let config = state.security.config_response(
+        request_context.client_ip,
+        !state.trusted_proxies.is_empty(),
+    );
+    record_panel_audit_event(
+        &state,
+        "security.ip_whitelist_updated",
+        Some(&session.username),
+        request_context.client_ip,
+        &headers,
+        "success",
+        Some(json!({
+            "enabled": config.ip_whitelist.enabled,
+            "exemptLoopback": config.ip_whitelist.exempt_loopback,
+            "scope": config.ip_whitelist.scope,
+            "ruleCount": config.ip_whitelist.rules.len(),
+        })),
+    );
+    json_response(
+        StatusCode::OK,
+        serde_json::to_value(config).unwrap_or(Value::Null),
+    )
+}
+
+async fn update_panel_security_panel_entry(
+    State(state): State<AppState>,
+    Extension(request_context): Extension<ClientRequestContext>,
+    Extension(session): Extension<AuthenticatedSession>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let payload: PanelEntryUpdatePayload = match serde_json::from_slice(&body) {
+        Ok(payload) => payload,
+        Err(error) => {
+            return security_error_json(
+                StatusCode::BAD_REQUEST,
+                "invalid_input",
+                format!("Invalid panel entry payload: {error}"),
+            );
+        }
+    };
+    if let Err(error) = state.security.update_panel_entry(payload) {
+        return security_update_error_response("Panel entry update failed", error);
+    }
+    let config = state.security.config_response(
+        request_context.client_ip,
+        !state.trusted_proxies.is_empty(),
+    );
+    record_panel_audit_event(
+        &state,
+        "security.panel_entry_updated",
+        Some(&session.username),
+        request_context.client_ip,
+        &headers,
+        "success",
+        Some(json!({ "enabled": config.panel_entry.enabled })),
+    );
+    let response = json_response(
+        StatusCode::OK,
+        serde_json::to_value(&config).unwrap_or(Value::Null),
+    );
+    let cookie = state
+        .security
+        .current_panel_entry_cookie(request_context.is_https)
+        .unwrap_or_else(|| security::build_clear_panel_entry_cookie(request_context.is_https));
+    attach_cookie(response, cookie)
 }
 
 async fn oauth_complete_url(
@@ -675,8 +1183,37 @@ async fn fallback_handler(State(state): State<AppState>, request: Request) -> Re
     if is_reserved_panel_path(&path) {
         return json_error(StatusCode::NOT_FOUND, "not_found", "Not Found");
     }
-    let headers = request.headers().clone();
-    static_files::serve_static(&state, &method, &uri, &headers).await
+    if path == "/" || path == "/web" {
+        if method == Method::GET || method == Method::HEAD {
+            return redirect_to_panel_root(&uri);
+        }
+        return json_error(StatusCode::NOT_FOUND, "not_found", "Not Found");
+    }
+    // The web panel is mounted under `/web/*`; strip the prefix before
+    // serving static files or the SPA fallback.
+    if let Some(stripped) = path.strip_prefix("/web") {
+        if stripped.starts_with('/') {
+            let headers = request.headers().clone();
+            return static_files::serve_static_path(&state, &method, stripped, &headers).await;
+        }
+    }
+    json_error(StatusCode::NOT_FOUND, "not_found", "Not Found")
+}
+
+/// Redirect `/` and `/web` to `/web/`, preserving any query string so
+/// relative asset URLs resolve from the panel root.
+fn redirect_to_panel_root(uri: &Uri) -> Response {
+    let location = match uri.query() {
+        Some(query) => format!("/web/?{query}"),
+        None => "/web/".to_string(),
+    };
+    Response::builder()
+        .status(StatusCode::FOUND)
+        .header(LOCATION, location)
+        .header(CONTENT_LENGTH, "0")
+        .header(CACHE_CONTROL, "no-store")
+        .body(Body::empty())
+        .unwrap_or_else(|_| Response::new(Body::empty()))
 }
 
 fn is_reserved_panel_path(path: &str) -> bool {

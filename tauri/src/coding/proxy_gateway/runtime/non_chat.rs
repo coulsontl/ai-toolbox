@@ -40,7 +40,8 @@ use super::routes::{
 };
 use super::video_tasks::{self, VideoTaskRecord};
 use super::upstream::{
-    attach_magpie_route_headers, authorize_magpie_compat_request, classify_status_failure,
+    apply_plugin_api_key_auth, attach_magpie_route_headers, authorize_magpie_compat_request,
+    classify_status_failure,
     describe_reqwest_error, effective_app_config_for_route, ensure_not_self_loopback,
     extract_attempt_error_summary, extract_model_from_json_value, filtered_response_headers,
     is_model_available, magpie_error_response, magpie_method_not_allowed, magpie_session_header,
@@ -5886,6 +5887,9 @@ async fn route_magpie_video_task_request(
         if response.error_category.as_deref() != Some("api_key_channel_forbidden") {
             response.api_key_id = Some(key.id.clone());
         }
+        apply_plugin_api_key_auth(&mut response, Some(key), Some("api_key"));
+    } else if super::upstream::is_trusted_gateway_host_request(request, options) {
+        apply_plugin_api_key_auth(&mut response, None, Some("host_token"));
     }
     // Only successful responses carry the Magpie route headers: a `404`/`403`
     // for another key's task must not reveal the task's channel or model.

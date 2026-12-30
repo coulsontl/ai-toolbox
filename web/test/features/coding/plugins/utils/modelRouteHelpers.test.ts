@@ -444,6 +444,60 @@ test('deriveModelRouterEndpoints splits the unified URL into protocol entry poin
   assert.equal(deriveModelRouterEndpoints(null), null);
 });
 
+test('deriveModelRouterEndpoints serves short root endpoints when root compatibility is on', () => {
+  assert.deepEqual(
+    deriveModelRouterEndpoints('http://127.0.0.1:7777/plugin/model-router/v1', null, true),
+    {
+      openai: 'http://127.0.0.1:7777/v1',
+      anthropic: 'http://127.0.0.1:7777',
+      gemini: 'http://127.0.0.1:7777/v1beta',
+    },
+  );
+  // Explicit false keeps the plugin-prefixed endpoints.
+  assert.deepEqual(
+    deriveModelRouterEndpoints('http://127.0.0.1:7777/plugin/model-router/v1', null, false),
+    {
+      openai: 'http://127.0.0.1:7777/plugin/model-router/v1',
+      anthropic: 'http://127.0.0.1:7777/plugin/model-router',
+      gemini: 'http://127.0.0.1:7777/plugin/model-router/v1beta',
+    },
+  );
+  // A reverse-proxy sub-path in publicUrl is preserved on the root endpoints.
+  assert.deepEqual(
+    deriveModelRouterEndpoints(
+      'http://127.0.0.1:7777/plugin/model-router/v1',
+      'https://box.example.com/ai-toolbox/',
+      true,
+    ),
+    {
+      openai: 'https://box.example.com/ai-toolbox/v1',
+      anthropic: 'https://box.example.com/ai-toolbox',
+      gemini: 'https://box.example.com/ai-toolbox/v1beta',
+    },
+  );
+  // Trailing slashes and IPv6 hosts stay normalized.
+  assert.deepEqual(
+    deriveModelRouterEndpoints('http://[::1]:7777/plugin/model-router/v1/', null, true),
+    {
+      openai: 'http://[::1]:7777/v1',
+      anthropic: 'http://[::1]:7777',
+      gemini: 'http://[::1]:7777/v1beta',
+    },
+  );
+  // Relative router paths fall back to host-root paths.
+  assert.deepEqual(
+    deriveModelRouterEndpoints('/plugin/model-router/v1', null, true),
+    {
+      openai: '/v1',
+      anthropic: '/',
+      gemini: '/v1beta',
+    },
+  );
+  // Malformed absolute URLs produce no endpoints in root compat mode.
+  assert.equal(deriveModelRouterEndpoints('not a url', null, true), null);
+  assert.equal(deriveModelRouterEndpoints('', null, true), null);
+});
+
 const routeFixture = (patch: {
   id: string;
   modelId: string;

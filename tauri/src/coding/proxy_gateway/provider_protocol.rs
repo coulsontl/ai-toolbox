@@ -115,6 +115,28 @@ pub(crate) fn provider_needs_gateway_proxy_with_addrs(
     settings_config: &str,
     gateway_addrs: &[SocketAddr],
 ) -> bool {
+    provider_needs_gateway_proxy_with_addrs_and_root_compat(
+        cli_key,
+        category,
+        meta,
+        settings_config,
+        gateway_addrs,
+        false,
+    )
+}
+
+/// Root-compat aware variant of [`provider_needs_gateway_proxy_with_addrs`].
+/// With the switch enabled, a local gateway root path (`/`, `/v1`, `/v1beta`)
+/// counts as a plugin-backed model-router endpoint and therefore needs the
+/// gateway's in-process dispatch.
+pub(crate) fn provider_needs_gateway_proxy_with_addrs_and_root_compat(
+    cli_key: GatewayCliKey,
+    category: &str,
+    meta: Option<&Value>,
+    settings_config: &str,
+    gateway_addrs: &[SocketAddr],
+    root_compat_enabled: bool,
+) -> bool {
     if category.trim().eq_ignore_ascii_case("official") {
         return false;
     }
@@ -124,7 +146,7 @@ pub(crate) fn provider_needs_gateway_proxy_with_addrs(
     // would point the CLI at an endpoint nothing serves. A `/plugin/` endpoint
     // only counts when it belongs to this gateway (or, without known gateway
     // addresses, to a loopback host).
-    if provider_has_plugin_marker(meta, settings_config, gateway_addrs) {
+    if provider_has_plugin_marker(meta, settings_config, gateway_addrs, root_compat_enabled) {
         return true;
     }
 
@@ -168,6 +190,7 @@ fn provider_has_plugin_marker(
     meta: Option<&Value>,
     settings_config: &str,
     gateway_addrs: &[SocketAddr],
+    root_compat_enabled: bool,
 ) -> bool {
     if let Some(meta) = meta {
         let reference = meta
@@ -194,24 +217,36 @@ fn provider_has_plugin_marker(
     }
 
     let settings = serde_json::from_str::<Value>(settings_config).unwrap_or(Value::Null);
-    value_has_plugin_route(&settings, gateway_addrs)
+    value_has_plugin_route(&settings, gateway_addrs, root_compat_enabled)
 }
 
-fn value_has_plugin_route(value: &Value, gateway_addrs: &[SocketAddr]) -> bool {
+fn value_has_plugin_route(
+    value: &Value,
+    gateway_addrs: &[SocketAddr],
+    root_compat_enabled: bool,
+) -> bool {
     match value {
         Value::String(text) => {
             if gateway_addrs.is_empty() {
-                self_loop::is_loopback_plugin_route_url(text)
+                self_loop::is_loopback_plugin_route_url_with_root_compat(
+                    text,
+                    root_compat_enabled,
+                )
             } else {
-                self_loop::extract_local_gateway_plugin_provider_id(text, gateway_addrs).is_some()
+                self_loop::extract_local_gateway_plugin_provider_id_with_root_compat(
+                    text,
+                    gateway_addrs,
+                    root_compat_enabled,
+                )
+                .is_some()
             }
         }
         Value::Array(items) => items
             .iter()
-            .any(|item| value_has_plugin_route(item, gateway_addrs)),
+            .any(|item| value_has_plugin_route(item, gateway_addrs, root_compat_enabled)),
         Value::Object(map) => map
             .values()
-            .any(|value| value_has_plugin_route(value, gateway_addrs)),
+            .any(|value| value_has_plugin_route(value, gateway_addrs, root_compat_enabled)),
         _ => false,
     }
 }
@@ -923,6 +958,78 @@ base_url = "https://api.deepseek.com/v1"
             })),
             &settings("https://api.example.com/v1"),
             &addrs,
+        ));
+    }
+
+    #[test]
+    fn root_compat_short_root_urls_need_the_gateway_proxy() {
+        let addrs: Vec<SocketAddr> = vec!["127.0.0.1:37123".parse().unwrap()];
+        let claude = |url: &str| json!({ "env": { "ANTHROPIC_BASE_URL": url } }).to_string();
+
+        for url in [
+            "http://127.0.0.1:37123",
+            "http://127.0.0.1:37123/v1",
+            "http://127.0.0.1:37123/v1beta",
+        ] {
+            assert!(
+                !provider_needs_gateway_proxy_with_addrs(
+                    GatewayCliKey::Claude,
+                    "custom",
+                    None,
+                    &claude(url),
+                    &addrs,
+                ),
+                "{url}: disabled switch keeps the historical direct mode"
+            );
+            assert!(
+                provider_needs_gateway_proxy_with_addrs_and_root_compat(
+                    GatewayCliKey::Claude,
+                    "custom",
+                    None,
+                    &claude(url),
+                    &addrs,
+                    true,
+                ),
+                "{url}: enabled switch treats the local root path as model-router"
+            );
+        }
+
+        for rejected in [
+            "http://127.0.0.1:37123/anthropic",
+            "http://127.0.0.1:37123/openai/v1",
+            "http://127.0.0.1:37123/v1/chat/completions",
+            "http://127.0.0.1:37123/mcp",
+            "http://192.0.2.10:37123/v1",
+        ] {
+            assert!(
+                !provider_needs_gateway_proxy_with_addrs_and_root_compat(
+                    GatewayCliKey::Claude,
+                    "custom",
+                    None,
+                    &claude(rejected),
+                    &addrs,
+                    true,
+                ),
+                "{rejected}"
+            );
+        }
+
+        // Without known gateway addresses, loopback-hosted root paths count.
+        assert!(provider_needs_gateway_proxy_with_addrs_and_root_compat(
+            GatewayCliKey::Claude,
+            "custom",
+            None,
+            &claude("http://localhost:47123/v1beta"),
+            &[],
+            true,
+        ));
+        assert!(!provider_needs_gateway_proxy_with_addrs_and_root_compat(
+            GatewayCliKey::Claude,
+            "custom",
+            None,
+            &claude("http://localhost:47123/v1beta"),
+            &[],
+            false,
         ));
     }
 }

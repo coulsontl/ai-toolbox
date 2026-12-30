@@ -2,7 +2,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use super::schema::{sql_string_literal, JsonFieldPath};
 
-pub const TARGET_SCHEMA_VERSION: i32 = 43;
+pub const TARGET_SCHEMA_VERSION: i32 = 44;
 const FUTURE_SCHEMA_ERROR_PREFIX: &str = "AI_TOOLBOX_SQLITE_SCHEMA_TOO_NEW";
 
 // ---- the consolidation table ------------------------------------------------
@@ -283,6 +283,9 @@ pub fn run_all(conn: &mut Connection) -> Result<(), String> {
     }
     if current_version < 43 {
         run_migration_step(conn, 43, migrate_v43)?;
+    }
+    if current_version < 44 {
+        run_migration_step(conn, 44, migrate_v44)?;
     }
 
     Ok(())
@@ -2304,6 +2307,47 @@ fn migrate_v43(conn: &Connection) -> Result<(), String> {
     Ok(())
 }
 
+/// v44: security-audit snapshots for gateway request logs plus the standalone
+/// `security_audit_logs` table for panel/API-key security events.
+///
+/// The four `proxy_request_logs` columns are additive and nullable, so no table
+/// is rebuilt and `usage_daily_rollups` is not touched. `api_key_name` is a
+/// point-in-time snapshot, so historical rows keep the key name after deletion.
+/// The standalone audit table is append-only and written best-effort through
+/// `crate::db::security_audit`.
+fn migrate_v44(conn: &Connection) -> Result<(), String> {
+    if table_exists(conn, "proxy_request_logs")? {
+        add_column_if_missing(conn, "proxy_request_logs", "client_ip", "TEXT")?;
+        add_column_if_missing(conn, "proxy_request_logs", "user_agent", "TEXT")?;
+        add_column_if_missing(conn, "proxy_request_logs", "auth_outcome", "TEXT")?;
+        add_column_if_missing(conn, "proxy_request_logs", "api_key_name", "TEXT")?;
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_proxy_request_logs_client_ip
+                ON proxy_request_logs(client_ip, created_at DESC);",
+        )
+        .map_err(|error| format!("Failed to create client_ip request log index: {error}"))?;
+    }
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS security_audit_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            created_at INTEGER NOT NULL,
+            event_type TEXT NOT NULL,
+            actor TEXT,
+            client_ip TEXT,
+            user_agent TEXT,
+            target TEXT,
+            outcome TEXT NOT NULL,
+            detail_json TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_security_audit_logs_created_at
+            ON security_audit_logs(created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_security_audit_logs_event_type_created_at
+            ON security_audit_logs(event_type, created_at DESC);",
+    )
+    .map_err(|error| format!("Failed to create security_audit_logs table: {error}"))?;
+    Ok(())
+}
+
 fn seed_model_pricing(conn: &Connection) -> Result<(), String> {
     for (model_id, display_name, input, output, cache_read, cache_creation) in MODEL_PRICING_SEED {
         conn.execute(
@@ -2460,6 +2504,132 @@ mod tests {
                 ("session-plugin".to_string(), "claude".to_string(), "session".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn migrate_v44_adds_security_audit_columns_and_table_idempotently() {
+        let conn = Connection::open_in_memory().expect("open in-memory database");
+        conn.execute_batch(
+            "CREATE TABLE proxy_request_logs (
+                 request_id TEXT PRIMARY KEY NOT NULL,
+                 provider_id TEXT NOT NULL,
+                 app_type TEXT NOT NULL,
+                 model TEXT NOT NULL,
+                 created_at INTEGER NOT NULL
+             );
+             CREATE TABLE usage_daily_rollups (
+                 date TEXT NOT NULL,
+                 app_type TEXT NOT NULL,
+                 provider_id TEXT NOT NULL,
+                 model TEXT NOT NULL,
+                 request_model TEXT NOT NULL DEFAULT '',
+                 pricing_model TEXT NOT NULL DEFAULT '',
+                 pricing_tier TEXT NOT NULL DEFAULT '',
+                 project_path TEXT NOT NULL DEFAULT '',
+                 api_key_id TEXT NOT NULL DEFAULT '',
+                 request_count INTEGER NOT NULL DEFAULT 0,
+                 PRIMARY KEY (date, app_type, provider_id, model, project_path, request_model, pricing_model, pricing_tier, api_key_id)
+             );
+             INSERT INTO proxy_request_logs
+                 (request_id, provider_id, app_type, model, created_at)
+             VALUES ('legacy-row', 'provider-a', 'claude', 'model-a', 1780000000);
+             INSERT INTO usage_daily_rollups (date, app_type, provider_id, model, request_count)
+             VALUES ('2026-05-18', 'claude', 'provider-alpha', 'model-a', 3);",
+        )
+        .expect("create v43-shaped fixture");
+
+        migrate_v44(&conn).expect("first migration");
+        migrate_v44(&conn).expect("second migration");
+
+        for column in ["client_ip", "user_agent", "auth_outcome", "api_key_name"] {
+            assert!(
+                table_has_column(&conn, "proxy_request_logs", column).unwrap(),
+                "missing v44 column {column}"
+            );
+        }
+        let index_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'index' AND name = 'idx_proxy_request_logs_client_ip'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read index metadata");
+        assert_eq!(index_count, 1);
+        let audit_table_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'table' AND name = 'security_audit_logs'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read table metadata");
+        assert_eq!(audit_table_count, 1);
+        let audit_index_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'index'
+                   AND name IN ('idx_security_audit_logs_created_at',
+                                'idx_security_audit_logs_event_type_created_at')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read audit index metadata");
+        assert_eq!(audit_index_count, 2);
+
+        let legacy_row: (String, Option<String>, Option<String>, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT request_id, client_ip, user_agent, auth_outcome, api_key_name
+                 FROM proxy_request_logs WHERE request_id = 'legacy-row'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            )
+            .expect("existing request row stays intact");
+        assert_eq!(legacy_row.0, "legacy-row");
+        assert_eq!(legacy_row.1, None);
+        assert_eq!(legacy_row.2, None);
+        assert_eq!(legacy_row.3, None);
+        assert_eq!(legacy_row.4, None);
+
+        let rollup_count: i64 = conn
+            .query_row(
+                "SELECT SUM(request_count) FROM usage_daily_rollups WHERE model = 'model-a'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("rollup row stays untouched");
+        assert_eq!(rollup_count, 3);
+        assert!(
+            !table_has_column(&conn, "usage_daily_rollups", "client_ip").unwrap(),
+            "v44 must not touch usage_daily_rollups"
+        );
+
+        conn.execute(
+            "INSERT INTO security_audit_logs
+                 (created_at, event_type, actor, client_ip, user_agent, target, outcome, detail_json)
+             VALUES (1780000000, 'api_key.create', NULL, '127.0.0.1', 'test-agent', 'key-1', 'success', '{\"name\":\"demo\"}')",
+            [],
+        )
+        .expect("insert audit row");
+        let (event_type, target, outcome): (String, String, String) = conn
+            .query_row(
+                "SELECT event_type, target, outcome FROM security_audit_logs",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("read audit row");
+        assert_eq!(event_type, "api_key.create");
+        assert_eq!(target, "key-1");
+        assert_eq!(outcome, "success");
+    }
+
+    #[test]
+    fn migrate_v44_creates_audit_table_even_without_proxy_request_logs() {
+        let conn = Connection::open_in_memory().expect("open in-memory database");
+        migrate_v44(&conn).expect("first migration");
+        migrate_v44(&conn).expect("second migration");
+        assert!(table_exists(&conn, "security_audit_logs").unwrap());
+        assert!(!table_exists(&conn, "proxy_request_logs").unwrap());
     }
 
     #[test]

@@ -668,6 +668,10 @@ mod tests {
             detail_file: None,
             detail_offset: None,
             api_key_id: None,
+            client_ip: Some("192.0.2.10".to_string()),
+            user_agent: Some("round-trip-agent/1.0".to_string()),
+            auth_outcome: Some("api_key".to_string()),
+            api_key_name: Some("demo key".to_string()),
         };
         let record = new_request_log_record(GatewayRequestLogDetail {
             privacy: None,
@@ -759,6 +763,13 @@ mod tests {
         .unwrap();
         assert_eq!(detail.summary.trace_id, "trace-1");
         assert_eq!(detail.summary.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(detail.summary.client_ip.as_deref(), Some("192.0.2.10"));
+        assert_eq!(
+            detail.summary.user_agent.as_deref(),
+            Some("round-trip-agent/1.0")
+        );
+        assert_eq!(detail.summary.auth_outcome.as_deref(), Some("api_key"));
+        assert_eq!(detail.summary.api_key_name.as_deref(), Some("demo key"));
 
         let mut legacy = serde_json::to_value(&record).unwrap();
         legacy.as_object_mut().unwrap().remove("reasoning_effort");

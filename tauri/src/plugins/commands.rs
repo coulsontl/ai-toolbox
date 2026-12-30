@@ -256,6 +256,7 @@ async fn reload_runtimes_inner(
     // Keep the Skills/MCP runtime tool snapshot in step with install, uninstall
     // and enable toggles.
     crate::coding::tools::plugin_registry::sync_plugin_runtime_tools_for_manager(manager);
+    manager.sync_model_router_root_compat();
     manager.gateway().clear_provider_cache();
     // Plugin search APIs may have been added, removed or disabled; cached
     // queries would otherwise keep returning results from the old source set.
@@ -479,6 +480,44 @@ pub fn plugins_list_installed(
     list_installed_with_builtin_agents(manager.inner(), installed)
 }
 
+/// Read-only filtered query over the security audit log, newest first.
+#[ai_toolbox_rpc_macros::command]
+pub fn plugins_list_security_audit_logs(
+    db: State<'_, SqliteDbState>,
+    limit: Option<usize>,
+    category: Option<String>,
+    search: Option<String>,
+) -> Result<Vec<crate::db::security_audit::SecurityAuditRecord>, String> {
+    crate::db::security_audit::query_security_audit_events(
+        db.inner(),
+        limit.unwrap_or(200),
+        category.as_deref(),
+        search.as_deref(),
+    )
+}
+
+/// Best-effort plugin lifecycle audit event (`plugin.install` /
+/// `plugin.uninstall`). Never carries credentials or plugin options.
+fn record_plugin_security_audit(
+    db: &SqliteDbState,
+    event_type: &str,
+    target: &str,
+    detail_json: Value,
+) {
+    crate::db::security_audit::record_security_audit_event(
+        db,
+        crate::db::security_audit::SecurityAuditEvent {
+            event_type: event_type.to_string(),
+            actor: None,
+            client_ip: None,
+            user_agent: None,
+            target: Some(target.to_string()),
+            outcome: "success".to_string(),
+            detail_json: Some(detail_json),
+        },
+    );
+}
+
 #[ai_toolbox_rpc_macros::command]
 pub async fn plugins_install(
     app: AppHandle,
@@ -544,6 +583,20 @@ pub async fn plugins_install(
         proxy_url.as_deref(),
     )
     .await?;
+    let audit_target = if record.id.trim().is_empty() {
+        record.spec.trim()
+    } else {
+        record.id.trim()
+    };
+    record_plugin_security_audit(
+        manager.db(),
+        "plugin.install",
+        audit_target,
+        json!({
+            "sourceType": record.source_type.clone(),
+            "packageName": record.package_name.clone(),
+        }),
+    );
     // The package may declare `aiToolbox.tasks`; materialize them immediately so
     // the tasks page shows the new entries without waiting for a reload.
     sync_manifest_tasks(&manager, std::slice::from_ref(&record), None);
@@ -740,6 +793,12 @@ pub async fn plugins_uninstall(
     // Delete the record first so a Bun host that starts or reloads while the
     // old process is shutting down never loads the departing plugin again.
     let uninstall = installer::prepare_plugin_uninstall(manager.db(), &id)?;
+    record_plugin_security_audit(
+        manager.db(),
+        "plugin.uninstall",
+        &record.id,
+        json!({ "packageName": record.package_name }),
+    );
     // Check-in plans must never outlive their plugin; a failed cleanup must
     // not block the uninstall itself.
     let checkin_changed = match super::checkin::store::remove_providers_from_plans(

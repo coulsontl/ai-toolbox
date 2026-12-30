@@ -191,6 +191,31 @@ test('filterLiveRequests applies model-list, CLI, provider and model filters', (
   );
 });
 
+test('filterLiveRequests searches source IP and API key name', () => {
+  const auditRow = makeLive({
+    trace_id: 'trace-audit',
+    client_ip: '192.0.2.10',
+    api_key_name: 'Primary Gateway Key',
+  });
+  const otherRow = makeLive({ trace_id: 'trace-other' });
+  const liveRows = [auditRow, otherRow];
+
+  assert.deepEqual(
+    filterLiveRequests(liveRows, { search: '192.0.2' }, ALL_TIME, NOW_MS)
+      .map((row) => row.trace_id),
+    ['trace-audit'],
+  );
+  assert.deepEqual(
+    filterLiveRequests(liveRows, { search: '  primary gateway ' }, ALL_TIME, NOW_MS)
+      .map((row) => row.trace_id),
+    ['trace-audit'],
+  );
+  assert.deepEqual(
+    filterLiveRequests(liveRows, { search: '203.0.113.77' }, ALL_TIME, NOW_MS),
+    [],
+  );
+});
+
 test('mergeLiveAndLoggedRequests only prepends live rows on page 1', () => {
   const liveRows = [makeLive({ trace_id: 'trace-live', started_at_ms: NOW_MS - 1_000 })];
   const loggedRows = [makeLogged('trace-logged')];

@@ -89,6 +89,23 @@ fn decode_plugin_provider_id_segment(raw_id: &str) -> Option<String> {
     Some(decoded)
 }
 
+/// Root compatibility paths served by the built-in model router when the
+/// `rootCompatEnabled` switch is on: Anthropic root, OpenAI `/v1`, Gemini
+/// `/v1beta`. Deeper paths and CLI takeover prefixes are never matched.
+fn root_compat_model_router_provider_id(url: &reqwest::Url) -> Option<String> {
+    let path = url.path();
+    let normalized = if path == "/" {
+        ""
+    } else {
+        path.trim_end_matches('/')
+    };
+    if matches!(normalized, "" | "/v1" | "/v1beta") {
+        Some(crate::plugins::model_router::MODEL_ROUTER_PROVIDER_ID.to_string())
+    } else {
+        None
+    }
+}
+
 /// Extract `<provider_id>` when `url` targets this gateway's own listener at
 /// `/plugin/<provider_id>(/...)`. Returns `None` for any other host, port or
 /// route so external URLs and true self-loop routes are never misclassified.
@@ -106,11 +123,42 @@ pub(crate) fn extract_plugin_provider_id_from_gateway_url(
     decode_plugin_provider_id_segment(segments.next()?)
 }
 
+/// Root-compat aware variant of
+/// [`extract_plugin_provider_id_from_gateway_url`]. With the switch enabled,
+/// a local listener root path (`/`, `/v1`, `/v1beta`) resolves to the built-in
+/// `model-router` provider so the gateway dispatches it in-process.
+pub(crate) fn extract_plugin_provider_id_from_gateway_url_with_root_compat(
+    url: &reqwest::Url,
+    listen_addr: SocketAddr,
+    root_compat_enabled: bool,
+) -> Option<String> {
+    if !url_matches_listener(url, listen_addr) {
+        return None;
+    }
+    if let Some(provider_id) = extract_plugin_provider_id_from_gateway_url(url, listen_addr) {
+        return Some(provider_id);
+    }
+    if root_compat_enabled {
+        return root_compat_model_router_provider_id(url);
+    }
+    None
+}
+
 /// Extract `<provider_id>` when a configured `base_url` points to any of this
 /// gateway's own listening addresses at `/plugin/<provider_id>(/...)`.
 pub(crate) fn extract_local_gateway_plugin_provider_id(
     base_url: &str,
     gateway_addrs: &[SocketAddr],
+) -> Option<String> {
+    extract_local_gateway_plugin_provider_id_with_root_compat(base_url, gateway_addrs, false)
+}
+
+/// Root-compat aware variant of
+/// [`extract_local_gateway_plugin_provider_id`].
+pub(crate) fn extract_local_gateway_plugin_provider_id_with_root_compat(
+    base_url: &str,
+    gateway_addrs: &[SocketAddr],
+    root_compat_enabled: bool,
 ) -> Option<String> {
     let trimmed = base_url.trim().trim_end_matches("##").trim();
     if trimmed.is_empty() {
@@ -118,7 +166,11 @@ pub(crate) fn extract_local_gateway_plugin_provider_id(
     }
     let parsed = reqwest::Url::parse(trimmed).ok()?;
     for &addr in gateway_addrs {
-        if let Some(provider_id) = extract_plugin_provider_id_from_gateway_url(&parsed, addr) {
+        if let Some(provider_id) = extract_plugin_provider_id_from_gateway_url_with_root_compat(
+            &parsed,
+            addr,
+            root_compat_enabled,
+        ) {
             return Some(provider_id);
         }
     }
@@ -132,10 +184,23 @@ pub(crate) fn is_local_gateway_model_router_url(
     base_url: &str,
     gateway_addrs: &[SocketAddr],
 ) -> bool {
-    extract_local_gateway_plugin_provider_id(base_url, gateway_addrs)
-        .is_some_and(|provider_id| {
-            crate::plugins::model_router::is_model_router_provider(&provider_id, None)
-        })
+    is_local_gateway_model_router_url_with_root_compat(base_url, gateway_addrs, false)
+}
+
+/// Root-compat aware variant of [`is_local_gateway_model_router_url`].
+pub(crate) fn is_local_gateway_model_router_url_with_root_compat(
+    base_url: &str,
+    gateway_addrs: &[SocketAddr],
+    root_compat_enabled: bool,
+) -> bool {
+    extract_local_gateway_plugin_provider_id_with_root_compat(
+        base_url,
+        gateway_addrs,
+        root_compat_enabled,
+    )
+    .is_some_and(|provider_id| {
+        crate::plugins::model_router::is_model_router_provider(&provider_id, None)
+    })
 }
 
 fn url_host_is_loopback(url: &reqwest::Url) -> bool {
@@ -157,21 +222,8 @@ fn url_host_is_loopback(url: &reqwest::Url) -> bool {
     ip.is_loopback() || ip.is_unspecified()
 }
 
-/// Conservative fallback used only when the gateway's listening addresses are
-/// unknown: accept loopback-hosted `/plugin/<provider_id>(/...)` routes.
-/// Remote IPs and domains are never matched.
-pub(crate) fn is_loopback_plugin_route_url(base_url: &str) -> bool {
-    let trimmed = base_url.trim().trim_end_matches("##").trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let Ok(parsed) = reqwest::Url::parse(trimmed) else {
-        return false;
-    };
-    if !url_host_is_loopback(&parsed) {
-        return false;
-    }
-    let Some(segments) = parsed.path_segments() else {
+fn is_loopback_plugin_route_path(url: &reqwest::Url) -> bool {
+    let Some(segments) = url.path_segments() else {
         return false;
     };
     let mut segments = segments.filter(|segment| !segment.is_empty());
@@ -182,6 +234,36 @@ pub(crate) fn is_loopback_plugin_route_url(base_url: &str) -> bool {
         return false;
     };
     decode_plugin_provider_id_segment(raw_id).is_some()
+}
+
+/// Conservative fallback used only when the gateway's listening addresses are
+/// unknown: accept loopback-hosted `/plugin/<provider_id>(/...)` routes.
+/// Remote IPs and domains are never matched.
+pub(crate) fn is_loopback_plugin_route_url(base_url: &str) -> bool {
+    is_loopback_plugin_route_url_with_root_compat(base_url, false)
+}
+
+/// Root-compat aware variant of [`is_loopback_plugin_route_url`]. With the
+/// switch enabled, a loopback-hosted root path (`/`, `/v1`, `/v1beta`) also
+/// resolves to the local model router.
+pub(crate) fn is_loopback_plugin_route_url_with_root_compat(
+    base_url: &str,
+    root_compat_enabled: bool,
+) -> bool {
+    let trimmed = base_url.trim().trim_end_matches("##").trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Ok(parsed) = reqwest::Url::parse(trimmed) else {
+        return false;
+    };
+    if !url_host_is_loopback(&parsed) {
+        return false;
+    }
+    if is_loopback_plugin_route_path(&parsed) {
+        return true;
+    }
+    root_compat_enabled && root_compat_model_router_provider_id(&parsed).is_some()
 }
 
 fn self_loopback_error(listen_addr: SocketAddr) -> String {
@@ -314,6 +396,7 @@ pub(crate) fn configured_and_active_gateway_addrs<R: crate::host::Runtime>(
 pub(crate) fn ensure_base_url_not_gateway_self_loop(
     base_url: &str,
     gateway_addrs: &[SocketAddr],
+    root_compat_enabled: bool,
 ) -> Result<(), String> {
     let trimmed = base_url.trim().trim_end_matches("##").trim();
     if trimmed.is_empty() {
@@ -323,10 +406,17 @@ pub(crate) fn ensure_base_url_not_gateway_self_loop(
         return Ok(());
     };
     for &addr in gateway_addrs {
-        // Pointing at `/plugin/<provider_id>` on this gateway is recognized at
-        // runtime and routed directly to the in-process Bun plugin bridge
-        // without an HTTP loopback hop, so it is safe to save and engage.
-        if extract_plugin_provider_id_from_gateway_url(&parsed, addr).is_some() {
+        // Pointing at `/plugin/<provider_id>` (or, with root compatibility on,
+        // at the root `/`, `/v1` or `/v1beta` model-router paths) on this
+        // gateway is recognized at runtime and dispatched in-process, so it is
+        // safe to save and engage.
+        if extract_plugin_provider_id_from_gateway_url_with_root_compat(
+            &parsed,
+            addr,
+            root_compat_enabled,
+        )
+        .is_some()
+        {
             continue;
         }
         ensure_url_not_self_loopback(&parsed, addr).map_err(|_| {
@@ -457,8 +547,9 @@ pub(crate) fn ensure_cli_provider_not_gateway_self_loop<R: crate::host::Runtime>
     if gateway_addrs.is_empty() {
         return Ok(());
     }
+    let root_compat_enabled = crate::plugins::store::get_model_router_root_compat(db);
     for url in extract_cli_provider_base_urls(cli_key, settings_config) {
-        ensure_base_url_not_gateway_self_loop(&url, &gateway_addrs)?;
+        ensure_base_url_not_gateway_self_loop(&url, &gateway_addrs, root_compat_enabled)?;
     }
     Ok(())
 }
@@ -471,11 +562,29 @@ pub(crate) fn ensure_takeover_provider_not_gateway_self_loop(
     gateway_status: &ProxyGatewayStatus,
     settings: &ProxyGatewaySettings,
 ) -> Result<(), String> {
+    ensure_takeover_provider_not_gateway_self_loop_with_root_compat(
+        base_url,
+        is_plugin_provider,
+        gateway_status,
+        settings,
+        false,
+    )
+}
+
+/// Root-compat aware variant of
+/// [`ensure_takeover_provider_not_gateway_self_loop`].
+pub(crate) fn ensure_takeover_provider_not_gateway_self_loop_with_root_compat(
+    base_url: &str,
+    is_plugin_provider: bool,
+    gateway_status: &ProxyGatewayStatus,
+    settings: &ProxyGatewaySettings,
+    root_compat_enabled: bool,
+) -> Result<(), String> {
     if is_plugin_provider {
         return Ok(());
     }
     let gateway_addrs = gateway_addrs_from_status_and_settings(Some(gateway_status), Some(settings));
-    ensure_base_url_not_gateway_self_loop(base_url, &gateway_addrs)
+    ensure_base_url_not_gateway_self_loop(base_url, &gateway_addrs, root_compat_enabled)
 }
 
 #[cfg(test)]
@@ -946,5 +1055,131 @@ mod tests {
             vec![same]
         );
         assert!(gateway_addrs_with_active(None, None).is_empty());
+    }
+
+    #[test]
+    fn root_compat_extracts_model_router_only_for_local_short_root_paths() {
+        let addrs: Vec<SocketAddr> = vec!["127.0.0.1:37123".parse().unwrap()];
+
+        for url in [
+            "http://127.0.0.1:37123",
+            "http://127.0.0.1:37123/",
+            "http://localhost:37123/v1",
+            "http://127.0.0.1:37123/v1/",
+            "http://[::1]:37123/v1beta",
+            "http://127.0.0.1:37123/v1beta##",
+        ] {
+            assert_eq!(
+                extract_local_gateway_plugin_provider_id(url, &addrs),
+                None,
+                "{url}: disabled switch must keep rejecting root paths"
+            );
+            assert_eq!(
+                extract_local_gateway_plugin_provider_id_with_root_compat(url, &addrs, true)
+                    .as_deref(),
+                Some("model-router"),
+                "{url}"
+            );
+            assert!(is_local_gateway_model_router_url_with_root_compat(
+                url, &addrs, true
+            ));
+            assert!(!is_local_gateway_model_router_url_with_root_compat(
+                url, &addrs, false
+            ));
+            assert!(ensure_base_url_not_gateway_self_loop(url, &addrs, false).is_err(), "{url}");
+            assert!(ensure_base_url_not_gateway_self_loop(url, &addrs, true).is_ok(), "{url}");
+        }
+
+        for rejected in [
+            "http://127.0.0.1:37123/anthropic",
+            "http://127.0.0.1:37123/openai/v1",
+            "http://127.0.0.1:37123/grok/v1",
+            "http://127.0.0.1:37123/kimi/v1",
+            "http://127.0.0.1:37123/gemini/v1beta",
+            "http://127.0.0.1:37123/agent/demo",
+            "http://127.0.0.1:37123/mcp",
+            "http://127.0.0.1:37123/v1/chat/completions",
+            "http://127.0.0.1:37123/v1beta/models",
+        ] {
+            assert_eq!(
+                extract_local_gateway_plugin_provider_id_with_root_compat(rejected, &addrs, true),
+                None,
+                "{rejected}"
+            );
+            assert!(ensure_base_url_not_gateway_self_loop(rejected, &addrs, true).is_err(), "{rejected}");
+        }
+
+        for remote in [
+            "http://192.0.2.10:37123/v1",
+            "http://192.0.2.10:37123",
+            "http://127.0.0.1:47123/v1",
+        ] {
+            assert_eq!(
+                extract_local_gateway_plugin_provider_id_with_root_compat(remote, &addrs, true),
+                None,
+                "{remote}"
+            );
+            assert!(ensure_base_url_not_gateway_self_loop(remote, &addrs, true).is_ok(), "{remote}");
+        }
+    }
+
+    #[test]
+    fn root_compat_loopback_fallback_only_accepts_loopback_short_root_paths() {
+        for url in [
+            "http://127.0.0.1:37123",
+            "http://127.0.0.1:37123/",
+            "http://localhost:47123/v1",
+            "http://[::1]:37123/v1beta",
+            "http://0.0.0.0:37123/v1##",
+        ] {
+            assert!(!is_loopback_plugin_route_url(url), "{url}");
+            assert!(is_loopback_plugin_route_url_with_root_compat(url, true), "{url}");
+            assert!(!is_loopback_plugin_route_url_with_root_compat(url, false), "{url}");
+        }
+        for url in [
+            "http://127.0.0.1:37123/v1/chat/completions",
+            "http://127.0.0.1:37123/openai/v1",
+            "http://127.0.0.1:37123/anthropic",
+            "http://127.0.0.1:37123/mcp",
+            "https://example.com/v1",
+            "http://192.0.2.10:37123/v1",
+        ] {
+            assert!(!is_loopback_plugin_route_url_with_root_compat(url, true), "{url}");
+        }
+    }
+
+    #[test]
+    fn cli_self_loop_guard_honors_the_stored_root_compat_switch() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        save_settings_to_sqlite_state(&db, gateway_settings_on(37123)).unwrap();
+        let check_claude = |db: &SqliteDbState, url: &str| {
+            ensure_cli_provider_not_gateway_self_loop::<crate::host::DefaultRuntime>(
+                db,
+                None,
+                GatewayCliKey::Claude,
+                "custom",
+                &json!({ "env": { "ANTHROPIC_BASE_URL": url } }).to_string(),
+                None,
+            )
+        };
+
+        assert!(check_claude(&db, "http://127.0.0.1:37123").is_err());
+        assert!(check_claude(&db, "http://127.0.0.1:37123/v1beta").is_err());
+
+        crate::plugins::store::set_model_router_settings_with_root_compat(
+            &db,
+            "adaptive",
+            "disabled",
+            1800,
+            Some(true),
+        )
+        .unwrap();
+
+        assert!(check_claude(&db, "http://127.0.0.1:37123").is_ok());
+        assert!(check_claude(&db, "http://127.0.0.1:37123/v1").is_ok());
+        assert!(check_claude(&db, "http://127.0.0.1:37123/v1beta").is_ok());
+        assert!(check_claude(&db, "http://127.0.0.1:37123/anthropic").is_err());
+        assert!(check_claude(&db, "http://127.0.0.1:37123/openai/v1").is_err());
+        assert!(check_claude(&db, "http://127.0.0.1:37123/mcp").is_err());
     }
 }

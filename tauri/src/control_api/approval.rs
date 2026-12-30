@@ -18,6 +18,7 @@ use tokio::sync::oneshot;
 
 use super::error::{ApiError, ApiResult};
 use super::settings::{ControlApiApprovalMode, ControlApiSettings};
+use crate::db::SqliteDbState;
 
 pub const APPROVAL_REQUEST_EVENT: &str = "control-api-approval-request";
 pub const APPROVAL_EXPIRED_EVENT: &str = "control-api-approval-expired";
@@ -186,6 +187,7 @@ impl ApprovalHub {
 /// layer own the app/db references and the hub stay runtime-free.
 pub struct ApprovalContext<'a> {
     pub app: &'a AppHandle,
+    pub db: &'a SqliteDbState,
     pub hub: &'a ApprovalHub,
     pub settings: ControlApiSettings,
 }
@@ -198,29 +200,57 @@ pub struct ApprovalRequestSpec {
     pub is_local_plugin_reload: bool,
 }
 
+/// Best-effort `control_api.approval` audit event for one finished L1/L2
+/// approval decision. `summary` carries the human-readable route summary and
+/// `riskLevel` the risk label, never request parameters or credentials.
+fn record_approval_audit(db: &SqliteDbState, spec: &ApprovalRequestSpec, outcome: &str) {
+    crate::db::security_audit::record_security_audit_event(
+        db,
+        crate::db::security_audit::SecurityAuditEvent {
+            event_type: "control_api.approval".to_string(),
+            actor: None,
+            client_ip: None,
+            user_agent: None,
+            target: Some(spec.action.clone()),
+            outcome: outcome.to_string(),
+            detail_json: Some(json!({
+                "riskLevel": spec.risk.label(),
+                "summary": spec.summary,
+            })),
+        },
+    );
+}
+
 /// Runs the policy and, when required, waits for the desktop modal.
 pub async fn require_approval(
     context: &ApprovalContext<'_>,
     spec: ApprovalRequestSpec,
 ) -> ApiResult<()> {
-    match decide(
+    // L0 is read-only and never goes through the approval audit trail.
+    if spec.risk == RiskLevel::L0 {
+        return Ok(());
+    }
+    let (outcome, result) = match decide(
         context.settings.approval_mode,
         spec.risk,
         context.settings.auto_approve_local_plugin_reload,
         spec.is_local_plugin_reload,
     ) {
-        ApprovalDecision::Allow => Ok(()),
-        ApprovalDecision::Deny => Err(ApiError::read_only(
-            "The control API is in read-only mode; enable writes in Settings > Agent Integration",
-        )),
+        ApprovalDecision::Allow => ("approved", Ok(())),
+        ApprovalDecision::Deny => (
+            "denied",
+            Err(ApiError::read_only(
+                "The control API is in read-only mode; enable writes in Settings > Agent Integration",
+            )),
+        ),
         ApprovalDecision::Ask => {
             let timeout_secs = context.settings.approval_timeout_secs;
             let info = ApprovalInfo {
                 request_id: context.hub.next_request_id(),
-                action: spec.action,
-                summary: spec.summary,
+                action: spec.action.clone(),
+                summary: spec.summary.clone(),
                 risk: spec.risk,
-                target: spec.target,
+                target: spec.target.clone(),
                 timeout_secs,
                 created_at: chrono::Local::now().to_rfc3339(),
             };
@@ -229,8 +259,8 @@ pub async fn require_approval(
             let _ = context.app.emit(APPROVAL_REQUEST_EVENT, &info);
 
             match tokio::time::timeout(Duration::from_secs(timeout_secs), receiver).await {
-                Ok(Ok(true)) => Ok(()),
-                Ok(Ok(false)) | Ok(Err(_)) => Err(ApiError::approval_denied()),
+                Ok(Ok(true)) => ("approved", Ok(())),
+                Ok(Ok(false)) | Ok(Err(_)) => ("denied", Err(ApiError::approval_denied())),
                 Err(_) => {
                     // Drop the parked sender first, then tell the UI which card
                     // is no longer valid.
@@ -240,11 +270,13 @@ pub async fn require_approval(
                             json!({"requestId": info.request_id, "reason": "timeout"}),
                         );
                     }
-                    Err(ApiError::approval_timeout())
+                    ("timeout", Err(ApiError::approval_timeout()))
                 }
             }
         }
-    }
+    };
+    record_approval_audit(context.db, &spec, outcome);
+    result
 }
 
 /// Shows and focuses the main window; rebuilds it first in lightweight mode
@@ -374,5 +406,34 @@ mod tests {
         assert_eq!(receiver.try_recv(), Ok(true));
         assert!(!hub.resolve("req-1", false));
         assert!(hub.pending_infos().is_empty());
+    }
+
+    #[test]
+    fn approval_audit_records_risk_label_and_summary_without_parameters() {
+        let db = SqliteDbState::in_memory_for_test().expect("in-memory database");
+        let spec = ApprovalRequestSpec {
+            action: "plugin.provider.overrides".to_string(),
+            summary: "Update provider overrides for demo".to_string(),
+            target: Some("demo".to_string()),
+            risk: RiskLevel::L1,
+            is_local_plugin_reload: false,
+        };
+        record_approval_audit(&db, &spec, "denied");
+        record_approval_audit(&db, &spec, "timeout");
+
+        let records = crate::db::security_audit::list_recent_security_audit_events(&db, 10)
+            .expect("list security audit events");
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].event_type, "control_api.approval");
+        assert_eq!(records[0].target.as_deref(), Some("plugin.provider.overrides"));
+        assert_eq!(records[0].outcome, "timeout");
+        assert_eq!(
+            records[0].detail_json,
+            Some(json!({
+                "riskLevel": "standard_write",
+                "summary": "Update provider overrides for demo",
+            }))
+        );
+        assert_eq!(records[1].outcome, "denied");
     }
 }

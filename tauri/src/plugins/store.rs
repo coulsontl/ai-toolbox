@@ -407,6 +407,7 @@ pub fn save_plugin_settings(
         next.model_router_load_balancer_strategy = existing.model_router_load_balancer_strategy;
         next.model_router_sticky_mode = existing.model_router_sticky_mode;
         next.model_router_sticky_ttl_secs = existing.model_router_sticky_ttl_secs.clamp(60, 86400);
+        next.model_router_root_compat = existing.model_router_root_compat;
         // Plugin API key authentication and the network policy are written by
         // their own commands. The runtime settings form must never toggle
         // them back with a stale save.
@@ -738,11 +739,33 @@ pub fn set_model_router_settings(
     sticky_mode: &str,
     sticky_ttl_secs: u64,
 ) -> Result<PluginSettings, String> {
+    set_model_router_settings_with_root_compat(
+        db,
+        load_balancer_strategy,
+        sticky_mode,
+        sticky_ttl_secs,
+        None,
+    )
+}
+
+/// Persist the model router policy, optionally updating the root-compat switch.
+///
+/// `root_compat_enabled = None` keeps the stored switch unchanged.
+pub fn set_model_router_settings_with_root_compat(
+    db: &SqliteDbState,
+    load_balancer_strategy: &str,
+    sticky_mode: &str,
+    sticky_ttl_secs: u64,
+    root_compat_enabled: Option<bool>,
+) -> Result<PluginSettings, String> {
     db.with_conn(|conn| {
         let mut settings = read_plugin_settings_from_conn(conn)?;
         settings.model_router_load_balancer_strategy = load_balancer_strategy.to_string();
         settings.model_router_sticky_mode = sticky_mode.to_string();
         settings.model_router_sticky_ttl_secs = sticky_ttl_secs.clamp(60, 86400);
+        if let Some(enabled) = root_compat_enabled {
+            settings.model_router_root_compat = enabled;
+        }
         let value = record_to_value(&settings)?;
         db_put(
             conn,
@@ -752,6 +775,17 @@ pub fn set_model_router_settings(
         )?;
         Ok(settings)
     })
+}
+
+/// Read the model router root-compat switch; a failed read falls back to off.
+pub fn get_model_router_root_compat(db: &SqliteDbState) -> bool {
+    match get_plugin_settings(db) {
+        Ok(settings) => settings.model_router_root_compat,
+        Err(error) => {
+            log::warn!("Failed to read model router root compatibility setting: {error}");
+            false
+        }
+    }
 }
 
 /// Persist the global plugin API key authentication switch.
@@ -1175,6 +1209,7 @@ pub fn get_provider_request_overlays(
             .unwrap_or_default(),
     })
 }
+
 /// Add and/or remove tags on several plugin providers through an
 /// already-locked connection, without committing. Every target is validated
 /// before the settings row is written; the caller owns the enclosing
@@ -1982,6 +2017,58 @@ mod tests {
         assert_eq!(saved.model_router_sticky_mode, "disabled");
         assert_eq!(saved.model_router_sticky_ttl_secs, 60);
         assert_eq!(saved.npm_registry, "https://registry.npmmirror.com");
+    }
+
+    #[test]
+    fn root_compat_setting_has_a_dedicated_writer_and_survives_generic_saves() {
+        let db = test_db();
+        assert!(!get_model_router_root_compat(&db));
+
+        let saved = set_model_router_settings_with_root_compat(
+            &db,
+            "adaptive",
+            "disabled",
+            1800,
+            Some(true),
+        )
+        .unwrap();
+        assert!(saved.model_router_root_compat);
+        assert!(get_model_router_root_compat(&db));
+
+        // The legacy writer preserves the stored switch.
+        set_model_router_settings(&db, "failover", "disabled", 600).unwrap();
+        let stored = get_plugin_settings(&db).unwrap();
+        assert!(stored.model_router_root_compat);
+        assert_eq!(stored.model_router_load_balancer_strategy, "failover");
+
+        // A generic settings save must keep the stored switch.
+        let mut next = stored.clone();
+        next.model_router_root_compat = false;
+        next.npm_registry = "https://registry.npmmirror.com".to_string();
+        let saved = save_plugin_settings(&db, &next).unwrap();
+        assert!(saved.model_router_root_compat);
+        assert_eq!(saved.npm_registry, "https://registry.npmmirror.com");
+
+        // None keeps the stored switch; Some(false) clears it.
+        let saved = set_model_router_settings_with_root_compat(
+            &db,
+            "adaptive",
+            "disabled",
+            1800,
+            None,
+        )
+        .unwrap();
+        assert!(saved.model_router_root_compat);
+        let saved = set_model_router_settings_with_root_compat(
+            &db,
+            "adaptive",
+            "disabled",
+            1800,
+            Some(false),
+        )
+        .unwrap();
+        assert!(!saved.model_router_root_compat);
+        assert!(!get_model_router_root_compat(&db));
     }
 
     #[test]

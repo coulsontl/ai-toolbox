@@ -36,8 +36,8 @@ use super::header_preserving_client::{
     send_header_preserving_request, HeaderPreservingResponse, PreservedHeader,
 };
 use super::http_io::{
-    empty_response, json_response, DebugBodyStream, DebugHttpRequest, DebugHttpResponse,
-    SharedBodySnapshot,
+    empty_response, json_response, request_user_agent, DebugBodyStream, DebugHttpRequest,
+    DebugHttpResponse, SharedBodySnapshot,
 };
 use super::middleware::{
     BillingHeaderCchMiddleware, EnsureMaxTokensMiddleware, Middleware, PipelineContext,
@@ -50,9 +50,9 @@ use super::providers::{
 use super::rectifier::*;
 use super::routes::{
     build_target_url, match_agent_route, match_gateway_route, match_magpie_compat_route,
-    match_plugin_route, normalize_gemini_model_id, resolve_gemini_native_url, split_request_target,
-    AgentRoute, AgentRouteKind, GatewayRoute, MagpieCompatRoute, MagpieCompatRouteKind,
-    PluginRoute, PluginRouteKind,
+    match_plugin_route, match_root_model_router_route, normalize_gemini_model_id,
+    resolve_gemini_native_url, split_request_target, AgentRoute, AgentRouteKind, GatewayRoute,
+    MagpieCompatRoute, MagpieCompatRouteKind, PluginRoute, PluginRouteKind,
 };
 use super::side_stores::{
     record_gemini_sse_stream, record_responses_sse_stream, GeminiShadowSessionKey,
@@ -1633,8 +1633,11 @@ fn agent_model_catalog(
     let mut seen = std::collections::BTreeSet::new();
     let mut models = Vec::new();
     for provider in &effective {
-        if crate::plugins::agent_rt::store::agent_provider_is_model_router(provider, gateway_addrs)
-        {
+        if crate::plugins::agent_rt::store::agent_provider_is_model_router_with_root_compat(
+            provider,
+            gateway_addrs,
+            crate::plugins::store::get_model_router_root_compat(db),
+        ) {
             let live = match live_router_models.as_ref() {
                 Some(live) => live,
                 None => {
@@ -1724,7 +1727,13 @@ async fn route_local_openai_models(
     if let Some(router_provider) = candidates
         .providers
         .iter()
-        .find(|provider| is_model_router_upstream_provider(provider, &gateway_addrs))
+        .find(|provider| {
+            is_model_router_upstream_provider_with_root_compat(
+                provider,
+                &gateway_addrs,
+                root_compat_enabled_for_context(context),
+            )
+        })
     {
         let auth_key = match authenticate_takeover_plugin_provider_api_key(
             context,
@@ -1897,6 +1906,78 @@ fn local_openai_models_aggregate_unsupported_response(
     response
 }
 
+/// Map a gateway rejection error code to the security-audit `auth_outcome`
+/// stored on the request log row.
+pub(super) fn auth_outcome_for_rejection_code(code: &str) -> Option<&'static str> {
+    match code {
+        "invalid_api_key" => Some("rejected_invalid_key"),
+        "api_key_ip_forbidden" => Some("rejected_ip"),
+        "api_key_channel_forbidden" => Some("rejected_channel"),
+        "api_key_tool_forbidden" => Some("rejected_tool"),
+        "remote_auth_required" | "remote_route_forbidden" | "loopback_only" => {
+            Some("rejected_remote_auth")
+        }
+        "api_key_cost_quota_exhausted"
+        | "api_key_request_quota_exhausted"
+        | "api_key_rpm_exhausted"
+        | "api_key_rph_exhausted"
+        | "api_key_rpd_exhausted"
+        | "api_key_tpm_exhausted"
+        | "api_key_concurrency_queue_full"
+        | "api_key_concurrency_queue_timeout" => Some("rejected_quota"),
+        _ => None,
+    }
+}
+
+fn apply_auth_outcome_from_error(response: &mut DebugHttpResponse, error: &str) {
+    if response.auth_outcome.is_none() {
+        if let Some(outcome) = auth_outcome_for_rejection_code(error) {
+            response.auth_outcome = Some(outcome.to_string());
+        }
+    }
+}
+
+fn api_key_display_name(key: &AuthenticatedApiKey) -> Option<String> {
+    let name = key.name.trim();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
+/// Attach the authenticated key's name snapshot and the default auth outcome
+/// to a response. A rejection outcome already recorded on the response wins.
+pub(super) fn apply_plugin_api_key_auth(
+    response: &mut DebugHttpResponse,
+    auth_key: Option<&AuthenticatedApiKey>,
+    default_outcome: Option<&str>,
+) {
+    if let Some(key) = auth_key {
+        if let Some(name) = api_key_display_name(key) {
+            response.api_key_name = Some(name);
+        }
+    }
+    if response.auth_outcome.is_none() {
+        if let Some(outcome) = default_outcome {
+            response.auth_outcome = Some(outcome.to_string());
+        }
+    }
+}
+
+fn apply_magpie_auth_outcome(
+    response: &mut DebugHttpResponse,
+    auth_key: Option<&AuthenticatedApiKey>,
+    request: &DebugHttpRequest,
+    options: &GatewayRequestOptions,
+) {
+    if auth_key.is_some() {
+        apply_plugin_api_key_auth(response, auth_key, Some("api_key"));
+    } else if is_trusted_gateway_host_request(request, options) {
+        apply_plugin_api_key_auth(response, None, Some("host_token"));
+    }
+}
+
 fn server_fail_closed_error(status: u16, error: &str, message: &str) -> DebugHttpResponse {
     let mut response = json_response(
         status,
@@ -1907,6 +1988,7 @@ fn server_fail_closed_error(status: u16, error: &str, message: &str) -> DebugHtt
         message,
     );
     response.error_category = Some(error.to_string());
+    apply_auth_outcome_from_error(&mut response, error);
     response
 }
 
@@ -1921,6 +2003,11 @@ fn is_unauthenticated_probe_request(request: &DebugHttpRequest) -> bool {
         return false;
     }
     if match_plugin_route(&request.path).is_some_and(|route| route.kind == PluginRouteKind::Probe) {
+        return true;
+    }
+    if match_root_model_router_route(&request.path)
+        .is_some_and(|route| route.kind == PluginRouteKind::Probe)
+    {
         return true;
     }
     if match_agent_route(&request.path).is_some_and(|route| route.kind == AgentRouteKind::Probe) {
@@ -2020,9 +2107,20 @@ pub(super) async fn route_request_with_options(
     options: &GatewayRequestOptions,
 ) -> DebugHttpResponse {
     let mut response = route_request_with_options_inner(request, context, options).await;
+    if let Some(peer_ip) = options.peer_ip {
+        response.client_ip = Some(crate::plugins::api_keys::unmap_ip(peer_ip).to_string());
+    }
+    response.user_agent = request_user_agent(request);
+    if response.auth_outcome.is_none() && options.is_loopback_peer {
+        response.auth_outcome = Some("loopback_open".to_string());
+    }
     // Attach the in-flight handle to every response (success or local error)
     // so the streaming writer / observability can advance and finish it.
     if let Some(live) = options.live_request.as_ref() {
+        live.note_auth_outcome(
+            response.auth_outcome.as_deref(),
+            response.api_key_name.as_deref(),
+        );
         response.live_request = Some(live.clone());
     }
     response
@@ -2093,12 +2191,28 @@ async fn route_request_with_options_inner(
     // provider routing, no token accounting, just the JSON-RPC reply.
     if request_path == crate::plugins::tools_mcp::MCP_PATH
         || request_path == crate::plugins::tools_mcp::MCP_ALIAS_PATH
+        || (root_compat_enabled_for_context(context) && request_path == "/mcp")
     {
         return route_plugin_tools_mcp(request, context, options).await;
     }
 
-    if let Some(plugin_route) = match_plugin_route(&request.path) {
-        let response = route_plugin_request(request, context, &plugin_route, options).await;
+    // Root compatibility mode serves the built-in model router on the short
+    // root paths (`/v1`, `/v1beta`) so stock CLIs can point straight at the
+    // gateway. The trusted Bun host token keeps its own Magpie root routes.
+    let plugin_route = match_plugin_route(&request.path).or_else(|| {
+        if root_compat_enabled_for_context(context)
+            && !is_trusted_gateway_host_request(request, options)
+        {
+            match_root_model_router_route(&request.path)
+        } else {
+            None
+        }
+    });
+    if let Some(plugin_route) = plugin_route {
+        // The plugin pipeline's async state machine is large; heap-allocate it
+        // so Windows debug test threads (1 MiB stack) do not overflow.
+        let response =
+            Box::pin(route_plugin_request(request, context, &plugin_route, options)).await;
         // Plugin inference shares the privacy policy; notify once per finished
         // request after its response (including the privacy mapping) is built.
         context.notify_privacy_masked(&response);
@@ -2111,7 +2225,8 @@ async fn route_request_with_options_inner(
     // rules as `/plugin/*`; they must be dispatched before the blanket
     // loopback-only rejection below.
     if let Some(magpie_route) = match_magpie_compat_route(&request.path) {
-        let response = route_magpie_compat_request(request, context, &magpie_route, options).await;
+        let response =
+            Box::pin(route_magpie_compat_request(request, context, &magpie_route, options)).await;
         context.notify_privacy_masked(&response);
         return response;
     }
@@ -2135,6 +2250,7 @@ async fn route_request_with_options_inner(
             "rejected a non-local connection for a loopback-only route",
         );
         response.error_category = Some("remote_route_forbidden".to_string());
+        apply_auth_outcome_from_error(&mut response, "remote_route_forbidden");
         return response;
     }
 
@@ -2575,10 +2691,17 @@ async fn route_to_candidates_are_safe(
     if candidates.providers.is_empty() {
         return false;
     }
+    let root_compat_enabled = crate::plugins::store::get_model_router_root_compat(db);
     let (router_providers, providers): (Vec<_>, Vec<_>) = candidates
         .providers
         .into_iter()
-        .partition(|provider| is_model_router_upstream_provider(provider, gateway_addrs));
+        .partition(|provider| {
+            is_model_router_upstream_provider_with_root_compat(
+                provider,
+                gateway_addrs,
+                root_compat_enabled,
+            )
+        });
     // A model router forwards to its own channels, so each enabled target of
     // the route for `target` must be provably unmasked. The backing provider
     // rows live among the non-router candidates (their CLI ids may be
@@ -2666,9 +2789,17 @@ fn model_router_target_channel_is_safe(
             _ => return false,
         }
     }
+    let root_compat_enabled = crate::plugins::store::get_model_router_root_compat(db);
     candidates
         .iter()
-        .find(|provider| provider_backs_model_route_target(provider, target, gateway_addrs))
+        .find(|provider| {
+            provider_backs_model_route_target(
+                provider,
+                target,
+                gateway_addrs,
+                root_compat_enabled,
+            )
+        })
         .is_some_and(|provider| provider.meta.skip_privacy)
 }
 
@@ -2680,8 +2811,13 @@ fn provider_backs_model_route_target(
     provider: &UpstreamProvider,
     target: &ModelRouteTarget,
     gateway_addrs: &[SocketAddr],
+    root_compat_enabled: bool,
 ) -> bool {
-    if is_model_router_upstream_provider(provider, gateway_addrs) {
+    if is_model_router_upstream_provider_with_root_compat(
+        provider,
+        gateway_addrs,
+        root_compat_enabled,
+    ) {
         return false;
     }
     provider.id == target.provider_id
@@ -2707,6 +2843,7 @@ fn plugin_tools_mcp_tool_forbidden_response() -> DebugHttpResponse {
         "plugin tools MCP endpoint rejected an API key without tool access",
     );
     response.error_category = Some("api_key_tool_forbidden".to_string());
+    apply_auth_outcome_from_error(&mut response, "api_key_tool_forbidden");
     response
 }
 
@@ -2726,7 +2863,7 @@ pub(super) fn authorize_plugin_tools_mcp_key_scope(
     let key = match api_keys.authenticate_configured_key(&request.headers, query.as_deref()) {
         Ok(key) => key,
         Err(_) => {
-            return Err(json_response(
+            let mut response = json_response(
                 401,
                 "Unauthorized",
                 json!({
@@ -2736,11 +2873,15 @@ pub(super) fn authorize_plugin_tools_mcp_key_scope(
                 "plugin-tools-mcp",
                 None,
                 "plugin tools MCP endpoint requested with a missing or invalid API key",
-            ));
+            );
+            apply_auth_outcome_from_error(&mut response, "invalid_api_key");
+            return Err(response);
         }
     };
     if !key.allows_any_tool() {
-        return Err(plugin_tools_mcp_tool_forbidden_response());
+        let mut response = plugin_tools_mcp_tool_forbidden_response();
+        apply_plugin_api_key_auth(&mut response, Some(&key), None);
+        return Err(response);
     }
     Ok(Some(key))
 }
@@ -2758,7 +2899,7 @@ async fn route_plugin_tools_mcp(
     options: &GatewayRequestOptions,
 ) -> DebugHttpResponse {
     if !options.is_loopback_peer && !super::server_fail_closed() {
-        return json_response(
+        let mut response = json_response(
             403,
             "Forbidden",
             json!({
@@ -2769,6 +2910,8 @@ async fn route_plugin_tools_mcp(
             None,
             "plugin tools MCP server rejected a non-loopback connection",
         );
+        apply_auth_outcome_from_error(&mut response, "loopback_only");
+        return response;
     }
     let auth_key =
         match authorize_plugin_tools_mcp_key_scope(request, context, super::server_fail_closed()) {
@@ -2805,6 +2948,9 @@ async fn route_plugin_tools_mcp(
     response.headers = headers;
     response.response_body_bytes = body.len() as u64;
     response.body = body;
+    if auth_key.is_some() {
+        apply_plugin_api_key_auth(&mut response, auth_key.as_ref(), Some("api_key"));
+    }
     response
 }
 
@@ -2828,6 +2974,7 @@ fn plugin_denied_response(
         note,
     );
     response.error_category = Some(error.to_string());
+    apply_auth_outcome_from_error(&mut response, error);
     response
 }
 
@@ -2891,11 +3038,19 @@ pub(super) fn strip_gateway_api_key_query(query: Option<&str>) -> Option<String>
     }
 }
 
+/// Result of authenticating a `/plugin/<provider_id>` request.
+struct PluginApiKeyAuthentication {
+    key: Option<AuthenticatedApiKey>,
+    /// Non-default outcome (e.g. `host_token`); `None` leaves the decision to
+    /// the caller's default (`api_key` when a key was authenticated).
+    outcome: Option<&'static str>,
+}
+
 /// Authenticate a `/plugin/<provider_id>` request against the generated API
 /// keys.
 ///
-/// Returns `Ok(None)` when the switch is off or no plugin manager exists, so
-/// the historical open-loopback behavior is unchanged. A failed lookup or an
+/// Returns no key when the switch is off or no plugin manager exists, so the
+/// historical open-loopback behavior is unchanged. A failed lookup or an
 /// unknown/disabled key is always the same `401`. A valid key that may not use
 /// this single channel is a `403` before any provider work happens, and a key
 /// with its own IP allowlist rejects a non-local peer outside that list.
@@ -2905,15 +3060,21 @@ fn authenticate_plugin_api_key(
     plugin_route: &PluginRoute,
     route: &GatewayRoute,
     options: &GatewayRequestOptions,
-) -> Result<Option<AuthenticatedApiKey>, DebugHttpResponse> {
+) -> Result<PluginApiKeyAuthentication, DebugHttpResponse> {
     let Some(manager) = context.plugin_manager.as_ref() else {
-        return Ok(None);
+        return Ok(PluginApiKeyAuthentication {
+            key: None,
+            outcome: None,
+        });
     };
     // A Magpie page service runs inside the Bun host this process started. It
     // may skip the key check only on the root surface, only over loopback,
     // and only when it did not present a user key of its own.
     if plugin_route.allow_gateway_host_token && is_trusted_gateway_host_request(request, options) {
-        return Ok(None);
+        return Ok(PluginApiKeyAuthentication {
+            key: None,
+            outcome: Some("host_token"),
+        });
     }
     let api_keys = manager.api_keys();
     let require_configured_key =
@@ -2923,7 +3084,7 @@ fn authenticate_plugin_api_key(
         {
             Ok(key) => Some(key),
             Err(_) => {
-                return Err(json_response(
+                let mut response = json_response(
                     401,
                     "Unauthorized",
                     json!({
@@ -2933,7 +3094,9 @@ fn authenticate_plugin_api_key(
                     route.route_name,
                     None,
                     "plugin API key authentication failed",
-                ));
+                );
+                apply_auth_outcome_from_error(&mut response, "invalid_api_key");
+                return Err(response);
             }
         }
     } else {
@@ -2945,7 +3108,7 @@ fn authenticate_plugin_api_key(
         if !is_model_router_provider(&plugin_route.provider_id, None)
             && !key.allows_channel(&plugin_route.provider_id)
         {
-            return Err(json_response(
+            let mut response = json_response(
                 403,
                 "Forbidden",
                 json!({
@@ -2955,7 +3118,10 @@ fn authenticate_plugin_api_key(
                 route.route_name,
                 None,
                 "plugin API key is not allowed to use the requested channel",
-            ));
+            );
+            apply_auth_outcome_from_error(&mut response, "api_key_channel_forbidden");
+            apply_plugin_api_key_auth(&mut response, Some(key), None);
+            return Err(response);
         }
         // The per-key source allowlist only applies to non-local peers;
         // loopback is always exempt so a bad rule cannot lock the user out.
@@ -2974,11 +3140,17 @@ fn authenticate_plugin_api_key(
                     "plugin API key rejected a non-local peer address",
                 );
                 response.error_category = Some("api_key_ip_forbidden".to_string());
+                apply_auth_outcome_from_error(&mut response, "api_key_ip_forbidden");
+                apply_plugin_api_key_auth(&mut response, Some(key), None);
                 return Err(response);
             }
         }
     }
-    Ok(auth_key)
+    let outcome = auth_key.as_ref().map(|_| "api_key");
+    Ok(PluginApiKeyAuthentication {
+        key: auth_key,
+        outcome,
+    })
 }
 
 /// Outcome of the API key quota reservation and rate-limit admission step.
@@ -3070,11 +3242,13 @@ fn finalize_plugin_api_key_limits(
     context: &GatewayRuntimeContext,
     quota_reserved: bool,
     api_key_rate_limit_lease: &mut Option<Box<channel_rate_limit::ChannelRateLimitLease>>,
+    auth_outcome: &str,
 ) {
     let Some(key) = auth_key else {
         return;
     };
     if response.error_category.as_deref() == Some("api_key_channel_forbidden") {
+        apply_plugin_api_key_auth(response, Some(key), None);
         if quota_reserved {
             if let Some(manager) = context.plugin_manager.as_ref() {
                 manager.api_keys().rollback_request_reservation(&key.id);
@@ -3084,6 +3258,7 @@ fn finalize_plugin_api_key_limits(
         return;
     }
     response.api_key_id = Some(key.id.clone());
+    apply_plugin_api_key_auth(response, Some(key), Some(auth_outcome));
     channel_rate_limit::attach_api_key_rate_limit_lease(
         response,
         api_key_rate_limit_lease.take().map(|lease| *lease),
@@ -3167,7 +3342,9 @@ fn authenticate_takeover_plugin_provider_api_key(
     if purpose == TakeoverPluginKeyPurpose::Inference
         && key.channel_scope == ApiKeyAccessScope::None
     {
-        return Err(takeover_plugin_channel_forbidden_response(route, provider));
+        let mut response = takeover_plugin_channel_forbidden_response(route, provider);
+        apply_plugin_api_key_auth(&mut response, Some(&key), None);
+        return Err(response);
     }
     if !is_model_router {
         let channel_allowed = provider
@@ -3175,7 +3352,9 @@ fn authenticate_takeover_plugin_provider_api_key(
             .as_ref()
             .is_some_and(|reference| key.allows_channel(&reference.provider_id));
         if !channel_allowed {
-            return Err(takeover_plugin_channel_forbidden_response(route, provider));
+            let mut response = takeover_plugin_channel_forbidden_response(route, provider);
+            apply_plugin_api_key_auth(&mut response, Some(&key), None);
+            return Err(response);
         }
     }
     Ok(Some(key))
@@ -3221,6 +3400,7 @@ impl<'a> TakeoverPluginApiKeyGuard<'a> {
             self.context,
             self.quota_reserved,
             &mut self.lease,
+            "takeover_api_key",
         );
         self.finalized = true;
     }
@@ -3317,20 +3497,44 @@ pub(super) async fn route_plugin_request(
     // Probes stay unauthenticated so a CLI can verify its base URL before the
     // user configures a key. Every model list and inference route goes through
     // the runtime gate; when key auth is disabled this is one atomic load.
-    let auth_key =
+    let authentication =
         match authenticate_plugin_api_key(context, request, plugin_route, &route, options) {
-            Ok(key) => key,
+            Ok(authentication) => authentication,
             Err(response) => return response,
         };
+    let auth_key = authentication.key;
     // The `key` query parameter has just been consumed as the gateway
     // credential; never forward it upstream or into the Bun plugin host.
     if auth_key.is_some() {
         route.query = strip_gateway_api_key_query(route.query.as_deref());
     }
+    let mut response = Box::pin(route_plugin_request_authenticated(
+        request,
+        context,
+        plugin_route,
+        &route,
+        auth_key.as_ref(),
+        options,
+    ))
+    .await;
+    apply_plugin_api_key_auth(&mut response, auth_key.as_ref(), authentication.outcome);
+    response
+}
+
+/// Post-authentication half of [`route_plugin_request`]: channel scope,
+/// method gate, API key limits, model catalogs and inference.
+async fn route_plugin_request_authenticated(
+    request: &DebugHttpRequest,
+    context: &GatewayRuntimeContext,
+    plugin_route: &PluginRoute,
+    route: &GatewayRoute,
+    auth_key: Option<&AuthenticatedApiKey>,
+    options: &GatewayRequestOptions,
+) -> DebugHttpResponse {
     // A key whose channel scope is `None` may not run any inference. The
     // check runs before route lookup, provider resolution or usage attribution
     // so an unknown model cannot be probed and the rejection is not billed.
-    if auth_key.as_ref().is_some_and(|key| {
+    if auth_key.is_some_and(|key| {
         key.channel_scope == ApiKeyAccessScope::None
             && matches!(
                 plugin_route.kind,
@@ -3338,7 +3542,7 @@ pub(super) async fn route_plugin_request(
             )
     }) {
         return plugin_denied_response(
-            &route,
+            route,
             "api_key_channel_forbidden",
             "This API key is not allowed to use any channel.",
             "plugin API key channel scope denies every inference channel",
@@ -3383,7 +3587,7 @@ pub(super) async fn route_plugin_request(
             options.disable_health_mutation,
         )
     {
-        if let Some(key) = auth_key.as_ref() {
+        if let Some(key) = auth_key {
             match boxed_admit_plugin_api_key_limits(&route, context, key).await {
                 Ok(admission) => {
                     api_key_rate_limit_lease = admission.lease;
@@ -3412,7 +3616,7 @@ pub(super) async fn route_plugin_request(
                     "Proxy gateway was started without database access",
                 );
             };
-            let allowed_channel = auth_key.as_ref().map(|key| {
+            let allowed_channel = auth_key.map(|key| {
                 let key = key.clone();
                 move |provider_id: &str| key.allows_channel(provider_id)
             });
@@ -3562,7 +3766,7 @@ pub(super) async fn route_plugin_request(
                 context,
                 &route,
                 plugin_route,
-                auth_key.as_ref(),
+                auth_key,
                 options,
             )
             .await;
@@ -3582,10 +3786,11 @@ pub(super) async fn route_plugin_request(
             // of recording an `unknown`/0-token row against the key.
             finalize_plugin_api_key_limits(
                 &mut response,
-                auth_key.as_ref(),
+                auth_key,
                 context,
                 api_key_quota_reserved,
                 &mut api_key_rate_limit_lease,
+                "api_key",
             );
             response
         }
@@ -3609,16 +3814,17 @@ pub(super) async fn route_plugin_request(
                 plugin_route,
                 request_type,
                 inbound_format,
-                auth_key.as_ref(),
+                auth_key,
                 options,
             )
             .await;
             finalize_plugin_api_key_limits(
                 &mut response,
-                auth_key.as_ref(),
+                auth_key,
                 context,
                 api_key_quota_reserved,
                 &mut api_key_rate_limit_lease,
+                "api_key",
             );
             response
         }
@@ -3644,6 +3850,7 @@ pub(super) fn magpie_error_response(
         message,
     );
     response.error_category = Some(error.to_string());
+    apply_auth_outcome_from_error(&mut response, error);
     response.cli_key = cli_key;
     response
 }
@@ -3664,13 +3871,7 @@ pub(super) fn magpie_method_not_allowed(allowed: &str) -> DebugHttpResponse {
 /// key (that key must keep its channel and IP scope), and only when it matches
 /// the process-local secret. Non-local peers never qualify, so the token can
 /// never be replayed from the LAN.
-fn is_trusted_gateway_host_request(
-    request: &DebugHttpRequest,
-    options: &GatewayRequestOptions,
-) -> bool {
-    if !options.is_loopback_peer {
-        return false;
-    }
+pub(super) fn request_uses_trusted_gateway_host_token(request: &DebugHttpRequest) -> bool {
     let Some(token) = header_value_ci(&request.headers, "x-ai-toolbox-host-token") else {
         return false;
     };
@@ -3683,6 +3884,13 @@ fn is_trusted_gateway_host_request(
         query.as_deref(),
     )
     .is_none()
+}
+
+pub(super) fn is_trusted_gateway_host_request(
+    request: &DebugHttpRequest,
+    options: &GatewayRequestOptions,
+) -> bool {
+    options.is_loopback_peer && request_uses_trusted_gateway_host_token(request)
 }
 
 /// Authenticate one Magpie root request with the same rules `/plugin/*`
@@ -3971,6 +4179,7 @@ async fn route_magpie_models_request(
         response.body.clear();
         response.response_body_bytes = 0;
     }
+    apply_magpie_auth_outcome(&mut response, auth_key.as_ref(), request, options);
     response
 }
 
@@ -3995,12 +4204,14 @@ fn route_magpie_quotas_request(
         Some(manager) => match gateway_bridge::list_account_summaries(manager) {
             Ok(accounts) => accounts,
             Err(error) => {
-                return magpie_error_response(
+                let mut response = magpie_error_response(
                     502,
                     "accounts_unavailable",
                     &format!("Failed to read the local plugin accounts: {error}"),
                     None,
                 );
+                apply_magpie_auth_outcome(&mut response, auth_key.as_ref(), request, options);
+                return response;
             }
         },
         None => Vec::new(),
@@ -4034,6 +4245,7 @@ fn route_magpie_quotas_request(
         response.body.clear();
         response.response_body_bytes = 0;
     }
+    apply_magpie_auth_outcome(&mut response, auth_key.as_ref(), request, options);
     response
 }
 
@@ -4054,25 +4266,30 @@ fn route_magpie_session_request(
     if !matches!(request.method.as_str(), "GET" | "HEAD") {
         return magpie_method_not_allowed("GET and HEAD");
     }
-    if let Err(response) = authorize_magpie_compat_request(context, request, options) {
-        return response;
-    }
+    let auth_key = match authorize_magpie_compat_request(context, request, options) {
+        Ok(key) => key,
+        Err(response) => return response,
+    };
     let (_, query) = split_request_target(&request.path);
     let Some(session) = magpie_query_param(query.as_deref(), "session") else {
-        return magpie_error_response(
+        let mut response = magpie_error_response(
             400,
             "invalid_session",
             "The 'session' query parameter is required.",
             None,
         );
+        apply_magpie_auth_outcome(&mut response, auth_key.as_ref(), request, options);
+        return response;
     };
     let Some(route) = context.magpie_session_route(&session) else {
-        return magpie_error_response(
+        let mut response = magpie_error_response(
             404,
             "route_not_found",
             "No route was recorded for this session.",
             None,
         );
+        apply_magpie_auth_outcome(&mut response, auth_key.as_ref(), request, options);
+        return response;
     };
     let mut route_value = json!({
         "provider": route.provider,
@@ -4093,6 +4310,7 @@ fn route_magpie_session_request(
         response.body.clear();
         response.response_body_bytes = 0;
     }
+    apply_magpie_auth_outcome(&mut response, auth_key.as_ref(), request, options);
     response
 }
 
@@ -4668,6 +4886,7 @@ pub(super) fn plugin_failure_response(
     );
     response.cli_key = Some(route.cli_key);
     response.error_category = Some(code.to_string());
+    apply_auth_outcome_from_error(&mut response, code);
     response
 }
 
@@ -5910,6 +6129,13 @@ async fn finish_plugin_inference_response(
     response
 }
 
+fn root_compat_enabled_for_context(context: &GatewayRuntimeContext) -> bool {
+    context
+        .plugin_manager
+        .as_ref()
+        .is_some_and(|manager| manager.model_router().root_compat_enabled())
+}
+
 /// Current gateway listening addresses for URL classification. The live
 /// listener comes first, merged with the configured ports and any registered
 /// extra local listeners (single-port public proxy).
@@ -5933,12 +6159,24 @@ fn is_model_router_upstream_provider(
     provider: &UpstreamProvider,
     gateway_addrs: &[SocketAddr],
 ) -> bool {
+    is_model_router_upstream_provider_with_root_compat(provider, gateway_addrs, false)
+}
+
+fn is_model_router_upstream_provider_with_root_compat(
+    provider: &UpstreamProvider,
+    gateway_addrs: &[SocketAddr],
+    root_compat_enabled: bool,
+) -> bool {
     if provider.plugin_provider.as_ref().is_some_and(|reference| {
         is_model_router_provider(&reference.provider_id, Some(&reference.plugin_spec))
     }) {
         return true;
     }
-    super::super::self_loop::is_local_gateway_model_router_url(&provider.base_url, gateway_addrs)
+    super::super::self_loop::is_local_gateway_model_router_url_with_root_compat(
+        &provider.base_url,
+        gateway_addrs,
+        root_compat_enabled,
+    )
 }
 
 pub(super) fn model_router_health_key(
@@ -9396,7 +9634,11 @@ pub(super) async fn forward_to_upstream(
         // plugin host could never resolve. It joins the same request-wide retry
         // budget as every other candidate, and a router-level failure that is
         // retryable may still degrade to the next outer CLI candidate.
-        if is_model_router_upstream_provider(&provider, &gateway_addrs) {
+        if is_model_router_upstream_provider_with_root_compat(
+            &provider,
+            &gateway_addrs,
+            root_compat_enabled_for_context(context),
+        ) {
             let auth_key = match authenticate_takeover_plugin_provider_api_key(
                 context,
                 route,
@@ -9426,6 +9668,11 @@ pub(super) async fn forward_to_upstream(
                         response.provider_id = Some(provider.id.clone());
                         response.provider_name = Some(provider.name.clone());
                         response.requested_model = Some(requested_model.clone());
+                        apply_plugin_api_key_auth(
+                            &mut response,
+                            api_key_guard.auth_key(),
+                            None,
+                        );
                         return *response;
                     }
                     None => {}
@@ -9636,6 +9883,7 @@ pub(super) async fn forward_to_upstream(
                         response.provider_id = Some(provider.id.clone());
                         response.provider_name = Some(provider.name.clone());
                         response.requested_model = Some(requested_model.clone());
+                        apply_plugin_api_key_auth(&mut response, guard.auth_key(), None);
                         return *response;
                     }
                     None => {}
@@ -10672,10 +10920,13 @@ async fn send_upstream_request_inner(
     // back over HTTP.
     if provider.plugin_provider.is_none() {
         let gateway_addrs = gateway_addrs_for_context(context);
-        if let Some(provider_id) = super::super::self_loop::extract_local_gateway_plugin_provider_id(
-            &provider.base_url,
-            &gateway_addrs,
-        ) {
+        if let Some(provider_id) =
+            super::super::self_loop::extract_local_gateway_plugin_provider_id_with_root_compat(
+                &provider.base_url,
+                &gateway_addrs,
+                root_compat_enabled_for_context(context),
+            )
+        {
             provider.plugin_provider = Some(PluginProviderRef {
                 plugin_spec: String::new(),
                 provider_id,
@@ -13638,6 +13889,10 @@ async fn build_gateway_response(
             api_key_rate_limit_lease: None,
             api_key_rate_limit_recorder: None,
             rate_limit_rejection: None,
+            auth_outcome: None,
+            api_key_name: None,
+            client_ip: None,
+            user_agent: None,
             note: format!(
                 "aggregated {} streaming response from provider id={} name={}",
                 aggregate_kind.label(),
@@ -13851,6 +14106,10 @@ async fn build_gateway_response(
             api_key_rate_limit_lease: None,
             api_key_rate_limit_recorder: None,
             rate_limit_rejection: None,
+            auth_outcome: None,
+            api_key_name: None,
+            client_ip: None,
+            user_agent: None,
             note: format!(
                 "streaming forwarded to provider id={} name={}",
                 provider.id, provider.name
@@ -14143,6 +14402,10 @@ async fn build_gateway_response(
         api_key_rate_limit_lease: None,
         api_key_rate_limit_recorder: None,
         rate_limit_rejection: None,
+        auth_outcome: None,
+        api_key_name: None,
+        client_ip: None,
+        user_agent: None,
         note: format!(
             "forwarded to provider id={} name={}",
             provider.id, provider.name
@@ -16895,6 +17158,10 @@ pub(super) fn buffered_gateway_response(
         api_key_rate_limit_lease: None,
         api_key_rate_limit_recorder: None,
         rate_limit_rejection: None,
+        auth_outcome: None,
+        api_key_name: None,
+        client_ip: None,
+        user_agent: None,
         note: format!(
             "forwarded to provider id={} name={}",
             provider.id, provider.name
@@ -30150,6 +30417,10 @@ data: {data}\r\n\r\n"
             api_key_rate_limit_lease: None,
             api_key_rate_limit_recorder: None,
             rate_limit_rejection: None,
+            auth_outcome: None,
+            api_key_name: None,
+            client_ip: None,
+            user_agent: None,
         }
     }
 
@@ -33401,6 +33672,10 @@ data: {data}\r\n\r\n"
             api_key_rate_limit_lease: None,
             api_key_rate_limit_recorder: None,
             rate_limit_rejection: None,
+            auth_outcome: None,
+            api_key_name: None,
+            client_ip: None,
+            user_agent: None,
         };
 
         let error = validate_streaming_first_chunk(&mut response, 1)
@@ -33788,6 +34063,10 @@ data: {data}\r\n\r\n"
             api_key_rate_limit_lease: None,
             api_key_rate_limit_recorder: None,
             rate_limit_rejection: None,
+            auth_outcome: None,
+            api_key_name: None,
+            client_ip: None,
+            user_agent: None,
         };
 
         validate_streaming_first_chunk(&mut response, 1)

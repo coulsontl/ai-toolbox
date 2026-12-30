@@ -49,7 +49,7 @@ pub fn is_gateway_path(path: &str) -> bool {
         || has_prefix("/typesafe")
         || has_prefix("/doubao")
         || has_prefix("/v1beta")
-        || path.starts_with("/mcp/")
+        || has_prefix("/mcp")
         || has_prefix("/agent")
         || path == "/chat/completions"
         || path == "/responses"
@@ -70,17 +70,31 @@ fn gateway_auth_error(status: StatusCode, error_code: &str, message: &str) -> Re
 /// Reject obviously unauthenticated non-local gateway requests before reading
 /// up to 200 MB of request body. The in-process gateway repeats the full
 /// checks; this is an early, cheap gate for server fail-closed mode.
-fn preauthorize_gateway_proxy_request(
+pub(crate) fn preauthorize_gateway_proxy_request(
     state: &AppState,
     method: &str,
     request_target: &str,
     headers: &HeaderMap,
     client_ip: IpAddr,
 ) -> Option<Response> {
-    if !server_fail_closed_enabled()
-        || is_loopback_ip(client_ip)
-        || is_unauthenticated_probe_request(method, request_target)
-    {
+    let is_probe = is_unauthenticated_probe_request(method, request_target);
+    // Unified global IP allowlist (gateway scope) applies before key auth and
+    // honors `exempt_loopback` and `AI_TOOLBOX_IP_WHITELIST_DISABLE`.
+    if !is_probe && !state.security.check_gateway_ip(client_ip) {
+        state.security.record_denied_audit(
+            &state.db,
+            crate::security::DENIED_AUDIT_EVENT_IP_WHITELIST,
+            client_ip,
+            headers,
+            Some(serde_json::json!({ "scope": "gateway" })),
+        );
+        return Some(gateway_auth_error(
+            StatusCode::FORBIDDEN,
+            "api_key_ip_forbidden",
+            "This source address is not allowed to use the gateway.",
+        ));
+    }
+    if !server_fail_closed_enabled() || is_loopback_ip(client_ip) || is_probe {
         return None;
     }
     let invalid_key_message = "A valid plugin API key is required for this endpoint.";

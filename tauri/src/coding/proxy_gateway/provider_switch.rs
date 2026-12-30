@@ -349,14 +349,18 @@ fn provider_needs_gateway_proxy_for_switch<R: Runtime>(
         .unwrap_or("{}");
     let gateway_addrs =
         super::self_loop::configured_and_active_gateway_addrs(db, app);
+    let root_compat_enabled = crate::plugins::store::get_model_router_root_compat(db);
 
-    Ok(provider_protocol::provider_needs_gateway_proxy_with_addrs(
-        cli_key,
-        category,
-        record.get("meta"),
-        settings_config,
-        &gateway_addrs,
-    ))
+    Ok(
+        provider_protocol::provider_needs_gateway_proxy_with_addrs_and_root_compat(
+            cli_key,
+            category,
+            record.get("meta"),
+            settings_config,
+            &gateway_addrs,
+            root_compat_enabled,
+        ),
+    )
 }
 
 /// What a taken-over CLI must do when the user applies a new provider.

@@ -1248,6 +1248,18 @@ pub struct GatewayLiveRequestItem {
     pub first_token_ms: Option<u64>,
     pub attempt_count: u32,
     pub is_streaming: bool,
+    /// Normalized client IP (`IPv4-mapped IPv6` unmapped). `None` until the
+    /// transport layer knows the peer address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_ip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_agent: Option<String>,
+    /// Authentication outcome (`api_key`, `loopback_open`, `rejected_*`, …).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_outcome: Option<String>,
+    /// Name snapshot of the API key that authenticated the request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1511,6 +1523,9 @@ pub struct GatewayRequestLogFilters {
     /// a terminal event to the client).
     #[serde(default)]
     pub only_failed: Option<bool>,
+    /// Case-insensitive fuzzy search across client IP and API key name.
+    #[serde(default)]
+    pub search: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1586,6 +1601,14 @@ pub struct GatewayRequestLogItem {
     /// locally rejected requests that never routed to a provider.
     #[serde(default)]
     pub error_category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_ip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_outcome: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_name: Option<String>,
     pub created_at: DateTime<Utc>,
     pub duration_ms: u64,
     pub input_tokens: u64,
@@ -1885,6 +1908,18 @@ pub struct GatewayRequestLogSummary {
     /// takeover routes and on requests served while key auth is disabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key_id: Option<String>,
+    /// Normalized client IP (`IPv4-mapped IPv6` unmapped).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_ip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_agent: Option<String>,
+    /// Authentication outcome (`api_key`, `takeover_api_key`, `host_token`,
+    /// `loopback_open`, or `rejected_*`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_outcome: Option<String>,
+    /// Name snapshot of the API key that authenticated the request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_name: Option<String>,
 }
 
 /// How a streaming gateway response actually ended for the client.

@@ -468,7 +468,11 @@
           "auxRouteError": "Auxiliary route error",
           "pricingTier": "Context billing tier",
           "requestedModel": "Requested model",
-          "upstreamModel": "Upstream model"
+          "upstreamModel": "Upstream model",
+          "sourceIp": "Source IP",
+          "authOutcome": "Auth result",
+          "apiKey": "API key",
+          "userAgent": "Client UA"
         },
         "detailTabs": {
           "record": "Record",
@@ -480,6 +484,7 @@
           "allCli": "All CLIs",
           "providerPlaceholder": "Search provider",
           "modelPlaceholder": "Search model",
+          "searchPlaceholder": "Search IP / API key",
           "excludeModelList": "Hide model list requests",
           "onlyFailed": "Failed only",
           "dateRange": "Date range",
@@ -680,6 +685,20 @@
           "waiting": "The upstream request is sent; waiting for the first byte (model thinking time counts here).",
           "streaming": "The first chunk arrived; upstream content is streaming.",
           "retrying": "This attempt failed; backing off or switching to the next provider."
+        },
+        "clientIpHint": "Source IP: {{ip}}",
+        "clientIpHintWithAgent": "Source IP: {{ip}} · Client UA: {{userAgent}}",
+        "authOutcome": {
+          "apiKey": "Gateway API key",
+          "takeoverApiKey": "Takeover API key",
+          "hostToken": "Host token",
+          "loopbackOpen": "Loopback (no auth)",
+          "rejectedInvalidKey": "Rejected · Invalid key",
+          "rejectedIp": "Rejected · IP not allowlisted",
+          "rejectedChannel": "Rejected · Channel not allowed",
+          "rejectedTool": "Rejected · Tool not allowed",
+          "rejectedRemoteAuth": "Rejected · Remote auth failed",
+          "rejectedQuota": "Rejected · Quota exceeded"
         }
       },
       "requestRateHint": "RPM counts requests entering the gateway for the selected CLI in the last 60 seconds. It refreshes every 5 seconds, is independent of the date filter, and excludes local session imports.",
@@ -8768,6 +8787,9 @@
         "endpointAnthropic": "Anthropic Messages (Claude)",
         "endpointGemini": "Gemini Native",
         "endpointHint": "Prefer \"Add to CLI\" to write an endpoint into a CLI automatically.",
+        "endpointHintRootCompat": "Root path compatibility is on: the original `/plugin/model-router/*` endpoints still work, and tool MCP is also available at `/mcp`.",
+        "rootCompat": "Root path compatibility",
+        "rootCompatHelp": "When enabled, direct endpoints switch to short root paths (OpenAI `/v1`, Anthropic root, Gemini `/v1beta`) for third-party clients that only accept a root URL. The original `/plugin/model-router/*` endpoints keep working; tool MCP is also available at `/mcp` while `/mcp/plugins` stays compatible.",
         "copyEndpointLabel": "Copy {{label}} endpoint",
         "strategy": "Default load balancing",
         "sticky": "Default session stickiness",
@@ -9162,7 +9184,84 @@
       "loadFailed": "Failed to load logs: {{error}}",
       "clearConfirmTitle": "Clear diagnostic logs",
       "clearConfirmContent": "Clear the in-memory plugin host logs?",
-      "autoRefreshHint": "Diagnostic logs refresh every 5 seconds while this page is visible"
+      "autoRefreshHint": "Diagnostic logs refresh every 5 seconds while this page is visible",
+      "tabs": {
+        "ariaLabel": "Diagnostic log views",
+        "runtime": "Runtime logs",
+        "security": "Security audit"
+      },
+      "security": {
+        "count": "{{count}} entries",
+        "refresh": "Refresh audit log",
+        "copy": "Copy audit log",
+        "copied": "Audit log copied",
+        "copyFailed": "Failed to copy audit log: {{error}}",
+        "loadFailed": "Failed to load security audit: {{error}}",
+        "searchPlaceholder": "Search IP, actor, event or target",
+        "empty": "No security audit events yet",
+        "emptyFiltered": "No security audit events match the current filters",
+        "autoRefreshHint": "Security audit is read-only and refreshes silently every 15 seconds while this page is visible",
+        "categoryAriaLabel": "Event category",
+        "categories": {
+          "all": "All",
+          "panel": "Panel sign-in",
+          "access": "Access control",
+          "keys_gateway": "Keys & gateway",
+          "system": "System & plugins"
+        },
+        "columns": {
+          "time": "Time",
+          "outcome": "Result",
+          "event": "Event",
+          "clientIp": "Source IP",
+          "subject": "Actor / Target & details"
+        },
+        "events": {
+          "panel": {
+            "setup": "Panel password set up",
+            "login": "Panel sign-in",
+            "loginLocked": "Panel sign-in locked",
+            "logout": "Panel sign-out",
+            "changePassword": "Panel password changed"
+          },
+          "security": {
+            "ipWhitelistUpdated": "IP allowlist updated",
+            "ipWhitelistDenied": "Access denied by IP allowlist",
+            "panelEntryUpdated": "Panel entry path updated",
+            "panelEntryDenied": "Access denied by panel entry"
+          },
+          "apiKey": {
+            "create": "API key created",
+            "update": "API key updated",
+            "rotate": "API key rotated",
+            "delete": "API key deleted",
+            "reveal": "API key revealed",
+            "authToggled": "API key auth toggled",
+            "networkAccessUpdated": "Network access updated"
+          },
+          "gateway": {
+            "rootCompatUpdated": "Gateway root-path compatibility updated"
+          },
+          "backup": {
+            "restore": "Backup restored"
+          },
+          "plugin": {
+            "install": "Plugin installed",
+            "uninstall": "Plugin uninstalled"
+          },
+          "controlApi": {
+            "approval": "Control API approval"
+          }
+        },
+        "outcomes": {
+          "success": "Success",
+          "approved": "Approved",
+          "failed": "Failed",
+          "denied": "Denied",
+          "locked": "Locked",
+          "timeout": "Timeout"
+        }
+      }
     },
     "providerCard": {
       "badge": "Plugin",
@@ -9448,6 +9547,7 @@
         "mcpEndpoints": "MCP tool endpoint",
         "mcpEndpointLabel": "MCP tools",
         "mcpEndpointHint": "Use this URL as the MCP client (Streamable HTTP) endpoint together with the key above. On desktop, /mcp/plugins only accepts loopback calls; in a headless server deployment it can be reached through the public URL with the API key.",
+        "mcpEndpointHintRootCompat": "Root path compatibility is on: the original `/mcp/plugins` endpoint remains available.",
         "mcpEndpointUnavailable": "No MCP endpoint is available yet. Start the local gateway first.",
         "toolsOnlyNotice": "This key only grants access to MCP tools; model routing endpoints are disabled.",
         "noScopeNotice": "This key grants access to neither models nor tools. Edit the key to change its access scope.",
@@ -9458,6 +9558,7 @@
         "endpointLoadFailed": "Failed to load endpoints: {{error}}",
         "endpointUnavailable": "No endpoint is available yet. Configure and enable models on the Model Routing page first.",
         "endpointHint": "Point a third-party client at one of these endpoints and use the key above.",
+        "endpointHintRootCompat": "Root path compatibility is on: the original `/plugin/model-router/*` endpoints remain available.",
         "lanEndpoints": "LAN endpoints",
         "lanEndpointHint": "Available only while non-local access is on; loopback 127.0.0.1 / ::1 always works.",
         "copyEndpoint": "Copy {{label}} endpoint",
@@ -11360,6 +11461,64 @@
       "emptyUrl": "Paste a callback URL first",
       "success": "Callback URL submitted; authorization is completing.",
       "failed": "Failed to submit callback URL"
+    },
+    "security": {
+      "title": "Panel & access security",
+      "subtitle": "Configure source IP allowlisting and a dedicated panel entry path.",
+      "refresh": "Refresh",
+      "loadFailed": "Failed to load security settings: {{error}}",
+      "loadRetry": "Retry",
+      "saveFailed": "Save failed",
+      "statusEnabled": "Enabled",
+      "statusDisabled": "Off",
+      "statusDisabledByEnv": "Temporarily disabled by env",
+      "ipWhitelist": {
+        "title": "Global IP allowlist",
+        "enableLabel": "Enable global IP allowlist",
+        "enableHint": "When enabled, only source IPs matching the allowlist rules can access the selected scope; loopback can be exempted.",
+        "exemptLoopbackLabel": "Exempt local loopback (127.0.0.1 / ::1)",
+        "exemptLoopbackHint": "Behind a reverse proxy, configure AI_TOOLBOX_TRUSTED_PROXIES first; otherwise the detected source IP may be the proxy's.",
+        "trustedProxiesNotConfigured": "AI_TOOLBOX_TRUSTED_PROXIES is not configured: behind a reverse proxy the allowlist may see the proxy address as the source IP.",
+        "scopeLabel": "Scope",
+        "scopeAll": "Panel and gateway API",
+        "scopePanel": "Panel only",
+        "scopeGateway": "Gateway API only",
+        "rulesTitle": "Add allowlist rule",
+        "currentIp": "Detected IP:",
+        "addCurrentIp": "Add current IP",
+        "cidrPlaceholder": "IP or CIDR (e.g. 192.168.1.0/24)",
+        "remarkPlaceholder": "Remark (optional)",
+        "addRule": "Add",
+        "ruleCidrRequired": "Enter an IP or CIDR",
+        "ruleDuplicate": "This rule is already in the allowlist",
+        "ruleDelete": "Remove rule",
+        "rulesEmpty": "No allowlist rules yet",
+        "rulesEmptyWarning": "The allowlist is enabled with no rules; saving will reject all access not exempted.",
+        "envDisableHint": "Emergency override: set AI_TOOLBOX_IP_WHITELIST_DISABLE=1 and restart the server to temporarily disable the allowlist.",
+        "save": "Save allowlist settings",
+        "saved": "Allowlist settings saved.",
+        "wouldLockOut": "Save rejected: the current IP is not covered by the new allowlist and would lose panel access. Add the current IP or enable the loopback exemption first."
+      },
+      "panelEntry": {
+        "title": "Panel security entry",
+        "enableLabel": "Enable secure entry path",
+        "enableHint": "Panel pages and login endpoints return 404 unless accessed through the dedicated entry; model APIs and /health are unaffected.",
+        "pathLabel": "Entry path",
+        "pathPlaceholder": "6-64 letters, digits, underscores or hyphens",
+        "pathHint": "Use 6–64 characters from letters, digits, underscore (_) and hyphen (-); reserved paths are not allowed.",
+        "generate": "Generate",
+        "save": "Save",
+        "saved": "Entry settings saved.",
+        "emptyPath": "Enter an entry path",
+        "invalidFormat": "Path must be 6–64 letters, digits, underscores or hyphens",
+        "reservedPath": "This path is reserved by the system; choose another",
+        "previewLabel": "Dedicated entry URL",
+        "previewHint": "Once enabled, open the panel through this URL.",
+        "copy": "Copy entry URL",
+        "copied": "Copied",
+        "copyFailed": "Failed to copy entry URL",
+        "envDisableHint": "Emergency override: set AI_TOOLBOX_PANEL_ENTRY_DISABLE=1 and restart the server to temporarily disable the entry path."
+      }
     }
   },
   "desktopApp": {

@@ -964,6 +964,17 @@ pub fn agent_provider_is_model_router(
     provider: &AgentProviderRecord,
     gateway_addrs: &[SocketAddr],
 ) -> bool {
+    agent_provider_is_model_router_with_root_compat(provider, gateway_addrs, false)
+}
+
+/// Root-compat aware variant of [`agent_provider_is_model_router`]. With the
+/// switch enabled, a local gateway root path (`/`, `/v1`, `/v1beta`) counts as
+/// the built-in model router.
+pub fn agent_provider_is_model_router_with_root_compat(
+    provider: &AgentProviderRecord,
+    gateway_addrs: &[SocketAddr],
+    root_compat_enabled: bool,
+) -> bool {
     if provider
         .plugin_provider_id
         .as_deref()
@@ -995,9 +1006,10 @@ pub fn agent_provider_is_model_router(
             return true;
         }
     }
-    crate::coding::proxy_gateway::self_loop::is_local_gateway_model_router_url(
+    crate::coding::proxy_gateway::self_loop::is_local_gateway_model_router_url_with_root_compat(
         &provider.base_url,
         gateway_addrs,
+        root_compat_enabled,
     )
 }
 
@@ -1058,7 +1070,11 @@ pub fn gateway_provider_models_json(
     plugin_manager: Option<&crate::plugins::PluginManagerState>,
     gateway_addrs: &[SocketAddr],
 ) -> Result<Vec<Value>, String> {
-    if !agent_provider_is_model_router(provider, gateway_addrs) {
+    if !agent_provider_is_model_router_with_root_compat(
+        provider,
+        gateway_addrs,
+        crate::plugins::store::get_model_router_root_compat(db),
+    ) {
         return Ok(provider
             .models
             .iter()
@@ -2905,6 +2921,79 @@ mod tests {
         )
         .unwrap();
         let models = gateway_provider_models_json(&db, &linked, None, &addrs).unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0]["id"], "live");
+    }
+
+    #[test]
+    fn root_compat_recognizes_local_short_root_paths_as_model_router() {
+        let addrs: Vec<SocketAddr> = vec!["127.0.0.1:37123".parse().unwrap()];
+        let record = |base_url: &str| AgentProviderRecord {
+            base_url: base_url.to_string(),
+            ..AgentProviderRecord::default()
+        };
+
+        for url in [
+            "http://127.0.0.1:37123",
+            "http://127.0.0.1:37123/v1",
+            "http://127.0.0.1:37123/v1beta",
+            "http://localhost:37123/v1beta##",
+        ] {
+            assert!(!agent_provider_is_model_router(&record(url), &addrs), "{url}");
+            assert!(
+                agent_provider_is_model_router_with_root_compat(&record(url), &addrs, true),
+                "{url}"
+            );
+        }
+
+        for rejected in [
+            "http://127.0.0.1:37123/openai/v1",
+            "http://127.0.0.1:37123/anthropic",
+            "http://127.0.0.1:37123/mcp",
+            "http://127.0.0.1:37123/v1/chat/completions",
+            "http://192.0.2.10:37123/v1",
+        ] {
+            assert!(
+                !agent_provider_is_model_router_with_root_compat(&record(rejected), &addrs, true),
+                "{rejected}"
+            );
+        }
+    }
+
+    #[test]
+    fn gateway_provider_models_json_honors_root_compat_for_local_root_urls() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        crate::plugins::model_router::upsert_model_route(
+            &db,
+            crate::plugins::model_router::PluginModelRouteUpsertInput {
+                model_id: "live".to_string(),
+                targets: Some(vec![crate::plugins::model_router::ModelRouteTargetInput {
+                    provider_id: "demo-target".to_string(),
+                    target_model: "upstream-model".to_string(),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let addrs: Vec<SocketAddr> = vec!["127.0.0.1:37123".parse().unwrap()];
+        let mut input = provider_input("Root", "openai_chat", "snapshot", &["snapshot"]);
+        input.base_url = "http://127.0.0.1:37123/v1".to_string();
+        let provider = create_agent_provider(&db, "agent_demo", &input).unwrap();
+
+        let models = gateway_provider_models_json(&db, &provider, None, &addrs).unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0]["id"], "snapshot");
+
+        crate::plugins::store::set_model_router_settings_with_root_compat(
+            &db,
+            "adaptive",
+            "disabled",
+            1800,
+            Some(true),
+        )
+        .unwrap();
+        let models = gateway_provider_models_json(&db, &provider, None, &addrs).unwrap();
         assert_eq!(models.len(), 1);
         assert_eq!(models[0]["id"], "live");
     }

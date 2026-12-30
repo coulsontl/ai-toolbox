@@ -349,6 +349,15 @@ pub(super) async fn handle_upgrade_with_limit(
     let started_at = Utc::now();
     let started = Instant::now();
     let connection_id = uuid::Uuid::new_v4().to_string();
+    let client_ip = stream
+        .peer_addr()
+        .ok()
+        .map(|addr| crate::plugins::api_keys::unmap_ip(addr.ip()).to_string());
+    let loopback_peer = stream
+        .peer_addr()
+        .ok()
+        .is_some_and(|addr| crate::plugins::api_keys::is_loopback_ip(addr.ip()));
+    let user_agent = super::http_io::request_user_agent(&request);
     let initial_frames = std::mem::take(&mut request.body);
     let mut handshake_request = Request::builder()
         .method(request.method.as_str())
@@ -655,6 +664,9 @@ pub(super) async fn handle_upgrade_with_limit(
                         apply_mapping,
                         attempts,
                         pending_bytes_limit_for_message_limit(max_message_bytes),
+                        client_ip,
+                        user_agent,
+                        loopback_peer,
                     )
                     .await;
                 }
@@ -802,6 +814,13 @@ async fn write_handshake_failure(
         .to_string(),
     );
     response.upstream_status_code = failure.upstream_status;
+    let peer_ip = stream.peer_addr().ok().map(|addr| addr.ip());
+    response.client_ip = peer_ip
+        .map(|ip| crate::plugins::api_keys::unmap_ip(ip).to_string());
+    response.user_agent = super::http_io::request_user_agent(request);
+    if peer_ip.is_some_and(crate::plugins::api_keys::is_loopback_ip) {
+        response.auth_outcome = Some("loopback_open".to_string());
+    }
     response.provider_attempts = failure.attempts.clone();
     response.attempt_count = failure.attempts.len() as u32;
     response.provider_attempt_count = failure
@@ -2085,6 +2104,9 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
     apply_mapping: bool,
     handshake_attempts: Vec<GatewayProviderAttempt>,
     max_pending_bytes: usize,
+    client_ip: Option<String>,
+    user_agent: Option<String>,
+    loopback_peer: bool,
 ) -> io::Result<()> {
     // The pinned provider decides for the whole connection whether privacy is
     // enforced. `privacy.begin` still runs for a skip provider so `block` rules
@@ -2535,6 +2557,11 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                             &upstream_url,
                             requested_model.clone(),
                         );
+                        response.client_ip = client_ip.clone();
+                        response.user_agent = user_agent.clone();
+                        if loopback_peer {
+                            response.auth_outcome = Some("loopback_open".to_string());
+                        }
                         // Every business `response.create` turn gets its own
                         // live row (warmup/handshake traffic does not). The id
                         // feeds observability's usage-id fallback, so the live
@@ -2560,7 +2587,15 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                                     transport: GatewayRequestTransport::Websocket,
                                     phase: GatewayLiveRequestPhase::Waiting,
                                     is_streaming: true,
+                                    client_ip: client_ip.clone(),
+                                    user_agent: user_agent.clone(),
                                 }));
+                            if let Some(live) = response.live_request.as_ref() {
+                                live.note_auth_outcome(
+                                    response.auth_outcome.as_deref(),
+                                    response.api_key_name.as_deref(),
+                                );
+                            }
                         }
                         // A block rejection never reached the provider, so it
                         // must not be reported as an intentional skip.
@@ -3000,6 +3035,12 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                                 &upstream_url,
                                 None,
                             );
+                            oversized_response.client_ip = client_ip.clone();
+                            oversized_response.user_agent = user_agent.clone();
+                            if loopback_peer {
+                                oversized_response.auth_outcome =
+                                    Some("loopback_open".to_string());
+                            }
                             oversized_response.stream_outcome = GatewayStreamOutcome::Failed;
                             oversized_response.error_category =
                                 Some("request_body_too_large".to_string());

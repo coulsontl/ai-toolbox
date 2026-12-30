@@ -562,15 +562,48 @@ export interface ModelRouterEndpoints {
   gemini: string;
 }
 
+/** Path the unified model-router entry is mounted under. */
+const MODEL_ROUTER_PATH_SUFFIX = '/plugin/model-router';
+
+/**
+ * Reduce the resolved model-router base URL to the host root the gateway is
+ * mounted under. A reverse-proxy sub-path (`/ai-toolbox`) is kept so root
+ * compatibility endpoints share the same public prefix.
+ */
+function resolveModelRouterRootBase(routerBase: string): string | null {
+  const stripped = routerBase.endsWith(MODEL_ROUTER_PATH_SUFFIX)
+    ? routerBase.slice(0, -MODEL_ROUTER_PATH_SUFFIX.length)
+    : routerBase;
+  if (!stripped) {
+    return '';
+  }
+  if (stripped.startsWith('/') && !stripped.startsWith('//')) {
+    return stripped.replace(/\/+$/, '');
+  }
+  try {
+    const parsed = new URL(stripped);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+    const pathname = parsed.pathname.replace(/\/+$/, '');
+    return `${parsed.origin}${pathname}`;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Split `.../plugin/model-router/v1` into the three protocol entry points.
  *
  * The gateway routes OpenAI Chat/Responses under `/v1`, Anthropic Messages at
- * the plugin root, and Gemini native under `/v1beta`.
+ * the plugin root, and Gemini native under `/v1beta`. With
+ * `rootCompatEnabled` the same three entry points are derived from the host
+ * root instead (`/v1`, `/`, `/v1beta`), keeping any reverse-proxy sub-path.
  */
 export function deriveModelRouterEndpoints(
   endpointUrl: string | null | undefined,
   publicUrl?: string | null,
+  rootCompatEnabled = false,
 ): ModelRouterEndpoints | null {
   const trimmed = applyPublicUrl(endpointUrl, publicUrl).trim().replace(/\/+$/, '');
   if (!trimmed) {
@@ -579,6 +612,17 @@ export function deriveModelRouterEndpoints(
   const base = trimmed.endsWith('/v1') ? trimmed.slice(0, -3) : trimmed;
   if (!base) {
     return null;
+  }
+  if (rootCompatEnabled) {
+    const rootBase = resolveModelRouterRootBase(base);
+    if (rootBase === null) {
+      return null;
+    }
+    return {
+      openai: `${rootBase}/v1`,
+      anthropic: rootBase || '/',
+      gemini: `${rootBase}/v1beta`,
+    };
   }
   return {
     openai: `${base}/v1`,

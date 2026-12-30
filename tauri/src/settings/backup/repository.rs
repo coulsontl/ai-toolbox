@@ -853,6 +853,7 @@ pub async fn restore_from_repository(
         &mut archive,
         skip_cli_custom_roots,
         plugin_conflict_policy,
+        super::restore::RestoreSourceKind::Git,
         super::restore::PendingRestoreSource::Bytes(bytes),
     )
     .await

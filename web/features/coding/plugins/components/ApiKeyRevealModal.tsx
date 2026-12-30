@@ -81,10 +81,11 @@ const ApiKeyRevealModal: React.FC<ApiKeyRevealModalProps> = ({
 
   const showModelEndpoints = channelScope !== 'none';
   const showToolEndpoints = toolScope !== 'none';
+  const rootCompatEnabled = Boolean(settings?.rootCompatEnabled);
 
   const endpoints = React.useMemo(
-    () => deriveModelRouterEndpoints(settings?.endpointUrl, publicUrl),
-    [settings?.endpointUrl, publicUrl],
+    () => deriveModelRouterEndpoints(settings?.endpointUrl, publicUrl, rootCompatEnabled),
+    [publicUrl, rootCompatEnabled, settings?.endpointUrl],
   );
 
   const mcpEndpoint = React.useMemo(
@@ -92,13 +93,16 @@ const ApiKeyRevealModal: React.FC<ApiKeyRevealModalProps> = ({
       settings?.endpointUrl,
       publicUrl,
       gatewayListenPort,
+      rootCompatEnabled,
     ),
-    [gatewayListenPort, publicUrl, settings?.endpointUrl],
+    [gatewayListenPort, publicUrl, rootCompatEnabled, settings?.endpointUrl],
   );
 
   const lanEndpoints = React.useMemo(
-    () => (allowRemote ? deriveLanModelRouterEndpoints(lanAddresses, gatewayListenPort) : []),
-    [allowRemote, gatewayListenPort, lanAddresses],
+    () => (allowRemote
+      ? deriveLanModelRouterEndpoints(lanAddresses, gatewayListenPort, rootCompatEnabled)
+      : []),
+    [allowRemote, gatewayListenPort, lanAddresses, rootCompatEnabled],
   );
 
   const copyValue = async (value: string, successText: string) => {
@@ -280,6 +284,11 @@ const ApiKeyRevealModal: React.FC<ApiKeyRevealModalProps> = ({
                 <span className={modalStyles.sectionHint}>
                   {t('plugins.apiKeys.reveal.endpointHint')}
                 </span>
+                {rootCompatEnabled ? (
+                  <span className={modalStyles.sectionHint}>
+                    {t('plugins.apiKeys.reveal.endpointHintRootCompat')}
+                  </span>
+                ) : null}
               </div>
             ) : null}
 
@@ -292,6 +301,11 @@ const ApiKeyRevealModal: React.FC<ApiKeyRevealModalProps> = ({
                 <span className={modalStyles.sectionHint}>
                   {t('plugins.apiKeys.reveal.mcpEndpointHint')}
                 </span>
+                {rootCompatEnabled ? (
+                  <span className={modalStyles.sectionHint}>
+                    {t('plugins.apiKeys.reveal.mcpEndpointHintRootCompat')}
+                  </span>
+                ) : null}
                 {toolScope === 'selected' && allowedToolNames.length > 0 ? (
                   <span className={modalStyles.sectionHint}>
                     {t('plugins.apiKeys.reveal.allowedToolsHint', {
@@ -336,6 +350,11 @@ const ApiKeyRevealModal: React.FC<ApiKeyRevealModalProps> = ({
             <span className={modalStyles.sectionHint}>
               {t('plugins.apiKeys.reveal.lanEndpointHint')}
             </span>
+            {rootCompatEnabled ? (
+              <span className={modalStyles.sectionHint}>
+                {t('plugins.apiKeys.reveal.endpointHintRootCompat')}
+              </span>
+            ) : null}
           </div>
         ) : null}
 

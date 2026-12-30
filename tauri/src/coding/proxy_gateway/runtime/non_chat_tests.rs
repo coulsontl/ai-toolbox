@@ -6178,3 +6178,85 @@ fn plugin_video_task_record_binds_the_serving_account() {
     assert_eq!(task.api_key_id.as_deref(), Some("api-key-1"));
     assert_eq!(task.account_key.as_deref(), Some("account-b"));
 }
+
+
+#[test]
+fn root_compat_serves_embeddings_through_the_model_router_with_api_key_attribution() {
+    let upstream = spawn_mock_upstream(vec![json_reply(
+        "200 OK",
+        r#"{"object":"list","data":[{"object":"embedding","embedding":[0.1],"index":0}],"model":"vendor-embed","usage":{"prompt_tokens":3,"total_tokens":3}}"#,
+    )]);
+    let (_dir, db, context) = setup();
+    let channel_id = create_channel(
+        &db,
+        "Embeddings Channel",
+        "openai-embeddings",
+        &upstream.base_url,
+        "sk-embed-root",
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
+    install_route(
+        &db,
+        "embed-route",
+        "embedding",
+        vec![route_target("target-embed", &channel_id, "vendor-embed", 0)],
+    );
+    let (key_id, secret) = create_scoped_key(
+        &db,
+        "embed key",
+        ApiKeyAccessScope::Selected,
+        &[channel_id.as_str()],
+    );
+    enable_api_key_auth(&db, &context);
+    crate::plugins::store::set_model_router_settings_with_root_compat(
+        &db,
+        "adaptive",
+        "disabled",
+        1800,
+        Some(true),
+    )
+    .unwrap();
+    context
+        .plugin_manager
+        .as_ref()
+        .expect("plugin manager")
+        .model_router()
+        .set_root_compat_enabled(true);
+
+    let unauthorized = send(
+        &context,
+        debug_request(
+            "/v1/embeddings",
+            &json!({"model": "embed-route", "input": "hello"}),
+        ),
+    );
+    assert_eq!(unauthorized.status_code, 401);
+
+    let request = with_bearer(
+        debug_request(
+            "/v1/embeddings",
+            &json!({"model": "embed-route", "input": "hello"}),
+        ),
+        &secret,
+    );
+    let response = send(&context, request);
+    assert_eq!(
+        response.status_code,
+        200,
+        "{}",
+        String::from_utf8_lossy(&response.body)
+    );
+    let body = response_json(&response);
+    assert_eq!(body["data"][0]["embedding"], json!([0.1]));
+    assert_eq!(response.route_name, "plugin");
+    assert_eq!(response.provider_id.as_deref(), Some(channel_id.as_str()));
+    assert_eq!(response.requested_model.as_deref(), Some("embed-route"));
+    assert_eq!(response.upstream_model_id.as_deref(), Some("vendor-embed"));
+    assert_eq!(response.api_key_id.as_deref(), Some(key_id.as_str()));
+    let captured = upstream.last_request();
+    assert_eq!(captured.target, "/v1/embeddings");
+    assert_eq!(captured.json()["model"], "vendor-embed");
+}

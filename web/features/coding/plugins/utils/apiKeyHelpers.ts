@@ -294,11 +294,14 @@ export interface LanModelRouterEndpoints {
 
 /**
  * Build the three client endpoints for every LAN address. Blank and duplicate
- * addresses are dropped; an unusable port yields no endpoints.
+ * addresses are dropped; an unusable port yields no endpoints. With
+ * `rootCompatEnabled` the endpoints sit directly on the host root instead of
+ * `/plugin/model-router`.
  */
 export const deriveLanModelRouterEndpoints = (
   lanAddresses: string[],
   port: number,
+  rootCompatEnabled = false,
 ): LanModelRouterEndpoints[] => {
   if (!Number.isFinite(port) || port <= 0) {
     return [];
@@ -311,7 +314,9 @@ export const deriveLanModelRouterEndpoints = (
       continue;
     }
     seen.add(address);
-    const base = `http://${address}:${port}/plugin/model-router`;
+    const base = rootCompatEnabled
+      ? `http://${address}:${port}`
+      : `http://${address}:${port}/plugin/model-router`;
     endpoints.push({
       address,
       openai: `${base}/v1`,
@@ -348,23 +353,26 @@ const resolveDialableOrigin = (endpointUrl: string | null | undefined): string =
 /**
  * Derive the `/mcp/plugins` endpoint clients should call. A configured public
  * URL (headless / reverse-proxy deployments) wins; otherwise use the gateway
- * origin behind the model router endpoint, then the gateway listen port.
+ * origin behind the model router endpoint, then the gateway listen port. With
+ * `rootCompatEnabled` the short `/mcp` endpoint is returned instead.
  */
 export const derivePluginToolsMcpEndpoint = (
   modelRouterEndpointUrl: string | null | undefined,
   publicUrl: string | null | undefined,
   listenPort: number,
+  rootCompatEnabled = false,
 ): string | null => {
+  const mcpPath = rootCompatEnabled ? '/mcp' : '/mcp/plugins';
   const publicBase = normalizePublicBaseUrl(publicUrl);
   if (publicBase) {
-    return `${publicBase}/mcp/plugins`;
+    return `${publicBase}${mcpPath}`;
   }
   const origin = resolveDialableOrigin(modelRouterEndpointUrl);
   if (origin) {
-    return `${origin}/mcp/plugins`;
+    return `${origin}${mcpPath}`;
   }
   if (Number.isFinite(listenPort) && listenPort > 0) {
-    return `http://127.0.0.1:${listenPort}/mcp/plugins`;
+    return `http://127.0.0.1:${listenPort}${mcpPath}`;
   }
   return null;
 };

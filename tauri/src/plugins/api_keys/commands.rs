@@ -205,9 +205,147 @@ fn reset_api_key_rate_limit_state(manager: &PluginManagerState, id: &str) -> Res
     manager.api_keys().rate_limiter().reset_channel(id, None)
 }
 
+fn record_api_key_audit(db: &SqliteDbState, event_type: &str, key_id: &str, key_name: &str) {
+    record_api_key_audit_with_detail(db, event_type, key_id, json!({ "name": key_name }));
+}
+
+fn record_api_key_audit_with_detail(
+    db: &SqliteDbState,
+    event_type: &str,
+    key_id: &str,
+    detail_json: serde_json::Value,
+) {
+    crate::db::security_audit::record_security_audit_event(
+        db,
+        crate::db::security_audit::SecurityAuditEvent {
+            event_type: event_type.to_string(),
+            actor: None,
+            client_ip: None,
+            user_agent: None,
+            target: Some(key_id.to_string()),
+            outcome: "success".to_string(),
+            detail_json: Some(detail_json),
+        },
+    );
+}
+
+fn record_api_key_global_audit(
+    db: &SqliteDbState,
+    event_type: &str,
+    detail_json: serde_json::Value,
+) {
+    record_api_key_audit_with_detail(db, event_type, "global", detail_json);
+}
+
+fn create_api_key_with_audit(
+    manager: &PluginManagerState,
+    input: CreatePluginApiKeyInput,
+) -> Result<(super::types::PluginApiKeyRecord, String), String> {
+    let db = manager.db();
+    let (record, secret_key) = store::create_api_key(db, input)?;
+    record_api_key_audit(db, "api_key.create", &record.id, &record.name);
+    refresh_runtime(manager)?;
+    Ok((record, secret_key))
+}
+
+fn update_api_key_with_audit(
+    manager: &PluginManagerState,
+    input: UpdatePluginApiKeyInput,
+) -> Result<super::types::PluginApiKeyRecord, String> {
+    let db = manager.db();
+    // `input.rate_limit == None` keeps the stored config untouched, so only a
+    // save that carries a rate limit needs the previous value for diffing.
+    let rate_limit_touched = input.rate_limit.is_some();
+    let previous_rate_limit = if rate_limit_touched {
+        store::get_api_key(db, input.id.trim())?.and_then(|record| record.rate_limit)
+    } else {
+        None
+    };
+    let record = store::update_api_key(db, input)?;
+    record_api_key_audit_with_detail(
+        db,
+        "api_key.update",
+        &record.id,
+        json!({
+            "name": record.name,
+            "enabled": record.enabled,
+            "channelScope": record.effective_channel_scope(),
+            "toolScope": record.effective_tool_scope(),
+        }),
+    );
+    refresh_runtime(manager)?;
+    if rate_limit_touched {
+        apply_api_key_rate_limit_save(
+            manager,
+            &record.id,
+            previous_rate_limit.as_ref(),
+            record.rate_limit.as_ref(),
+        );
+    }
+    Ok(record)
+}
+
+fn reveal_api_key_with_audit(
+    manager: &PluginManagerState,
+    id: &str,
+) -> Result<String, String> {
+    let db = manager.db();
+    let record = store::get_api_key(db, id.trim())?
+        .ok_or_else(|| format!("API key '{}' was not found", id.trim()))?;
+    // Never put the plaintext secret or its preview into the audit detail.
+    record_api_key_audit(db, "api_key.reveal", &record.id, &record.name);
+    Ok(record.key)
+}
+
+fn set_api_key_auth_enabled_with_audit(
+    db: &SqliteDbState,
+    enabled: bool,
+) -> Result<crate::plugins::types::PluginSettings, String> {
+    let settings = plugin_store::set_api_key_auth_enabled(db, enabled)?;
+    record_api_key_global_audit(
+        db,
+        "api_key.auth_toggled",
+        json!({ "enabled": settings.api_key_auth_enabled }),
+    );
+    Ok(settings)
+}
+
+fn set_api_key_network_access_with_audit(
+    db: &SqliteDbState,
+    allow_remote: bool,
+    allowed_ips: Vec<String>,
+) -> Result<crate::plugins::types::PluginSettings, String> {
+    let settings = plugin_store::set_api_key_network_access(db, allow_remote, allowed_ips)?;
+    record_api_key_global_audit(
+        db,
+        "api_key.network_access_updated",
+        json!({
+            "allowRemote": settings.api_key_allow_remote,
+            "allowedIpCount": settings.api_key_allowed_ips.len(),
+        }),
+    );
+    Ok(settings)
+}
+
+fn rotate_api_key_with_audit(
+    manager: &PluginManagerState,
+    id: &str,
+) -> Result<(super::types::PluginApiKeyRecord, String), String> {
+    let db = manager.db();
+    let (record, secret_key) = store::rotate_api_key(db, id.trim())?;
+    record_api_key_audit(db, "api_key.rotate", &record.id, &record.name);
+    refresh_runtime(manager)?;
+    Ok((record, secret_key))
+}
+
 fn delete_api_key_with_runtime(manager: &PluginManagerState, id: &str) -> Result<(), String> {
     let id = id.trim().to_string();
-    store::delete_api_key(manager.db(), &id)?;
+    let db = manager.db();
+    let existing = store::get_api_key(db, &id)?;
+    store::delete_api_key(db, &id)?;
+    if let Some(record) = existing {
+        record_api_key_audit(db, "api_key.delete", &record.id, &record.name);
+    }
     refresh_runtime(manager)?;
     manager.api_keys().remove_key_runtime_state(&id);
     Ok(())
@@ -240,7 +378,7 @@ pub async fn plugins_set_api_key_auth_enabled(
 ) -> Result<PluginApiKeyListResponse, String> {
     let db = manager.db().clone();
     let current = plugin_store::get_plugin_settings(&db)?;
-    let settings = plugin_store::set_api_key_auth_enabled(&db, enabled)?;
+    let settings = set_api_key_auth_enabled_with_audit(&db, enabled)?;
     refresh_runtime(&manager)?;
 
     if !enabled {
@@ -294,7 +432,7 @@ pub async fn plugins_set_api_key_network_access(
                 .to_string(),
         );
     }
-    let settings = plugin_store::set_api_key_network_access(
+    let settings = set_api_key_network_access_with_audit(
         &db,
         next_allow_remote,
         next_allowed_ips,
@@ -333,8 +471,7 @@ pub fn plugins_create_api_key(
     input: CreatePluginApiKeyInput,
 ) -> Result<PluginApiKeyCreatedView, String> {
     let db = manager.db();
-    let (record, secret_key) = store::create_api_key(db, input)?;
-    refresh_runtime(&manager)?;
+    let (record, secret_key) = create_api_key_with_audit(&manager, input)?;
     let item = view_for(db, &record)?;
     let _ = app.emit(API_KEYS_CHANGED_EVENT, json!({ "id": record.id }));
     Ok(PluginApiKeyCreatedView { item, secret_key })
@@ -347,24 +484,7 @@ pub fn plugins_update_api_key(
     input: UpdatePluginApiKeyInput,
 ) -> Result<PluginApiKeyView, String> {
     let db = manager.db();
-    // `input.rate_limit == None` keeps the stored config untouched, so only a
-    // save that carries a rate limit needs the previous value for diffing.
-    let rate_limit_touched = input.rate_limit.is_some();
-    let previous_rate_limit = if rate_limit_touched {
-        store::get_api_key(db, input.id.trim())?.and_then(|record| record.rate_limit)
-    } else {
-        None
-    };
-    let record = store::update_api_key(db, input)?;
-    refresh_runtime(&manager)?;
-    if rate_limit_touched {
-        apply_api_key_rate_limit_save(
-            &manager,
-            &record.id,
-            previous_rate_limit.as_ref(),
-            record.rate_limit.as_ref(),
-        );
-    }
+    let record = update_api_key_with_audit(&manager, input)?;
     let item = view_for(db, &record)?;
     let _ = app.emit(API_KEYS_CHANGED_EVENT, json!({ "id": record.id }));
     Ok(item)
@@ -392,8 +512,7 @@ pub fn plugins_rotate_api_key(
     id: String,
 ) -> Result<PluginApiKeyCreatedView, String> {
     let db = manager.db();
-    let (record, secret_key) = store::rotate_api_key(db, id.trim())?;
-    refresh_runtime(&manager)?;
+    let (record, secret_key) = rotate_api_key_with_audit(&manager, &id)?;
     let item = view_for(db, &record)?;
     let _ = app.emit(API_KEYS_CHANGED_EVENT, json!({ "id": record.id }));
     Ok(PluginApiKeyCreatedView { item, secret_key })
@@ -416,9 +535,7 @@ pub fn plugins_reveal_api_key(
     manager: State<'_, PluginManagerState>,
     id: String,
 ) -> Result<String, String> {
-    let record = store::get_api_key(manager.db(), id.trim())?
-        .ok_or_else(|| format!("API key '{}' was not found", id.trim()))?;
-    Ok(record.key)
+    reveal_api_key_with_audit(&manager, &id)
 }
 
 #[ai_toolbox_rpc_macros::command]
@@ -853,5 +970,150 @@ mod tests {
             0
         );
         assert!(!status.exhausted);
+    }
+
+    #[test]
+    fn api_key_write_operations_record_security_audit_without_secrets() {
+        let (_dir, db, manager) = test_manager();
+
+        let (created, create_secret) = create_api_key_with_audit(
+            &manager,
+            CreatePluginApiKeyInput {
+                name: "Audited key".to_string(),
+                ..Default::default()
+            },
+        )
+        .expect("create key");
+        let (rotated, rotate_secret) =
+            rotate_api_key_with_audit(&manager, &created.id).expect("rotate key");
+        assert_eq!(rotated.id, created.id);
+        assert_eq!(rotated.name, "Audited key");
+        delete_api_key_with_runtime(&manager, &created.id).expect("delete key");
+
+        let records = crate::db::security_audit::list_recent_security_audit_events(&db, 10)
+            .expect("list security audit events");
+        let event_types: Vec<&str> = records
+            .iter()
+            .map(|record| record.event_type.as_str())
+            .collect();
+        assert_eq!(
+            event_types,
+            vec!["api_key.delete", "api_key.rotate", "api_key.create"]
+        );
+        for record in &records {
+            assert_eq!(record.target.as_deref(), Some(created.id.as_str()));
+            assert_eq!(record.outcome, "success");
+            assert_eq!(
+                record.detail_json,
+                Some(json!({ "name": "Audited key" }))
+            );
+        }
+        let serialized = serde_json::to_string(&records).expect("serialize audit records");
+        assert!(!serialized.contains(&create_secret));
+        assert!(!serialized.contains(&rotate_secret));
+        assert!(!serialized.contains(&api_key_prefix(&create_secret)));
+        assert!(!serialized.contains(&api_key_prefix(&rotate_secret)));
+    }
+
+    #[test]
+    fn api_key_update_reveal_and_global_toggles_record_audit_without_secrets() {
+        let (_dir, db, manager) = test_manager();
+        let (created, secret) = store::create_api_key(
+            &db,
+            CreatePluginApiKeyInput {
+                name: "Original".to_string(),
+                ..Default::default()
+            },
+        )
+        .expect("create key");
+
+        let updated = update_api_key_with_audit(
+            &manager,
+            UpdatePluginApiKeyInput {
+                id: created.id.clone(),
+                name: Some("Renamed".to_string()),
+                enabled: Some(false),
+                channel_scope: Some(ApiKeyAccessScope::None),
+                tool_scope: Some(ApiKeyAccessScope::None),
+                ..Default::default()
+            },
+        )
+        .expect("update key");
+        assert_eq!(updated.name, "Renamed");
+        assert!(!updated.enabled);
+
+        let revealed = reveal_api_key_with_audit(&manager, &created.id).expect("reveal key");
+        assert_eq!(revealed, secret);
+
+        let settings = set_api_key_auth_enabled_with_audit(&db, true).expect("enable auth");
+        assert!(settings.api_key_auth_enabled);
+        let settings = set_api_key_network_access_with_audit(
+            &db,
+            true,
+            vec!["192.168.1.0/24".to_string()],
+        )
+        .expect("network access");
+        assert!(settings.api_key_allow_remote);
+        assert_eq!(settings.api_key_allowed_ips.len(), 1);
+
+        let records = crate::db::security_audit::list_recent_security_audit_events(&db, 10)
+            .expect("list security audit events");
+        let event_types: Vec<&str> = records
+            .iter()
+            .map(|record| record.event_type.as_str())
+            .collect();
+        assert_eq!(
+            event_types,
+            vec![
+                "api_key.network_access_updated",
+                "api_key.auth_toggled",
+                "api_key.reveal",
+                "api_key.update",
+            ]
+        );
+
+        let update_record = records
+            .iter()
+            .find(|record| record.event_type == "api_key.update")
+            .expect("update event");
+        assert_eq!(update_record.target.as_deref(), Some(created.id.as_str()));
+        assert_eq!(update_record.outcome, "success");
+        assert_eq!(
+            update_record.detail_json,
+            Some(json!({
+                "name": "Renamed",
+                "enabled": false,
+                "channelScope": "none",
+                "toolScope": "none",
+            }))
+        );
+
+        let reveal_record = records
+            .iter()
+            .find(|record| record.event_type == "api_key.reveal")
+            .expect("reveal event");
+        assert_eq!(reveal_record.target.as_deref(), Some(created.id.as_str()));
+        assert_eq!(reveal_record.detail_json, Some(json!({ "name": "Renamed" })));
+
+        let auth_record = records
+            .iter()
+            .find(|record| record.event_type == "api_key.auth_toggled")
+            .expect("auth event");
+        assert_eq!(auth_record.target.as_deref(), Some("global"));
+        assert_eq!(auth_record.detail_json, Some(json!({ "enabled": true })));
+
+        let network_record = records
+            .iter()
+            .find(|record| record.event_type == "api_key.network_access_updated")
+            .expect("network access event");
+        assert_eq!(network_record.target.as_deref(), Some("global"));
+        assert_eq!(
+            network_record.detail_json,
+            Some(json!({ "allowRemote": true, "allowedIpCount": 1 }))
+        );
+
+        let serialized = serde_json::to_string(&records).expect("serialize audit records");
+        assert!(!serialized.contains(&secret));
+        assert!(!serialized.contains(&api_key_prefix(&secret)));
     }
 }

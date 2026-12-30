@@ -377,6 +377,42 @@ test('derivePluginToolsMcpEndpoint derives the /mcp/plugins endpoint from settin
   assert.equal(derivePluginToolsMcpEndpoint('', '', 0), null);
   assert.equal(derivePluginToolsMcpEndpoint('not a url', '', 0), null);
   assert.equal(derivePluginToolsMcpEndpoint(null, null, Number.NaN), null);
+  // Root compatibility mode serves MCP at `/mcp` instead of `/mcp/plugins`.
+  assert.equal(
+    derivePluginToolsMcpEndpoint(
+      'http://127.0.0.1:8765/plugin/model-router/v1',
+      '',
+      8765,
+      true,
+    ),
+    'http://127.0.0.1:8765/mcp',
+  );
+  assert.equal(
+    derivePluginToolsMcpEndpoint(
+      'http://0.0.0.0:8787/plugin/model-router/v1',
+      null,
+      0,
+      true,
+    ),
+    'http://127.0.0.1:8787/mcp',
+  );
+  assert.equal(
+    derivePluginToolsMcpEndpoint('', 'https://box.example.com/ai-toolbox/', 0, true),
+    'https://box.example.com/ai-toolbox/mcp',
+  );
+  assert.equal(
+    derivePluginToolsMcpEndpoint('', '', 9000, true),
+    'http://127.0.0.1:9000/mcp',
+  );
+  assert.equal(
+    derivePluginToolsMcpEndpoint(
+      'http://127.0.0.1:8765/plugin/model-router/v1',
+      '',
+      8765,
+      false,
+    ),
+    'http://127.0.0.1:8765/mcp/plugins',
+  );
 });
 
 test('parseAllowedIpsInput splits on newlines and ASCII/Chinese separators', () => {
@@ -424,6 +460,29 @@ test('deriveLanModelRouterEndpoints builds three protocol URLs per LAN address',
       },
     ],
   );
+  // Root compatibility mode drops the `/plugin/model-router` prefix.
+  assert.deepEqual(
+    deriveLanModelRouterEndpoints(
+      [' 192.168.31.3 ', '192.168.31.3', '10.0.0.8'],
+      8765,
+      true,
+    ),
+    [
+      {
+        address: '192.168.31.3',
+        openai: 'http://192.168.31.3:8765/v1',
+        anthropic: 'http://192.168.31.3:8765',
+        gemini: 'http://192.168.31.3:8765/v1beta',
+      },
+      {
+        address: '10.0.0.8',
+        openai: 'http://10.0.0.8:8765/v1',
+        anthropic: 'http://10.0.0.8:8765',
+        gemini: 'http://10.0.0.8:8765/v1beta',
+      },
+    ],
+  );
+  assert.deepEqual(deriveLanModelRouterEndpoints(['192.168.31.3'], 0, true), []);
 });
 
 test('formatCompactTokenCount compacts large counters and keeps small ones exact', () => {

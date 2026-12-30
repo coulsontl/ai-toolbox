@@ -10,6 +10,7 @@ export * from './desktopAppApi';
 export * from './proxyPoolApi';
 export * from './paseoApi';
 export * from './proxyGatewayApi';
+export * from './panelSecurityApi';
 export * from './backupApi';
 export * from './opencodeApi';
 export * from '../features/coding/image/services/imageApi';
