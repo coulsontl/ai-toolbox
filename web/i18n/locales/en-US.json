@@ -10475,7 +10475,7 @@
         "timeoutUnit": "s",
         "timeoutHint": "Maximum wait time for a single challenge solve, from 10 to 180 seconds.",
         "proxy": "Connection proxy",
-        "proxyHint": "Used only when connecting to the solving service URL from this machine (supports HTTP / HTTPS / SOCKS5). It does not override a task's own proxy and is not sent to the solving service. Follow app proxy follows Settings → Network Proxy (controlled by “Plugin runtime → Follow app proxy”).",
+        "proxyHint": "Used only when connecting to the solving service URL from this machine (supports HTTP / HTTPS / SOCKS5). It does not override a task's own proxy and is not sent to the solving service.",
         "baseUrlInvalid": "Service URL must be a valid address starting with http:// or https://",
         "timeoutInvalid": "Per-solve timeout must be an integer between 10 and 180 seconds",
         "apiKeyRequired": "The protocol templates reference the API token variable; enter an API token",

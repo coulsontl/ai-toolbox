@@ -10472,7 +10472,7 @@
         "timeoutUnit": "秒",
         "timeoutHint": "单次验证求解的最长等待时间，范围为 10–180 秒。",
         "proxy": "连接代理",
-        "proxyHint": "仅用于本机连接求解服务地址（支持 HTTP / HTTPS / SOCKS5），不会影响任务自身的网络代理，也不会将该代理发送给求解服务方；默认跟随应用代理（受「插件运行环境 → 跟随应用代理」控制）。",
+        "proxyHint": "仅用于本机连接求解服务地址（支持 HTTP / HTTPS / SOCKS5），不会影响任务自身的网络代理，也不会将该代理发送给求解服务方。",
         "baseUrlInvalid": "服务地址必须是 http:// 或 https:// 开头的有效地址",
         "timeoutInvalid": "单次求解超时必须是 10–180 之间的整数秒",
         "apiKeyRequired": "协议模板引用了 API 令牌变量，请填写 API 令牌",
