@@ -381,7 +381,13 @@ pub enum RecordRequestSummaryOutcome {
     /// Row inserted/upgraded. `request_id` is the final SQLite primary key and must
     /// also be used as the JSONL `trace_id` so list/detail lookup stays consistent
     /// even when a collision fallback key is chosen.
-    Written { request_id: String, collision: bool },
+    Written {
+        request_id: String,
+        collision: bool,
+        /// Exact cost of the written row in USD, used for real-time API key
+        /// cost quota write-back.
+        total_cost_usd: Decimal,
+    },
     /// Summary already exists with identical semantics but still lacks a JSONL
     /// detail locator. Observability may retry detail attachment without recounting.
     NeedsDetail { request_id: String },
@@ -670,6 +676,7 @@ pub fn record_request_summary(
         Ok(RecordRequestSummaryOutcome::Written {
             request_id,
             collision,
+            total_cost_usd: costs.total(),
         })
     })
 }
@@ -6082,7 +6089,8 @@ mod tests {
                 .expect("first write"),
             RecordRequestSummaryOutcome::Written {
                 request_id,
-                collision: false
+                collision: false,
+                ..
             } if request_id == "SESSION:codex:p1:resp_1"
         ));
         let second_outcome = record_request_summary(&db, &ProxyGatewaySettings::default(), &second)
@@ -6091,6 +6099,7 @@ mod tests {
             RecordRequestSummaryOutcome::Written {
                 request_id,
                 collision,
+                ..
             } => {
                 assert!(collision);
                 assert!(request_id.starts_with("SESSION:codex:p1:resp_1:collision:"));
@@ -6200,7 +6209,8 @@ mod tests {
                 .expect("first summary write"),
             RecordRequestSummaryOutcome::Written {
                 request_id,
-                collision: false
+                collision: false,
+                ..
             } if request_id == "SESSION:msg_half_write"
         ));
 

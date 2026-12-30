@@ -1635,6 +1635,36 @@ export interface PluginApiKeyUsageSummary {
 export type PluginApiKeyAccessScope = 'all' | 'selected' | 'none';
 
 /**
+ * Per-key rate limit configuration. Unlike channel rate limits there is no
+ * scope: the limits apply to the key itself. Zero / null fields are unlimited.
+ */
+export interface ApiKeyRateLimitConfig {
+  windowMode?: RateLimitWindowMode;
+  rpm?: number | null;
+  rph?: number | null;
+  rpd?: number | null;
+  tpm?: number | null;
+  maxConcurrent?: number | null;
+  queueSize?: number | null;
+  queueTimeoutMs?: number | null;
+}
+
+/** Live limit / quota status of one API key. */
+export interface PluginApiKeyLimitStatus {
+  apiKeyId: string;
+  configured: boolean;
+  exhausted: boolean;
+  rateLimitConfig?: ApiKeyRateLimitConfig | null;
+  rateLimit?: ChannelRateLimitStatus | null;
+  totalCostUsd: string;
+  maxTotalCostUsd?: string | null;
+  costQuotaExhausted: boolean;
+  totalRequests: number;
+  maxTotalRequests?: number | null;
+  requestQuotaExhausted: boolean;
+}
+
+/**
  * One frontend-facing API key row. The plaintext secret is deliberately absent:
  * it only leaves the backend on creation, rotation and the explicit reveal call.
  */
@@ -1656,6 +1686,12 @@ export interface PluginApiKeyView {
   allowedToolNames: string[];
   /** Source IPs / CIDR networks this key may connect from; empty means any. */
   allowedIps: string[];
+  /** Per-key rate limit configuration; missing/null disables limiting. */
+  rateLimit?: ApiKeyRateLimitConfig | null;
+  /** Total cost quota in USD; missing/null/0 means unlimited. */
+  maxTotalCostUsd?: string | null;
+  /** Total request quota; missing/null/0 means unlimited. */
+  maxTotalRequests?: number | null;
   createdAt: string;
   updatedAt: string;
   usage: PluginApiKeyUsageSummary;
@@ -1721,6 +1757,12 @@ export interface CreatePluginApiKeyInput {
   allowedToolNames?: string[];
   /** Source IPs / CIDR networks; omit or pass `[]` for no extra restriction. */
   allowedIps?: string[];
+  /** Per-key rate limits; omit/null or an all-null object means unlimited. */
+  rateLimit?: ApiKeyRateLimitConfig | null;
+  /** Total cost quota in USD; omit/null/empty means unlimited. */
+  maxTotalCostUsd?: string | null;
+  /** Total request quota; omit/null/0 means unlimited. */
+  maxTotalRequests?: number | null;
   enabled?: boolean;
 }
 
@@ -1736,6 +1778,15 @@ export interface UpdatePluginApiKeyInput {
   allowedToolNames?: string[];
   /** `[]` clears a previously stored per-key allowlist. */
   allowedIps?: string[];
+  /**
+   * Explicit all-null object (with `windowMode`) clears stored rate limits;
+   * omitted/null keeps the stored configuration.
+   */
+  rateLimit?: ApiKeyRateLimitConfig | null;
+  /** Empty string clears a previously stored total cost quota. */
+  maxTotalCostUsd?: string | null;
+  /** `0` clears a previously stored total request quota. */
+  maxTotalRequests?: number | null;
   enabled?: boolean;
 }
 
@@ -2505,6 +2556,16 @@ export const getPluginApiKeyUsage = (
   range?: PluginApiKeyUsageRange,
 ): Promise<PluginApiKeyUsageDetail> =>
   invoke<PluginApiKeyUsageDetail>('plugins_get_api_key_usage', { id, range });
+
+/** Read the live rate limit and total quota status of one API key. */
+export const getPluginApiKeyLimitStatus = (
+  id: string,
+): Promise<PluginApiKeyLimitStatus> =>
+  invoke<PluginApiKeyLimitStatus>('plugins_get_api_key_limit_status', { id });
+
+/** Reset the live rate limit counters of one API key. */
+export const resetPluginApiKeyRateLimit = (id: string): Promise<void> =>
+  invoke<void>('plugins_reset_api_key_rate_limit', { id });
 
 // ---- custom channels -------------------------------------------------------
 

@@ -7,7 +7,9 @@ use std::net::TcpListener;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use chrono::Utc;
 use futures_util::StreamExt;
+use rust_decimal::Decimal;
 use serde_json::{json, Value};
 
 use super::channel_rate_limit;
@@ -19,6 +21,10 @@ use crate::coding::proxy_gateway::types::ProxyGatewaySettings;
 use crate::db::helpers::db_put;
 use crate::db::schema::DbTable;
 use crate::db::SqliteDbState;
+use crate::plugins::api_keys::store::create_api_key;
+use crate::plugins::api_keys::types::{
+    ApiKeyAccessScope, ApiKeyRateLimitConfig, CreatePluginApiKeyInput,
+};
 use crate::plugins::channel_rate_limit::{
     account_subject_key, credential_subject_key, ChannelModelRateLimitRule, ChannelRateLimitConfig,
     ChannelRateLimitStatus, RateLimitScope, RateLimitWindowMode,
@@ -2978,4 +2984,936 @@ async fn sticky_prefer_previous_channel_does_not_pin_busy_channel_when_ready_exi
 #[tokio::test]
 async fn sticky_prefer_previous_within_priority_does_not_pin_busy_channel_when_ready_exists() {
     assert_sticky_mode_does_not_pin_busy_channel("prefer_previous_within_priority").await;
+}
+
+// ---- API key rate limit & quota regressions --------------------------------
+
+fn create_test_api_key(
+    db: &SqliteDbState,
+    name: &str,
+    channel_scope: ApiKeyAccessScope,
+    allowed_channels: &[&str],
+    rate_limit: Option<ApiKeyRateLimitConfig>,
+    max_total_requests: Option<u64>,
+    max_total_cost_usd: Option<&str>,
+) -> (String, String) {
+    let (record, secret) = create_api_key(
+        db,
+        CreatePluginApiKeyInput {
+            name: name.to_string(),
+            channel_scope: Some(channel_scope),
+            allowed_channel_ids: Some(
+                allowed_channels
+                    .iter()
+                    .map(|channel| channel.to_string())
+                    .collect(),
+            ),
+            rate_limit,
+            max_total_requests,
+            max_total_cost_usd: max_total_cost_usd.map(str::to_string),
+            ..CreatePluginApiKeyInput::default()
+        },
+    )
+    .expect("create API key");
+    (record.id, secret)
+}
+
+fn api_key_rate_limit_config(
+    configure: impl FnOnce(&mut ApiKeyRateLimitConfig),
+) -> ApiKeyRateLimitConfig {
+    let mut config = ApiKeyRateLimitConfig::default();
+    configure(&mut config);
+    config
+}
+
+fn enable_api_key_auth(db: &SqliteDbState, context: &GatewayRuntimeContext) {
+    store::set_api_key_auth_enabled(db, true).expect("enable API key auth");
+    manager(context)
+        .api_keys()
+        .refresh(db)
+        .expect("refresh API keys");
+}
+
+fn with_api_key(mut request: DebugHttpRequest, secret: &str) -> DebugHttpRequest {
+    request
+        .headers
+        .retain(|(name, _)| !name.eq_ignore_ascii_case("authorization"));
+    request.headers.push((
+        "Authorization".to_string(),
+        format!("Bearer {secret}"),
+    ));
+    request
+}
+
+fn api_key_status(
+    context: &GatewayRuntimeContext,
+    key_id: &str,
+    config: &ChannelRateLimitConfig,
+) -> ChannelRateLimitStatus {
+    manager(context)
+        .api_keys()
+        .rate_limiter()
+        .get_channel_status(key_id, Some(config), &[])
+}
+
+fn api_key_rpm_current(
+    context: &GatewayRuntimeContext,
+    key_id: &str,
+    config: &ChannelRateLimitConfig,
+) -> u64 {
+    api_key_status(context, key_id, config)
+        .overall
+        .and_then(|overall| overall.rpm)
+        .map(|rpm| rpm.current)
+        .unwrap_or(0)
+}
+
+fn api_key_tpm_current(
+    context: &GatewayRuntimeContext,
+    key_id: &str,
+    config: &ChannelRateLimitConfig,
+) -> u64 {
+    api_key_status(context, key_id, config)
+        .overall
+        .and_then(|overall| overall.tpm)
+        .map(|tpm| tpm.current)
+        .unwrap_or(0)
+}
+
+fn api_key_concurrency_counts(
+    context: &GatewayRuntimeContext,
+    key_id: &str,
+    config: &ChannelRateLimitConfig,
+) -> (u32, u32) {
+    api_key_status(context, key_id, config)
+        .overall
+        .and_then(|overall| overall.concurrency)
+        .map(|concurrency| (concurrency.in_flight, concurrency.waiting))
+        .unwrap_or((0, 0))
+}
+
+fn channel_rpm_current(
+    context: &GatewayRuntimeContext,
+    channel_id: &str,
+    config: &ChannelRateLimitConfig,
+) -> u64 {
+    channel_status(context, channel_id, config)
+        .overall
+        .and_then(|overall| overall.rpm)
+        .map(|rpm| rpm.current)
+        .unwrap_or(0)
+}
+
+async fn wait_for_api_key_concurrency(
+    context: &GatewayRuntimeContext,
+    key_id: &str,
+    config: &ChannelRateLimitConfig,
+    expected: (u32, u32),
+    what: &str,
+) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let actual = api_key_concurrency_counts(context, key_id, config);
+        if actual == expected {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {what}: API key concurrency was {actual:?}, expected {expected:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn assert_api_key_rate_limit_response(response: &DebugHttpResponse, code: &str) {
+    assert_eq!(
+        response.status_code,
+        429,
+        "expected local 429, body: {}",
+        String::from_utf8_lossy(&response.body)
+    );
+    assert_eq!(response.error_category.as_deref(), Some(code));
+    assert!(
+        response.api_key_id.is_none(),
+        "an API key rejection must not be attributed"
+    );
+    assert!(response.rate_limit_rejection.is_some());
+    let retry_after = response
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("retry-after"))
+        .map(|(_, value)| value.as_str())
+        .expect("Retry-After header");
+    assert!(
+        retry_after.parse::<u64>().expect("numeric Retry-After") >= 1,
+        "Retry-After must be positive: {retry_after}"
+    );
+    let body: Value = serde_json::from_slice(&response.body).expect("json body");
+    assert_eq!(body["error"]["code"], code);
+    assert_eq!(body["error"]["type"], "rate_limit_error");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("API key "),
+        "message must use the API key wording: {}",
+        body["error"]["message"]
+    );
+}
+
+fn assert_api_key_quota_response(response: &DebugHttpResponse, code: &str) {
+    assert_eq!(
+        response.status_code,
+        429,
+        "expected local 429, body: {}",
+        String::from_utf8_lossy(&response.body)
+    );
+    assert_eq!(response.error_category.as_deref(), Some(code));
+    assert!(
+        response.api_key_id.is_none(),
+        "a quota rejection must not be attributed"
+    );
+    assert!(
+        !response
+            .headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("retry-after")),
+        "a quota rejection must not send Retry-After"
+    );
+    let body: Value = serde_json::from_slice(&response.body).expect("json body");
+    assert_eq!(body["error"]["code"], code);
+    assert_eq!(body["error"]["type"], "insufficient_quota");
+    assert!(body["error"]["message"]
+        .as_str()
+        .unwrap_or_default()
+        .starts_with("API key "));
+}
+
+fn insert_model_pricing(db: &SqliteDbState, model_id: &str, input_cost: &str, output_cost: &str) {
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO model_pricing (
+                model_id, display_name, input_cost_per_million, output_cost_per_million,
+                cache_read_cost_per_million, cache_creation_cost_per_million
+            ) VALUES (?1, ?1, ?2, ?3, '0', '0')
+            ON CONFLICT(model_id) DO UPDATE SET
+                input_cost_per_million = excluded.input_cost_per_million,
+                output_cost_per_million = excluded.output_cost_per_million,
+                cache_read_cost_per_million = excluded.cache_read_cost_per_million,
+                cache_creation_cost_per_million = excluded.cache_creation_cost_per_million,
+                context_tiers = '[]'",
+            rusqlite::params![model_id, input_cost, output_cost],
+        )
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+    })
+    .expect("insert model pricing");
+}
+
+fn stored_api_key_cost(db: &SqliteDbState, key_id: &str) -> Decimal {
+    let stored: String = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT total_cost_usd FROM proxy_request_logs WHERE api_key_id = ?1",
+                rusqlite::params![key_id],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())
+        })
+        .expect("stored request cost");
+    Decimal::from_str_exact(&stored).expect("decimal cost")
+}
+
+#[test]
+fn api_key_rpm_rejects_second_request_and_exemptions_do_not_consume_quota() {
+    let (_dir, db, context) = setup();
+    let channel_config = channel_rate_limit_config(RateLimitScope::Channel, |config| {
+        config.rpm = Some(10);
+    });
+    let (base_url, captured) = spawn_scripted_chat_upstream(scripted_ok_replies(4));
+    let channel_id =
+        create_custom_channel(&db, &base_url, "sk-upstream", Some(channel_config.clone()));
+    let key_rate_limit = api_key_rate_limit_config(|config| config.rpm = Some(1));
+    let (key_id, secret) = create_test_api_key(
+        &db,
+        "RPM key",
+        ApiKeyAccessScope::All,
+        &[],
+        Some(key_rate_limit.clone()),
+        None,
+        None,
+    );
+    enable_api_key_auth(&db, &context);
+    let key_config = key_rate_limit.to_channel_rate_limit_config();
+    let path = format!("/plugin/{channel_id}/v1/chat/completions");
+
+    let first = crate::host::async_runtime::block_on(route_request(
+        &with_api_key(chat_request(&path, "public-model", false), &secret),
+        &context,
+    ));
+    assert_eq!(first.status_code, 200, "{:?}", first.body);
+    assert_eq!(first.api_key_id.as_deref(), Some(key_id.as_str()));
+    assert_eq!(captured.lock().unwrap().len(), 1);
+    assert_eq!(api_key_rpm_current(&context, &key_id, &key_config), 1);
+    assert_eq!(
+        channel_rpm_current(&context, &channel_id, &channel_config),
+        1
+    );
+
+    // `/models` listing is read-only and exempt from API key rate limits.
+    let models = crate::host::async_runtime::block_on(route_request(
+        &with_api_key(
+            debug_request("GET", &format!("/plugin/{channel_id}/v1/models"), b""),
+            &secret,
+        ),
+        &context,
+    ));
+    assert_eq!(models.status_code, 200, "{:?}", models.body);
+    assert_eq!(api_key_rpm_current(&context, &key_id, &key_config), 1);
+
+    // `/count_tokens` is an Inference route but exempt by path.
+    let count_tokens_body = serde_json::to_vec(&json!({
+        "model": "public-model",
+        "messages": [{"role": "user", "content": "hi"}],
+    }))
+    .expect("count_tokens body");
+    let count_tokens = crate::host::async_runtime::block_on(route_request(
+        &with_api_key(
+            debug_request(
+                "POST",
+                &format!("/plugin/{channel_id}/v1/messages/count_tokens"),
+                &count_tokens_body,
+            ),
+            &secret,
+        ),
+        &context,
+    ));
+    assert_ne!(
+        count_tokens.status_code, 429,
+        "count_tokens must be exempt: {:?}",
+        count_tokens.body
+    );
+    assert_eq!(api_key_rpm_current(&context, &key_id, &key_config), 1);
+    assert_eq!(
+        channel_rpm_current(&context, &channel_id, &channel_config),
+        1
+    );
+
+    // Second inference is rejected locally by the key's RPM without touching
+    // the upstream or the downstream channel limiter.
+    let captured_before = captured.lock().unwrap().len();
+    let second = crate::host::async_runtime::block_on(route_request(
+        &with_api_key(chat_request(&path, "public-model", false), &secret),
+        &context,
+    ));
+    assert_api_key_rate_limit_response(&second, "api_key_rpm_exhausted");
+    assert_eq!(
+        captured.lock().unwrap().len(),
+        captured_before,
+        "an API-key-rejected request must not reach the upstream"
+    );
+    assert_eq!(
+        channel_rpm_current(&context, &channel_id, &channel_config),
+        1,
+        "an API-key rejection must not consume the downstream channel RPM"
+    );
+}
+
+#[test]
+fn api_key_rph_and_rpd_rejections_use_api_key_error_codes() {
+    for (label, expected_code, configure) in [
+        (
+            "rph",
+            "api_key_rph_exhausted",
+            Box::new(|config: &mut ApiKeyRateLimitConfig| {
+                config.window_mode = RateLimitWindowMode::Fixed;
+                config.rph = Some(1);
+            }) as Box<dyn Fn(&mut ApiKeyRateLimitConfig)>,
+        ),
+        (
+            "rpd",
+            "api_key_rpd_exhausted",
+            Box::new(|config: &mut ApiKeyRateLimitConfig| {
+                config.window_mode = RateLimitWindowMode::Fixed;
+                config.rpd = Some(1);
+            }),
+        ),
+    ] {
+        let (_dir, db, context) = setup();
+        let (base_url, captured) = spawn_scripted_chat_upstream(scripted_ok_replies(2));
+        let channel_id = create_custom_channel(&db, &base_url, "sk-upstream", None);
+        let key_rate_limit = api_key_rate_limit_config(|config| configure(config));
+        let (_key_id, secret) = create_test_api_key(
+            &db,
+            "Window key",
+            ApiKeyAccessScope::All,
+            &[],
+            Some(key_rate_limit),
+            None,
+            None,
+        );
+        enable_api_key_auth(&db, &context);
+        let path = format!("/plugin/{channel_id}/v1/chat/completions");
+
+        let first = crate::host::async_runtime::block_on(route_request(
+            &with_api_key(chat_request(&path, "public-model", false), &secret),
+            &context,
+        ));
+        assert_eq!(first.status_code, 200, "{label}: {:?}", first.body);
+
+        let second = crate::host::async_runtime::block_on(route_request(
+            &with_api_key(chat_request(&path, "public-model", false), &secret),
+            &context,
+        ));
+        assert_api_key_rate_limit_response(&second, expected_code);
+        assert_eq!(captured.lock().unwrap().len(), 1, "{label}");
+    }
+}
+
+#[test]
+fn api_key_tpm_write_back_rejects_next_request_after_non_streaming_usage() {
+    let (_dir, db, context) = setup();
+    let (base_url, captured) = spawn_scripted_chat_upstream(vec![mock_reply(
+        "200 OK",
+        CHAT_COMPLETION_LARGE_USAGE_BODY,
+        &[],
+    )]);
+    let channel_id = create_custom_channel(&db, &base_url, "sk-upstream", None);
+    let key_rate_limit = api_key_rate_limit_config(|config| config.tpm = Some(100));
+    let (key_id, secret) = create_test_api_key(
+        &db,
+        "TPM key",
+        ApiKeyAccessScope::All,
+        &[],
+        Some(key_rate_limit.clone()),
+        None,
+        None,
+    );
+    enable_api_key_auth(&db, &context);
+    let key_config = key_rate_limit.to_channel_rate_limit_config();
+    let path = format!("/plugin/{channel_id}/v1/chat/completions");
+
+    let first = crate::host::async_runtime::block_on(route_request(
+        &with_api_key(chat_request(&path, "public-model", false), &secret),
+        &context,
+    ));
+    assert_eq!(first.status_code, 200, "{:?}", first.body);
+    assert_eq!(first.api_key_id.as_deref(), Some(key_id.as_str()));
+    assert_eq!(api_key_tpm_current(&context, &key_id, &key_config), 120);
+
+    let second = crate::host::async_runtime::block_on(route_request(
+        &with_api_key(chat_request(&path, "public-model", false), &secret),
+        &context,
+    ));
+    assert_api_key_rate_limit_response(&second, "api_key_tpm_exhausted");
+    assert_eq!(captured.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn api_key_tpm_write_back_after_streaming_usage_rejects_next_request() {
+    let (_dir, db, context) = setup();
+    let (base_url, captured) = spawn_scripted_chat_upstream(vec![mock_reply(
+        "200 OK",
+        CHAT_STREAM_LARGE_USAGE_BODY,
+        &[("Content-Type", "text/event-stream")],
+    )]);
+    let channel_id = create_custom_channel(&db, &base_url, "sk-upstream", None);
+    let key_rate_limit = api_key_rate_limit_config(|config| config.tpm = Some(100));
+    let (key_id, secret) = create_test_api_key(
+        &db,
+        "Streaming TPM key",
+        ApiKeyAccessScope::All,
+        &[],
+        Some(key_rate_limit.clone()),
+        None,
+        None,
+    );
+    enable_api_key_auth(&db, &context);
+    let key_config = key_rate_limit.to_channel_rate_limit_config();
+    let path = format!("/plugin/{channel_id}/v1/chat/completions");
+
+    let mut response = route_request(
+        &with_api_key(chat_request(&path, "public-model", true), &secret),
+        &context,
+    )
+    .await;
+    assert_eq!(response.status_code, 200, "{:?}", response.body);
+    assert!(response.is_streaming);
+    assert_eq!(response.api_key_id.as_deref(), Some(key_id.as_str()));
+    assert_eq!(
+        api_key_tpm_current(&context, &key_id, &key_config),
+        0,
+        "streaming usage is not known before the body is written"
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr = listener.local_addr().expect("loopback addr");
+    let client = tokio::net::TcpStream::connect(addr)
+        .await
+        .expect("connect loopback");
+    let (mut server, _) = listener.accept().await.expect("accept loopback");
+    let reader = tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        let mut client = client;
+        let mut collected = Vec::new();
+        let mut buffer = [0u8; 4096];
+        loop {
+            match client.read(&mut buffer).await {
+                Ok(0) | Err(_) => break,
+                Ok(read) => collected.extend_from_slice(&buffer[..read]),
+            }
+        }
+        collected
+    });
+    let settings = context.settings_snapshot();
+    write_response(&mut server, &mut response, Instant::now(), &settings)
+        .await
+        .expect("write streaming response");
+    drop(server);
+    let written = reader.await.expect("reader task");
+    assert!(
+        String::from_utf8_lossy(&written).contains("[DONE]"),
+        "the SSE body must be forwarded"
+    );
+    assert_eq!(
+        api_key_tpm_current(&context, &key_id, &key_config),
+        120,
+        "streaming usage must be written back to the API key TPM window"
+    );
+
+    let second = route_request(
+        &with_api_key(chat_request(&path, "public-model", false), &secret),
+        &context,
+    )
+    .await;
+    assert_api_key_rate_limit_response(&second, "api_key_tpm_exhausted");
+    assert_eq!(captured.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn api_key_concurrency_queue_and_channel_lease_release_without_leaks() {
+    let (_dir, db, context) = setup();
+    let channel_config = channel_rate_limit_config(RateLimitScope::Channel, |config| {
+        config.max_concurrent = Some(2);
+    });
+    let sse_reply = || {
+        mock_reply(
+            "200 OK",
+            CHAT_STREAM_LARGE_USAGE_BODY,
+            &[("Content-Type", "text/event-stream")],
+        )
+    };
+    let (base_url, captured) = spawn_scripted_chat_upstream(vec![
+        sse_reply(),
+        mock_reply("200 OK", CHAT_COMPLETION_OK_BODY, &[]),
+        sse_reply(),
+        sse_reply(),
+    ]);
+    let channel_id =
+        create_custom_channel(&db, &base_url, "sk-upstream", Some(channel_config.clone()));
+    let key_rate_limit = api_key_rate_limit_config(|config| {
+        config.max_concurrent = Some(1);
+        config.queue_size = Some(1);
+    });
+    let (key_id, secret) = create_test_api_key(
+        &db,
+        "Concurrency key",
+        ApiKeyAccessScope::All,
+        &[],
+        Some(key_rate_limit.clone()),
+        None,
+        None,
+    );
+    enable_api_key_auth(&db, &context);
+    let key_config = key_rate_limit.to_channel_rate_limit_config();
+    let path = format!("/plugin/{channel_id}/v1/chat/completions");
+
+    // First streaming request holds both the API key and channel leases.
+    let mut first = route_request(
+        &with_api_key(chat_request(&path, "public-model", true), &secret),
+        &context,
+    )
+    .await;
+    assert_eq!(first.status_code, 200, "{:?}", first.body);
+    assert!(first.is_streaming);
+    assert_eq!(
+        api_key_concurrency_counts(&context, &key_id, &key_config),
+        (1, 0)
+    );
+    wait_for_overall_concurrency(
+        &context,
+        &channel_id,
+        &channel_config,
+        (1, 0),
+        "channel slot held by first stream",
+    )
+    .await;
+
+    // Second request queues behind the API key's single concurrency slot and
+    // has not reached the downstream channel yet.
+    let request_two = with_api_key(chat_request(&path, "public-model", false), &secret);
+    let context_two = context.clone();
+    let task_two = tokio::spawn(async move { route_request(&request_two, &context_two).await });
+    wait_for_api_key_concurrency(
+        &context,
+        &key_id,
+        &key_config,
+        (1, 1),
+        "second request queued on the API key slot",
+    )
+    .await;
+    assert_eq!(
+        overall_concurrency_counts(&context, &channel_id, &channel_config),
+        (1, 0),
+        "a request queued on the API key must not touch the channel limiter"
+    );
+    assert_eq!(captured.lock().unwrap().len(), 1);
+
+    // Third request sees the full API key queue and is rejected locally.
+    let third = route_request(
+        &with_api_key(chat_request(&path, "public-model", false), &secret),
+        &context,
+    )
+    .await;
+    assert_api_key_rate_limit_response(&third, "api_key_concurrency_queue_full");
+    assert_eq!(
+        overall_concurrency_counts(&context, &channel_id, &channel_config),
+        (1, 0)
+    );
+    assert_eq!(captured.lock().unwrap().len(), 1);
+
+    // Draining the first stream releases both layers; the queued second
+    // request proceeds and completes.
+    let mut stream = first.body_stream.take().expect("stream body");
+    while let Some(chunk) = stream.next().await {
+        chunk.expect("stream chunk");
+    }
+    drop(first);
+    let second = task_two.await.expect("second request task");
+    assert_eq!(second.status_code, 200, "{:?}", second.body);
+    assert_eq!(second.api_key_id.as_deref(), Some(key_id.as_str()));
+    wait_for_api_key_concurrency(
+        &context,
+        &key_id,
+        &key_config,
+        (1, 0),
+        "second response holding the API key slot",
+    )
+    .await;
+    wait_for_overall_concurrency(
+        &context,
+        &channel_id,
+        &channel_config,
+        (1, 0),
+        "second response holding the channel slot",
+    )
+    .await;
+    assert_eq!(captured.lock().unwrap().len(), 2);
+
+    drop(second);
+    wait_for_api_key_concurrency(
+        &context,
+        &key_id,
+        &key_config,
+        (0, 0),
+        "API key slot released after second response dropped",
+    )
+    .await;
+    wait_for_overall_concurrency(
+        &context,
+        &channel_id,
+        &channel_config,
+        (0, 0),
+        "channel slot released after second response dropped",
+    )
+    .await;
+
+    // Dropping a streaming response mid-stream must release both leases too.
+    let fourth = route_request(
+        &with_api_key(chat_request(&path, "public-model", true), &secret),
+        &context,
+    )
+    .await;
+    assert_eq!(fourth.status_code, 200, "{:?}", fourth.body);
+    assert_eq!(
+        api_key_concurrency_counts(&context, &key_id, &key_config),
+        (1, 0)
+    );
+    assert_eq!(
+        overall_concurrency_counts(&context, &channel_id, &channel_config),
+        (1, 0)
+    );
+    drop(fourth);
+    wait_for_api_key_concurrency(
+        &context,
+        &key_id,
+        &key_config,
+        (0, 0),
+        "API key slot released after mid-stream drop",
+    )
+    .await;
+    wait_for_overall_concurrency(
+        &context,
+        &channel_id,
+        &channel_config,
+        (0, 0),
+        "channel slot released after mid-stream drop",
+    )
+    .await;
+}
+
+#[test]
+fn api_key_total_requests_quota_rolls_back_on_403_and_blocks_after_success() {
+    let (_dir, db, context) = setup();
+    let (url_a, captured_a) = spawn_scripted_chat_upstream(scripted_ok_replies(2));
+    let (url_b, captured_b) = spawn_scripted_chat_upstream(scripted_ok_replies(1));
+    let channel_a = create_custom_channel(&db, &url_a, "sk-a", None);
+    let channel_b = create_custom_channel(&db, &url_b, "sk-b", None);
+    install_route(
+        &db,
+        "smart-a",
+        "failover",
+        vec![target_for_custom("target-a", &channel_a, 0)],
+    );
+    install_route(
+        &db,
+        "smart-b",
+        "failover",
+        vec![target_for_custom("target-b", &channel_b, 0)],
+    );
+    let (key_id, secret) = create_test_api_key(
+        &db,
+        "Quota key",
+        ApiKeyAccessScope::Selected,
+        &[channel_a.as_str()],
+        None,
+        Some(1),
+        None,
+    );
+    enable_api_key_auth(&db, &context);
+    let router_path = "/plugin/model-router/v1/chat/completions";
+
+    // The model route only offers a channel this key may not use: 403 is not
+    // usage, so the reserved request must be rolled back.
+    let forbidden = crate::host::async_runtime::block_on(route_request(
+        &with_api_key(chat_request(router_path, "smart-b", false), &secret),
+        &context,
+    ));
+    assert_eq!(forbidden.status_code, 403, "{:?}", forbidden.body);
+    assert_eq!(
+        forbidden.error_category.as_deref(),
+        Some("api_key_channel_forbidden")
+    );
+    assert!(forbidden.api_key_id.is_none());
+    assert!(captured_b.lock().unwrap().is_empty());
+    assert_eq!(
+        manager(&context).api_keys().cached_quota_request_count(&key_id),
+        Some(0),
+        "a 403 channel rejection must roll back the reserved request"
+    );
+
+    // The allowed route succeeds and consumes the single reserved request.
+    let allowed = crate::host::async_runtime::block_on(route_request(
+        &with_api_key(chat_request(router_path, "smart-a", false), &secret),
+        &context,
+    ));
+    assert_eq!(allowed.status_code, 200, "{:?}", allowed.body);
+    assert_eq!(allowed.api_key_id.as_deref(), Some(key_id.as_str()));
+    assert_eq!(captured_a.lock().unwrap().len(), 1);
+    assert_eq!(
+        manager(&context).api_keys().cached_quota_request_count(&key_id),
+        Some(1)
+    );
+
+    // The next request is rejected by the all-time request quota.
+    let exhausted = crate::host::async_runtime::block_on(route_request(
+        &with_api_key(chat_request(router_path, "smart-a", false), &secret),
+        &context,
+    ));
+    assert_api_key_quota_response(&exhausted, "api_key_request_quota_exhausted");
+    assert_eq!(captured_a.lock().unwrap().len(), 1);
+    assert_eq!(
+        manager(&context).api_keys().cached_quota_request_count(&key_id),
+        Some(1)
+    );
+}
+
+#[test]
+fn api_key_total_requests_quota_rolls_back_when_rate_limit_rejects() {
+    let (_dir, db, context) = setup();
+    let (base_url, captured) = spawn_scripted_chat_upstream(scripted_ok_replies(2));
+    let channel_id = create_custom_channel(&db, &base_url, "sk-upstream", None);
+    let key_rate_limit = api_key_rate_limit_config(|config| config.rpm = Some(1));
+    let (key_id, secret) = create_test_api_key(
+        &db,
+        "Quota rollback key",
+        ApiKeyAccessScope::All,
+        &[],
+        Some(key_rate_limit),
+        Some(2),
+        None,
+    );
+    enable_api_key_auth(&db, &context);
+    let path = format!("/plugin/{channel_id}/v1/chat/completions");
+
+    let first = crate::host::async_runtime::block_on(route_request(
+        &with_api_key(chat_request(&path, "public-model", false), &secret),
+        &context,
+    ));
+    assert_eq!(first.status_code, 200, "{:?}", first.body);
+    assert_eq!(
+        manager(&context).api_keys().cached_quota_request_count(&key_id),
+        Some(1)
+    );
+
+    // The second request reserves the remaining request quota, then is rejected
+    // by the key's RPM limiter: the reservation must be rolled back.
+    let second = crate::host::async_runtime::block_on(route_request(
+        &with_api_key(chat_request(&path, "public-model", false), &secret),
+        &context,
+    ));
+    assert_api_key_rate_limit_response(&second, "api_key_rpm_exhausted");
+    assert_eq!(
+        manager(&context).api_keys().cached_quota_request_count(&key_id),
+        Some(1),
+        "a rate-limit rejection must roll back the reserved request"
+    );
+    assert_eq!(captured.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn api_key_total_cost_quota_records_observability_cost_and_blocks_next_request() {
+    let (_dir, db, context) = setup_with_paths(Vec::new(), |settings| {
+        settings.request_log_enabled = true;
+    });
+    let (base_url, captured) = spawn_scripted_chat_upstream(vec![mock_reply(
+        "200 OK",
+        CHAT_COMPLETION_LARGE_USAGE_BODY,
+        &[],
+    )]);
+    let channel_id = create_custom_channel(&db, &base_url, "sk-upstream", None);
+    insert_model_pricing(&db, "public-model", "100", "100");
+    insert_model_pricing(&db, "vendor-model", "100", "100");
+    let (key_id, secret) = create_test_api_key(
+        &db,
+        "Cost quota key",
+        ApiKeyAccessScope::All,
+        &[],
+        None,
+        None,
+        Some("0.01"),
+    );
+    enable_api_key_auth(&db, &context);
+    let path = format!("/plugin/{channel_id}/v1/chat/completions");
+
+    let request = with_api_key(chat_request(&path, "public-model", false), &secret);
+    let response = crate::host::async_runtime::block_on(route_request(&request, &context));
+    assert_eq!(response.status_code, 200, "{:?}", response.body);
+    assert_eq!(response.api_key_id.as_deref(), Some(key_id.as_str()));
+
+    // Real observability write-back: 60 input + 60 output tokens at $100/M
+    // costs $0.012, exceeding the $0.01 quota.
+    let now = Utc::now();
+    super::observability::record_gateway_observability(
+        &request, &response, &context, now, now,
+    );
+    let stored_cost = stored_api_key_cost(&db, &key_id);
+    assert!(
+        stored_cost > Decimal::from_str_exact("0.01").unwrap(),
+        "stored cost {stored_cost} must exceed the quota"
+    );
+
+    let second = crate::host::async_runtime::block_on(route_request(
+        &with_api_key(chat_request(&path, "public-model", false), &secret),
+        &context,
+    ));
+    assert_api_key_quota_response(&second, "api_key_cost_quota_exhausted");
+    assert_eq!(captured.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn api_key_dual_quota_stops_at_request_limit_first() {
+    let (_dir, db, context) = setup();
+    let (base_url, captured) = spawn_scripted_chat_upstream(scripted_ok_replies(2));
+    let channel_id = create_custom_channel(&db, &base_url, "sk-upstream", None);
+    let (key_id, secret) = create_test_api_key(
+        &db,
+        "Request-first key",
+        ApiKeyAccessScope::All,
+        &[],
+        None,
+        Some(1),
+        Some("100"),
+    );
+    enable_api_key_auth(&db, &context);
+    let path = format!("/plugin/{channel_id}/v1/chat/completions");
+
+    let first = crate::host::async_runtime::block_on(route_request(
+        &with_api_key(chat_request(&path, "public-model", false), &secret),
+        &context,
+    ));
+    assert_eq!(first.status_code, 200, "{:?}", first.body);
+    assert_eq!(
+        manager(&context).api_keys().cached_quota_request_count(&key_id),
+        Some(1)
+    );
+
+    let second = crate::host::async_runtime::block_on(route_request(
+        &with_api_key(chat_request(&path, "public-model", false), &secret),
+        &context,
+    ));
+    assert_api_key_quota_response(&second, "api_key_request_quota_exhausted");
+    assert_eq!(captured.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn api_key_dual_quota_stops_at_cost_limit_first_without_consuming_requests() {
+    let (_dir, db, context) = setup_with_paths(Vec::new(), |settings| {
+        settings.request_log_enabled = true;
+    });
+    let (base_url, captured) = spawn_scripted_chat_upstream(vec![mock_reply(
+        "200 OK",
+        CHAT_COMPLETION_LARGE_USAGE_BODY,
+        &[],
+    )]);
+    let channel_id = create_custom_channel(&db, &base_url, "sk-upstream", None);
+    insert_model_pricing(&db, "public-model", "100", "100");
+    insert_model_pricing(&db, "vendor-model", "100", "100");
+    let (key_id, secret) = create_test_api_key(
+        &db,
+        "Cost-first key",
+        ApiKeyAccessScope::All,
+        &[],
+        None,
+        Some(100),
+        Some("0.01"),
+    );
+    enable_api_key_auth(&db, &context);
+    let path = format!("/plugin/{channel_id}/v1/chat/completions");
+
+    let request = with_api_key(chat_request(&path, "public-model", false), &secret);
+    let response = crate::host::async_runtime::block_on(route_request(&request, &context));
+    assert_eq!(response.status_code, 200, "{:?}", response.body);
+    let now = Utc::now();
+    super::observability::record_gateway_observability(
+        &request, &response, &context, now, now,
+    );
+    assert_eq!(
+        manager(&context).api_keys().cached_quota_request_count(&key_id),
+        Some(1)
+    );
+
+    let second = crate::host::async_runtime::block_on(route_request(
+        &with_api_key(chat_request(&path, "public-model", false), &secret),
+        &context,
+    ));
+    assert_api_key_quota_response(&second, "api_key_cost_quota_exhausted");
+    assert_eq!(captured.lock().unwrap().len(), 1);
+    assert_eq!(
+        manager(&context).api_keys().cached_quota_request_count(&key_id),
+        Some(1),
+        "a cost-quota rejection must not consume a request reservation"
+    );
 }

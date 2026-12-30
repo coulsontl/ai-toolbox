@@ -721,6 +721,42 @@
   white-space: nowrap;
 }
 
+.usageLimitTag {
+  display: inline-flex;
+  max-width: 100%;
+  align-items: center;
+  gap: 3px;
+  margin-top: 2px;
+  padding: 1px 6px;
+  border: 1px solid var(--pl-border);
+  border-radius: 999px;
+  background: var(--pl-surface-raised);
+  color: var(--pl-text-secondary);
+  font-size: 9.5px;
+  line-height: 14px;
+  white-space: nowrap;
+}
+
+.usageLimitTagIcon {
+  flex: 0 0 auto;
+  color: var(--pl-text-muted);
+}
+
+.usageLimitTagText {
+  overflow: hidden;
+  min-width: 0;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.severityWarning {
+  color: var(--color-status-warning);
+}
+
+.severityExhausted {
+  color: var(--color-status-error);
+}
+
 .statusCell {
   display: flex;
   align-items: center;

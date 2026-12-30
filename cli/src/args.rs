@@ -1218,6 +1218,36 @@ pub enum PluginApiKeysCommand {
         /// Create the key in the disabled state
         #[arg(long)]
         disabled: bool,
+        /// Maximum all-time cost in USD for this key (omit for unlimited)
+        #[arg(long = "max-total-cost-usd", value_name = "USD")]
+        max_total_cost_usd: Option<String>,
+        /// Maximum all-time request count for this key (omit for unlimited)
+        #[arg(long = "max-total-requests", value_name = "N")]
+        max_total_requests: Option<u64>,
+        /// Rate limit window mode: fixed or sliding
+        #[arg(long = "window-mode", value_name = "fixed|sliding")]
+        window_mode: Option<String>,
+        /// Rate limit requests per minute
+        #[arg(long = "rpm", value_name = "N")]
+        rpm: Option<u64>,
+        /// Rate limit requests per hour
+        #[arg(long = "rph", value_name = "N")]
+        rph: Option<u64>,
+        /// Rate limit requests per day
+        #[arg(long = "rpd", value_name = "N")]
+        rpd: Option<u64>,
+        /// Rate limit tokens per minute
+        #[arg(long = "tpm", value_name = "N")]
+        tpm: Option<u64>,
+        /// Maximum concurrent in-flight requests (required for queue options)
+        #[arg(long = "max-concurrent", value_name = "N")]
+        max_concurrent: Option<u32>,
+        /// Maximum queued requests while concurrency is saturated
+        #[arg(long = "queue-size", value_name = "N")]
+        queue_size: Option<u32>,
+        /// Maximum queue wait in milliseconds
+        #[arg(long = "queue-timeout-ms", value_name = "MS")]
+        queue_timeout_ms: Option<u64>,
     },
     /// Update a plugin gateway API key (omitted fields keep their value)
     Update {
@@ -1265,6 +1295,61 @@ pub enum PluginApiKeysCommand {
         /// Clear the source IP restriction (allow every address)
         #[arg(long, conflicts_with = "allow_ips")]
         clear_ips: bool,
+        /// Maximum all-time cost in USD for this key (omit to keep the current value)
+        #[arg(
+            long = "max-total-cost-usd",
+            value_name = "USD",
+            conflicts_with = "clear_max_total_cost_usd"
+        )]
+        max_total_cost_usd: Option<String>,
+        /// Clear the all-time cost quota
+        #[arg(long = "clear-max-total-cost-usd")]
+        clear_max_total_cost_usd: bool,
+        /// Maximum all-time request count for this key (omit to keep the current value)
+        #[arg(
+            long = "max-total-requests",
+            value_name = "N",
+            conflicts_with = "clear_max_total_requests"
+        )]
+        max_total_requests: Option<u64>,
+        /// Clear the all-time request quota
+        #[arg(long = "clear-max-total-requests")]
+        clear_max_total_requests: bool,
+        /// Rate limit window mode: fixed or sliding
+        #[arg(long = "window-mode", value_name = "fixed|sliding", conflicts_with = "clear_rate_limit")]
+        window_mode: Option<String>,
+        /// Rate limit requests per minute
+        #[arg(long = "rpm", value_name = "N", conflicts_with = "clear_rate_limit")]
+        rpm: Option<u64>,
+        /// Rate limit requests per hour
+        #[arg(long = "rph", value_name = "N", conflicts_with = "clear_rate_limit")]
+        rph: Option<u64>,
+        /// Rate limit requests per day
+        #[arg(long = "rpd", value_name = "N", conflicts_with = "clear_rate_limit")]
+        rpd: Option<u64>,
+        /// Rate limit tokens per minute
+        #[arg(long = "tpm", value_name = "N", conflicts_with = "clear_rate_limit")]
+        tpm: Option<u64>,
+        /// Maximum concurrent in-flight requests (required for queue options)
+        #[arg(
+            long = "max-concurrent",
+            value_name = "N",
+            conflicts_with = "clear_rate_limit"
+        )]
+        max_concurrent: Option<u32>,
+        /// Maximum queued requests while concurrency is saturated
+        #[arg(long = "queue-size", value_name = "N", conflicts_with = "clear_rate_limit")]
+        queue_size: Option<u32>,
+        /// Maximum queue wait in milliseconds
+        #[arg(
+            long = "queue-timeout-ms",
+            value_name = "MS",
+            conflicts_with = "clear_rate_limit"
+        )]
+        queue_timeout_ms: Option<u64>,
+        /// Clear the rate limit configuration
+        #[arg(long = "clear-rate-limit")]
+        clear_rate_limit: bool,
     },
     /// Enable one plugin gateway API key
     Enable { id: String },
@@ -1281,6 +1366,10 @@ pub enum PluginApiKeysCommand {
         #[arg(long, default_value = "all")]
         range: String,
     },
+    /// Show live rate limit counters and quota status for one key
+    LimitStatus { id: String },
+    /// Reset one key's live rate limit counters
+    ResetRateLimit { id: String },
 }
 
 /// Subcommands of `aitoolbox plugin checkin`.
@@ -6343,6 +6432,264 @@ mod tests {
             "web_search",
         ]);
         assert!(combined.is_ok());
+    }
+
+    #[test]
+    fn parses_plugin_api_key_limit_flags() {
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "api-keys",
+            "create",
+            "--name",
+            "limited",
+            "--max-total-cost-usd",
+            "10.50",
+            "--max-total-requests",
+            "100",
+            "--window-mode",
+            "sliding",
+            "--rpm",
+            "60",
+            "--rph",
+            "1000",
+            "--rpd",
+            "10000",
+            "--tpm",
+            "200000",
+            "--max-concurrent",
+            "4",
+            "--queue-size",
+            "8",
+            "--queue-timeout-ms",
+            "30000",
+        ])
+        .unwrap();
+        let Command::Plugin {
+            command:
+                PluginCommand::ApiKeys {
+                    command:
+                        PluginApiKeysCommand::Create {
+                            max_total_cost_usd,
+                            max_total_requests,
+                            window_mode,
+                            rpm,
+                            rph,
+                            rpd,
+                            tpm,
+                            max_concurrent,
+                            queue_size,
+                            queue_timeout_ms,
+                            ..
+                        },
+                },
+        } = parsed.command
+        else {
+            panic!("expected `plugin api-keys create`");
+        };
+        assert_eq!(max_total_cost_usd.as_deref(), Some("10.50"));
+        assert_eq!(max_total_requests, Some(100));
+        assert_eq!(window_mode.as_deref(), Some("sliding"));
+        assert_eq!(rpm, Some(60));
+        assert_eq!(rph, Some(1000));
+        assert_eq!(rpd, Some(10000));
+        assert_eq!(tpm, Some(200000));
+        assert_eq!(max_concurrent, Some(4));
+        assert_eq!(queue_size, Some(8));
+        assert_eq!(queue_timeout_ms, Some(30000));
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "api-keys",
+            "update",
+            "key-1",
+            "--max-total-cost-usd",
+            "2.5",
+            "--max-total-requests",
+            "10",
+            "--window-mode",
+            "fixed",
+            "--rpm",
+            "5",
+            "--max-concurrent",
+            "2",
+        ])
+        .unwrap();
+        let Command::Plugin {
+            command:
+                PluginCommand::ApiKeys {
+                    command:
+                        PluginApiKeysCommand::Update {
+                            max_total_cost_usd,
+                            max_total_requests,
+                            window_mode,
+                            rpm,
+                            max_concurrent,
+                            clear_max_total_cost_usd,
+                            clear_max_total_requests,
+                            clear_rate_limit,
+                            ..
+                        },
+                },
+        } = parsed.command
+        else {
+            panic!("expected `plugin api-keys update`");
+        };
+        assert_eq!(max_total_cost_usd.as_deref(), Some("2.5"));
+        assert_eq!(max_total_requests, Some(10));
+        assert_eq!(window_mode.as_deref(), Some("fixed"));
+        assert_eq!(rpm, Some(5));
+        assert_eq!(max_concurrent, Some(2));
+        assert!(!clear_max_total_cost_usd);
+        assert!(!clear_max_total_requests);
+        assert!(!clear_rate_limit);
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "api-keys",
+            "update",
+            "key-1",
+            "--clear-max-total-cost-usd",
+            "--clear-max-total-requests",
+            "--clear-rate-limit",
+        ])
+        .unwrap();
+        let Command::Plugin {
+            command:
+                PluginCommand::ApiKeys {
+                    command:
+                        PluginApiKeysCommand::Update {
+                            clear_max_total_cost_usd,
+                            clear_max_total_requests,
+                            clear_rate_limit,
+                            ..
+                        },
+                },
+        } = parsed.command
+        else {
+            panic!("expected `plugin api-keys update`");
+        };
+        assert!(clear_max_total_cost_usd);
+        assert!(clear_max_total_requests);
+        assert!(clear_rate_limit);
+
+        // Clear flags conflict with their matching setting flags (usage exit
+        // code 2).
+        for argv in [
+            vec![
+                "update",
+                "key-1",
+                "--max-total-cost-usd",
+                "1",
+                "--clear-max-total-cost-usd",
+            ],
+            vec![
+                "update",
+                "key-1",
+                "--clear-max-total-cost-usd",
+                "--max-total-cost-usd",
+                "1",
+            ],
+            vec![
+                "update",
+                "key-1",
+                "--max-total-requests",
+                "1",
+                "--clear-max-total-requests",
+            ],
+            vec![
+                "update",
+                "key-1",
+                "--clear-max-total-requests",
+                "--max-total-requests",
+                "1",
+            ],
+            vec!["update", "key-1", "--clear-rate-limit", "--window-mode", "fixed"],
+            vec!["update", "key-1", "--window-mode", "fixed", "--clear-rate-limit"],
+            vec!["update", "key-1", "--clear-rate-limit", "--rpm", "5"],
+            vec!["update", "key-1", "--clear-rate-limit", "--rph", "5"],
+            vec!["update", "key-1", "--clear-rate-limit", "--rpd", "5"],
+            vec!["update", "key-1", "--clear-rate-limit", "--tpm", "5"],
+            vec!["update", "key-1", "--clear-rate-limit", "--max-concurrent", "2"],
+            vec!["update", "key-1", "--clear-rate-limit", "--queue-size", "2"],
+            vec![
+                "update",
+                "key-1",
+                "--clear-rate-limit",
+                "--queue-timeout-ms",
+                "100",
+            ],
+        ] {
+            let error = Cli::try_parse_from(
+                std::iter::once("aitoolbox")
+                    .chain(["plugin", "api-keys"].iter().copied())
+                    .chain(argv.iter().copied()),
+            )
+            .expect_err("conflicting clear/setting flags must fail to parse");
+            assert_eq!(error.exit_code(), 2, "{argv:?}");
+        }
+
+        // There is no `--rps` flag anywhere.
+        assert!(Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "api-keys",
+            "update",
+            "key-1",
+            "--rps",
+            "10",
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn parses_plugin_api_key_limit_status_and_reset_rate_limit_commands() {
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "api-keys",
+            "limit-status",
+            "key-1",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Plugin {
+                command: PluginCommand::ApiKeys {
+                    command: PluginApiKeysCommand::LimitStatus { ref id }
+                }
+            } if id == "key-1"
+        ));
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "api-keys",
+            "reset-rate-limit",
+            "key-1",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Plugin {
+                command: PluginCommand::ApiKeys {
+                    command: PluginApiKeysCommand::ResetRateLimit { ref id }
+                }
+            } if id == "key-1"
+        ));
+
+        assert!(
+            Cli::try_parse_from(["aitoolbox", "plugin", "api-keys", "limit-status"]).is_err()
+        );
+        assert!(Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "api-keys",
+            "reset-rate-limit"
+        ])
+        .is_err());
     }
 
     #[test]

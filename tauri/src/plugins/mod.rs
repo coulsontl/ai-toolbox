@@ -204,7 +204,7 @@ impl PluginManager {
             // A broken persona record must not stop the whole plugin manager.
             log::warn!("Failed to initialize persona runtime: {error}");
         }
-        let api_keys = ApiKeyRuntime::new();
+        let api_keys = ApiKeyRuntime::new_with_state_path(paths.api_key_rate_limit_state_path());
         if let Err(error) = api_keys.refresh(&db) {
             // Authentication starts disabled; a broken key row must not block
             // plugin installs, and the next command refresh retries the read.
@@ -329,6 +329,10 @@ impl PluginManager {
         if let Err(error) = self.rate_limiter.flush_if_dirty() {
             log::warn!("Failed to flush channel rate limit state before restore: {error}");
         }
+        if let Err(error) = self.api_keys.flush_if_dirty() {
+            log::warn!("Failed to flush plugin API key rate limit state before restore: {error}");
+        }
+        self.api_keys.invalidate_quota_cache();
         // A backup restore overwrites plugin rows directly; force the next
         // request to reload rate limit configs from the restored database.
         channel_rate_limit::bump_rate_limit_config_generation();
@@ -565,6 +569,8 @@ pub fn invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
         api_keys::commands::plugins_delete_api_key,
         api_keys::commands::plugins_reveal_api_key,
         api_keys::commands::plugins_get_api_key_usage,
+        api_keys::commands::plugins_get_api_key_limit_status,
+        api_keys::commands::plugins_reset_api_key_rate_limit,
         // User-defined custom channels (direct HTTP, no Bun host)
         custom_channels::plugins_list_custom_channels,
         custom_channels::plugins_create_custom_channel,

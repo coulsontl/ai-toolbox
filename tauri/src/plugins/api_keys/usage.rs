@@ -145,7 +145,7 @@ impl Accumulator {
     }
 }
 
-fn format_cost(value: Decimal) -> String {
+pub(crate) fn format_cost(value: Decimal) -> String {
     format!("{:.6}", value.round_dp(6))
 }
 

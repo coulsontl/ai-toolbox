@@ -1747,6 +1747,9 @@ mod tests {
             tool_scope: scope,
             allowed_tool_names: tools.iter().map(|name| name.to_string()).collect(),
             allowed_ips: crate::plugins::api_keys::IpAllowlist::default(),
+            rate_limit: None,
+            max_total_cost_usd: None,
+            max_total_requests: None,
         }
     }
 

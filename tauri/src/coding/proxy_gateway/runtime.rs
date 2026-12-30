@@ -951,6 +951,9 @@ impl ProxyGatewayRuntime {
             if let Err(error) = manager.rate_limiter().flush_if_dirty() {
                 log::warn!("failed to flush channel rate limit state while stopping gateway: {error}");
             }
+            if let Err(error) = manager.api_keys().flush_if_dirty() {
+                log::warn!("failed to flush API key rate limit state while stopping gateway: {error}");
+            }
         }
     }
 }
@@ -4470,6 +4473,8 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
             api_key_id: None,
             rate_limit_lease: None,
             rate_limit_recorder: None,
+            api_key_rate_limit_lease: None,
+            api_key_rate_limit_recorder: None,
             rate_limit_rejection: None,
         }
     }

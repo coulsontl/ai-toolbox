@@ -9412,6 +9412,33 @@
         "copyEndpoint": "Copy {{label}} endpoint",
         "done": "Done"
       },
+      "limits": {
+        "title": "Rate limits & quotas",
+        "unlimited": "Unlimited",
+        "placeholder": "No limit",
+        "quotaTitle": "Total quotas",
+        "quotaHint": "Leave empty or enter 0 for unlimited; when both are set, whichever limit is reached first stops requests",
+        "maxTotalCostUsd": "Total cost limit (USD)",
+        "maxTotalRequests": "Total requests",
+        "currentCost": "Used {{value}}",
+        "currentRequests": "Used {{value}} calls",
+        "rateLimitTitle": "Rate & concurrency limits",
+        "statusTitle": "Quota & rate limit status",
+        "costLabel": "Total cost",
+        "requestsLabel": "Total requests",
+        "requestsProgress": "{{current}} / {{max}} calls",
+        "resetRateLimit": "Reset rate counters",
+        "resetSuccess": "Rate limit counters reset",
+        "resetFailed": "Failed to reset rate counters: {{error}}",
+        "chip": {
+          "requests": "{{count}} calls",
+          "concurrency": "Concurrent"
+        },
+        "errors": {
+          "invalidCost": "Total cost limit must be a non-negative decimal with at most 6 decimal places",
+          "invalidRequests": "Total requests must be a non-negative integer"
+        }
+      },
       "usage": {
         "title": "Usage details · {{name}}",
         "rangeLabel": "Time range",

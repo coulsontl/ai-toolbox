@@ -1,11 +1,14 @@
 import React from 'react';
-import { Modal, Spin } from '@/ui';
-import { BarChart3 } from 'lucide-react';
+import { App, AppButton, Modal, Spin } from '@/ui';
+import { BarChart3, Gauge, RotateCcw } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import InlineNotice from '@/components/common/InlineNotice';
 import { SegmentedTabs } from '@/components/common/SegmentedTabs';
 import {
+  getPluginApiKeyLimitStatus,
   getPluginApiKeyUsage,
+  resetPluginApiKeyRateLimit,
+  type PluginApiKeyLimitStatus,
   type PluginApiKeyUsageDetail,
   type PluginApiKeyUsageRange,
   type PluginApiKeyView,
@@ -16,6 +19,20 @@ import {
   formatUsagePercent,
   formatUsdCost,
 } from '../utils/apiKeyHelpers';
+import {
+  apiKeyRateLimitToChannelConfig,
+  formatApiKeyCostLimit,
+  getApiKeyQuotaSeverity,
+  hasActiveApiKeyLimits,
+  parseApiKeyCostNumber,
+  type ApiKeyQuotaSeverity,
+} from '../utils/apiKeyLimitHelpers';
+import {
+  formatResetCountdown,
+  formatSubjectRateLimitChips,
+  hasActiveRateLimit,
+  type RateLimitSummaryChip,
+} from '../utils/rateLimitHelpers';
 import { formatPluginError } from '../utils/pluginFormatters';
 import modalStyles from './PluginModals.module.less';
 import styles from './ApiKeyModals.module.less';
@@ -38,13 +55,17 @@ const ApiKeyUsageModal: React.FC<ApiKeyUsageModalProps> = ({
   apiKey,
   onClose,
 }) => {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const { message } = App.useApp();
 
   const [range, setRange] = React.useState<PluginApiKeyUsageRange>('all');
   const [detail, setDetail] = React.useState<PluginApiKeyUsageDetail | null>(null);
   const [loading, setLoading] = React.useState(false);
   const [loadError, setLoadError] = React.useState<string | null>(null);
   const [retryNonce, setRetryNonce] = React.useState(0);
+  const [limitStatus, setLimitStatus] = React.useState<PluginApiKeyLimitStatus | null>(null);
+  const [resettingRateLimit, setResettingRateLimit] = React.useState(false);
+  const limitStatusSeqRef = React.useRef(0);
 
   // Every open starts on the all-time range, matching the list summary.
   React.useEffect(() => {
@@ -52,6 +73,7 @@ const ApiKeyUsageModal: React.FC<ApiKeyUsageModalProps> = ({
       setRange('all');
       setDetail(null);
       setLoadError(null);
+      setResettingRateLimit(false);
     }
   }, [open]);
 
@@ -84,7 +106,130 @@ const ApiKeyUsageModal: React.FC<ApiKeyUsageModalProps> = ({
     };
   }, [apiKey, open, range, retryNonce]);
 
+  const refreshLimitStatus = React.useCallback(async (keyId: string) => {
+    const seq = limitStatusSeqRef.current + 1;
+    limitStatusSeqRef.current = seq;
+    try {
+      const next = await getPluginApiKeyLimitStatus(keyId);
+      if (seq === limitStatusSeqRef.current) {
+        setLimitStatus(next);
+      }
+    } catch {
+      // Silent degradation: the usage report stays available without limits.
+    }
+  }, []);
+
+  React.useEffect(() => {
+    limitStatusSeqRef.current += 1;
+    setResettingRateLimit(false);
+    if (!open || !apiKey || !hasActiveApiKeyLimits(apiKey)) {
+      setLimitStatus(null);
+      return;
+    }
+    setLimitStatus(null);
+    void refreshLimitStatus(apiKey.id);
+    return () => {
+      limitStatusSeqRef.current += 1;
+    };
+  }, [apiKey, open, refreshLimitStatus]);
+
+  const handleResetRateLimit = async () => {
+    if (!apiKey || resettingRateLimit) {
+      return;
+    }
+    setResettingRateLimit(true);
+    try {
+      await resetPluginApiKeyRateLimit(apiKey.id);
+      message.success(t('plugins.apiKeys.limits.resetSuccess'));
+      await refreshLimitStatus(apiKey.id);
+    } catch (error) {
+      message.error(t('plugins.apiKeys.limits.resetFailed', {
+        error: formatPluginError(error),
+      }));
+    } finally {
+      setResettingRateLimit(false);
+    }
+  };
+
   const summary = detail?.summary ?? null;
+  const configuredLimits = hasActiveApiKeyLimits(apiKey) || Boolean(limitStatus?.configured);
+  const effectiveRateLimitConfig = limitStatus?.rateLimitConfig ?? apiKey?.rateLimit ?? null;
+  const channelRateLimitConfig = React.useMemo(
+    () => apiKeyRateLimitToChannelConfig(effectiveRateLimitConfig),
+    [effectiveRateLimitConfig],
+  );
+  const hasRateLimit = hasActiveRateLimit(channelRateLimitConfig);
+  const maxTotalCostRaw = limitStatus?.maxTotalCostUsd ?? apiKey?.maxTotalCostUsd ?? null;
+  const maxTotalCostNumber = parseApiKeyCostNumber(maxTotalCostRaw);
+  const effectiveMaxTotalCost = maxTotalCostNumber !== null && maxTotalCostNumber > 0
+    ? maxTotalCostNumber
+    : null;
+  const maxTotalRequestsRaw = limitStatus?.maxTotalRequests ?? apiKey?.maxTotalRequests ?? null;
+  const effectiveMaxTotalRequests = typeof maxTotalRequestsRaw === 'number'
+    && Number.isFinite(maxTotalRequestsRaw)
+    && maxTotalRequestsRaw > 0
+    ? Math.floor(maxTotalRequestsRaw)
+    : null;
+  const currentTotalCostRaw = limitStatus?.totalCostUsd ?? apiKey?.usage.totalCostUsd ?? '0';
+  const currentTotalCost = parseApiKeyCostNumber(currentTotalCostRaw) ?? 0;
+  const currentTotalRequests = limitStatus?.totalRequests ?? apiKey?.usage.requestCount ?? 0;
+  const costSeverity: ApiKeyQuotaSeverity = limitStatus?.costQuotaExhausted
+    ? 'exhausted'
+    : effectiveMaxTotalCost !== null
+      ? getApiKeyQuotaSeverity(currentTotalCost, effectiveMaxTotalCost)
+      : 'normal';
+  const requestSeverity: ApiKeyQuotaSeverity = limitStatus?.requestQuotaExhausted
+    ? 'exhausted'
+    : effectiveMaxTotalRequests !== null
+      ? getApiKeyQuotaSeverity(currentTotalRequests, effectiveMaxTotalRequests)
+      : 'normal';
+  const costPercent = effectiveMaxTotalCost !== null
+    ? Math.min(100, Math.max(0, (currentTotalCost / effectiveMaxTotalCost) * 100))
+    : 0;
+  const requestPercent = effectiveMaxTotalRequests !== null
+    ? Math.min(100, Math.max(0, (currentTotalRequests / effectiveMaxTotalRequests) * 100))
+    : 0;
+  const chipLabels = React.useMemo(() => ({
+    concurrency: t('plugins.apiKeys.limits.chip.concurrency'),
+  }), [t]);
+  const rateLimitChips = React.useMemo(
+    () => (channelRateLimitConfig
+      ? formatSubjectRateLimitChips(
+        channelRateLimitConfig,
+        limitStatus?.rateLimit?.overall ?? null,
+        chipLabels,
+      )
+      : []),
+    [channelRateLimitConfig, chipLabels, limitStatus?.rateLimit?.overall],
+  );
+  const severityClassName = (severity: ApiKeyQuotaSeverity): string | undefined => {
+    if (severity === 'exhausted') {
+      return styles.severityExhausted;
+    }
+    if (severity === 'warning') {
+      return styles.severityWarning;
+    }
+    return undefined;
+  };
+  const describeRateLimitChip = (chip: RateLimitSummaryChip): string => {
+    let text = chip.text;
+    if (chip.resetInSecs != null && chip.resetInSecs > 0) {
+      text += ` · ${formatResetCountdown(chip.resetInSecs, i18n.language)}`;
+    }
+    if (chip.waiting != null && chip.waiting > 0) {
+      text += ` · ${t('plugins.accounts.rateLimit.queueWaiting', { count: chip.waiting })}`;
+    }
+    return text;
+  };
+  const rateLimitChipClassName = (chip: RateLimitSummaryChip): string => {
+    if (chip.exhausted) {
+      return `${styles.quotaChip} ${styles.quotaChipExhausted}`;
+    }
+    if (chip.warning) {
+      return `${styles.quotaChip} ${styles.quotaChipWarning}`;
+    }
+    return styles.quotaChip;
+  };
   const isEmpty = detail !== null
     && detail.summary.requestCount === 0
     && detail.byModel.length === 0
@@ -163,6 +308,98 @@ const ApiKeyUsageModal: React.FC<ApiKeyUsageModalProps> = ({
           }))}
           onChange={setRange}
         />
+
+        {configuredLimits ? (
+          <section
+            className={styles.quotaCard}
+            aria-label={t('plugins.apiKeys.limits.statusTitle')}
+          >
+            <div className={styles.quotaHeader}>
+              <h3 className={styles.quotaTitle}>
+                <Gauge size={14} aria-hidden="true" />
+                <span>{t('plugins.apiKeys.limits.statusTitle')}</span>
+              </h3>
+              {hasRateLimit ? (
+                <AppButton
+                  size="sm"
+                  variant="subtle"
+                  icon={<RotateCcw size={12} aria-hidden="true" />}
+                  loading={resettingRateLimit}
+                  disabled={resettingRateLimit}
+                  onClick={() => void handleResetRateLimit()}
+                >
+                  {t('plugins.apiKeys.limits.resetRateLimit')}
+                </AppButton>
+              ) : null}
+            </div>
+            {effectiveMaxTotalCost !== null || effectiveMaxTotalRequests !== null ? (
+              <div className={styles.quotaProgressList}>
+                {effectiveMaxTotalCost !== null ? (
+                  <div className={styles.quotaRow}>
+                    <div className={styles.quotaRowHeader}>
+                      <span className={styles.quotaLabel}>
+                        {t('plugins.apiKeys.limits.costLabel')}
+                      </span>
+                      <span
+                        className={[styles.quotaValue, severityClassName(costSeverity)]
+                          .filter(Boolean)
+                          .join(' ')}
+                      >
+                        {`${formatUsdCost(currentTotalCostRaw)} / ${
+                          formatApiKeyCostLimit(maxTotalCostRaw)
+                        }`}
+                      </span>
+                    </div>
+                    <div className={styles.quotaBar} aria-hidden="true">
+                      <span
+                        className={[styles.quotaBarFill, severityClassName(costSeverity)]
+                          .filter(Boolean)
+                          .join(' ')}
+                        style={{ width: `${costPercent}%` }}
+                      />
+                    </div>
+                  </div>
+                ) : null}
+                {effectiveMaxTotalRequests !== null ? (
+                  <div className={styles.quotaRow}>
+                    <div className={styles.quotaRowHeader}>
+                      <span className={styles.quotaLabel}>
+                        {t('plugins.apiKeys.limits.requestsLabel')}
+                      </span>
+                      <span
+                        className={[styles.quotaValue, severityClassName(requestSeverity)]
+                          .filter(Boolean)
+                          .join(' ')}
+                      >
+                        {t('plugins.apiKeys.limits.requestsProgress', {
+                          current: currentTotalRequests.toLocaleString(),
+                          max: effectiveMaxTotalRequests.toLocaleString(),
+                        })}
+                      </span>
+                    </div>
+                    <div className={styles.quotaBar} aria-hidden="true">
+                      <span
+                        className={[styles.quotaBarFill, severityClassName(requestSeverity)]
+                          .filter(Boolean)
+                          .join(' ')}
+                        style={{ width: `${requestPercent}%` }}
+                      />
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+            {hasRateLimit && rateLimitChips.length > 0 ? (
+              <div className={styles.quotaChips}>
+                {rateLimitChips.map((chip) => (
+                  <span key={chip.key} className={rateLimitChipClassName(chip)}>
+                    {describeRateLimitChip(chip)}
+                  </span>
+                ))}
+              </div>
+            ) : null}
+          </section>
+        ) : null}
 
         {loading ? (
           <div className={modalStyles.pickerLoading}>

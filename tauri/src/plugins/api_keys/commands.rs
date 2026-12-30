@@ -5,6 +5,9 @@
 //! successful write. The command signatures stay free of Tauri-specific state
 //! beyond `AppHandle` / `State`, so the Control API can reuse the same logic.
 
+use std::str::FromStr;
+
+use rust_decimal::Decimal;
 use serde_json::json;
 use crate::host::{AppHandle, Emitter, Manager, State};
 
@@ -15,10 +18,11 @@ use crate::db::SqliteDbState;
 use super::ip_filter::{detect_local_lan_ips, normalize_and_validate_allowed_ips};
 use super::store;
 use super::types::{
-    api_key_last4, api_key_prefix, format_api_key_preview, ApiKeyAccessScope,
-    CreatePluginApiKeyInput, PluginApiKeyCreatedView, PluginApiKeyListResponse,
-    PluginApiKeyUsageDetail, PluginApiKeyView, SetPluginApiKeyNetworkAccessInput,
-    UpdatePluginApiKeyInput,
+    api_key_last4, api_key_prefix, format_api_key_preview, normalize_max_total_cost_usd,
+    normalize_max_total_requests, parse_max_total_cost_usd, ApiKeyAccessScope,
+    ApiKeyRateLimitConfig, CreatePluginApiKeyInput, PluginApiKeyCreatedView,
+    PluginApiKeyLimitStatus, PluginApiKeyListResponse, PluginApiKeyUsageDetail, PluginApiKeyView,
+    SetPluginApiKeyNetworkAccessInput, UpdatePluginApiKeyInput,
 };
 use super::usage;
 use crate::plugins::{store as plugin_store, PluginManagerState};
@@ -114,10 +118,99 @@ fn view_for(
         tool_scope,
         allowed_tool_names,
         allowed_ips: record.allowed_ips.clone(),
+        rate_limit: record.rate_limit.clone(),
+        max_total_cost_usd: record.max_total_cost_usd.clone(),
+        max_total_requests: record.max_total_requests,
         created_at: record.created_at.clone(),
         updated_at: record.updated_at.clone(),
         usage: usage::api_key_usage_summary(db, &record.id)?,
     })
+}
+
+/// Sync the shared rate limiter and counters after an API key rate limit save.
+///
+/// Clearing the config resets the key's counters (re-enabling starts fresh);
+/// changing it keeps the current counters.
+fn apply_api_key_rate_limit_save(
+    manager: &PluginManagerState,
+    api_key_id: &str,
+    previous: Option<&ApiKeyRateLimitConfig>,
+    saved: Option<&ApiKeyRateLimitConfig>,
+) {
+    let previous_channel_config = previous
+        .filter(|config| config.is_active())
+        .map(ApiKeyRateLimitConfig::to_channel_rate_limit_config);
+    let next_channel_config = saved
+        .filter(|config| config.is_active())
+        .map(ApiKeyRateLimitConfig::to_channel_rate_limit_config);
+    manager.api_keys().rate_limiter().apply_saved_config(
+        api_key_id,
+        previous_channel_config.as_ref(),
+        next_channel_config.as_ref(),
+    );
+}
+
+fn api_key_limit_status(
+    manager: &PluginManagerState,
+    id: &str,
+) -> Result<PluginApiKeyLimitStatus, String> {
+    let id = id.trim();
+    let record = store::get_api_key(manager.db(), id)?
+        .ok_or_else(|| format!("API key '{id}' was not found"))?;
+    let summary = usage::api_key_usage_summary(manager.db(), id)?;
+    let total_cost = Decimal::from_str(summary.total_cost_usd.trim()).unwrap_or(Decimal::ZERO);
+    let max_total_cost_usd =
+        normalize_max_total_cost_usd(record.max_total_cost_usd.as_deref()).unwrap_or(None);
+    let max_total_requests = normalize_max_total_requests(record.max_total_requests);
+    let rate_limit_config = record
+        .rate_limit
+        .clone()
+        .filter(ApiKeyRateLimitConfig::is_active);
+    let channel_config = rate_limit_config
+        .as_ref()
+        .map(ApiKeyRateLimitConfig::to_channel_rate_limit_config);
+    let rate_limit = channel_config.as_ref().map(|config| {
+        manager
+            .api_keys()
+            .rate_limiter()
+            .get_channel_status(id, Some(config), &[])
+    });
+    let cost_quota_exhausted = parse_max_total_cost_usd(max_total_cost_usd.as_deref())
+        .is_some_and(|limit| total_cost >= limit);
+    let request_quota_exhausted =
+        max_total_requests.is_some_and(|limit| summary.request_count >= limit);
+    let configured =
+        rate_limit_config.is_some() || max_total_cost_usd.is_some() || max_total_requests.is_some();
+    let exhausted = cost_quota_exhausted
+        || request_quota_exhausted
+        || rate_limit.as_ref().is_some_and(|status| status.exhausted);
+    Ok(PluginApiKeyLimitStatus {
+        api_key_id: id.to_string(),
+        configured,
+        exhausted,
+        rate_limit_config,
+        rate_limit,
+        total_cost_usd: summary.total_cost_usd,
+        max_total_cost_usd,
+        cost_quota_exhausted,
+        total_requests: summary.request_count,
+        max_total_requests,
+        request_quota_exhausted,
+    })
+}
+
+fn reset_api_key_rate_limit_state(manager: &PluginManagerState, id: &str) -> Result<(), String> {
+    let id = id.trim();
+    usage::ensure_api_key_exists(manager.db(), id)?;
+    manager.api_keys().rate_limiter().reset_channel(id, None)
+}
+
+fn delete_api_key_with_runtime(manager: &PluginManagerState, id: &str) -> Result<(), String> {
+    let id = id.trim().to_string();
+    store::delete_api_key(manager.db(), &id)?;
+    refresh_runtime(manager)?;
+    manager.api_keys().remove_key_runtime_state(&id);
+    Ok(())
 }
 
 #[ai_toolbox_rpc_macros::command]
@@ -254,8 +347,24 @@ pub fn plugins_update_api_key(
     input: UpdatePluginApiKeyInput,
 ) -> Result<PluginApiKeyView, String> {
     let db = manager.db();
+    // `input.rate_limit == None` keeps the stored config untouched, so only a
+    // save that carries a rate limit needs the previous value for diffing.
+    let rate_limit_touched = input.rate_limit.is_some();
+    let previous_rate_limit = if rate_limit_touched {
+        store::get_api_key(db, input.id.trim())?.and_then(|record| record.rate_limit)
+    } else {
+        None
+    };
     let record = store::update_api_key(db, input)?;
     refresh_runtime(&manager)?;
+    if rate_limit_touched {
+        apply_api_key_rate_limit_save(
+            &manager,
+            &record.id,
+            previous_rate_limit.as_ref(),
+            record.rate_limit.as_ref(),
+        );
+    }
     let item = view_for(db, &record)?;
     let _ = app.emit(API_KEYS_CHANGED_EVENT, json!({ "id": record.id }));
     Ok(item)
@@ -297,8 +406,7 @@ pub fn plugins_delete_api_key(
     id: String,
 ) -> Result<(), String> {
     let id = id.trim().to_string();
-    store::delete_api_key(manager.db(), &id)?;
-    refresh_runtime(&manager)?;
+    delete_api_key_with_runtime(&manager, &id)?;
     let _ = app.emit(API_KEYS_CHANGED_EVENT, json!({ "id": id }));
     Ok(())
 }
@@ -322,4 +430,428 @@ pub fn plugins_get_api_key_usage(
     let id = id.trim();
     usage::ensure_api_key_exists(manager.db(), id)?;
     usage::api_key_usage_detail(manager.db(), id, range.as_deref())
+}
+
+#[ai_toolbox_rpc_macros::command]
+pub fn plugins_get_api_key_limit_status(
+    manager: State<'_, PluginManagerState>,
+    id: String,
+) -> Result<PluginApiKeyLimitStatus, String> {
+    api_key_limit_status(&manager, &id)
+}
+
+#[ai_toolbox_rpc_macros::command]
+pub fn plugins_reset_api_key_rate_limit(
+    app: AppHandle,
+    manager: State<'_, PluginManagerState>,
+    id: String,
+) -> Result<(), String> {
+    let id = id.trim().to_string();
+    reset_api_key_rate_limit_state(&manager, &id)?;
+    let _ = app.emit(API_KEYS_CHANGED_EVENT, json!({ "id": id }));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::ip_filter::IpAllowlist;
+    use super::super::runtime::AuthenticatedApiKey;
+    use super::*;
+    use std::collections::HashSet;
+
+    fn test_manager() -> (tempfile::TempDir, SqliteDbState, PluginManagerState) {
+        let db = SqliteDbState::in_memory_for_test().expect("in-memory database");
+        let dir = tempfile::tempdir().expect("temp dir");
+        let manager = crate::plugins::PluginManager::new(db.clone(), dir.path().join("app-data"));
+        (dir, db, manager)
+    }
+
+    fn insert_usage_row(
+        db: &SqliteDbState,
+        request_id: &str,
+        api_key_id: &str,
+        request_count: i64,
+        cost: &str,
+    ) {
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO proxy_request_logs (
+                    request_id, provider_id, app_type, model, usage_request_count,
+                    input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                    total_cost_usd, status_code, stream_outcome, created_at, api_key_id
+                 ) VALUES (?1, 'provider-a', 'claude', 'model-a', ?2, 0, 0, 0, 0, ?3, 200, 'completed', 1700000000, ?4)",
+                rusqlite::params![request_id, request_count, cost, api_key_id],
+            )
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+        })
+        .expect("insert usage row");
+    }
+
+    fn authenticated_quota_key(
+        id: &str,
+        max_total_cost_usd: Option<&str>,
+        max_total_requests: Option<u64>,
+    ) -> AuthenticatedApiKey {
+        AuthenticatedApiKey {
+            id: id.to_string(),
+            name: "Quota key".to_string(),
+            enabled: true,
+            channel_scope: ApiKeyAccessScope::All,
+            allowed_channel_ids: HashSet::new(),
+            tool_scope: ApiKeyAccessScope::All,
+            allowed_tool_names: HashSet::new(),
+            allowed_ips: IpAllowlist::default(),
+            rate_limit: None,
+            max_total_cost_usd: parse_max_total_cost_usd(max_total_cost_usd),
+            max_total_requests,
+        }
+    }
+
+    #[test]
+    fn view_passes_limit_fields_and_status_reports_unconfigured_keys() {
+        let (_dir, db, manager) = test_manager();
+        let (record, _) = store::create_api_key(
+            &db,
+            CreatePluginApiKeyInput {
+                name: "Plain".to_string(),
+                ..Default::default()
+            },
+        )
+        .expect("create key");
+        refresh_runtime(&manager).expect("refresh runtime");
+
+        let view = view_for(&db, &record).expect("view");
+        assert_eq!(view.rate_limit, None);
+        assert_eq!(view.max_total_cost_usd, None);
+        assert_eq!(view.max_total_requests, None);
+
+        let status = api_key_limit_status(&manager, &record.id).expect("limit status");
+        assert_eq!(status.api_key_id, record.id);
+        assert!(!status.configured);
+        assert!(!status.exhausted);
+        assert_eq!(status.rate_limit_config, None);
+        assert_eq!(status.rate_limit, None);
+        assert_eq!(status.total_cost_usd, "0.000000");
+        assert_eq!(status.max_total_cost_usd, None);
+        assert!(!status.cost_quota_exhausted);
+        assert_eq!(status.total_requests, 0);
+        assert_eq!(status.max_total_requests, None);
+        assert!(!status.request_quota_exhausted);
+
+        assert_eq!(
+            api_key_limit_status(&manager, "missing-key").unwrap_err(),
+            "API key 'missing-key' was not found"
+        );
+    }
+
+    #[test]
+    fn limit_status_reports_live_rate_limit_and_quota_exhaustion() {
+        let (_dir, db, manager) = test_manager();
+        let rate_limit = ApiKeyRateLimitConfig {
+            rpm: Some(1),
+            ..ApiKeyRateLimitConfig::default()
+        };
+        let (record, _) = store::create_api_key(
+            &db,
+            CreatePluginApiKeyInput {
+                name: "Limited".to_string(),
+                rate_limit: Some(rate_limit.clone()),
+                max_total_cost_usd: Some("0.5".to_string()),
+                max_total_requests: Some(2),
+                ..Default::default()
+            },
+        )
+        .expect("create key");
+        refresh_runtime(&manager).expect("refresh runtime");
+
+        insert_usage_row(&db, "req-1", &record.id, 1, "0.200000");
+        let status = api_key_limit_status(&manager, &record.id).expect("status");
+        assert!(status.configured);
+        assert!(!status.exhausted);
+        assert_eq!(status.rate_limit_config, Some(rate_limit.clone()));
+        assert_eq!(status.max_total_cost_usd.as_deref(), Some("0.5"));
+        assert_eq!(status.max_total_requests, Some(2));
+        assert_eq!(status.total_requests, 1);
+        assert_eq!(status.total_cost_usd, "0.200000");
+        assert!(!status.cost_quota_exhausted);
+        assert!(!status.request_quota_exhausted);
+        let live = status.rate_limit.expect("live rate limit status");
+        assert_eq!(live.config, Some(rate_limit.to_channel_rate_limit_config()));
+        assert_eq!(
+            live.overall.as_ref().unwrap().rpm.as_ref().unwrap().current,
+            0
+        );
+        assert!(!live.exhausted);
+
+        // Consume the single RPM slot through the shared runtime.
+        manager
+            .api_keys()
+            .rate_limiter()
+            .try_acquire_rate(
+                &record.id,
+                "",
+                &rate_limit.to_channel_rate_limit_config(),
+            )
+            .expect("consume rpm slot");
+        let status = api_key_limit_status(&manager, &record.id).expect("status");
+        assert!(status.exhausted);
+        let live = status.rate_limit.expect("live rate limit status");
+        assert!(live.exhausted);
+        assert_eq!(
+            live.overall.as_ref().unwrap().rpm.as_ref().unwrap().current,
+            1
+        );
+        assert!(!status.cost_quota_exhausted);
+        assert!(!status.request_quota_exhausted);
+
+        // Second persisted request exhausts the request quota.
+        insert_usage_row(&db, "req-2", &record.id, 1, "0.100000");
+        let status = api_key_limit_status(&manager, &record.id).expect("status");
+        assert!(status.request_quota_exhausted);
+        assert_eq!(status.total_requests, 2);
+        assert!(!status.cost_quota_exhausted);
+        assert!(status.exhausted);
+
+        // Additional cost reaches the cost quota.
+        insert_usage_row(&db, "req-3", &record.id, 1, "0.200000");
+        let status = api_key_limit_status(&manager, &record.id).expect("status");
+        assert!(status.cost_quota_exhausted);
+        assert_eq!(status.total_cost_usd, "0.500000");
+    }
+
+    #[test]
+    fn limit_status_reads_persisted_usage_instead_of_the_quota_cache() {
+        let (_dir, db, manager) = test_manager();
+        let (record, _) = store::create_api_key(
+            &db,
+            CreatePluginApiKeyInput {
+                name: "Quota".to_string(),
+                max_total_requests: Some(5),
+                ..Default::default()
+            },
+        )
+        .expect("create key");
+        refresh_runtime(&manager).expect("refresh runtime");
+        insert_usage_row(&db, "req-1", &record.id, 3, "1.500000");
+
+        let status = api_key_limit_status(&manager, &record.id).expect("status");
+        assert_eq!(status.total_requests, 3);
+        assert_eq!(status.total_cost_usd, "1.500000");
+        assert!(!status.request_quota_exhausted);
+
+        // Reserving twice moves the in-memory counter to 5, but the status
+        // command must keep reporting the persisted usage (3).
+        let key = authenticated_quota_key(&record.id, None, Some(5));
+        assert_eq!(manager.api_keys().reserve_quota(&db, &key), Ok(true));
+        assert_eq!(manager.api_keys().reserve_quota(&db, &key), Ok(true));
+        assert_eq!(manager.api_keys().reserve_quota(&db, &key), Err(
+            super::super::runtime::ApiKeyQuotaRejection::RequestQuotaExceeded {
+                current: 5,
+                limit: 5,
+            }
+        ));
+        let status = api_key_limit_status(&manager, &record.id).expect("status");
+        assert_eq!(status.total_requests, 3);
+        assert!(!status.request_quota_exhausted);
+        assert!(!status.exhausted);
+    }
+
+    #[test]
+    fn reset_api_key_rate_limit_clears_live_counters() {
+        let (_dir, db, manager) = test_manager();
+        let rate_limit = ApiKeyRateLimitConfig {
+            rpm: Some(1),
+            ..ApiKeyRateLimitConfig::default()
+        };
+        let (record, _) = store::create_api_key(
+            &db,
+            CreatePluginApiKeyInput {
+                name: "Resettable".to_string(),
+                rate_limit: Some(rate_limit.clone()),
+                ..Default::default()
+            },
+        )
+        .expect("create key");
+        refresh_runtime(&manager).expect("refresh runtime");
+        manager
+            .api_keys()
+            .rate_limiter()
+            .try_acquire_rate(
+                &record.id,
+                "",
+                &rate_limit.to_channel_rate_limit_config(),
+            )
+            .expect("consume rpm slot");
+        assert!(
+            api_key_limit_status(&manager, &record.id)
+                .unwrap()
+                .exhausted
+        );
+
+        reset_api_key_rate_limit_state(&manager, &record.id).expect("reset rate limit");
+        let status = api_key_limit_status(&manager, &record.id).expect("status");
+        assert!(!status.exhausted);
+        let live = status.rate_limit.expect("live status");
+        assert_eq!(
+            live.overall.as_ref().unwrap().rpm.as_ref().unwrap().current,
+            0
+        );
+        assert!(!live.exhausted);
+
+        assert_eq!(
+            reset_api_key_rate_limit_state(&manager, "missing-key").unwrap_err(),
+            "API key 'missing-key' was not found"
+        );
+    }
+
+    #[test]
+    fn clearing_rate_limit_on_update_resets_counters_while_changes_preserve_them() {
+        let (_dir, db, manager) = test_manager();
+        let initial = ApiKeyRateLimitConfig {
+            rpm: Some(2),
+            ..ApiKeyRateLimitConfig::default()
+        };
+        let (record, _) = store::create_api_key(
+            &db,
+            CreatePluginApiKeyInput {
+                name: "Updatable".to_string(),
+                rate_limit: Some(initial.clone()),
+                ..Default::default()
+            },
+        )
+        .expect("create key");
+        refresh_runtime(&manager).expect("refresh runtime");
+        manager
+            .api_keys()
+            .rate_limiter()
+            .try_acquire_rate(
+                &record.id,
+                "",
+                &initial.to_channel_rate_limit_config(),
+            )
+            .expect("consume one rpm slot");
+
+        // Changing the limit keeps the existing counter.
+        let previous = record.rate_limit.clone();
+        let updated = store::update_api_key(
+            &db,
+            UpdatePluginApiKeyInput {
+                id: record.id.clone(),
+                rate_limit: Some(ApiKeyRateLimitConfig {
+                    rpm: Some(1),
+                    ..ApiKeyRateLimitConfig::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .expect("update rate limit");
+        refresh_runtime(&manager).expect("refresh runtime");
+        apply_api_key_rate_limit_save(
+            &manager,
+            &record.id,
+            previous.as_ref(),
+            updated.rate_limit.as_ref(),
+        );
+        let status = api_key_limit_status(&manager, &record.id).expect("status");
+        let live = status.rate_limit.expect("live status");
+        assert_eq!(
+            live.overall.as_ref().unwrap().rpm.as_ref().unwrap().current,
+            1
+        );
+        assert!(status.exhausted, "the preserved counter exhausts rpm=1");
+
+        // Clearing the config resets the counter.
+        let previous = updated.rate_limit.clone();
+        let cleared = store::update_api_key(
+            &db,
+            UpdatePluginApiKeyInput {
+                id: record.id.clone(),
+                rate_limit: Some(ApiKeyRateLimitConfig::default()),
+                ..Default::default()
+            },
+        )
+        .expect("clear rate limit");
+        refresh_runtime(&manager).expect("refresh runtime");
+        apply_api_key_rate_limit_save(
+            &manager,
+            &record.id,
+            previous.as_ref(),
+            cleared.rate_limit.as_ref(),
+        );
+        let status = api_key_limit_status(&manager, &record.id).expect("status");
+        assert!(!status.configured);
+        assert!(!status.exhausted);
+        assert_eq!(status.rate_limit_config, None);
+        assert_eq!(status.rate_limit, None);
+        let reset_status = manager
+            .api_keys()
+            .rate_limiter()
+            .get_channel_status(
+                &record.id,
+                Some(&initial.to_channel_rate_limit_config()),
+                &[],
+            );
+        assert_eq!(
+            reset_status
+                .overall
+                .as_ref()
+                .unwrap()
+                .rpm
+                .as_ref()
+                .unwrap()
+                .current,
+            0
+        );
+    }
+
+    #[test]
+    fn delete_api_key_clears_runtime_rate_limit_and_quota_state() {
+        let (_dir, db, manager) = test_manager();
+        let rate_limit = ApiKeyRateLimitConfig {
+            rpm: Some(1),
+            ..ApiKeyRateLimitConfig::default()
+        };
+        let (record, _) = store::create_api_key(
+            &db,
+            CreatePluginApiKeyInput {
+                name: "Deletable".to_string(),
+                rate_limit: Some(rate_limit.clone()),
+                max_total_requests: Some(5),
+                ..Default::default()
+            },
+        )
+        .expect("create key");
+        refresh_runtime(&manager).expect("refresh runtime");
+        manager
+            .api_keys()
+            .rate_limiter()
+            .try_acquire_rate(
+                &record.id,
+                "",
+                &rate_limit.to_channel_rate_limit_config(),
+            )
+            .expect("consume rpm slot");
+        let key = authenticated_quota_key(&record.id, None, Some(5));
+        assert_eq!(manager.api_keys().reserve_quota(&db, &key), Ok(true));
+        assert!(manager.api_keys().has_cached_quota(&record.id));
+
+        delete_api_key_with_runtime(&manager, &record.id).expect("delete key");
+
+        assert!(store::get_api_key(&db, &record.id).unwrap().is_none());
+        assert!(!manager.api_keys().has_cached_quota(&record.id));
+        let status = manager
+            .api_keys()
+            .rate_limiter()
+            .get_channel_status(
+                &record.id,
+                Some(&rate_limit.to_channel_rate_limit_config()),
+                &[],
+            );
+        assert_eq!(
+            status.overall.as_ref().unwrap().rpm.as_ref().unwrap().current,
+            0
+        );
+        assert!(!status.exhausted);
+    }
 }

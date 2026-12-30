@@ -1,5 +1,17 @@
 import React from 'react';
-import { App, Input, Modal, Select, Tooltip } from '@/ui';
+import {
+  App,
+  AppButton,
+  AppIconButton,
+  Dropdown,
+  Input,
+  Modal,
+  Radio,
+  Select,
+  Tooltip,
+  type InputRef,
+  type MenuProps,
+} from '@/ui';
 import {
   Ban,
   CheckCircle2,
@@ -8,13 +20,16 @@ import {
   Copy,
   Eye,
   EyeOff,
+  Gauge,
   Layers,
+  Plus,
   RefreshCw,
   Save,
   Search,
   Server,
   Shield,
   Wrench,
+  X,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import InlineNotice from '@/components/common/InlineNotice';
@@ -26,6 +41,7 @@ import {
   updatePluginApiKey,
   type PluginApiKeyAccessScope,
   type PluginApiKeyView,
+  type RateLimitWindowMode,
 } from '@/services';
 import { copyTextToClipboard } from '@/services/clipboardApi';
 import {
@@ -33,6 +49,7 @@ import {
   applyApiKeyPermissionPreset,
   detectApiKeyPermissionPreset,
   formatAllowedIpsInput,
+  formatUsdCost,
   generateRandomApiKeySecret,
   parseAllowedIpsInput,
   resolveEffectiveChannelScope,
@@ -42,6 +59,18 @@ import {
   type ApiKeyToolOption,
   type CustomApiKeyValidationError,
 } from '../utils/apiKeyHelpers';
+import {
+  apiKeyViewToLimitsDraft,
+  createEmptyApiKeyLimitsDraft,
+  draftToApiKeyCreateLimits,
+  draftToApiKeyUpdateLimits,
+  formatApiKeyLimitValidationError,
+  formatApiKeyLimitsSummaryChips,
+  validateApiKeyLimitsDraft,
+  type ApiKeyLimitNumericField,
+  type ApiKeyLimitValidationIssue,
+  type ApiKeyLimitsDraft,
+} from '../utils/apiKeyLimitHelpers';
 import { formatPluginError } from '../utils/pluginFormatters';
 import modalStyles from './PluginModals.module.less';
 import styles from './ApiKeyModals.module.less';
@@ -126,6 +155,345 @@ interface SelectOption {
   label: string;
 }
 
+type ApiKeyRateLimitDimensionKey = 'rpm' | 'rph' | 'rpd' | 'tpm' | 'concurrency';
+
+const RATE_LIMIT_DIMENSION_ORDER: readonly ApiKeyRateLimitDimensionKey[] = [
+  'rpm',
+  'rph',
+  'rpd',
+  'tpm',
+  'concurrency',
+];
+
+const RATE_LIMIT_DIMENSION_FIELDS: Record<
+  ApiKeyRateLimitDimensionKey,
+  readonly ApiKeyLimitNumericField[]
+> = {
+  rpm: ['rpm'],
+  rph: ['rph'],
+  rpd: ['rpd'],
+  tpm: ['tpm'],
+  concurrency: ['maxConcurrent', 'queueSize', 'queueTimeoutMs'],
+};
+
+const RATE_LIMIT_PRIMARY_FIELD: Record<ApiKeyRateLimitDimensionKey, ApiKeyLimitNumericField> = {
+  rpm: 'rpm',
+  rph: 'rph',
+  rpd: 'rpd',
+  tpm: 'tpm',
+  concurrency: 'maxConcurrent',
+};
+
+function rateLimitDimensionHasValue(
+  draft: ApiKeyLimitsDraft,
+  key: ApiKeyRateLimitDimensionKey,
+): boolean {
+  return RATE_LIMIT_DIMENSION_FIELDS[key].some((field) => draft[field].trim() !== '');
+}
+
+function initialVisibleRateLimitDimensions(
+  draft: ApiKeyLimitsDraft,
+): Set<ApiKeyRateLimitDimensionKey> {
+  return new Set(
+    RATE_LIMIT_DIMENSION_ORDER.filter((key) => rateLimitDimensionHasValue(draft, key)),
+  );
+}
+
+interface ApiKeyRateLimitEditorProps {
+  value: ApiKeyLimitsDraft;
+  onChange: (next: ApiKeyLimitsDraft) => void;
+  suppressQueueHint?: boolean;
+}
+
+/**
+ * Rate limit rows embedded in the API key editor. Mirrors the channel rate
+ * limit dimension editor (window mode + on-demand dimensions) without scope
+ * selection or per-model rules.
+ */
+const ApiKeyRateLimitEditor: React.FC<ApiKeyRateLimitEditorProps> = ({
+  value,
+  onChange,
+  suppressQueueHint = false,
+}) => {
+  const { t } = useTranslation();
+  const [visibleKeys, setVisibleKeys] = React.useState<Set<ApiKeyRateLimitDimensionKey>>(
+    () => initialVisibleRateLimitDimensions(value),
+  );
+  const inputRefs = React.useRef<
+    Partial<Record<ApiKeyRateLimitDimensionKey, InputRef | null>>
+  >({});
+  const pendingFocusRef = React.useRef<ApiKeyRateLimitDimensionKey | null>(null);
+
+  React.useEffect(() => {
+    const pendingKey = pendingFocusRef.current;
+    if (!pendingKey || !visibleKeys.has(pendingKey)) {
+      return;
+    }
+    pendingFocusRef.current = null;
+    inputRefs.current[pendingKey]?.focus();
+  }, [visibleKeys]);
+
+  const updateField = (field: ApiKeyLimitNumericField, raw: string) => {
+    const next: ApiKeyLimitsDraft = { ...value };
+    next[field] = raw;
+    onChange(next);
+  };
+
+  const addDimension = (key: ApiKeyRateLimitDimensionKey) => {
+    pendingFocusRef.current = key;
+    setVisibleKeys((current) => {
+      if (current.has(key)) {
+        return current;
+      }
+      const next = new Set(current);
+      next.add(key);
+      return next;
+    });
+  };
+
+  const removeDimension = (key: ApiKeyRateLimitDimensionKey) => {
+    const next: ApiKeyLimitsDraft = { ...value };
+    RATE_LIMIT_DIMENSION_FIELDS[key].forEach((field) => {
+      next[field] = '';
+    });
+    onChange(next);
+    setVisibleKeys((current) => {
+      if (!current.has(key)) {
+        return current;
+      }
+      const nextKeys = new Set(current);
+      nextKeys.delete(key);
+      return nextKeys;
+    });
+  };
+
+  const dimensionMeta: Record<ApiKeyRateLimitDimensionKey, {
+    title: string;
+    description: string;
+    unit: string;
+  }> = {
+    rpm: {
+      title: t('plugins.accounts.rateLimit.dimensionItems.rpm.title'),
+      description: t('plugins.accounts.rateLimit.dimensionItems.rpm.description'),
+      unit: t('plugins.accounts.rateLimit.dimensionItems.rpm.unit'),
+    },
+    rph: {
+      title: t('plugins.accounts.rateLimit.dimensionItems.rph.title'),
+      description: t('plugins.accounts.rateLimit.dimensionItems.rph.description'),
+      unit: t('plugins.accounts.rateLimit.dimensionItems.rph.unit'),
+    },
+    rpd: {
+      title: t('plugins.accounts.rateLimit.dimensionItems.rpd.title'),
+      description: t('plugins.accounts.rateLimit.dimensionItems.rpd.description'),
+      unit: t('plugins.accounts.rateLimit.dimensionItems.rpd.unit'),
+    },
+    tpm: {
+      title: t('plugins.accounts.rateLimit.dimensionItems.tpm.title'),
+      description: t('plugins.accounts.rateLimit.dimensionItems.tpm.description'),
+      unit: t('plugins.accounts.rateLimit.dimensionItems.tpm.unit'),
+    },
+    concurrency: {
+      title: t('plugins.accounts.rateLimit.dimensionItems.concurrency.title'),
+      description: t('plugins.accounts.rateLimit.dimensionItems.concurrency.description'),
+      unit: t('plugins.accounts.rateLimit.dimensionItems.concurrency.unit'),
+    },
+  };
+
+  const visibleItems = RATE_LIMIT_DIMENSION_ORDER.filter((key) => visibleKeys.has(key));
+  const availableItems = RATE_LIMIT_DIMENSION_ORDER.filter((key) => !visibleKeys.has(key));
+  const addMenuItems: MenuProps['items'] = availableItems.map((key) => ({
+    key,
+    label: (
+      <span className={styles.limitsAddMenuLabel}>
+        <span className={styles.limitsAddMenuTitle}>{dimensionMeta[key].title}</span>
+        <span className={styles.limitsAddMenuHint}>{dimensionMeta[key].description}</span>
+      </span>
+    ),
+  }));
+
+  const addLimitButton = availableItems.length > 0 ? (
+    <Dropdown
+      trigger={['click']}
+      menu={{
+        items: addMenuItems,
+        onClick: ({ key }) => addDimension(key as ApiKeyRateLimitDimensionKey),
+      }}
+    >
+      <AppButton
+        size="sm"
+        variant="subtle"
+        icon={<Plus size={13} aria-hidden="true" />}
+        aria-haspopup="menu"
+      >
+        {t('plugins.accounts.rateLimit.addLimit')}
+      </AppButton>
+    </Dropdown>
+  ) : null;
+
+  const windowModeHint = value.windowMode === 'sliding'
+    ? t('plugins.accounts.rateLimit.windowSlidingHint')
+    : t('plugins.accounts.rateLimit.windowFixedHint');
+
+  const maxConcurrentValue = Number(value.maxConcurrent.trim() || '0');
+  const queueSizeValue = Number(value.queueSize.trim() || '0');
+  const showQueueHint = !suppressQueueHint
+    && Number.isFinite(maxConcurrentValue)
+    && maxConcurrentValue > 0
+    && (!Number.isFinite(queueSizeValue) || queueSizeValue <= 0);
+
+  return (
+    <>
+      <div className={`${styles.formRow} ${styles.limitsFormRow}`}>
+        <span className={styles.formRowLabel}>
+          {t('plugins.accounts.rateLimit.windowModeLabel')}
+        </span>
+        <div className={styles.limitsRowControl}>
+          <Radio.Group
+            className={styles.limitsRadioGroup}
+            value={value.windowMode}
+            onChange={(event) => {
+              onChange({
+                ...value,
+                windowMode: event.target.value as RateLimitWindowMode,
+              });
+            }}
+          >
+            <Radio value="fixed">{t('plugins.accounts.rateLimit.windowFixed')}</Radio>
+            <Radio value="sliding">{t('plugins.accounts.rateLimit.windowSliding')}</Radio>
+          </Radio.Group>
+          <span className={styles.limitsFieldHint}>{windowModeHint}</span>
+        </div>
+      </div>
+      <div className={`${styles.formRow} ${styles.limitsFormRow}`}>
+        <span className={styles.formRowLabel}>
+          {t('plugins.accounts.rateLimit.rulesLabel')}
+        </span>
+        <div className={styles.limitsRowControl}>
+          {visibleItems.length === 0 ? (
+            <div className={styles.limitsEmptyRuleRow}>
+              {addLimitButton}
+              <span className={styles.limitsFieldHint}>
+                {t('plugins.accounts.rateLimit.emptyHint')}
+              </span>
+            </div>
+          ) : (
+            <>
+              <div className={styles.limitsDimensionList}>
+                {visibleItems.map((key) => {
+                  const meta = dimensionMeta[key];
+                  const primaryField = RATE_LIMIT_PRIMARY_FIELD[key];
+                  return (
+                    <div key={key} className={styles.limitsDimensionCard}>
+                      <div className={styles.limitsDimensionRow}>
+                        <div className={styles.limitsDimensionInfo}>
+                          <span className={styles.limitsDimensionTitle}>{meta.title}</span>
+                          <span className={styles.limitsDimensionDescription}>
+                            {meta.description}
+                          </span>
+                        </div>
+                        <div className={styles.limitsDimensionControl}>
+                          <Input
+                            ref={(node) => {
+                              inputRefs.current[key] = node;
+                            }}
+                            className={styles.limitsValueInput}
+                            value={value[primaryField]}
+                            onChange={(event) => updateField(primaryField, event.target.value)}
+                            placeholder={t('plugins.accounts.rateLimit.placeholder')}
+                            inputMode="numeric"
+                            autoComplete="off"
+                            aria-label={meta.title}
+                          />
+                          <span className={styles.limitsUnit}>{meta.unit}</span>
+                          <AppIconButton
+                            size="sm"
+                            icon={<X size={13} aria-hidden="true" />}
+                            title={t('plugins.accounts.rateLimit.removeLimit', {
+                              name: meta.title,
+                            })}
+                            onClick={() => removeDimension(key)}
+                          />
+                        </div>
+                      </div>
+                      {key === 'concurrency' ? (
+                        <>
+                          <div className={styles.limitsConcurrencyOptions}>
+                            <div className={styles.limitsSubFieldRow}>
+                              <div className={styles.limitsDimensionInfo}>
+                                <span className={styles.limitsSubFieldLabel}>
+                                  {t('plugins.accounts.rateLimit.fields.queueSize')}
+                                </span>
+                                <span className={styles.limitsDimensionDescription}>
+                                  {t('plugins.accounts.rateLimit.queueSizeHint')}
+                                </span>
+                              </div>
+                              <div className={styles.limitsDimensionControl}>
+                                <Input
+                                  className={styles.limitsValueInput}
+                                  value={value.queueSize}
+                                  onChange={(event) => (
+                                    updateField('queueSize', event.target.value)
+                                  )}
+                                  placeholder={t('plugins.accounts.rateLimit.placeholder')}
+                                  inputMode="numeric"
+                                  autoComplete="off"
+                                  aria-label={t('plugins.accounts.rateLimit.fields.queueSize')}
+                                />
+                                <span className={styles.limitsUnit} aria-hidden="true" />
+                                <span className={styles.limitsRemoveSlot} aria-hidden="true" />
+                              </div>
+                            </div>
+                            <div className={styles.limitsSubFieldRow}>
+                              <div className={styles.limitsDimensionInfo}>
+                                <span className={styles.limitsSubFieldLabel}>
+                                  {t('plugins.accounts.rateLimit.fields.queueTimeoutMs')}
+                                </span>
+                                <span className={styles.limitsDimensionDescription}>
+                                  {t('plugins.accounts.rateLimit.queueTimeoutHint')}
+                                </span>
+                              </div>
+                              <div className={styles.limitsDimensionControl}>
+                                <Input
+                                  className={styles.limitsValueInput}
+                                  value={value.queueTimeoutMs}
+                                  onChange={(event) => (
+                                    updateField('queueTimeoutMs', event.target.value)
+                                  )}
+                                  placeholder={t('plugins.accounts.rateLimit.placeholder')}
+                                  inputMode="numeric"
+                                  autoComplete="off"
+                                  aria-label={
+                                    t('plugins.accounts.rateLimit.fields.queueTimeoutMs')
+                                  }
+                                />
+                                <span className={styles.limitsUnit} aria-hidden="true" />
+                                <span className={styles.limitsRemoveSlot} aria-hidden="true" />
+                              </div>
+                            </div>
+                          </div>
+                          {showQueueHint ? (
+                            <InlineNotice
+                              type="info"
+                              title={t('plugins.accounts.rateLimit.queueUnboundedHint')}
+                            />
+                          ) : null}
+                        </>
+                      ) : null}
+                    </div>
+                  );
+                })}
+              </div>
+              {addLimitButton ? (
+                <div className={styles.limitsAddRow}>{addLimitButton}</div>
+              ) : null}
+            </>
+          )}
+        </div>
+      </div>
+    </>
+  );
+};
+
 const ApiKeyEditorModal: React.FC<ApiKeyEditorModalProps> = ({
   open,
   apiKey,
@@ -150,6 +518,11 @@ const ApiKeyEditorModal: React.FC<ApiKeyEditorModalProps> = ({
   const [selectedTools, setSelectedTools] = React.useState<string[]>([]);
   const [allowedIpsText, setAllowedIpsText] = React.useState('');
   const [ipExpanded, setIpExpanded] = React.useState(false);
+  const [limitsDraft, setLimitsDraft] = React.useState<ApiKeyLimitsDraft>(
+    () => createEmptyApiKeyLimitsDraft(),
+  );
+  const [limitsExpanded, setLimitsExpanded] = React.useState(false);
+  const [limitsError, setLimitsError] = React.useState<ApiKeyLimitValidationIssue | null>(null);
   const [saving, setSaving] = React.useState(false);
   const [formError, setFormError] = React.useState<string | null>(null);
   const secretRequestSeqRef = React.useRef(0);
@@ -204,6 +577,11 @@ const ApiKeyEditorModal: React.FC<ApiKeyEditorModalProps> = ({
     );
     setAllowedIpsText(formatAllowedIpsInput(apiKey?.allowedIps ?? []));
     setIpExpanded(false);
+    setLimitsDraft(
+      apiKey ? apiKeyViewToLimitsDraft(apiKey) : createEmptyApiKeyLimitsDraft(),
+    );
+    setLimitsExpanded(false);
+    setLimitsError(null);
     setSaving(false);
     setFormError(null);
     if (apiKey) {
@@ -521,6 +899,38 @@ const ApiKeyEditorModal: React.FC<ApiKeyEditorModalProps> = ({
 
   const allowedIpEntryCount = parseAllowedIpsInput(allowedIpsText).length;
 
+  const limitsSummaryLabels = React.useMemo(() => ({
+    concurrency: t('plugins.apiKeys.limits.chip.concurrency'),
+    requests: t('plugins.apiKeys.limits.chip.requests'),
+  }), [t]);
+
+  const limitsSummaryChips = React.useMemo(
+    () => formatApiKeyLimitsSummaryChips(
+      draftToApiKeyCreateLimits(limitsDraft),
+      limitsSummaryLabels,
+    ),
+    [limitsDraft, limitsSummaryLabels],
+  );
+
+  const limitsSummaryText = React.useMemo(() => {
+    if (limitsSummaryChips.length === 0) {
+      return t('plugins.apiKeys.limits.unlimited');
+    }
+    const visibleChips = limitsSummaryChips.slice(0, 4);
+    const overflow = limitsSummaryChips.length - visibleChips.length;
+    return `${visibleChips.join(' · ')}${overflow > 0 ? ` +${overflow}` : ''}`;
+  }, [limitsSummaryChips, t]);
+
+  const limitsErrorMessage = React.useMemo(
+    () => formatApiKeyLimitValidationError(t, limitsError),
+    [limitsError, t],
+  );
+
+  const handleLimitsChange = (next: ApiKeyLimitsDraft) => {
+    setLimitsDraft(next);
+    setLimitsError(null);
+  };
+
   const handleSave = async () => {
     const trimmedName = name.trim();
     if (!trimmedName) {
@@ -536,6 +946,13 @@ const ApiKeyEditorModal: React.FC<ApiKeyEditorModalProps> = ({
     }
     if (toolScope === 'selected' && selectedTools.length === 0) {
       setFormError(t('plugins.apiKeys.editor.toolsSelectionRequired'));
+      return;
+    }
+    const limitsIssue = validateApiKeyLimitsDraft(limitsDraft);
+    if (limitsIssue) {
+      setFormError(null);
+      setLimitsError(limitsIssue);
+      setLimitsExpanded(true);
       return;
     }
     const trimmedSecret = secretInput.trim();
@@ -578,6 +995,7 @@ const ApiKeyEditorModal: React.FC<ApiKeyEditorModalProps> = ({
           toolScope,
           allowedToolNames,
           allowedIps,
+          ...draftToApiKeyUpdateLimits(limitsDraft),
           ...(customKeyToSubmit !== undefined ? { key: customKeyToSubmit } : {}),
         });
         onSaved({ item });
@@ -590,6 +1008,7 @@ const ApiKeyEditorModal: React.FC<ApiKeyEditorModalProps> = ({
           toolScope,
           allowedToolNames,
           allowedIps,
+          ...draftToApiKeyCreateLimits(limitsDraft),
           ...(customKeyToSubmit !== undefined ? { key: customKeyToSubmit } : {}),
         });
         onSaved({ item: created.item, secretKey: created.secretKey });
@@ -994,6 +1413,121 @@ const ApiKeyEditorModal: React.FC<ApiKeyEditorModalProps> = ({
               <span className={modalStyles.sectionHint}>
                 {t('plugins.apiKeys.editor.allowedIpsHint')}
               </span>
+            </div>
+          ) : null}
+        </div>
+
+        <div className={styles.ipPanel}>
+          <button
+            type="button"
+            className={styles.ipHeader}
+            aria-expanded={limitsExpanded}
+            onClick={() => setLimitsExpanded((current) => !current)}
+          >
+            <span className={styles.ipHeaderTitle}>
+              {limitsExpanded
+                ? <ChevronDown size={14} aria-hidden="true" />
+                : <ChevronRight size={14} aria-hidden="true" />}
+              <Gauge size={13} aria-hidden="true" />
+              <span>{t('plugins.apiKeys.limits.title')}</span>
+            </span>
+            <span
+              className={`${styles.ipStatusTag} ${styles.limitsStatusTag} ${
+                limitsSummaryChips.length > 0 ? styles.ipStatusTagActive : ''
+              }`}
+              title={limitsSummaryChips.length > 0
+                ? limitsSummaryChips.join(' · ')
+                : undefined}
+            >
+              {limitsSummaryText}
+            </span>
+          </button>
+          {limitsExpanded ? (
+            <div className={styles.limitsBody}>
+              {limitsErrorMessage ? (
+                <InlineNotice type="error" title={limitsErrorMessage} />
+              ) : null}
+              <section
+                className={styles.limitsSubsection}
+                aria-label={t('plugins.apiKeys.limits.quotaTitle')}
+              >
+                <div className={styles.limitsSubsectionHeader}>
+                  <span className={styles.limitsSubsectionTitle}>
+                    {t('plugins.apiKeys.limits.quotaTitle')}
+                  </span>
+                  <span className={styles.limitsSubsectionHint}>
+                    {t('plugins.apiKeys.limits.quotaHint')}
+                  </span>
+                </div>
+                <label className={`${styles.formRow} ${styles.limitsFormRow}`}>
+                  <span className={styles.formRowLabel}>
+                    {t('plugins.apiKeys.limits.maxTotalCostUsd')}
+                  </span>
+                  <span className={styles.limitsRowControl}>
+                    <Input
+                      className={styles.limitsInput}
+                      prefix="$"
+                      value={limitsDraft.maxTotalCostUsd}
+                      placeholder={t('plugins.apiKeys.limits.placeholder')}
+                      inputMode="decimal"
+                      autoComplete="off"
+                      aria-label={t('plugins.apiKeys.limits.maxTotalCostUsd')}
+                      onChange={(event) => handleLimitsChange({
+                        ...limitsDraft,
+                        maxTotalCostUsd: event.target.value,
+                      })}
+                    />
+                    {apiKey ? (
+                      <span className={styles.limitsCurrentHint}>
+                        {t('plugins.apiKeys.limits.currentCost', {
+                          value: formatUsdCost(apiKey.usage.totalCostUsd),
+                        })}
+                      </span>
+                    ) : null}
+                  </span>
+                </label>
+                <label className={`${styles.formRow} ${styles.limitsFormRow}`}>
+                  <span className={styles.formRowLabel}>
+                    {t('plugins.apiKeys.limits.maxTotalRequests')}
+                  </span>
+                  <span className={styles.limitsRowControl}>
+                    <Input
+                      className={styles.limitsInput}
+                      value={limitsDraft.maxTotalRequests}
+                      placeholder={t('plugins.apiKeys.limits.placeholder')}
+                      inputMode="numeric"
+                      autoComplete="off"
+                      aria-label={t('plugins.apiKeys.limits.maxTotalRequests')}
+                      onChange={(event) => handleLimitsChange({
+                        ...limitsDraft,
+                        maxTotalRequests: event.target.value,
+                      })}
+                    />
+                    {apiKey ? (
+                      <span className={styles.limitsCurrentHint}>
+                        {t('plugins.apiKeys.limits.currentRequests', {
+                          value: apiKey.usage.requestCount.toLocaleString(),
+                        })}
+                      </span>
+                    ) : null}
+                  </span>
+                </label>
+              </section>
+              <section
+                className={styles.limitsSubsection}
+                aria-label={t('plugins.apiKeys.limits.rateLimitTitle')}
+              >
+                <div className={styles.limitsSubsectionHeader}>
+                  <span className={styles.limitsSubsectionTitle}>
+                    {t('plugins.apiKeys.limits.rateLimitTitle')}
+                  </span>
+                </div>
+                <ApiKeyRateLimitEditor
+                  value={limitsDraft}
+                  onChange={handleLimitsChange}
+                  suppressQueueHint={Boolean(limitsError)}
+                />
+              </section>
             </div>
           ) : null}
         </div>

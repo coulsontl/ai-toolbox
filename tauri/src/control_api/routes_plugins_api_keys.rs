@@ -20,18 +20,22 @@ use crate::host::Manager;
 use super::approval::RiskLevel;
 use super::error::{ApiError, ApiResult};
 use super::routes::{approve_write, redacted, reject_unknown_fields};
+use super::routes_plugins_rate_limits::{
+    parse_optional_u32, parse_optional_u64, parse_window_mode_field,
+};
 use super::ServerContext;
 use crate::plugins::api_keys::commands as api_key_commands;
 use crate::plugins::api_keys::ip_filter::normalize_and_validate_allowed_ips;
 use crate::plugins::api_keys::store as api_key_store;
 use crate::plugins::api_keys::types::{
-    ApiKeyAccessScope, CreatePluginApiKeyInput, PluginApiKeyView,
+    normalize_api_key_rate_limit_config, normalize_max_total_cost_usd, ApiKeyAccessScope,
+    ApiKeyRateLimitConfig, CreatePluginApiKeyInput, PluginApiKeyView,
     SetPluginApiKeyNetworkAccessInput, UpdatePluginApiKeyInput,
 };
 use crate::plugins::{store as plugin_store, PluginManagerState};
 
 /// The only writable fields on create and update.
-const API_KEY_FIELDS: [&str; 8] = [
+const API_KEY_FIELDS: [&str; 11] = [
     "name",
     "remark",
     "channelScope",
@@ -40,6 +44,22 @@ const API_KEY_FIELDS: [&str; 8] = [
     "toolScope",
     "allowedToolNames",
     "enabled",
+    "rateLimit",
+    "maxTotalCostUsd",
+    "maxTotalRequests",
+];
+/// The only writable fields inside an API key's `rateLimit` object. Unlike the
+/// channel rate limit, an API key is its own bucket, so `scope`, `rps` and
+/// `modelRules` are rejected as unknown fields.
+const API_KEY_RATE_LIMIT_FIELDS: [&str; 8] = [
+    "windowMode",
+    "rpm",
+    "rph",
+    "rpd",
+    "tpm",
+    "maxConcurrent",
+    "queueSize",
+    "queueTimeoutMs",
 ];
 const USAGE_RANGES: [&str; 4] = ["today", "last_7_days", "last_30_days", "all"];
 
@@ -61,6 +81,22 @@ fn fixed_collection_sub_path(segments: &[String]) -> Option<&'static str> {
     }
 }
 
+#[derive(Debug)]
+enum ApiKeyRoute<'a> {
+    List,
+    Create,
+    SetAuth,
+    SetNetwork,
+    Get(&'a str),
+    Update(&'a str),
+    Delete(&'a str),
+    SetEnabled(&'a str),
+    Rotate(&'a str),
+    Usage(&'a str),
+    LimitStatus(&'a str),
+    ResetRateLimit(&'a str),
+}
+
 pub async fn dispatch(
     context: &ServerContext,
     method: &Method,
@@ -68,27 +104,56 @@ pub async fn dispatch(
     query: &HashMap<String, String>,
     body: &Value,
 ) -> ApiResult<Value> {
-    let id = segments.get(2).map(String::as_str);
-    let tail = segments.get(3).map(String::as_str);
+    match resolve_api_key_route(method, segments)? {
+        ApiKeyRoute::List => list_api_keys(context),
+        ApiKeyRoute::Create => create_api_key(context, body).await,
+        ApiKeyRoute::SetAuth => set_auth(context, body).await,
+        ApiKeyRoute::SetNetwork => set_network(context, body).await,
+        ApiKeyRoute::Get(id) => get_api_key(context, id),
+        ApiKeyRoute::Update(id) => update_api_key(context, id, body).await,
+        ApiKeyRoute::Delete(id) => delete_api_key(context, id).await,
+        ApiKeyRoute::SetEnabled(id) => set_enabled(context, id, body).await,
+        ApiKeyRoute::Rotate(id) => rotate_api_key(context, id).await,
+        ApiKeyRoute::Usage(id) => usage(context, id, query),
+        ApiKeyRoute::LimitStatus(id) => limit_status(context, id),
+        ApiKeyRoute::ResetRateLimit(id) => reset_rate_limit(context, id, body).await,
+    }
+}
+
+fn resolve_api_key_route<'a>(
+    method: &Method,
+    segments: &'a [String],
+) -> ApiResult<ApiKeyRoute<'a>> {
     // `auth` and `network` are fixed sub-paths of the collection, not key ids.
     if let Some(sub_path) = fixed_collection_sub_path(segments) {
         return match (sub_path, method, segments.len()) {
-            ("auth", &Method::PUT, 3) => set_auth(context, body).await,
-            ("network", &Method::PUT, 3) => set_network(context, body).await,
+            ("auth", &Method::PUT, 3) => Ok(ApiKeyRoute::SetAuth),
+            ("network", &Method::PUT, 3) => Ok(ApiKeyRoute::SetNetwork),
             _ => Err(api_key_route_error(method, segments)),
         };
     }
-    match (method, segments.len(), id, tail) {
-        (&Method::GET, 2, _, _) => list_api_keys(context),
-        (&Method::POST, 2, _, _) => create_api_key(context, body).await,
-        (&Method::GET, 3, Some(id), _) => get_api_key(context, id),
-        (&Method::PUT, 3, Some(id), _) => update_api_key(context, id, body).await,
-        (&Method::PUT, 4, Some(id), Some("enabled")) => {
-            set_enabled(context, id, body).await
+    let parts: Vec<&str> = segments.iter().map(String::as_str).collect();
+    match parts.as_slice() {
+        ["plugins", "api-keys"] if method == Method::GET => Ok(ApiKeyRoute::List),
+        ["plugins", "api-keys"] if method == Method::POST => Ok(ApiKeyRoute::Create),
+        ["plugins", "api-keys", id] if method == Method::GET => Ok(ApiKeyRoute::Get(id)),
+        ["plugins", "api-keys", id] if method == Method::PUT => Ok(ApiKeyRoute::Update(id)),
+        ["plugins", "api-keys", id] if method == Method::DELETE => Ok(ApiKeyRoute::Delete(id)),
+        ["plugins", "api-keys", id, "enabled"] if method == Method::PUT => {
+            Ok(ApiKeyRoute::SetEnabled(id))
         }
-        (&Method::POST, 4, Some(id), Some("rotate")) => rotate_api_key(context, id).await,
-        (&Method::DELETE, 3, Some(id), _) => delete_api_key(context, id).await,
-        (&Method::GET, 4, Some(id), Some("usage")) => usage(context, id, query),
+        ["plugins", "api-keys", id, "rotate"] if method == Method::POST => {
+            Ok(ApiKeyRoute::Rotate(id))
+        }
+        ["plugins", "api-keys", id, "usage"] if method == Method::GET => {
+            Ok(ApiKeyRoute::Usage(id))
+        }
+        ["plugins", "api-keys", id, "rate-limit"] if method == Method::GET => {
+            Ok(ApiKeyRoute::LimitStatus(id))
+        }
+        ["plugins", "api-keys", id, "rate-limit", "reset"] if method == Method::POST => {
+            Ok(ApiKeyRoute::ResetRateLimit(id))
+        }
         _ => Err(api_key_route_error(method, segments)),
     }
 }
@@ -303,6 +368,46 @@ fn usage(
     Ok(redacted(serde_json::to_value(detail)?))
 }
 
+fn limit_status(context: &ServerContext, raw_id: &str) -> ApiResult<Value> {
+    let id = require_api_key_id(raw_id)?;
+    existing_api_key(context, id)?;
+    let status = api_key_commands::plugins_get_api_key_limit_status(
+        manager_state(context),
+        id.to_string(),
+    )
+    .map_err(ApiError::from)?;
+    Ok(redacted(serde_json::to_value(status)?))
+}
+
+async fn reset_rate_limit(
+    context: &ServerContext,
+    raw_id: &str,
+    body: &Value,
+) -> ApiResult<Value> {
+    let id = require_api_key_id(raw_id)?.to_string();
+    let current = existing_api_key(context, &id)?;
+    parse_reset_rate_limit_body(body)?;
+    approve_write(
+        context,
+        RiskLevel::L1,
+        "plugin.api_key.reset_rate_limit",
+        format!(
+            "Reset rate limit counters for plugin API key '{}'",
+            current.name
+        ),
+        Some(id.clone()),
+        false,
+    )
+    .await?;
+    api_key_commands::plugins_reset_api_key_rate_limit(
+        context.app.clone(),
+        manager_state(context),
+        id.clone(),
+    )
+    .map_err(ApiError::from)?;
+    Ok(redacted(json!({ "id": id, "reset": true })))
+}
+
 // ---- Request parsing --------------------------------------------------------
 
 /// `{ "enabled": true|false }` exactly; unknown keys and non-booleans are a
@@ -330,6 +435,9 @@ fn parse_create_input(body: &Value) -> ApiResult<CreatePluginApiKeyInput> {
         tool_scope: parse_optional_access_scope(object, "toolScope")?,
         allowed_tool_names: parse_optional_string_list(object, "allowedToolNames")?,
         allowed_ips: optional_allowed_ips(object)?,
+        rate_limit: parse_api_key_rate_limit_field(object)?,
+        max_total_cost_usd: parse_max_total_cost_usd_field(object)?,
+        max_total_requests: parse_max_total_requests_field(object)?,
         enabled: optional_bool_field(object, "enabled")?,
     })
 }
@@ -338,7 +446,7 @@ fn parse_update_input(body: &Value, id: &str) -> ApiResult<UpdatePluginApiKeyInp
     let object = require_object(body)?;
     if object.is_empty() {
         return Err(ApiError::bad_request(
-            "Provide at least one of 'name', 'remark', 'channelScope', 'allowedChannelIds', 'toolScope', 'allowedToolNames', 'allowedIps' or 'enabled'",
+            "Provide at least one of 'name', 'remark', 'channelScope', 'allowedChannelIds', 'toolScope', 'allowedToolNames', 'allowedIps', 'enabled', 'rateLimit', 'maxTotalCostUsd' or 'maxTotalRequests'",
         ));
     }
     reject_unknown_fields(object, &API_KEY_FIELDS, "plugin API key")?;
@@ -352,6 +460,9 @@ fn parse_update_input(body: &Value, id: &str) -> ApiResult<UpdatePluginApiKeyInp
         tool_scope: parse_optional_access_scope(object, "toolScope")?,
         allowed_tool_names: parse_optional_string_list(object, "allowedToolNames")?,
         allowed_ips: optional_allowed_ips(object)?,
+        rate_limit: parse_api_key_rate_limit_field(object)?,
+        max_total_cost_usd: parse_max_total_cost_usd_field(object)?,
+        max_total_requests: parse_max_total_requests_field(object)?,
         enabled: optional_bool_field(object, "enabled")?,
     })
 }
@@ -570,6 +681,107 @@ fn optional_allowed_ips(object: &Map<String, Value>) -> ApiResult<Option<Vec<Str
         .map_err(ApiError::bad_request)
 }
 
+/// `rateLimit`: `null`/omitted keeps the stored config on update and means
+/// "unconfigured" on create. An object is parsed against the key-scoped
+/// whitelist (no `scope`, `rps` or `modelRules`) and normalized before the
+/// approval dialog. `{}` and all-zero objects normalize to an empty config so
+/// an update clears the stored rate limit (`None` would mean "keep").
+fn parse_api_key_rate_limit_field(
+    object: &Map<String, Value>,
+) -> ApiResult<Option<ApiKeyRateLimitConfig>> {
+    match object.get("rateLimit") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Object(config)) => parse_api_key_rate_limit_object(config).map(Some),
+        Some(_) => Err(ApiError::bad_request(
+            "'rateLimit' must be a JSON object or null",
+        )),
+    }
+}
+
+fn parse_api_key_rate_limit_object(
+    object: &Map<String, Value>,
+) -> ApiResult<ApiKeyRateLimitConfig> {
+    reject_unknown_fields(object, &API_KEY_RATE_LIMIT_FIELDS, "plugin API key rate limit")?;
+    let config = ApiKeyRateLimitConfig {
+        window_mode: parse_window_mode_field(object.get("windowMode"), "windowMode")?,
+        rpm: parse_optional_u64(object, "rpm")?,
+        rph: parse_optional_u64(object, "rph")?,
+        rpd: parse_optional_u64(object, "rpd")?,
+        tpm: parse_optional_u64(object, "tpm")?,
+        max_concurrent: parse_optional_u32(object, "maxConcurrent")?,
+        queue_size: parse_optional_u32(object, "queueSize")?,
+        queue_timeout_ms: parse_optional_u64(object, "queueTimeoutMs")?,
+    };
+    let normalized =
+        normalize_api_key_rate_limit_config(Some(config)).map_err(ApiError::bad_request)?;
+    Ok(normalized.unwrap_or_default())
+}
+
+/// `maxTotalCostUsd`: `null`/omitted keeps the stored quota; a non-negative
+/// decimal string or JSON number is normalized before approval. Blank, `0`
+/// and `"0"` all normalize to `""`, which clears the stored quota on update
+/// and stays unconfigured on create.
+fn parse_max_total_cost_usd_field(object: &Map<String, Value>) -> ApiResult<Option<String>> {
+    let raw = match object.get("maxTotalCostUsd") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::String(value)) => value.clone(),
+        Some(Value::Number(value)) => {
+            if let Some(integer) = value.as_u64() {
+                integer.to_string()
+            } else if let Some(integer) = value.as_i64() {
+                integer.to_string()
+            } else if let Some(float) = value.as_f64() {
+                if !float.is_finite() {
+                    return Err(ApiError::bad_request(
+                        "'maxTotalCostUsd' must be a finite number",
+                    ));
+                }
+                float.to_string()
+            } else {
+                return Err(ApiError::bad_request(
+                    "'maxTotalCostUsd' must be a non-negative number",
+                ));
+            }
+        }
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "'maxTotalCostUsd' must be a string, number or null",
+            ))
+        }
+    };
+    let normalized =
+        normalize_max_total_cost_usd(Some(raw.as_str())).map_err(ApiError::bad_request)?;
+    Ok(Some(normalized.unwrap_or_default()))
+}
+
+/// `maxTotalRequests`: `null`/omitted keeps the stored quota; only a
+/// non-negative JSON integer is accepted. `0` is passed through so an update
+/// clears the stored quota in the store.
+fn parse_max_total_requests_field(object: &Map<String, Value>) -> ApiResult<Option<u64>> {
+    match object.get("maxTotalRequests") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(value)) => value.as_u64().map(Some).ok_or_else(|| {
+            ApiError::bad_request("'maxTotalRequests' must be a non-negative integer")
+        }),
+        Some(_) => Err(ApiError::bad_request(
+            "'maxTotalRequests' must be a non-negative integer",
+        )),
+    }
+}
+
+/// `POST .../rate-limit/reset` accepts only an empty body, `null` or `{}`.
+fn parse_reset_rate_limit_body(body: &Value) -> ApiResult<()> {
+    match body {
+        Value::Null => Ok(()),
+        Value::Object(object) => {
+            reject_unknown_fields(object, &[], "plugin API key rate limit reset")
+        }
+        _ => Err(ApiError::bad_request(
+            "Request body must be empty, null or a JSON object",
+        )),
+    }
+}
+
 // ---- Shared helpers ---------------------------------------------------------
 
 fn require_api_key_id(raw: &str) -> ApiResult<&str> {
@@ -603,6 +815,8 @@ fn is_known_api_key_path(segments: &[String]) -> bool {
             | ["plugins", "api-keys", _, "enabled"]
             | ["plugins", "api-keys", _, "rotate"]
             | ["plugins", "api-keys", _, "usage"]
+            | ["plugins", "api-keys", _, "rate-limit"]
+            | ["plugins", "api-keys", _, "rate-limit", "reset"]
     )
 }
 
@@ -632,6 +846,7 @@ mod tests {
         PluginApiKeyCreatedView, PluginApiKeyListResponse, PluginApiKeyUsageBreakdownRow,
         PluginApiKeyUsageDetail, PluginApiKeyUsageSummary,
     };
+    use crate::plugins::channel_rate_limit::RateLimitWindowMode;
     use serde_json::json;
 
     fn segments(parts: &[&str]) -> Vec<String> {
@@ -652,6 +867,9 @@ mod tests {
             tool_scope: ApiKeyAccessScope::All,
             allowed_tool_names: Vec::new(),
             allowed_ips: vec!["192.168.31.0/24".to_string()],
+            rate_limit: None,
+            max_total_cost_usd: None,
+            max_total_requests: None,
             created_at: "2026-12-13T00:00:00+08:00".to_string(),
             updated_at: "2026-12-13T00:00:00+08:00".to_string(),
             usage: PluginApiKeyUsageSummary {
@@ -678,6 +896,8 @@ mod tests {
             vec!["plugins", "api-keys", "key-1", "enabled"],
             vec!["plugins", "api-keys", "key-1", "rotate"],
             vec!["plugins", "api-keys", "key-1", "usage"],
+            vec!["plugins", "api-keys", "key-1", "rate-limit"],
+            vec!["plugins", "api-keys", "key-1", "rate-limit", "reset"],
         ] {
             assert!(is_api_key_route(&segments(&parts)), "{parts:?}");
         }
@@ -718,6 +938,8 @@ mod tests {
             vec!["plugins", "api-keys", "key-1", "enabled"],
             vec!["plugins", "api-keys", "key-1", "rotate"],
             vec!["plugins", "api-keys", "key-1", "usage"],
+            vec!["plugins", "api-keys", "key-1", "rate-limit"],
+            vec!["plugins", "api-keys", "key-1", "rate-limit", "reset"],
         ] {
             assert_eq!(
                 api_key_route_error(&method, &segments(&parts)).status,
@@ -728,6 +950,14 @@ mod tests {
         assert_eq!(
             api_key_route_error(&method, &segments(&["plugins", "api-keys", "key-1", "extra"]))
                 .status,
+            404
+        );
+        assert_eq!(
+            api_key_route_error(
+                &method,
+                &segments(&["plugins", "api-keys", "key-1", "rate-limit", "extra"])
+            )
+            .status,
             404
         );
         assert_eq!(
@@ -805,6 +1035,9 @@ mod tests {
         assert!(input.allowed_tool_names.is_none());
         assert!(input.allowed_ips.is_none());
         assert!(input.enabled.is_none());
+        assert!(input.rate_limit.is_none());
+        assert!(input.max_total_cost_usd.is_none());
+        assert!(input.max_total_requests.is_none());
 
         for body in [
             json!({}),
@@ -879,7 +1112,10 @@ mod tests {
                 "toolScope": null,
                 "allowedToolNames": null,
                 "allowedIps": null,
-                "enabled": null
+                "enabled": null,
+                "rateLimit": null,
+                "maxTotalCostUsd": null,
+                "maxTotalRequests": null
             }),
             "key-1",
         )
@@ -892,6 +1128,9 @@ mod tests {
         assert!(input.allowed_tool_names.is_none());
         assert!(input.allowed_ips.is_none());
         assert!(input.enabled.is_none());
+        assert!(input.rate_limit.is_none());
+        assert!(input.max_total_cost_usd.is_none());
+        assert!(input.max_total_requests.is_none());
 
         let input = parse_update_input(&json!({ "allowedIps": [] }), "key-1").unwrap();
         assert_eq!(input.allowed_ips, Some(Vec::new()));
@@ -1254,5 +1493,370 @@ mod tests {
         assert_eq!(full["secretKey"], "***");
         assert_eq!(full["item"]["keyPreview"], "sk-atb-••••••••abcd");
         assert!(!full.to_string().contains(secret));
+    }
+
+    #[test]
+    fn route_resolution_handles_rate_limit_sub_paths_and_rejects_bad_shapes() {
+        assert!(matches!(
+            resolve_api_key_route(
+                &Method::GET,
+                &segments(&["plugins", "api-keys", "key-1", "rate-limit"])
+            )
+            .unwrap(),
+            ApiKeyRoute::LimitStatus("key-1")
+        ));
+        assert!(matches!(
+            resolve_api_key_route(
+                &Method::POST,
+                &segments(&["plugins", "api-keys", "key-1", "rate-limit", "reset"])
+            )
+            .unwrap(),
+            ApiKeyRoute::ResetRateLimit("key-1")
+        ));
+
+        // Existing routes still resolve through the same table.
+        for (method, parts, expected) in [
+            (Method::GET, vec!["plugins", "api-keys"], "list"),
+            (Method::POST, vec!["plugins", "api-keys"], "create"),
+            (Method::PUT, vec!["plugins", "api-keys", "auth"], "set_auth"),
+            (Method::PUT, vec!["plugins", "api-keys", "network"], "set_network"),
+            (Method::GET, vec!["plugins", "api-keys", "key-1"], "get"),
+            (Method::PUT, vec!["plugins", "api-keys", "key-1"], "update"),
+            (Method::DELETE, vec!["plugins", "api-keys", "key-1"], "delete"),
+            (
+                Method::PUT,
+                vec!["plugins", "api-keys", "key-1", "enabled"],
+                "set_enabled",
+            ),
+            (
+                Method::POST,
+                vec!["plugins", "api-keys", "key-1", "rotate"],
+                "rotate",
+            ),
+            (
+                Method::GET,
+                vec!["plugins", "api-keys", "key-1", "usage"],
+                "usage",
+            ),
+        ] {
+            let parts = segments(&parts);
+            let route = resolve_api_key_route(&method, &parts).unwrap();
+            let actual = match route {
+                ApiKeyRoute::List => "list".to_string(),
+                ApiKeyRoute::Create => "create".to_string(),
+                ApiKeyRoute::SetAuth => "set_auth".to_string(),
+                ApiKeyRoute::SetNetwork => "set_network".to_string(),
+                ApiKeyRoute::Get(id) => format!("get:{id}"),
+                ApiKeyRoute::Update(id) => format!("update:{id}"),
+                ApiKeyRoute::Delete(id) => format!("delete:{id}"),
+                ApiKeyRoute::SetEnabled(id) => format!("set_enabled:{id}"),
+                ApiKeyRoute::Rotate(id) => format!("rotate:{id}"),
+                ApiKeyRoute::Usage(id) => format!("usage:{id}"),
+                ApiKeyRoute::LimitStatus(id) => format!("limit_status:{id}"),
+                ApiKeyRoute::ResetRateLimit(id) => format!("reset_rate_limit:{id}"),
+            };
+            assert!(
+                actual.starts_with(expected),
+                "{method} {parts:?}: expected {expected}, got {actual}"
+            );
+        }
+
+        for (method, parts) in [
+            (
+                Method::POST,
+                vec!["plugins", "api-keys", "key-1", "rate-limit"],
+            ),
+            (
+                Method::DELETE,
+                vec!["plugins", "api-keys", "key-1", "rate-limit"],
+            ),
+            (
+                Method::GET,
+                vec!["plugins", "api-keys", "key-1", "rate-limit", "reset"],
+            ),
+            (
+                Method::PUT,
+                vec!["plugins", "api-keys", "key-1", "rate-limit", "reset"],
+            ),
+            (Method::PATCH, vec!["plugins", "api-keys", "auth"]),
+            (Method::PATCH, vec!["plugins", "api-keys", "network"]),
+        ] {
+            let error = resolve_api_key_route(&method, &segments(&parts)).unwrap_err();
+            assert_eq!(error.status, 405, "{method} {parts:?}");
+            assert_eq!(error.code, "method_not_allowed");
+        }
+
+        for parts in [
+            vec!["plugins", "api-keys", "key-1", "rate-limit", "extra"],
+            vec!["plugins", "api-keys", "key-1", "rate-limit", "reset", "extra"],
+            vec!["plugins", "api-keys", "key-1", "rate-limitx"],
+        ] {
+            let error = resolve_api_key_route(&Method::GET, &segments(&parts)).unwrap_err();
+            assert_eq!(error.status, 404, "{parts:?}");
+            assert_eq!(error.code, "not_found");
+        }
+    }
+
+    #[test]
+    fn rate_limit_field_is_strictly_validated_before_approval() {
+        let config = parse_create_input(&json!({
+            "name": "Limited",
+            "rateLimit": {
+                "windowMode": " sliding ",
+                "rpm": 60,
+                "rph": 1000,
+                "rpd": 10000,
+                "tpm": 200000,
+                "maxConcurrent": 4,
+                "queueSize": 8,
+                "queueTimeoutMs": 30000,
+            },
+        }))
+        .unwrap()
+        .rate_limit
+        .expect("rate limit");
+        assert_eq!(config.window_mode, RateLimitWindowMode::Sliding);
+        assert_eq!(config.rpm, Some(60));
+        assert_eq!(config.rph, Some(1000));
+        assert_eq!(config.rpd, Some(10000));
+        assert_eq!(config.tpm, Some(200000));
+        assert_eq!(config.max_concurrent, Some(4));
+        assert_eq!(config.queue_size, Some(8));
+        assert_eq!(config.queue_timeout_ms, Some(30000));
+
+        // Omitted windowMode defaults to fixed; zero dimensions normalize away.
+        let config = parse_create_input(&json!({
+            "name": "Limited",
+            "rateLimit": {"rpm": 10, "maxConcurrent": 2, "queueSize": 0},
+        }))
+        .unwrap()
+        .rate_limit
+        .expect("rate limit");
+        assert_eq!(config.window_mode, RateLimitWindowMode::Fixed);
+        assert_eq!(config.rpm, Some(10));
+        assert_eq!(config.max_concurrent, Some(2));
+        assert_eq!(config.queue_size, None);
+
+        // `{}` and all-zero objects normalize to the empty config so an update
+        // clears the stored rate limit (`None` would mean "keep").
+        for body in [
+            json!({"name": "x", "rateLimit": {}}),
+            json!({"name": "x", "rateLimit": {"rpm": 0, "maxConcurrent": 0}}),
+            json!({"name": "x", "rateLimit": {"rpm": null, "windowMode": "fixed"}}),
+        ] {
+            let input = parse_create_input(&body).unwrap();
+            assert_eq!(
+                input.rate_limit,
+                Some(ApiKeyRateLimitConfig::default()),
+                "{body}"
+            );
+            let update = parse_update_input(&body, "key-1").unwrap();
+            assert_eq!(
+                update.rate_limit,
+                Some(ApiKeyRateLimitConfig::default()),
+                "{body}"
+            );
+        }
+
+        // `null` and omission keep the stored value on update.
+        for body in [
+            json!({"name": "x", "rateLimit": null}),
+            json!({"name": "x"}),
+        ] {
+            assert_eq!(parse_create_input(&body).unwrap().rate_limit, None, "{body}");
+            assert_eq!(
+                parse_update_input(&body, "key-1").unwrap().rate_limit,
+                None,
+                "{body}"
+            );
+        }
+
+        for body in [
+            json!({"name": "x", "rateLimit": []}),
+            json!({"name": "x", "rateLimit": "rpm=10"}),
+            json!({"name": "x", "rateLimit": 10}),
+            json!({"name": "x", "rateLimit": true}),
+            json!({"name": "x", "rateLimit": {"rps": 5}}),
+            json!({"name": "x", "rateLimit": {"scope": "channel", "rpm": 5}}),
+            json!({"name": "x", "rateLimit": {"modelRules": [], "rpm": 5}}),
+            json!({"name": "x", "rateLimit": {"unknown": 1}}),
+            json!({"name": "x", "rateLimit": {"windowMode": "rolling"}}),
+            json!({"name": "x", "rateLimit": {"windowMode": null}}),
+            json!({"name": "x", "rateLimit": {"windowMode": 1}}),
+            json!({"name": "x", "rateLimit": {"rpm": -1}}),
+            json!({"name": "x", "rateLimit": {"rpm": 1.5}}),
+            json!({"name": "x", "rateLimit": {"rpm": "10"}}),
+            json!({"name": "x", "rateLimit": {"rpm": true}}),
+            json!({"name": "x", "rateLimit": {"rph": -5}}),
+            json!({"name": "x", "rateLimit": {"rpd": 2.0}}),
+            json!({"name": "x", "rateLimit": {"tpm": "100"}}),
+            json!({"name": "x", "rateLimit": {"maxConcurrent": -1}}),
+            json!({"name": "x", "rateLimit": {"maxConcurrent": 1.5}}),
+            json!({"name": "x", "rateLimit": {"maxConcurrent": 4294967296_u64}}),
+            json!({"name": "x", "rateLimit": {"queueSize": -1}}),
+            json!({"name": "x", "rateLimit": {"queueTimeoutMs": 1.5}}),
+            json!({"name": "x", "rateLimit": {"queueSize": 5}}),
+            json!({"name": "x", "rateLimit": {"queueTimeoutMs": 5000}}),
+            json!({"name": "x", "rateLimit": {"maxConcurrent": 0, "queueSize": 5}}),
+            json!({"name": "x", "rateLimit": {"rpm": 10, "rps": 5}}),
+        ] {
+            let error = parse_create_input(&body).unwrap_err();
+            assert_eq!(error.status, 400, "create {body}");
+            let error = parse_update_input(&body, "key-1").unwrap_err();
+            assert_eq!(error.status, 400, "update {body}");
+        }
+    }
+
+    #[test]
+    fn quota_fields_accept_strings_numbers_and_clearing_values() {
+        let create = |body: Value| parse_create_input(&body).unwrap();
+        let update = |body: Value| parse_update_input(&body, "key-1").unwrap();
+
+        for (raw, expected) in [
+            (json!("10.00"), Some("10")),
+            (json!(" 2.50 "), Some("2.5")),
+            (json!("0.0500"), Some("0.05")),
+            (json!(10), Some("10")),
+            (json!(2.5), Some("2.5")),
+            (json!(0), Some("")),
+            (json!(0.0), Some("")),
+            (json!("0"), Some("")),
+            (json!(""), Some("")),
+            (json!("   "), Some("")),
+        ] {
+            let input = create(json!({"name": "x", "maxTotalCostUsd": raw}));
+            assert_eq!(
+                input.max_total_cost_usd.as_deref(),
+                expected,
+                "create {raw}"
+            );
+            let input = update(json!({"maxTotalCostUsd": raw}));
+            assert_eq!(
+                input.max_total_cost_usd.as_deref(),
+                expected,
+                "update {raw}"
+            );
+        }
+        for body in [
+            json!({"name": "x", "maxTotalCostUsd": null}),
+            json!({"name": "x"}),
+        ] {
+            assert_eq!(create(body.clone()).max_total_cost_usd, None, "{body}");
+            assert_eq!(update(body.clone()).max_total_cost_usd, None, "{body}");
+        }
+        for raw in [
+            json!("abc"),
+            json!("NaN"),
+            json!("Infinity"),
+            json!("1e5"),
+            json!("-1"),
+            json!("-0.01"),
+            json!(-1),
+            json!(-0.5),
+            json!(true),
+            json!([]),
+            json!({}),
+        ] {
+            let create_body = json!({"name": "x", "maxTotalCostUsd": raw});
+            assert_eq!(
+                parse_create_input(&create_body).unwrap_err().status,
+                400,
+                "create {create_body}"
+            );
+            let update_body = json!({"maxTotalCostUsd": raw});
+            assert_eq!(
+                parse_update_input(&update_body, "key-1")
+                    .unwrap_err()
+                    .status,
+                400,
+                "update {update_body}"
+            );
+        }
+
+        for (raw, expected) in [
+            (json!(100), Some(100)),
+            (json!(1), Some(1)),
+            (json!(0), Some(0)),
+        ] {
+            assert_eq!(
+                create(json!({"name": "x", "maxTotalRequests": raw})).max_total_requests,
+                expected,
+                "create {raw}"
+            );
+            assert_eq!(
+                update(json!({"maxTotalRequests": raw})).max_total_requests,
+                expected,
+                "update {raw}"
+            );
+        }
+        for body in [
+            json!({"name": "x", "maxTotalRequests": null}),
+            json!({"name": "x"}),
+        ] {
+            assert_eq!(create(body.clone()).max_total_requests, None, "{body}");
+            assert_eq!(update(body.clone()).max_total_requests, None, "{body}");
+        }
+        for raw in [
+            json!(-1),
+            json!(1.5),
+            json!("10"),
+            json!(true),
+            json!([]),
+            json!({}),
+        ] {
+            let create_body = json!({"name": "x", "maxTotalRequests": raw});
+            assert_eq!(
+                parse_create_input(&create_body).unwrap_err().status,
+                400,
+                "create {create_body}"
+            );
+            let update_body = json!({"maxTotalRequests": raw});
+            assert_eq!(
+                parse_update_input(&update_body, "key-1")
+                    .unwrap_err()
+                    .status,
+                400,
+                "update {update_body}"
+            );
+        }
+
+        // All limit fields can be updated together; the empty-object error
+        // names the new fields.
+        let input = update(json!({
+            "name": "Renamed",
+            "rateLimit": {"rpm": 5},
+            "maxTotalCostUsd": "3.00",
+            "maxTotalRequests": 20,
+        }));
+        assert_eq!(input.name.as_deref(), Some("Renamed"));
+        assert_eq!(
+            input.rate_limit.as_ref().and_then(|config| config.rpm),
+            Some(5)
+        );
+        assert_eq!(input.max_total_cost_usd.as_deref(), Some("3"));
+        assert_eq!(input.max_total_requests, Some(20));
+
+        let error = parse_update_input(&json!({}), "key-1").unwrap_err();
+        assert_eq!(error.status, 400);
+        for field in ["rateLimit", "maxTotalCostUsd", "maxTotalRequests"] {
+            assert!(error.message.contains(field), "{field}: {}", error.message);
+        }
+    }
+
+    #[test]
+    fn reset_rate_limit_body_accepts_empty_null_and_empty_object_only() {
+        assert!(parse_reset_rate_limit_body(&Value::Null).is_ok());
+        assert!(parse_reset_rate_limit_body(&json!({})).is_ok());
+        for body in [
+            json!([]),
+            json!("reset"),
+            json!(1),
+            json!(true),
+            json!({"unknown": true}),
+            json!({"subjectKey": "acct:demo"}),
+        ] {
+            let error = parse_reset_rate_limit_body(&body).unwrap_err();
+            assert_eq!(error.status, 400, "{body}");
+        }
     }
 }

@@ -9409,6 +9409,33 @@
         "copyEndpoint": "复制 {{label}} 端点",
         "done": "完成"
       },
+      "limits": {
+        "title": "限流与额度限制",
+        "unlimited": "不限制",
+        "placeholder": "不限",
+        "quotaTitle": "总额度限制",
+        "quotaHint": "留空或填 0 表示不限制；同时设置时先达到任一上限即停止",
+        "maxTotalCostUsd": "总金额上限 (USD)",
+        "maxTotalRequests": "总调用次数",
+        "currentCost": "当前已用 {{value}}",
+        "currentRequests": "当前已用 {{value}} 次",
+        "rateLimitTitle": "频率与并发限流",
+        "statusTitle": "额度与限流状态",
+        "costLabel": "总金额",
+        "requestsLabel": "总调用次数",
+        "requestsProgress": "{{current}} / {{max}} 次",
+        "resetRateLimit": "重置频率计数",
+        "resetSuccess": "频率计数已重置",
+        "resetFailed": "重置频率计数失败：{{error}}",
+        "chip": {
+          "requests": "{{count}} 次",
+          "concurrency": "并发"
+        },
+        "errors": {
+          "invalidCost": "总金额上限必须为非负十进制数，最多 6 位小数",
+          "invalidRequests": "总调用次数必须为非负整数"
+        }
+      },
       "usage": {
         "title": "用量详情 · {{name}}",
         "rangeLabel": "时间范围",

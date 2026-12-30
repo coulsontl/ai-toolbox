@@ -347,16 +347,26 @@ fn validate_plugin_command(command: &PluginCommand) -> Result<(), Failure> {
                 channel_scope,
                 tools,
                 tool_scope,
+                window_mode,
                 ..
-            } => validate_api_key_scope_flags(*channel_scope, channels, *tool_scope, tools, true)?,
+            } => {
+                validate_api_key_scope_flags(*channel_scope, channels, *tool_scope, tools, true)?;
+                validate_api_key_window_mode(window_mode.as_deref())?;
+            }
             PluginApiKeysCommand::Update {
                 channels,
                 channel_scope,
                 tools,
                 tool_scope,
+                window_mode,
                 ..
             } => {
-                validate_api_key_scope_flags(*channel_scope, channels, *tool_scope, tools, false)?
+                validate_api_key_scope_flags(*channel_scope, channels, *tool_scope, tools, false)?;
+                validate_api_key_window_mode(window_mode.as_deref())?;
+            }
+            PluginApiKeysCommand::LimitStatus { id }
+            | PluginApiKeysCommand::ResetRateLimit { id } => {
+                require_non_empty(id, "API key id")?;
             }
             _ => {}
         },
@@ -477,6 +487,22 @@ fn validate_api_key_scope_flags(
         return Err(Failure::Usage(
             "--tool cannot be combined with --tool-scope all or none".to_string(),
         ));
+    }
+    Ok(())
+}
+
+/// `--window-mode` only accepts `fixed` or `sliding` (trimmed), like the
+/// channel rate-limit command.
+fn validate_api_key_window_mode(window_mode: Option<&str>) -> Result<(), Failure> {
+    if let Some(window_mode) = window_mode {
+        match window_mode.trim() {
+            "fixed" | "sliding" => {}
+            _ => {
+                return Err(Failure::Usage(
+                    "--window-mode must be fixed or sliding".to_string(),
+                ))
+            }
+        }
     }
     Ok(())
 }
@@ -3140,7 +3166,29 @@ fn run_plugin_api_keys(
             tool_scope,
             allow_ips,
             disabled,
+            max_total_cost_usd,
+            max_total_requests,
+            window_mode,
+            rpm,
+            rph,
+            rpd,
+            tpm,
+            max_concurrent,
+            queue_size,
+            queue_timeout_ms,
         } => {
+            let limits = ApiKeyLimitArgs {
+                max_total_cost_usd: max_total_cost_usd.as_deref(),
+                max_total_requests: *max_total_requests,
+                window_mode: window_mode.as_deref(),
+                rpm: *rpm,
+                rph: *rph,
+                rpd: *rpd,
+                tpm: *tpm,
+                max_concurrent: *max_concurrent,
+                queue_size: *queue_size,
+                queue_timeout_ms: *queue_timeout_ms,
+            };
             let body = api_key_create_body(
                 name,
                 remark.as_deref(),
@@ -3150,6 +3198,7 @@ fn run_plugin_api_keys(
                 tools,
                 allow_ips,
                 *disabled,
+                &limits,
             );
             let response = client
                 .request(Method::Post, "/v1/plugins/api-keys", Some(&body))?
@@ -3168,7 +3217,32 @@ fn run_plugin_api_keys(
             clear_tools,
             allow_ips,
             clear_ips,
+            max_total_cost_usd,
+            clear_max_total_cost_usd,
+            max_total_requests,
+            clear_max_total_requests,
+            window_mode,
+            rpm,
+            rph,
+            rpd,
+            tpm,
+            max_concurrent,
+            queue_size,
+            queue_timeout_ms,
+            clear_rate_limit,
         } => {
+            let limits = ApiKeyLimitArgs {
+                max_total_cost_usd: max_total_cost_usd.as_deref(),
+                max_total_requests: *max_total_requests,
+                window_mode: window_mode.as_deref(),
+                rpm: *rpm,
+                rph: *rph,
+                rpd: *rpd,
+                tpm: *tpm,
+                max_concurrent: *max_concurrent,
+                queue_size: *queue_size,
+                queue_timeout_ms: *queue_timeout_ms,
+            };
             let body = api_key_update_body(
                 name.as_deref(),
                 remark.as_deref(),
@@ -3180,6 +3254,10 @@ fn run_plugin_api_keys(
                 *clear_tools,
                 allow_ips,
                 *clear_ips,
+                &limits,
+                *clear_max_total_cost_usd,
+                *clear_max_total_requests,
+                *clear_rate_limit,
             )?;
             Ok(client
                 .request(Method::Put, &api_key_path(id), Some(&body))?
@@ -3223,11 +3301,40 @@ fn run_plugin_api_keys(
                 None,
             )?
             .body),
+        PluginApiKeysCommand::LimitStatus { id } => Ok(client
+            .request(
+                Method::Get,
+                &format!("{}/rate-limit", api_key_path(id)),
+                None,
+            )?
+            .body),
+        PluginApiKeysCommand::ResetRateLimit { id } => Ok(client
+            .request(
+                Method::Post,
+                &format!("{}/rate-limit/reset", api_key_path(id)),
+                Some(&json!({})),
+            )?
+            .body),
     }
 }
 
 fn api_key_path(id: &str) -> String {
     format!("/v1/plugins/api-keys/{}", encode_segment(id))
+}
+
+/// Rate limit and all-time quota flags shared by `create` and `update`.
+#[derive(Default)]
+struct ApiKeyLimitArgs<'a> {
+    max_total_cost_usd: Option<&'a str>,
+    max_total_requests: Option<u64>,
+    window_mode: Option<&'a str>,
+    rpm: Option<u64>,
+    rph: Option<u64>,
+    rpd: Option<u64>,
+    tpm: Option<u64>,
+    max_concurrent: Option<u32>,
+    queue_size: Option<u32>,
+    queue_timeout_ms: Option<u64>,
 }
 
 fn api_key_create_body(
@@ -3239,6 +3346,7 @@ fn api_key_create_body(
     tools: &[String],
     allow_ips: &[String],
     disabled: bool,
+    limits: &ApiKeyLimitArgs<'_>,
 ) -> Value {
     let mut body = Map::new();
     body.insert("name".to_string(), json!(name));
@@ -3251,11 +3359,13 @@ fn api_key_create_body(
         body.insert("allowedIps".to_string(), json!(allow_ips));
     }
     body.insert("enabled".to_string(), json!(!disabled));
+    apply_api_key_limit_fields(&mut body, limits, false, false, false);
     Value::Object(body)
 }
 
 /// Builds the partial update body. No change flag is a local usage error
 /// (exit code 2) instead of an approval dialog followed by a server 400.
+#[allow(clippy::too_many_arguments)]
 fn api_key_update_body(
     name: Option<&str>,
     remark: Option<&str>,
@@ -3267,6 +3377,10 @@ fn api_key_update_body(
     clear_tools: bool,
     allow_ips: &[String],
     clear_ips: bool,
+    limits: &ApiKeyLimitArgs<'_>,
+    clear_max_total_cost_usd: bool,
+    clear_max_total_requests: bool,
+    clear_rate_limit: bool,
 ) -> Result<Value, Failure> {
     let mut body = Map::new();
     if let Some(name) = name {
@@ -3282,13 +3396,86 @@ fn api_key_update_body(
     } else if !allow_ips.is_empty() {
         body.insert("allowedIps".to_string(), json!(allow_ips));
     }
+    apply_api_key_limit_fields(
+        &mut body,
+        limits,
+        clear_max_total_cost_usd,
+        clear_max_total_requests,
+        clear_rate_limit,
+    );
     if body.is_empty() {
         return Err(Failure::Usage(
-            "plugin api-keys update needs --name, --remark, --channel, --clear-channels, --channel-scope, --tool, --tool-scope, --clear-tools, --allow-ip or --clear-ips"
+            "plugin api-keys update needs --name, --remark, --channel, --clear-channels, --channel-scope, --tool, --tool-scope, --clear-tools, --allow-ip, --clear-ips, --max-total-cost-usd, --clear-max-total-cost-usd, --max-total-requests, --clear-max-total-requests, --window-mode, --rpm, --rph, --rpd, --tpm, --max-concurrent, --queue-size, --queue-timeout-ms or --clear-rate-limit"
                 .to_string(),
         ));
     }
     Ok(Value::Object(body))
+}
+
+/// Maps the quota and rate-limit flags onto `maxTotalCostUsd`,
+/// `maxTotalRequests` and `rateLimit`. On create only explicitly passed
+/// fields are sent; on update the `--clear-*` flags send the clearing values
+/// (`""`, `0`, `{}`). `rateLimit` is only inserted when at least one of its
+/// fields was passed so an unrelated update keeps the stored config.
+fn apply_api_key_limit_fields(
+    body: &mut Map<String, Value>,
+    limits: &ApiKeyLimitArgs<'_>,
+    clear_max_total_cost_usd: bool,
+    clear_max_total_requests: bool,
+    clear_rate_limit: bool,
+) {
+    if clear_max_total_cost_usd {
+        body.insert("maxTotalCostUsd".to_string(), json!(""));
+    } else if let Some(max_total_cost_usd) = limits.max_total_cost_usd {
+        body.insert(
+            "maxTotalCostUsd".to_string(),
+            json!(max_total_cost_usd.trim()),
+        );
+    }
+    if clear_max_total_requests {
+        body.insert("maxTotalRequests".to_string(), json!(0));
+    } else if let Some(max_total_requests) = limits.max_total_requests {
+        body.insert("maxTotalRequests".to_string(), json!(max_total_requests));
+    }
+    if clear_rate_limit {
+        body.insert("rateLimit".to_string(), json!({}));
+    } else if let Some(rate_limit) = api_key_rate_limit_body(limits) {
+        body.insert("rateLimit".to_string(), rate_limit);
+    }
+}
+
+fn api_key_rate_limit_body(limits: &ApiKeyLimitArgs<'_>) -> Option<Value> {
+    let mut rate_limit = Map::new();
+    if let Some(window_mode) = limits.window_mode {
+        rate_limit.insert(
+            "windowMode".to_string(),
+            json!(window_mode.trim()),
+        );
+    }
+    for (key, value) in [
+        ("rpm", limits.rpm),
+        ("rph", limits.rph),
+        ("rpd", limits.rpd),
+        ("tpm", limits.tpm),
+    ] {
+        if let Some(value) = value {
+            rate_limit.insert(key.to_string(), json!(value));
+        }
+    }
+    if let Some(value) = limits.max_concurrent {
+        rate_limit.insert("maxConcurrent".to_string(), json!(value));
+    }
+    if let Some(value) = limits.queue_size {
+        rate_limit.insert("queueSize".to_string(), json!(value));
+    }
+    if let Some(value) = limits.queue_timeout_ms {
+        rate_limit.insert("queueTimeoutMs".to_string(), json!(value));
+    }
+    if rate_limit.is_empty() {
+        None
+    } else {
+        Some(Value::Object(rate_limit))
+    }
 }
 
 /// Maps the channel restriction flags onto `channelScope` / `allowedChannelIds`.
@@ -6419,6 +6606,18 @@ fn print_human(value: &Value) {
             }
             return;
         }
+        if object.contains_key("apiKeyId") && object.contains_key("configured") {
+            for line in format_api_key_limit_status(object) {
+                println!("{line}");
+            }
+            return;
+        }
+        if let Some(lines) = format_api_key_reset_lines(object) {
+            for line in lines {
+                println!("{line}");
+            }
+            return;
+        }
         if object.contains_key("keyPreview") && object.contains_key("keyPrefix") {
             for line in format_api_key_detail(object) {
                 println!("{line}");
@@ -7802,6 +8001,18 @@ fn summarize_api_key(object: &Map<String, Value>) -> String {
         "  ips={}",
         api_key_ips_text(object.get("allowedIps"))
     ));
+    if let Some(rate_limit) = object.get("rateLimit").and_then(Value::as_object) {
+        line.push_str(&format!(
+            "  rate-limit={}",
+            api_key_rate_limit_summary(rate_limit)
+        ));
+    }
+    if let Some(max_cost) = api_key_max_cost_text(object.get("maxTotalCostUsd")) {
+        line.push_str(&format!("  max-cost=${max_cost}"));
+    }
+    if let Some(max_requests) = api_key_max_requests_value(object.get("maxTotalRequests")) {
+        line.push_str(&format!("  max-requests={max_requests}"));
+    }
     if let Some(usage) = object.get("usage").and_then(Value::as_object) {
         line.push_str(&format!(
             "  requests={} tokens={} cost=${}",
@@ -7827,6 +8038,18 @@ fn format_api_key_detail(object: &Map<String, Value>) -> Vec<String> {
             api_key_ips_text(object.get("allowedIps"))
         ),
     ];
+    if let Some(rate_limit) = object.get("rateLimit").and_then(Value::as_object) {
+        lines.push(format!(
+            "rate limit:     {}",
+            api_key_rate_limit_summary(rate_limit)
+        ));
+    }
+    if let Some(max_cost) = api_key_max_cost_text(object.get("maxTotalCostUsd")) {
+        lines.push(format!("max cost:       ${max_cost}"));
+    }
+    if let Some(max_requests) = api_key_max_requests_value(object.get("maxTotalRequests")) {
+        lines.push(format!("max requests:   {max_requests}"));
+    }
     if let Some(remark) = object
         .get("remark")
         .and_then(Value::as_str)
@@ -7841,6 +8064,114 @@ fn format_api_key_detail(object: &Map<String, Value>) -> Vec<String> {
     lines.push(format!("created:        {}", text(object.get("createdAt"))));
     lines.push(format!("updated:        {}", text(object.get("updatedAt"))));
     lines
+}
+
+/// `window=sliding rpm=10 maxConcurrent=2` for an API key's `rateLimit`.
+fn api_key_rate_limit_summary(config: &Map<String, Value>) -> String {
+    format!(
+        "window={} {}",
+        text(config.get("windowMode")),
+        format_rate_limit_config_dimensions(config)
+    )
+}
+
+/// Configured `maxTotalCostUsd` text; blank or zero means unlimited.
+fn api_key_max_cost_text(value: Option<&Value>) -> Option<String> {
+    match value {
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        Some(Value::Number(number)) => number
+            .as_u64()
+            .filter(|value| *value > 0)
+            .map(|value| value.to_string()),
+        _ => None,
+    }
+}
+
+/// Configured `maxTotalRequests`; zero or missing means unlimited.
+fn api_key_max_requests_value(value: Option<&Value>) -> Option<u64> {
+    value.and_then(Value::as_u64).filter(|value| *value > 0)
+}
+
+/// `plugin api-keys limit-status`: live rate-limit counters plus quota progress.
+fn format_api_key_limit_status(object: &Map<String, Value>) -> Vec<String> {
+    let state = if object.get("exhausted").and_then(Value::as_bool) == Some(true) {
+        "exhausted"
+    } else {
+        "available"
+    };
+    let mut lines = vec![
+        format!("key:            {}  [{state}]", text(object.get("apiKeyId"))),
+        format!("configured:     {}", bool_text(object.get("configured"))),
+    ];
+    match object.get("rateLimitConfig").and_then(Value::as_object) {
+        Some(config) => lines.push(format!(
+            "rate limit:     {}",
+            api_key_rate_limit_summary(config)
+        )),
+        None => lines.push("rate limit:     (none)".to_string()),
+    }
+    if let Some(overall) = object
+        .get("rateLimit")
+        .and_then(Value::as_object)
+        .and_then(|live| live.get("overall"))
+        .and_then(Value::as_object)
+    {
+        let mut summary = format_rate_limit_subject_dimensions(overall);
+        if overall.get("exhausted").and_then(Value::as_bool) == Some(true) {
+            summary.push_str(" [exhausted]");
+        }
+        lines.push(format!("overall:        {summary}"));
+    }
+    let cost_state = if object
+        .get("costQuotaExhausted")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        "  [exhausted]"
+    } else {
+        ""
+    };
+    let cost_limit = api_key_max_cost_text(object.get("maxTotalCostUsd"))
+        .map(|max| format!("${max}"))
+        .unwrap_or_else(|| "-".to_string());
+    lines.push(format!(
+        "cost:           ${} / {cost_limit}{cost_state}",
+        text(object.get("totalCostUsd"))
+    ));
+    let request_state = if object
+        .get("requestQuotaExhausted")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        "  [exhausted]"
+    } else {
+        ""
+    };
+    let request_limit = api_key_max_requests_value(object.get("maxTotalRequests"))
+        .map(|max| max.to_string())
+        .unwrap_or_else(|| "-".to_string());
+    lines.push(format!(
+        "requests:       {} / {request_limit}{request_state}",
+        count_text(object.get("totalRequests"))
+    ));
+    lines
+}
+
+/// `POST .../rate-limit/reset` response `{ "id": "...", "reset": true }`.
+/// Channel rate-limit resets carry `channelId` instead and are handled by
+/// `format_rate_limit_human`.
+fn format_api_key_reset_lines(object: &Map<String, Value>) -> Option<Vec<String>> {
+    if object.get("reset").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let id = object.get("id").and_then(Value::as_str)?;
+    Some(vec![
+        format!("key:            {id}"),
+        "reset:          yes".to_string(),
+    ])
 }
 
 /// `plugin api-keys usage`: the summary plus model/channel breakdowns.
@@ -12573,8 +12904,9 @@ mod tests {
 
     #[test]
     fn api_key_bodies_map_cli_flags() {
+        let no_limits = ApiKeyLimitArgs::default();
         assert_eq!(
-            api_key_create_body("Primary", None, None, &[], None, &[], &[], false),
+            api_key_create_body("Primary", None, None, &[], None, &[], &[], false, &no_limits),
             json!({"name": "Primary", "enabled": true})
         );
         // Legacy flags without an explicit scope keep sending only the list.
@@ -12588,6 +12920,7 @@ mod tests {
                 &[],
                 &["192.0.2.0/24".to_string()],
                 true,
+                &no_limits,
             ),
             json!({
                 "name": "Primary",
@@ -12607,6 +12940,7 @@ mod tests {
                 &[],
                 &[],
                 false,
+                &no_limits,
             ),
             json!({
                 "name": "Scoped",
@@ -12620,7 +12954,7 @@ mod tests {
             (ApiKeyScope::None, "none"),
         ] {
             assert_eq!(
-                api_key_create_body("Scoped", None, Some(scope), &[], None, &[], &[], false),
+                api_key_create_body("Scoped", None, Some(scope), &[], None, &[], &[], false, &no_limits),
                 json!({
                     "name": "Scoped",
                     "channelScope": expected,
@@ -12639,6 +12973,7 @@ mod tests {
                 &[" web_search ".to_string(), "web_fetch".to_string()],
                 &[],
                 false,
+                &no_limits,
             ),
             json!({
                 "name": "search-only",
@@ -12658,6 +12993,7 @@ mod tests {
                 &[],
                 &[],
                 false,
+                &no_limits,
             ),
             json!({"name": "Tools", "toolScope": "all", "enabled": true})
         );
@@ -12671,6 +13007,7 @@ mod tests {
                 &[],
                 &[],
                 false,
+                &no_limits,
             ),
             json!({"name": "Tools", "toolScope": "none", "enabled": true})
         );
@@ -12686,7 +13023,11 @@ mod tests {
                 &[],
                 false,
                 &[],
-                false
+                false,
+                &no_limits,
+                false,
+                false,
+                false,
             )
             .unwrap(),
             json!({"name": "Renamed"})
@@ -12702,7 +13043,11 @@ mod tests {
                 &[],
                 false,
                 &[],
-                false
+                false,
+                &no_limits,
+                false,
+                false,
+                false,
             )
             .unwrap(),
             json!({"remark": ""})
@@ -12718,14 +13063,22 @@ mod tests {
                 &[],
                 false,
                 &[],
-                false
+                false,
+                &no_limits,
+                false,
+                false,
+                false,
             )
             .unwrap(),
             json!({"allowedChannelIds": ["channel-a"]})
         );
         assert_eq!(
             api_key_update_body(
-                None, None, None, &[], true, None, &[], false, &[], false
+                None, None, None, &[], true, None, &[], false, &[], false,
+                &no_limits,
+                false,
+                false,
+                false,
             )
             .unwrap(),
             json!({"allowedChannelIds": []})
@@ -12741,14 +13094,22 @@ mod tests {
                 &[],
                 false,
                 &["10.0.0.0/8".to_string()],
-                false
+                false,
+                &no_limits,
+                false,
+                false,
+                false,
             )
             .unwrap(),
             json!({"allowedIps": ["10.0.0.0/8"]})
         );
         assert_eq!(
             api_key_update_body(
-                None, None, None, &[], false, None, &[], false, &[], true
+                None, None, None, &[], false, None, &[], false, &[], true,
+                &no_limits,
+                false,
+                false,
+                false,
             )
             .unwrap(),
             json!({"allowedIps": []})
@@ -12766,7 +13127,11 @@ mod tests {
                 &[],
                 false,
                 &[],
-                false
+                false,
+                &no_limits,
+                false,
+                false,
+                false,
             )
             .unwrap(),
             json!({"channelScope": "selected", "allowedChannelIds": ["channel-a"]})
@@ -12782,7 +13147,11 @@ mod tests {
                 &[],
                 false,
                 &[],
-                false
+                false,
+                &no_limits,
+                false,
+                false,
+                false,
             )
             .unwrap(),
             json!({"channelScope": "selected"})
@@ -12798,7 +13167,11 @@ mod tests {
                 &[],
                 false,
                 &[],
-                false
+                false,
+                &no_limits,
+                false,
+                false,
+                false,
             )
             .unwrap(),
             json!({"channelScope": "all"})
@@ -12814,7 +13187,11 @@ mod tests {
                 &[],
                 false,
                 &[],
-                false
+                false,
+                &no_limits,
+                false,
+                false,
+                false,
             )
             .unwrap(),
             json!({"channelScope": "none"})
@@ -12830,7 +13207,11 @@ mod tests {
                 &[" web_search".to_string(), "web_fetch ".to_string()],
                 false,
                 &[],
-                false
+                false,
+                &no_limits,
+                false,
+                false,
+                false,
             )
             .unwrap(),
             json!({"toolScope": "selected", "allowedToolNames": ["web_search", "web_fetch"]})
@@ -12846,7 +13227,11 @@ mod tests {
                 &["web_search".to_string()],
                 false,
                 &[],
-                false
+                false,
+                &no_limits,
+                false,
+                false,
+                false,
             )
             .unwrap(),
             json!({"toolScope": "selected", "allowedToolNames": ["web_search"]})
@@ -12862,14 +13247,22 @@ mod tests {
                 &[],
                 false,
                 &[],
-                false
+                false,
+                &no_limits,
+                false,
+                false,
+                false,
             )
             .unwrap(),
             json!({"toolScope": "none"})
         );
         assert_eq!(
             api_key_update_body(
-                None, None, None, &[], false, None, &[], true, &[], false
+                None, None, None, &[], false, None, &[], true, &[], false,
+                &no_limits,
+                false,
+                false,
+                false,
             )
             .unwrap(),
             json!({"toolScope": "all", "allowedToolNames": []})
@@ -12878,7 +13271,11 @@ mod tests {
         // No change flag is a local usage error (exit code 2), not a request.
         assert_eq!(
             api_key_update_body(
-                None, None, None, &[], false, None, &[], false, &[], false
+                None, None, None, &[], false, None, &[], false, &[], false,
+                &no_limits,
+                false,
+                false,
+                false,
             )
             .unwrap_err()
             .exit_code(),
@@ -12914,6 +13311,463 @@ mod tests {
             api_key_path("key/with slash"),
             "/v1/plugins/api-keys/key%2Fwith%20slash"
         );
+    }
+
+    #[test]
+    fn api_key_limit_body_flags_map_to_request_fields() {
+        // Create only sends explicitly passed limit fields.
+        let limits = ApiKeyLimitArgs {
+            max_total_cost_usd: Some(" 10.50 "),
+            max_total_requests: Some(100),
+            window_mode: Some(" sliding "),
+            rpm: Some(60),
+            rph: Some(1000),
+            rpd: Some(10000),
+            tpm: Some(200000),
+            max_concurrent: Some(4),
+            queue_size: Some(8),
+            queue_timeout_ms: Some(30000),
+        };
+        let body = api_key_create_body(
+            "Limited",
+            None,
+            None,
+            &[],
+            None,
+            &[],
+            &[],
+            false,
+            &limits,
+        );
+        assert_eq!(
+            body,
+            json!({
+                "name": "Limited",
+                "enabled": true,
+                "maxTotalCostUsd": "10.50",
+                "maxTotalRequests": 100,
+                "rateLimit": {
+                    "windowMode": "sliding",
+                    "rpm": 60,
+                    "rph": 1000,
+                    "rpd": 10000,
+                    "tpm": 200000,
+                    "maxConcurrent": 4,
+                    "queueSize": 8,
+                    "queueTimeoutMs": 30000,
+                },
+            })
+        );
+
+        // A partial rate limit only carries the passed keys.
+        let partial = ApiKeyLimitArgs {
+            rpm: Some(10),
+            max_concurrent: Some(2),
+            ..ApiKeyLimitArgs::default()
+        };
+        let body = api_key_create_body(
+            "Partial",
+            None,
+            None,
+            &[],
+            None,
+            &[],
+            &[],
+            false,
+            &partial,
+        );
+        assert_eq!(
+            body,
+            json!({
+                "name": "Partial",
+                "enabled": true,
+                "rateLimit": {"rpm": 10, "maxConcurrent": 2},
+            })
+        );
+        assert!(body.get("maxTotalCostUsd").is_none());
+        assert!(body.get("maxTotalRequests").is_none());
+
+        // Update sends only the limit flags it was given.
+        let body = api_key_update_body(
+            None,
+            None,
+            None,
+            &[],
+            false,
+            None,
+            &[],
+            false,
+            &[],
+            false,
+            &partial,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(body, json!({"rateLimit": {"rpm": 10, "maxConcurrent": 2}}));
+
+        // Clear flags send the clearing values.
+        let no_limits = ApiKeyLimitArgs::default();
+        let body = api_key_update_body(
+            None,
+            None,
+            None,
+            &[],
+            false,
+            None,
+            &[],
+            false,
+            &[],
+            false,
+            &no_limits,
+            true,
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            body,
+            json!({"maxTotalCostUsd": "", "maxTotalRequests": 0, "rateLimit": {}})
+        );
+
+        // A clear flag alone counts as a change and is not a usage error.
+        for (clear_cost, clear_requests, clear_rate_limit) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            assert!(
+                api_key_update_body(
+                    None,
+                    None,
+                    None,
+                    &[],
+                    false,
+                    None,
+                    &[],
+                    false,
+                    &[],
+                    false,
+                    &no_limits,
+                    clear_cost,
+                    clear_requests,
+                    clear_rate_limit,
+                )
+                .is_ok()
+            );
+        }
+
+        // The empty-update usage error lists the new flags.
+        let error = api_key_update_body(
+            None, None, None, &[], false, None, &[], false, &[], false, &no_limits, false,
+            false, false,
+        )
+        .unwrap_err();
+        assert_eq!(error.exit_code(), 2);
+        let Failure::Usage(message) = error else {
+            panic!("expected usage error");
+        };
+        for flag in [
+            "--max-total-cost-usd",
+            "--clear-max-total-cost-usd",
+            "--max-total-requests",
+            "--clear-max-total-requests",
+            "--window-mode",
+            "--rpm",
+            "--queue-timeout-ms",
+            "--clear-rate-limit",
+        ] {
+            assert!(message.contains(flag), "{flag}: {message}");
+        }
+    }
+
+    #[test]
+    fn api_key_human_output_shows_limits_only_when_configured() {
+        let configured = json!({
+            "id": "key-1",
+            "name": "Limited",
+            "keyPreview": "sk-atb-••••••••abcd",
+            "enabled": true,
+            "allowedIps": [],
+            "rateLimit": {"windowMode": "sliding", "rpm": 10, "maxConcurrent": 2},
+            "maxTotalCostUsd": "10",
+            "maxTotalRequests": 100,
+            "usage": {
+                "requestCount": 1,
+                "totalTokens": 10,
+                "totalCostUsd": "0.010000"
+            }
+        });
+        let line = summarize_api_key(configured.as_object().unwrap());
+        assert!(
+            line.contains("rate-limit=window=sliding rpm=10 maxConcurrent=2"),
+            "{line}"
+        );
+        assert!(line.contains("max-cost=$10"), "{line}");
+        assert!(line.contains("max-requests=100"), "{line}");
+
+        let lines = format_api_key_detail(configured.as_object().unwrap());
+        assert!(
+            lines.contains(
+                &"rate limit:     window=sliding rpm=10 maxConcurrent=2".to_string()
+            ),
+            "{lines:?}"
+        );
+        assert!(
+            lines.contains(&"max cost:       $10".to_string()),
+            "{lines:?}"
+        );
+        assert!(
+            lines.contains(&"max requests:   100".to_string()),
+            "{lines:?}"
+        );
+
+        // Unconfigured keys add no extra segments or lines.
+        let plain = json!({
+            "id": "key-2",
+            "name": "Plain",
+            "keyPreview": "sk-atb-••••••••wxyz",
+            "enabled": true,
+            "allowedIps": [],
+            "usage": {
+                "requestCount": 0,
+                "totalTokens": 0,
+                "totalCostUsd": "0.000000"
+            }
+        });
+        let line = summarize_api_key(plain.as_object().unwrap());
+        assert!(!line.contains("rate-limit="), "{line}");
+        assert!(!line.contains("max-cost="), "{line}");
+        assert!(!line.contains("max-requests="), "{line}");
+        let lines = format_api_key_detail(plain.as_object().unwrap());
+        assert!(!lines.iter().any(|line| line.starts_with("rate limit:")));
+        assert!(!lines.iter().any(|line| line.starts_with("max cost:")));
+        assert!(!lines.iter().any(|line| line.starts_with("max requests:")));
+    }
+
+    #[test]
+    fn api_key_limit_status_and_reset_human_output() {
+        let status = json!({
+            "apiKeyId": "key-1",
+            "configured": true,
+            "exhausted": false,
+            "rateLimitConfig": {"windowMode": "sliding", "rpm": 10, "maxConcurrent": 2},
+            "rateLimit": {
+                "channelId": "key-1",
+                "exhausted": false,
+                "overall": {
+                    "subjectKey": "",
+                    "exhausted": false,
+                    "rpm": {"current": 3, "limit": 10},
+                    "concurrency": {"inFlight": 1, "waiting": 0, "maxConcurrent": 2}
+                }
+            },
+            "totalCostUsd": "1.250000",
+            "maxTotalCostUsd": "10",
+            "costQuotaExhausted": false,
+            "totalRequests": 12,
+            "maxTotalRequests": 100,
+            "requestQuotaExhausted": false
+        });
+        let lines = format_api_key_limit_status(status.as_object().unwrap());
+        assert_eq!(lines[0], "key:            key-1  [available]");
+        assert_eq!(lines[1], "configured:     yes");
+        assert_eq!(
+            lines[2],
+            "rate limit:     window=sliding rpm=10 maxConcurrent=2"
+        );
+        assert_eq!(
+            lines[3],
+            "overall:        rpm=3/10 concurrency=1/2 waiting=0"
+        );
+        assert_eq!(lines[4], "cost:           $1.250000 / $10");
+        assert_eq!(lines[5], "requests:       12 / 100");
+
+        let exhausted = json!({
+            "apiKeyId": "key-1",
+            "configured": true,
+            "exhausted": true,
+            "totalCostUsd": "10.000000",
+            "maxTotalCostUsd": "10",
+            "costQuotaExhausted": true,
+            "totalRequests": 5,
+            "maxTotalRequests": 5,
+            "requestQuotaExhausted": true
+        });
+        let lines = format_api_key_limit_status(exhausted.as_object().unwrap());
+        assert_eq!(lines[0], "key:            key-1  [exhausted]");
+        assert_eq!(lines[2], "rate limit:     (none)");
+        assert_eq!(lines[3], "cost:           $10.000000 / $10  [exhausted]");
+        assert_eq!(lines[4], "requests:       5 / 5  [exhausted]");
+
+        let unconfigured = json!({
+            "apiKeyId": "key-2",
+            "configured": false,
+            "exhausted": false,
+            "totalCostUsd": "0.000000",
+            "costQuotaExhausted": false,
+            "totalRequests": 0,
+            "requestQuotaExhausted": false
+        });
+        let lines = format_api_key_limit_status(unconfigured.as_object().unwrap());
+        assert_eq!(lines[1], "configured:     no");
+        assert_eq!(lines[3], "cost:           $0.000000 / -");
+        assert_eq!(lines[4], "requests:       0 / -");
+
+        let reset = json!({"id": "key-1", "reset": true});
+        assert_eq!(
+            format_api_key_reset_lines(reset.as_object().unwrap()),
+            Some(vec![
+                "key:            key-1".to_string(),
+                "reset:          yes".to_string(),
+            ])
+        );
+        // Channel rate-limit resets carry `channelId`, not `id`.
+        let channel_reset = json!({"channelId": "custom-1", "reset": true});
+        assert_eq!(
+            format_api_key_reset_lines(channel_reset.as_object().unwrap()),
+            None
+        );
+        assert_eq!(
+            format_api_key_reset_lines(json!({"id": "key-1"}).as_object().unwrap()),
+            None
+        );
+    }
+
+    #[test]
+    fn api_key_limit_requests_send_expected_paths_and_bodies() {
+        let view = json!({
+            "id": "key-1",
+            "name": "Limited",
+            "keyPrefix": "sk-atb-",
+            "keyPreview": "sk-atb-••••••••abcd",
+            "enabled": true,
+            "allowedChannelIds": [],
+            "allowedIps": [],
+        });
+        let (_, request) = run_plugin_mock(
+            &[
+                "api-keys",
+                "create",
+                "--name",
+                "Limited",
+                "--max-total-cost-usd",
+                "10",
+                "--max-total-requests",
+                "100",
+                "--window-mode",
+                "sliding",
+                "--rpm",
+                "10",
+                "--max-concurrent",
+                "2",
+            ],
+            view.clone(),
+        );
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "POST");
+        assert_eq!(path, "/v1/plugins/api-keys");
+        assert_eq!(
+            body,
+            json!({
+                "name": "Limited",
+                "enabled": true,
+                "maxTotalCostUsd": "10",
+                "maxTotalRequests": 100,
+                "rateLimit": {"windowMode": "sliding", "rpm": 10, "maxConcurrent": 2},
+            })
+        );
+
+        let (_, request) = run_plugin_mock(
+            &[
+                "api-keys",
+                "update",
+                "key-1",
+                "--clear-max-total-cost-usd",
+                "--clear-max-total-requests",
+                "--clear-rate-limit",
+            ],
+            view.clone(),
+        );
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "PUT");
+        assert_eq!(path, "/v1/plugins/api-keys/key-1");
+        assert_eq!(
+            body,
+            json!({"maxTotalCostUsd": "", "maxTotalRequests": 0, "rateLimit": {}})
+        );
+
+        let (_, request) = run_plugin_mock(
+            &["api-keys", "limit-status", "key-1"],
+            json!({"apiKeyId": "key-1", "configured": false}),
+        );
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "GET");
+        assert_eq!(path, "/v1/plugins/api-keys/key-1/rate-limit");
+        assert_eq!(body, Value::Null);
+
+        let (_, request) = run_plugin_mock(
+            &["api-keys", "reset-rate-limit", "key-1"],
+            json!({"id": "key-1", "reset": true}),
+        );
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "POST");
+        assert_eq!(path, "/v1/plugins/api-keys/key-1/rate-limit/reset");
+        assert_eq!(body, json!({}));
+    }
+
+    #[test]
+    fn api_key_limit_flags_validate_before_connecting() {
+        for args in [
+            vec!["api-keys", "create", "--name", "x", "--window-mode", "rolling"],
+            vec!["api-keys", "create", "--name", "x", "--window-mode", "SLIDING"],
+            vec!["api-keys", "update", "key-1", "--window-mode", "Fixed"],
+            vec!["api-keys", "update", "key-1", "--window-mode", ""],
+            vec!["api-keys", "limit-status", "  "],
+            vec!["api-keys", "reset-rate-limit", ""],
+        ] {
+            let mut cli = Cli::try_parse_from(
+                std::iter::once("aitoolbox")
+                    .chain(["plugin"].iter().copied())
+                    .chain(args.iter().copied()),
+            )
+            .unwrap_or_else(|error| panic!("failed to parse {args:?}: {error}"));
+            cli.control_file =
+                Some(std::path::PathBuf::from("/nonexistent/aitoolbox-control.json"));
+            let Command::Plugin { command } = &cli.command else {
+                panic!("expected plugin command");
+            };
+            let error = run_plugin(&cli, command)
+                .expect_err("invalid limit flags must fail locally");
+            assert_eq!(error.exit_code(), 2, "{args:?}: {error:?}");
+            assert!(matches!(error, Failure::Usage(_)), "{args:?}");
+        }
+
+        // Valid values pass local validation and only then fail discovery.
+        for args in [
+            vec!["api-keys", "create", "--name", "x", "--window-mode", "fixed"],
+            vec!["api-keys", "create", "--name", "x", "--window-mode", "sliding"],
+            vec!["api-keys", "update", "key-1", "--window-mode", "sliding"],
+            vec!["api-keys", "update", "key-1", "--clear-rate-limit"],
+            vec!["api-keys", "limit-status", "key-1"],
+            vec!["api-keys", "reset-rate-limit", "key-1"],
+        ] {
+            let mut cli = Cli::try_parse_from(
+                std::iter::once("aitoolbox")
+                    .chain(["plugin"].iter().copied())
+                    .chain(args.iter().copied()),
+            )
+            .unwrap_or_else(|error| panic!("failed to parse {args:?}: {error}"));
+            cli.control_file =
+                Some(std::path::PathBuf::from("/nonexistent/aitoolbox-control.json"));
+            let Command::Plugin { command } = &cli.command else {
+                panic!("expected plugin command");
+            };
+            let error = run_plugin(&cli, command)
+                .expect_err("missing discovery file must fail with Unavailable");
+            assert_eq!(error.exit_code(), 3, "{args:?}: {error:?}");
+        }
     }
 
     #[test]

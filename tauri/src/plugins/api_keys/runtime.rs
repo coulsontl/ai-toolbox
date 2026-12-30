@@ -7,16 +7,23 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::RwLock;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 use ring::rand::{SecureRandom, SystemRandom};
+use rust_decimal::Decimal;
 
 use crate::db::SqliteDbState;
+use crate::plugins::channel_rate_limit::ChannelRateLimitRuntime;
 
 use super::ip_filter::IpAllowlist;
 use super::store;
-use super::types::{ApiKeyAccessScope, API_KEY_PREFIX, API_KEY_RANDOM_LENGTH};
+use super::types::{
+    normalize_max_total_requests, parse_max_total_cost_usd, ApiKeyAccessScope,
+    ApiKeyRateLimitConfig, API_KEY_PREFIX, API_KEY_RANDOM_LENGTH,
+};
+use super::usage;
 
 const KEY_ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
 
@@ -41,6 +48,12 @@ pub struct AuthenticatedApiKey {
     pub allowed_tool_names: HashSet<String>,
     /// Empty means any source address.
     pub allowed_ips: IpAllowlist,
+    /// Optional per-key rate limit configuration.
+    pub rate_limit: Option<ApiKeyRateLimitConfig>,
+    /// Optional all-time cost quota in USD.
+    pub max_total_cost_usd: Option<Decimal>,
+    /// Optional all-time request quota.
+    pub max_total_requests: Option<u64>,
 }
 
 impl AuthenticatedApiKey {
@@ -74,6 +87,74 @@ impl AuthenticatedApiKey {
     pub fn allows_ip(&self, ip: IpAddr) -> bool {
         self.allowed_ips.allows(ip)
     }
+
+    /// Whether this key has any all-time quota limit configured.
+    pub fn has_quota_limits(&self) -> bool {
+        self.max_total_cost_usd.is_some() || self.max_total_requests.is_some()
+    }
+
+    /// Whether this key has an active rate limit configured.
+    pub fn has_rate_limit(&self) -> bool {
+        self.rate_limit
+            .as_ref()
+            .is_some_and(ApiKeyRateLimitConfig::is_active)
+    }
+
+    /// Whether this key has any rate or quota limit configured.
+    pub fn has_any_limits(&self) -> bool {
+        self.has_quota_limits() || self.has_rate_limit()
+    }
+}
+
+/// Why a request was rejected by an API key's all-time quota.
+///
+/// Stage 2 uses this to build a 429 `insufficient_quota` response.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ApiKeyQuotaRejection {
+    CostQuotaExceeded { current: String, limit: String },
+    RequestQuotaExceeded { current: u64, limit: u64 },
+}
+
+impl ApiKeyQuotaRejection {
+    /// Stable error code for the 429 response body.
+    pub fn error_code(&self) -> &'static str {
+        match self {
+            Self::CostQuotaExceeded { .. } => "api_key_cost_quota_exhausted",
+            Self::RequestQuotaExceeded { .. } => "api_key_request_quota_exhausted",
+        }
+    }
+
+    /// Human-readable rejection message.
+    pub fn message(&self) -> String {
+        match self {
+            Self::CostQuotaExceeded { current, limit } => {
+                format!("API key total cost limit exceeded (${current} / ${limit})")
+            }
+            Self::RequestQuotaExceeded { current, limit } => {
+                format!("API key total request limit exceeded ({current} / {limit})")
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for ApiKeyQuotaRejection {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message())
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ApiKeyQuotaCounter {
+    request_count: u64,
+    total_cost_usd: Decimal,
+}
+
+fn lock_quota_usage(
+    quota_usage: &Mutex<HashMap<String, ApiKeyQuotaCounter>>,
+) -> MutexGuard<'_, HashMap<String, ApiKeyQuotaCounter>> {
+    quota_usage
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// The API key subset of the plugin manager's runtime state.
@@ -84,6 +165,10 @@ pub struct ApiKeyRuntime {
     /// Global source allowlist for non-local connections. Empty allows any.
     global_allowed_ips: RwLock<IpAllowlist>,
     keys_by_secret: RwLock<HashMap<String, AuthenticatedApiKey>>,
+    /// Shared rate limit engine dedicated to API keys (separate state file).
+    rate_limiter: Arc<ChannelRateLimitRuntime>,
+    /// Lazy per-key all-time quota counters (`request_count`, `total_cost_usd`).
+    quota_usage: Mutex<HashMap<String, ApiKeyQuotaCounter>>,
 }
 
 impl Default for ApiKeyRuntime {
@@ -93,13 +178,32 @@ impl Default for ApiKeyRuntime {
 }
 
 impl ApiKeyRuntime {
+    /// Runtime with an isolated temporary state file for tests that do not care
+    /// about persistence. Production callers use [`Self::new_with_state_path`].
     pub fn new() -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        Self::new_with_state_path(std::env::temp_dir().join(format!(
+            "ai-toolbox-api-key-rate-limit-state-{}-{id}.json",
+            std::process::id()
+        )))
+    }
+
+    /// Runtime that persists API key rate-limit windows to `state_path`.
+    pub fn new_with_state_path(state_path: PathBuf) -> Self {
         Self {
             auth_enabled: AtomicBool::new(false),
             allow_remote: AtomicBool::new(false),
             global_allowed_ips: RwLock::new(IpAllowlist::default()),
             keys_by_secret: RwLock::new(HashMap::new()),
+            rate_limiter: Arc::new(ChannelRateLimitRuntime::new(state_path)),
+            quota_usage: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Shared rate limit engine for per-key limits.
+    pub fn rate_limiter(&self) -> &Arc<ChannelRateLimitRuntime> {
+        &self.rate_limiter
     }
 
     /// Reload the switch and every key from SQLite.
@@ -163,6 +267,13 @@ impl ApiKeyRuntime {
                         tool_scope,
                         allowed_tool_names,
                         allowed_ips,
+                        rate_limit: record.rate_limit,
+                        max_total_cost_usd: parse_max_total_cost_usd(
+                            record.max_total_cost_usd.as_deref(),
+                        ),
+                        max_total_requests: normalize_max_total_requests(
+                            record.max_total_requests,
+                        ),
                     },
                 );
             }
@@ -176,6 +287,19 @@ impl ApiKeyRuntime {
 
         match result {
             Ok((enabled, allow_remote, global_allowed_ips, keys)) => {
+                let loaded_key_ids: HashSet<String> = keys
+                    .values()
+                    .map(|key| key.id.clone())
+                    .collect();
+                for key in keys.values() {
+                    let channel_config = key
+                        .rate_limit
+                        .as_ref()
+                        .filter(|config| config.is_active())
+                        .map(ApiKeyRateLimitConfig::to_channel_rate_limit_config);
+                    self.rate_limiter
+                        .sync_channel_config(&key.id, channel_config.as_ref());
+                }
                 if let Ok(mut guard) = self.keys_by_secret.write() {
                     *guard = keys;
                 }
@@ -184,6 +308,8 @@ impl ApiKeyRuntime {
                 }
                 self.auth_enabled.store(enabled, Ordering::Release);
                 self.allow_remote.store(allow_remote, Ordering::Release);
+                lock_quota_usage(&self.quota_usage)
+                    .retain(|api_key_id, _| loaded_key_ids.contains(api_key_id));
                 Ok(())
             }
             Err(error) => {
@@ -193,6 +319,136 @@ impl ApiKeyRuntime {
                 Err(error)
             }
         }
+    }
+
+    /// Ensure the key's quota counter is cached, lazily loading its baseline
+    /// from SQLite outside the lock.
+    fn ensure_quota_counter_loaded(
+        &self,
+        db: &SqliteDbState,
+        api_key_id: &str,
+    ) -> Result<(), String> {
+        if lock_quota_usage(&self.quota_usage).contains_key(api_key_id) {
+            return Ok(());
+        }
+        let summary = usage::api_key_usage_summary(db, api_key_id)?;
+        let baseline_cost = summary
+            .total_cost_usd
+            .trim()
+            .parse::<Decimal>()
+            .unwrap_or(Decimal::ZERO);
+        lock_quota_usage(&self.quota_usage)
+            .entry(api_key_id.to_string())
+            .or_insert(ApiKeyQuotaCounter {
+                request_count: summary.request_count,
+                total_cost_usd: baseline_cost,
+            });
+        Ok(())
+    }
+
+    /// Reserve one request against the key's all-time request and cost quotas.
+    ///
+    /// Returns `Ok(false)` when the key has no quota limits (zero lock, zero
+    /// DB) or when the baseline could not be loaded (fail-open with a warning).
+    /// Returns `Ok(true)` when one request was reserved, `Err` when a quota is
+    /// already exhausted (the counter is not modified).
+    pub fn reserve_quota(
+        &self,
+        db: &SqliteDbState,
+        key: &AuthenticatedApiKey,
+    ) -> Result<bool, ApiKeyQuotaRejection> {
+        if !key.has_quota_limits() {
+            return Ok(false);
+        }
+        if let Err(error) = self.ensure_quota_counter_loaded(db, &key.id) {
+            log::warn!(
+                "Failed to load the quota baseline for API key '{}'; allowing the request: {error}",
+                key.id
+            );
+            return Ok(false);
+        }
+        let mut quota_usage = lock_quota_usage(&self.quota_usage);
+        let Some(counter) = quota_usage.get_mut(&key.id) else {
+            return Ok(false);
+        };
+        if let Some(limit) = key.max_total_requests {
+            if counter.request_count >= limit {
+                return Err(ApiKeyQuotaRejection::RequestQuotaExceeded {
+                    current: counter.request_count,
+                    limit,
+                });
+            }
+        }
+        if let Some(limit) = key.max_total_cost_usd {
+            if counter.total_cost_usd >= limit {
+                return Err(ApiKeyQuotaRejection::CostQuotaExceeded {
+                    current: usage::format_cost(counter.total_cost_usd),
+                    limit: limit.normalize().to_string(),
+                });
+            }
+        }
+        counter.request_count = counter.request_count.saturating_add(1);
+        Ok(true)
+    }
+
+    /// Undo a request reservation when a request fails before completion.
+    pub fn rollback_request_reservation(&self, api_key_id: &str) {
+        let mut quota_usage = lock_quota_usage(&self.quota_usage);
+        if let Some(counter) = quota_usage.get_mut(api_key_id) {
+            counter.request_count = counter.request_count.saturating_sub(1);
+        }
+    }
+
+    /// Accumulate a completed request's cost into the cached counter.
+    ///
+    /// Keys that were never loaded into `quota_usage` are intentionally
+    /// skipped: the next lazy baseline load reads the persisted cost from
+    /// SQLite, so the cost is never double counted.
+    pub fn record_usage_cost(&self, api_key_id: &str, cost_usd: Decimal) {
+        if cost_usd <= Decimal::ZERO {
+            return;
+        }
+        let mut quota_usage = lock_quota_usage(&self.quota_usage);
+        if let Some(counter) = quota_usage.get_mut(api_key_id) {
+            counter.total_cost_usd += cost_usd;
+        }
+    }
+
+    /// Drop every cached quota counter so the next request reloads baselines.
+    pub fn invalidate_quota_cache(&self) {
+        lock_quota_usage(&self.quota_usage).clear();
+    }
+
+    /// Clear every runtime state belonging to a deleted API key.
+    pub fn remove_key_runtime_state(&self, api_key_id: &str) {
+        let api_key_id = api_key_id.trim();
+        if api_key_id.is_empty() {
+            return;
+        }
+        lock_quota_usage(&self.quota_usage).remove(api_key_id);
+        self.rate_limiter.sync_channel_config(api_key_id, None);
+        if let Err(error) = self.rate_limiter.reset_channel(api_key_id, None) {
+            log::warn!(
+                "Failed to reset rate limit counters for deleted API key '{api_key_id}': {error}"
+            );
+        }
+    }
+
+    /// Persist dirty API key rate-limit state synchronously.
+    pub fn flush_if_dirty(&self) -> Result<(), String> {
+        self.rate_limiter.flush_if_dirty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_cached_quota(&self, api_key_id: &str) -> bool {
+        lock_quota_usage(&self.quota_usage).contains_key(api_key_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_quota_request_count(&self, api_key_id: &str) -> Option<u64> {
+        lock_quota_usage(&self.quota_usage)
+            .get(api_key_id)
+            .map(|counter| counter.request_count)
     }
 
     /// Whether non-local connections are enabled.
@@ -478,6 +734,9 @@ mod tests {
                 tool_scope: ApiKeyAccessScope::All,
                 allowed_tool_names: HashSet::new(),
                 allowed_ips: IpAllowlist::default(),
+                rate_limit: None,
+                max_total_cost_usd: None,
+                max_total_requests: None,
             },
         );
         runtime.keys_by_secret.write().unwrap().insert(
@@ -491,6 +750,9 @@ mod tests {
                 tool_scope: ApiKeyAccessScope::All,
                 allowed_tool_names: HashSet::new(),
                 allowed_ips: IpAllowlist::default(),
+                rate_limit: None,
+                max_total_cost_usd: None,
+                max_total_requests: None,
             },
         );
 
@@ -542,6 +804,9 @@ mod tests {
                 tool_scope: ApiKeyAccessScope::All,
                 allowed_tool_names: HashSet::new(),
                 allowed_ips: IpAllowlist::default(),
+                rate_limit: None,
+                max_total_cost_usd: None,
+                max_total_requests: None,
             },
         );
         runtime.keys_by_secret.write().unwrap().insert(
@@ -555,6 +820,9 @@ mod tests {
                 tool_scope: ApiKeyAccessScope::All,
                 allowed_tool_names: HashSet::new(),
                 allowed_ips: IpAllowlist::default(),
+                rate_limit: None,
+                max_total_cost_usd: None,
+                max_total_requests: None,
             },
         );
         assert!(runtime.has_enabled_key());
@@ -668,6 +936,9 @@ mod tests {
             tool_scope: ApiKeyAccessScope::Selected,
             allowed_tool_names: HashSet::from(["web_search".to_string()]),
             allowed_ips: IpAllowlist::default(),
+            rate_limit: None,
+            max_total_cost_usd: None,
+            max_total_requests: None,
         };
         assert!(key.allows_any_channel());
         assert!(key.allows_channel("anything"));
@@ -756,5 +1027,413 @@ mod tests {
         assert!(search.allows_tool("web_search"));
         assert!(search.allows_tool("web_fetch"));
         assert!(!search.allows_tool("other_tool"));
+    }
+
+    fn quota_key(
+        id: &str,
+        max_total_cost_usd: Option<&str>,
+        max_total_requests: Option<u64>,
+    ) -> AuthenticatedApiKey {
+        AuthenticatedApiKey {
+            id: id.to_string(),
+            name: "Quota key".to_string(),
+            enabled: true,
+            channel_scope: ApiKeyAccessScope::All,
+            allowed_channel_ids: HashSet::new(),
+            tool_scope: ApiKeyAccessScope::All,
+            allowed_tool_names: HashSet::new(),
+            allowed_ips: IpAllowlist::default(),
+            rate_limit: None,
+            max_total_cost_usd: parse_max_total_cost_usd(max_total_cost_usd),
+            max_total_requests,
+        }
+    }
+
+    fn insert_usage_row(
+        db: &SqliteDbState,
+        request_id: &str,
+        api_key_id: &str,
+        request_count: i64,
+        cost: &str,
+    ) {
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO proxy_request_logs (
+                    request_id, provider_id, app_type, model, usage_request_count,
+                    input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                    total_cost_usd, status_code, stream_outcome, created_at, api_key_id
+                 ) VALUES (?1, 'provider-a', 'claude', 'model-a', ?2, 0, 0, 0, 0, ?3, 200, 'completed', 1700000000, ?4)",
+                rusqlite::params![request_id, request_count, cost, api_key_id],
+            )
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+        })
+        .expect("insert usage row");
+    }
+
+    #[test]
+    fn authenticated_key_limit_helpers_detect_configured_dimensions() {
+        let plain = quota_key("plain", None, None);
+        assert!(!plain.has_quota_limits());
+        assert!(!plain.has_rate_limit());
+        assert!(!plain.has_any_limits());
+
+        let request_limited = quota_key("requests", None, Some(5));
+        assert!(request_limited.has_quota_limits());
+        assert!(!request_limited.has_rate_limit());
+        assert!(request_limited.has_any_limits());
+
+        let cost_limited = quota_key("cost", Some("2.5"), None);
+        assert!(cost_limited.has_quota_limits());
+        assert_eq!(
+            cost_limited.max_total_cost_usd,
+            Some(Decimal::from_str_exact("2.5").unwrap())
+        );
+
+        let mut rate_limited = quota_key("rate", None, None);
+        rate_limited.rate_limit = Some(ApiKeyRateLimitConfig::default());
+        assert!(!rate_limited.has_rate_limit(), "an empty config is inactive");
+        assert!(!rate_limited.has_any_limits());
+        rate_limited.rate_limit = Some(ApiKeyRateLimitConfig {
+            rpm: Some(5),
+            ..ApiKeyRateLimitConfig::default()
+        });
+        assert!(rate_limited.has_rate_limit());
+        assert!(rate_limited.has_any_limits());
+    }
+
+    #[test]
+    fn quota_rejections_expose_stable_codes_and_messages() {
+        let cost = ApiKeyQuotaRejection::CostQuotaExceeded {
+            current: "10.000000".to_string(),
+            limit: "10".to_string(),
+        };
+        assert_eq!(cost.error_code(), "api_key_cost_quota_exhausted");
+        assert_eq!(
+            cost.message(),
+            "API key total cost limit exceeded ($10.000000 / $10)"
+        );
+        assert_eq!(cost.to_string(), cost.message());
+
+        let requests = ApiKeyQuotaRejection::RequestQuotaExceeded {
+            current: 100,
+            limit: 100,
+        };
+        assert_eq!(requests.error_code(), "api_key_request_quota_exhausted");
+        assert_eq!(
+            requests.message(),
+            "API key total request limit exceeded (100 / 100)"
+        );
+    }
+
+    #[test]
+    fn reserve_quota_without_limits_returns_false_without_touching_state() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let runtime = ApiKeyRuntime::new();
+        let key = quota_key("plain", None, None);
+        assert_eq!(runtime.reserve_quota(&db, &key), Ok(false));
+        assert!(runtime.quota_usage.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn reserve_quota_counts_requests_and_rejects_once_exhausted() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let runtime = ApiKeyRuntime::new();
+        let key = quota_key("key-requests", None, Some(2));
+
+        assert_eq!(runtime.reserve_quota(&db, &key), Ok(true));
+        assert_eq!(runtime.reserve_quota(&db, &key), Ok(true));
+        assert_eq!(
+            runtime.reserve_quota(&db, &key),
+            Err(ApiKeyQuotaRejection::RequestQuotaExceeded {
+                current: 2,
+                limit: 2,
+            })
+        );
+        assert_eq!(
+            runtime
+                .quota_usage
+                .lock()
+                .unwrap()
+                .get("key-requests")
+                .unwrap()
+                .request_count,
+            2,
+            "a rejected reservation must not modify the counter"
+        );
+    }
+
+    #[test]
+    fn reserve_quota_loads_the_baseline_and_enforces_the_cost_limit() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        insert_usage_row(&db, "req-1", "key-cost", 1, "10.000000");
+        let runtime = ApiKeyRuntime::new();
+        let key = quota_key("key-cost", Some("10"), None);
+
+        assert_eq!(
+            runtime.reserve_quota(&db, &key),
+            Err(ApiKeyQuotaRejection::CostQuotaExceeded {
+                current: "10.000000".to_string(),
+                limit: "10".to_string(),
+            })
+        );
+        assert_eq!(
+            runtime
+                .quota_usage
+                .lock()
+                .unwrap()
+                .get("key-cost")
+                .unwrap()
+                .request_count,
+            1,
+            "the rejected reservation must keep the baseline request count"
+        );
+
+        insert_usage_row(&db, "req-2", "key-below", 1, "2.500000");
+        let below = quota_key("key-below", Some("10"), None);
+        assert_eq!(runtime.reserve_quota(&db, &below), Ok(true));
+        let usage = runtime.quota_usage.lock().unwrap();
+        let counter = usage.get("key-below").unwrap();
+        assert_eq!(counter.total_cost_usd, Decimal::from_str_exact("2.5").unwrap());
+        assert_eq!(counter.request_count, 2, "baseline 1 + reserved 1");
+    }
+
+    #[test]
+    fn record_usage_cost_only_accumulates_for_cached_keys() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let runtime = ApiKeyRuntime::new();
+        let key = quota_key("key-cached", Some("10"), Some(10));
+        assert_eq!(runtime.reserve_quota(&db, &key), Ok(true));
+
+        runtime.record_usage_cost("key-cached", Decimal::from_str_exact("3.5").unwrap());
+        runtime.record_usage_cost("key-cached", Decimal::ZERO);
+        runtime.record_usage_cost("key-cached", Decimal::from_str_exact("-1").unwrap());
+        {
+            let usage = runtime.quota_usage.lock().unwrap();
+            let counter = usage.get("key-cached").unwrap();
+            assert_eq!(counter.total_cost_usd, Decimal::from_str_exact("3.5").unwrap());
+            assert_eq!(counter.request_count, 1);
+        }
+
+        // An uncached key is not inserted; its next baseline load reads the
+        // persisted cost from SQLite without double counting.
+        runtime.record_usage_cost("key-uncached", Decimal::from_str_exact("4").unwrap());
+        assert!(!runtime.quota_usage.lock().unwrap().contains_key("key-uncached"));
+        insert_usage_row(&db, "req-uncached", "key-uncached", 1, "4.000000");
+        let uncached = quota_key("key-uncached", Some("10"), None);
+        assert_eq!(runtime.reserve_quota(&db, &uncached), Ok(true));
+        let usage = runtime.quota_usage.lock().unwrap();
+        let counter = usage.get("key-uncached").unwrap();
+        assert_eq!(counter.total_cost_usd, Decimal::from_str_exact("4").unwrap());
+        assert_eq!(counter.request_count, 2);
+    }
+
+    #[test]
+    fn reserve_quota_is_atomic_under_concurrency() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let runtime = Arc::new(ApiKeyRuntime::new());
+        let key = quota_key("key-concurrent", None, Some(5));
+
+        let results = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..16)
+                .map(|_| {
+                    let runtime = Arc::clone(&runtime);
+                    let db = db.clone();
+                    let key = key.clone();
+                    scope.spawn(move || runtime.reserve_quota(&db, &key))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("reservation thread"))
+                .collect::<Vec<_>>()
+        });
+
+        let accepted = results.iter().filter(|result| **result == Ok(true)).count();
+        let rejected = results
+            .iter()
+            .filter(|result| {
+                matches!(
+                    result,
+                    Err(ApiKeyQuotaRejection::RequestQuotaExceeded {
+                        current: 5,
+                        limit: 5
+                    })
+                )
+            })
+            .count();
+        assert_eq!(accepted, 5, "exactly the quota may be reserved");
+        assert_eq!(rejected, 11, "every other concurrent request is rejected");
+        assert_eq!(
+            runtime
+                .quota_usage
+                .lock()
+                .unwrap()
+                .get("key-concurrent")
+                .unwrap()
+                .request_count,
+            5
+        );
+    }
+
+    #[test]
+    fn rollback_request_reservation_decrements_cached_counter() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let runtime = ApiKeyRuntime::new();
+        let key = quota_key("key-rollback", None, Some(2));
+        assert_eq!(runtime.reserve_quota(&db, &key), Ok(true));
+        assert_eq!(runtime.reserve_quota(&db, &key), Ok(true));
+
+        runtime.rollback_request_reservation("key-rollback");
+        assert_eq!(
+            runtime
+                .quota_usage
+                .lock()
+                .unwrap()
+                .get("key-rollback")
+                .unwrap()
+                .request_count,
+            1
+        );
+        assert_eq!(runtime.reserve_quota(&db, &key), Ok(true));
+        runtime.rollback_request_reservation("missing-key");
+    }
+
+    #[test]
+    fn remove_key_runtime_state_clears_quota_cache_and_rate_counters() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = ApiKeyRuntime::new_with_state_path(dir.path().join("state.json"));
+        let config = ApiKeyRateLimitConfig {
+            rpm: Some(1),
+            ..ApiKeyRateLimitConfig::default()
+        };
+        let channel_config = config.to_channel_rate_limit_config();
+        runtime
+            .rate_limiter()
+            .try_acquire_rate("key-remove", "", &channel_config)
+            .expect("record one request");
+        assert!(
+            runtime
+                .rate_limiter()
+                .get_channel_status("key-remove", Some(&channel_config), &[])
+                .exhausted
+        );
+        runtime
+            .quota_usage
+            .lock()
+            .unwrap()
+            .insert(
+                "key-remove".to_string(),
+                ApiKeyQuotaCounter {
+                    request_count: 1,
+                    total_cost_usd: Decimal::ONE,
+                },
+            );
+
+        runtime.remove_key_runtime_state("key-remove");
+
+        assert!(!runtime.quota_usage.lock().unwrap().contains_key("key-remove"));
+        let status = runtime
+            .rate_limiter()
+            .get_channel_status("key-remove", Some(&channel_config), &[]);
+        assert_eq!(
+            status.overall.as_ref().unwrap().rpm.as_ref().unwrap().current,
+            0
+        );
+        assert!(!status.exhausted);
+
+        runtime
+            .quota_usage
+            .lock()
+            .unwrap()
+            .insert("key-other".to_string(), ApiKeyQuotaCounter::default());
+        runtime.invalidate_quota_cache();
+        assert!(runtime.quota_usage.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn refresh_syncs_rate_limit_config_and_prunes_removed_quota_cache() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        crate::plugins::store::set_api_key_auth_enabled(&db, true).expect("enable auth");
+        let rate_limit = ApiKeyRateLimitConfig {
+            rpm: Some(5),
+            max_concurrent: Some(2),
+            ..ApiKeyRateLimitConfig::default()
+        };
+        let (kept, kept_secret) = store::create_api_key(
+            &db,
+            crate::plugins::api_keys::types::CreatePluginApiKeyInput {
+                name: "Kept".to_string(),
+                rate_limit: Some(rate_limit.clone()),
+                max_total_requests: Some(10),
+                ..Default::default()
+            },
+        )
+        .expect("create kept key");
+        let (removed, _) = store::create_api_key(
+            &db,
+            crate::plugins::api_keys::types::CreatePluginApiKeyInput {
+                name: "Removed".to_string(),
+                max_total_requests: Some(10),
+                ..Default::default()
+            },
+        )
+        .expect("create removed key");
+
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = ApiKeyRuntime::new_with_state_path(dir.path().join("state.json"));
+        runtime.refresh(&db).expect("refresh");
+
+        let auth = runtime
+            .authenticate_configured_key(
+                &headers(&[("authorization", &format!("Bearer {kept_secret}"))]),
+                None,
+            )
+            .expect("authenticated key");
+        assert_eq!(auth.rate_limit, Some(rate_limit.clone()));
+        assert_eq!(auth.max_total_requests, Some(10));
+        assert!(auth.has_rate_limit());
+        assert!(auth.has_quota_limits());
+        let channel_config = rate_limit.to_channel_rate_limit_config();
+        let status = runtime
+            .rate_limiter()
+            .get_channel_status(&kept.id, Some(&channel_config), &[]);
+        assert!(status.config.is_some());
+
+        assert_eq!(runtime.reserve_quota(&db, &auth), Ok(true));
+        let removed_key = quota_key(&removed.id, None, Some(10));
+        assert_eq!(runtime.reserve_quota(&db, &removed_key), Ok(true));
+        {
+            let usage = runtime.quota_usage.lock().unwrap();
+            assert!(usage.contains_key(&kept.id));
+            assert!(usage.contains_key(&removed.id));
+        }
+
+        store::delete_api_key(&db, &removed.id).expect("delete removed key");
+        runtime.refresh(&db).expect("refresh after delete");
+        let usage = runtime.quota_usage.lock().unwrap();
+        assert!(usage.contains_key(&kept.id));
+        assert!(
+            !usage.contains_key(&removed.id),
+            "keys missing from the database are pruned from the quota cache"
+        );
+    }
+
+    #[test]
+    fn flush_if_dirty_persists_api_key_rate_limit_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("api-key-rate-limit-state.json");
+        let runtime = ApiKeyRuntime::new_with_state_path(state_path.clone());
+        let config = ApiKeyRateLimitConfig {
+            rph: Some(1),
+            ..ApiKeyRateLimitConfig::default()
+        };
+        runtime
+            .rate_limiter()
+            .try_acquire_rate("key-flush", "", &config.to_channel_rate_limit_config())
+            .expect("record one request");
+        runtime.flush_if_dirty().expect("flush state");
+        let persisted = std::fs::read_to_string(&state_path).expect("state file");
+        assert!(persisted.contains("key-flush"), "{persisted}");
     }
 }

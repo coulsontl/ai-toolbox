@@ -117,6 +117,8 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::Future;
+use std::pin::Pin;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -2938,6 +2940,115 @@ fn authenticate_plugin_api_key(
     Ok(auth_key)
 }
 
+/// Outcome of the API key quota reservation and rate-limit admission step.
+struct PluginApiKeyLimitAdmission {
+    lease: Option<Box<channel_rate_limit::ChannelRateLimitLease>>,
+    quota_reserved: bool,
+}
+
+/// Reserve the key's all-time quota and admit its own rate-limit bucket for
+/// one plugin inference request. The async step is boxed at the call site so
+/// it does not enlarge `route_plugin_request`'s poll frame.
+#[inline(never)]
+async fn admit_plugin_api_key_limits(
+    route: &GatewayRoute,
+    context: &GatewayRuntimeContext,
+    key: &AuthenticatedApiKey,
+) -> Result<PluginApiKeyLimitAdmission, Box<DebugHttpResponse>> {
+    let Some(manager) = context.plugin_manager.as_ref() else {
+        return Ok(PluginApiKeyLimitAdmission {
+            lease: None,
+            quota_reserved: false,
+        });
+    };
+    let mut quota_reserved = false;
+    if key.has_quota_limits() {
+        if let Some(db) = context.db.as_ref() {
+            match manager.api_keys().reserve_quota(db, key) {
+                Ok(reserved) => quota_reserved = reserved,
+                Err(rejection) => {
+                    return Err(Box::new(
+                        channel_rate_limit::api_key_quota_rejection_response(route, &rejection),
+                    ));
+                }
+            }
+        }
+    }
+    let lease = if key.has_rate_limit() {
+        match channel_rate_limit::admit_api_key_rate_limit(
+            manager.api_keys().rate_limiter(),
+            key,
+        )
+        .await
+        {
+            Ok(lease) => lease.map(Box::new),
+            Err(rejection) => {
+                if quota_reserved {
+                    manager.api_keys().rollback_request_reservation(&key.id);
+                }
+                return Err(Box::new(channel_rate_limit::api_key_rate_limit_response(
+                    route, &rejection,
+                )));
+            }
+        }
+    } else {
+        None
+    };
+    Ok(PluginApiKeyLimitAdmission {
+        lease,
+        quota_reserved,
+    })
+}
+
+/// Heap-allocate the admission future in a non-async helper so its state
+/// machine never lives inline inside `route_plugin_request`'s future.
+#[inline(never)]
+fn boxed_admit_plugin_api_key_limits<'a>(
+    route: &'a GatewayRoute,
+    context: &'a GatewayRuntimeContext,
+    key: &'a AuthenticatedApiKey,
+) -> Pin<
+    Box<
+        dyn Future<Output = Result<PluginApiKeyLimitAdmission, Box<DebugHttpResponse>>>
+            + Send
+            + 'a,
+    >,
+> {
+    Box::pin(admit_plugin_api_key_limits(route, context, key))
+}
+
+/// Finalize API key quota and rate-limit bookkeeping for a plugin inference
+/// response. A channel-scope 403 is not usage: the reserved request is rolled
+/// back, the concurrency lease is released and the response is not attributed.
+/// Every other response is attributed to the key and keeps its lease attached
+/// alongside any downstream channel lease.
+#[inline(never)]
+fn finalize_plugin_api_key_limits(
+    response: &mut DebugHttpResponse,
+    auth_key: Option<&AuthenticatedApiKey>,
+    context: &GatewayRuntimeContext,
+    quota_reserved: bool,
+    api_key_rate_limit_lease: &mut Option<Box<channel_rate_limit::ChannelRateLimitLease>>,
+) {
+    let Some(key) = auth_key else {
+        return;
+    };
+    if response.error_category.as_deref() == Some("api_key_channel_forbidden") {
+        if quota_reserved {
+            if let Some(manager) = context.plugin_manager.as_ref() {
+                manager.api_keys().rollback_request_reservation(&key.id);
+            }
+        }
+        *api_key_rate_limit_lease = None;
+        return;
+    }
+    response.api_key_id = Some(key.id.clone());
+    channel_rate_limit::attach_api_key_rate_limit_lease(
+        response,
+        api_key_rate_limit_lease.take().map(|lease| *lease),
+    );
+}
+
 /// Answer a direct plugin route: local probe, model list, or a forwarded
 /// inference request that reuses the gateway's conversion pipeline.
 pub(super) async fn route_plugin_request(
@@ -3046,6 +3157,34 @@ pub(super) async fn route_plugin_request(
                 "plugin inference endpoints only accept POST"
             };
             return plugin_method_not_allowed_response(&route, note);
+        }
+    }
+
+    // API key rate limits and all-time quotas guard inference / non-chat
+    // traffic only. Probe, model catalogs, `/count_tokens`, read-only methods,
+    // connectivity tests and internal safeguards are exempt through the shared
+    // gateway exemption check.
+    let mut api_key_rate_limit_lease: Option<Box<channel_rate_limit::ChannelRateLimitLease>> = None;
+    let mut api_key_quota_reserved = false;
+    if auth_key.is_some()
+        && matches!(
+            plugin_route.kind,
+            PluginRouteKind::Inference { .. } | PluginRouteKind::NonChat { .. }
+        )
+        && channel_rate_limit::gateway_request_rate_limit_enabled(
+            request,
+            options.provider_override_id.is_some(),
+            options.disable_health_mutation,
+        )
+    {
+        if let Some(key) = auth_key.as_ref() {
+            match boxed_admit_plugin_api_key_limits(&route, context, key).await {
+                Ok(admission) => {
+                    api_key_rate_limit_lease = admission.lease;
+                    api_key_quota_reserved = admission.quota_reserved;
+                }
+                Err(response) => return *response,
+            }
         }
     }
 
@@ -3235,11 +3374,13 @@ pub(super) async fn route_plugin_request(
             // A 403 channel rejection is not usage: a single-channel refusal
             // happens before attribution, so the router must match it instead
             // of recording an `unknown`/0-token row against the key.
-            if let Some(key) = auth_key.as_ref() {
-                if response.error_category.as_deref() != Some("api_key_channel_forbidden") {
-                    response.api_key_id = Some(key.id.clone());
-                }
-            }
+            finalize_plugin_api_key_limits(
+                &mut response,
+                auth_key.as_ref(),
+                context,
+                api_key_quota_reserved,
+                &mut api_key_rate_limit_lease,
+            );
             response
         }
         PluginRouteKind::NonChat {
@@ -3266,11 +3407,13 @@ pub(super) async fn route_plugin_request(
                 options,
             )
             .await;
-            if let Some(key) = auth_key.as_ref() {
-                if response.error_category.as_deref() != Some("api_key_channel_forbidden") {
-                    response.api_key_id = Some(key.id.clone());
-                }
-            }
+            finalize_plugin_api_key_limits(
+                &mut response,
+                auth_key.as_ref(),
+                context,
+                api_key_quota_reserved,
+                &mut api_key_rate_limit_lease,
+            );
             response
         }
     }
@@ -13099,6 +13242,8 @@ async fn build_gateway_response(
             api_key_id: None,
             rate_limit_lease: None,
             rate_limit_recorder: None,
+            api_key_rate_limit_lease: None,
+            api_key_rate_limit_recorder: None,
             rate_limit_rejection: None,
             note: format!(
                 "aggregated {} streaming response from provider id={} name={}",
@@ -13310,6 +13455,8 @@ async fn build_gateway_response(
             api_key_id: None,
             rate_limit_lease: None,
             rate_limit_recorder: None,
+            api_key_rate_limit_lease: None,
+            api_key_rate_limit_recorder: None,
             rate_limit_rejection: None,
             note: format!(
                 "streaming forwarded to provider id={} name={}",
@@ -13600,6 +13747,8 @@ async fn build_gateway_response(
         api_key_id: None,
         rate_limit_lease: None,
         rate_limit_recorder: None,
+        api_key_rate_limit_lease: None,
+        api_key_rate_limit_recorder: None,
         rate_limit_rejection: None,
         note: format!(
             "forwarded to provider id={} name={}",
@@ -16350,6 +16499,8 @@ pub(super) fn buffered_gateway_response(
         api_key_id: None,
         rate_limit_lease: None,
         rate_limit_recorder: None,
+        api_key_rate_limit_lease: None,
+        api_key_rate_limit_recorder: None,
         rate_limit_rejection: None,
         note: format!(
             "forwarded to provider id={} name={}",
@@ -29603,6 +29754,8 @@ data: {data}\r\n\r\n"
             api_key_id: None,
             rate_limit_lease: None,
             rate_limit_recorder: None,
+            api_key_rate_limit_lease: None,
+            api_key_rate_limit_recorder: None,
             rate_limit_rejection: None,
         }
     }
@@ -32852,6 +33005,8 @@ data: {data}\r\n\r\n"
             api_key_id: None,
             rate_limit_lease: None,
             rate_limit_recorder: None,
+            api_key_rate_limit_lease: None,
+            api_key_rate_limit_recorder: None,
             rate_limit_rejection: None,
         };
 
@@ -33237,6 +33392,8 @@ data: {data}\r\n\r\n"
             api_key_id: None,
             rate_limit_lease: None,
             rate_limit_recorder: None,
+            api_key_rate_limit_lease: None,
+            api_key_rate_limit_recorder: None,
             rate_limit_rejection: None,
         };
 

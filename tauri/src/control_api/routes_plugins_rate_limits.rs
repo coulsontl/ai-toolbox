@@ -281,7 +281,7 @@ fn parse_scope_field(value: Option<&Value>, field: &str) -> ApiResult<RateLimitS
     }
 }
 
-fn parse_window_mode_field(
+pub(crate) fn parse_window_mode_field(
     value: Option<&Value>,
     field: &str,
 ) -> ApiResult<RateLimitWindowMode> {
@@ -369,7 +369,7 @@ fn parse_model_rule_item(value: &Value, index: usize) -> ApiResult<ChannelModelR
     })
 }
 
-fn parse_optional_u64(object: &Map<String, Value>, key: &str) -> ApiResult<Option<u64>> {
+pub(crate) fn parse_optional_u64(object: &Map<String, Value>, key: &str) -> ApiResult<Option<u64>> {
     match object.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(value) => value.as_u64().map(Some).ok_or_else(|| {
@@ -378,7 +378,7 @@ fn parse_optional_u64(object: &Map<String, Value>, key: &str) -> ApiResult<Optio
     }
 }
 
-fn parse_optional_u32(object: &Map<String, Value>, key: &str) -> ApiResult<Option<u32>> {
+pub(crate) fn parse_optional_u32(object: &Map<String, Value>, key: &str) -> ApiResult<Option<u32>> {
     match parse_optional_u64(object, key)? {
         None => Ok(None),
         Some(value) => u32::try_from(value).map(Some).map_err(|_| {

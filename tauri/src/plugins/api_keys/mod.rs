@@ -19,10 +19,11 @@ pub mod types;
 pub mod usage;
 
 pub use ip_filter::{IpAllowlist, is_loopback_ip, unmap_ip};
-pub use runtime::{ApiKeyAuthError, ApiKeyRuntime, AuthenticatedApiKey};
+pub use runtime::{ApiKeyAuthError, ApiKeyQuotaRejection, ApiKeyRuntime, AuthenticatedApiKey};
 pub use types::{
-    format_api_key_preview, CreatePluginApiKeyInput, PluginApiKeyCreatedView,
-    PluginApiKeyListResponse, PluginApiKeyRecord, PluginApiKeyUsageBreakdownRow,
-    PluginApiKeyUsageDetail, PluginApiKeyUsageSummary, PluginApiKeyView,
-    SetPluginApiKeyNetworkAccessInput, UpdatePluginApiKeyInput,
+    format_api_key_preview, ApiKeyRateLimitConfig, CreatePluginApiKeyInput,
+    PluginApiKeyCreatedView, PluginApiKeyLimitStatus, PluginApiKeyListResponse,
+    PluginApiKeyRecord, PluginApiKeyUsageBreakdownRow, PluginApiKeyUsageDetail,
+    PluginApiKeyUsageSummary, PluginApiKeyView, SetPluginApiKeyNetworkAccessInput,
+    UpdatePluginApiKeyInput,
 };

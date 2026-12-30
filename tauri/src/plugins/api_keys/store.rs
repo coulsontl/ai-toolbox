@@ -11,7 +11,8 @@ use crate::db::SqliteDbState;
 use super::ip_filter::normalize_and_validate_allowed_ips;
 use super::runtime::generate_api_key_secret;
 use super::types::{
-    normalize_allowed_channel_ids, normalize_allowed_tool_names, normalize_custom_api_key,
+    normalize_allowed_channel_ids, normalize_allowed_tool_names, normalize_api_key_rate_limit_config,
+    normalize_custom_api_key, normalize_max_total_cost_usd, normalize_max_total_requests,
     ApiKeyAccessScope, CreatePluginApiKeyInput, PluginApiKeyRecord, UpdatePluginApiKeyInput,
 };
 
@@ -312,6 +313,9 @@ pub fn create_api_key(
     let allowed_ips = normalize_and_validate_allowed_ips(
         input.allowed_ips.as_deref().unwrap_or_default(),
     )?;
+    let rate_limit = normalize_api_key_rate_limit_config(input.rate_limit)?;
+    let max_total_cost_usd = normalize_max_total_cost_usd(input.max_total_cost_usd.as_deref())?;
+    let max_total_requests = normalize_max_total_requests(input.max_total_requests);
     let enabled = input.enabled.unwrap_or(true);
     let secret = match requested_key {
         Some(raw) => normalize_custom_api_key(&raw)?,
@@ -329,6 +333,9 @@ pub fn create_api_key(
         tool_scope: Some(tool_scope),
         allowed_tool_names,
         allowed_ips,
+        rate_limit,
+        max_total_cost_usd,
+        max_total_requests,
         created_at: now.clone(),
         updated_at: now,
     };
@@ -386,6 +393,15 @@ pub fn update_api_key(
         record.allowed_tool_names = allowed_tool_names;
         if let Some(allowed_ips) = input.allowed_ips.as_deref() {
             record.allowed_ips = normalize_and_validate_allowed_ips(allowed_ips)?;
+        }
+        if let Some(rate_limit) = input.rate_limit {
+            record.rate_limit = normalize_api_key_rate_limit_config(Some(rate_limit))?;
+        }
+        if let Some(raw) = input.max_total_cost_usd.as_deref() {
+            record.max_total_cost_usd = normalize_max_total_cost_usd(Some(raw))?;
+        }
+        if let Some(raw) = input.max_total_requests {
+            record.max_total_requests = normalize_max_total_requests(Some(raw));
         }
         if let Some(enabled) = input.enabled {
             record.enabled = enabled;
@@ -449,7 +465,9 @@ pub fn delete_api_key(db: &SqliteDbState, id: &str) -> Result<bool, String> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::types::ApiKeyRateLimitConfig;
     use super::*;
+    use crate::plugins::channel_rate_limit::RateLimitWindowMode;
 
     fn test_db() -> SqliteDbState {
         SqliteDbState::in_memory_for_test().expect("in-memory database")
@@ -469,6 +487,7 @@ mod tests {
                 allowed_tool_names: None,
                 allowed_ips: None,
                 enabled: None,
+                ..CreatePluginApiKeyInput::default()
             },
         )
         .expect("create API key");
@@ -661,6 +680,7 @@ mod tests {
                 allowed_tool_names: None,
                 allowed_ips: None,
                 enabled: Some(false),
+                ..UpdatePluginApiKeyInput::default()
             },
         )
         .expect("update API key");
@@ -1093,7 +1113,237 @@ mod tests {
         assert_eq!(record.channel_scope, None);
         assert_eq!(record.tool_scope, None);
         assert!(record.allowed_tool_names.is_empty());
+        assert_eq!(record.rate_limit, None);
+        assert_eq!(record.max_total_cost_usd, None);
+        assert_eq!(record.max_total_requests, None);
         assert_eq!(record.effective_channel_scope(), ApiKeyAccessScope::Selected);
         assert_eq!(record.effective_tool_scope(), ApiKeyAccessScope::None);
+    }
+
+    #[test]
+    fn create_normalizes_and_persists_rate_limit_and_quotas() {
+        let db = test_db();
+        let (record, _) = create_api_key(
+            &db,
+            CreatePluginApiKeyInput {
+                name: "Limited".to_string(),
+                rate_limit: Some(ApiKeyRateLimitConfig {
+                    window_mode: RateLimitWindowMode::Sliding,
+                    rpm: Some(0),
+                    rph: Some(12),
+                    max_concurrent: Some(0),
+                    queue_size: Some(0),
+                    ..Default::default()
+                }),
+                max_total_cost_usd: Some(" 10.00 ".to_string()),
+                max_total_requests: Some(25),
+                ..Default::default()
+            },
+        )
+        .expect("create limited key");
+        let rate_limit = record.rate_limit.clone().expect("rate limit persisted");
+        assert_eq!(rate_limit.rph, Some(12));
+        assert_eq!(rate_limit.rpm, None);
+        assert_eq!(rate_limit.window_mode, RateLimitWindowMode::Sliding);
+        assert_eq!(record.max_total_cost_usd.as_deref(), Some("10"));
+        assert_eq!(record.max_total_requests, Some(25));
+
+        let stored = get_api_key(&db, &record.id).unwrap().unwrap();
+        assert_eq!(stored.rate_limit, record.rate_limit);
+        assert_eq!(stored.max_total_cost_usd.as_deref(), Some("10"));
+        assert_eq!(stored.max_total_requests, Some(25));
+
+        // Zero/empty inputs clear the limits on create.
+        let (plain, _) = create_api_key(
+            &db,
+            CreatePluginApiKeyInput {
+                name: "Plain".to_string(),
+                rate_limit: Some(ApiKeyRateLimitConfig::default()),
+                max_total_cost_usd: Some("0".to_string()),
+                max_total_requests: Some(0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(plain.rate_limit, None);
+        assert_eq!(plain.max_total_cost_usd, None);
+        assert_eq!(plain.max_total_requests, None);
+    }
+
+    #[test]
+    fn create_rejects_invalid_rate_limit_and_cost_quota() {
+        let db = test_db();
+        let error = create_api_key(
+            &db,
+            CreatePluginApiKeyInput {
+                name: "Bad queue".to_string(),
+                rate_limit: Some(ApiKeyRateLimitConfig {
+                    queue_size: Some(4),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "queueSize and queueTimeoutMs require maxConcurrent to be set"
+        );
+        let error = create_api_key(
+            &db,
+            CreatePluginApiKeyInput {
+                name: "Bad cost".to_string(),
+                max_total_cost_usd: Some("-1".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "maxTotalCostUsd must be greater than or equal to 0"
+        );
+        assert!(list_api_keys(&db).unwrap().is_empty());
+    }
+
+    #[test]
+    fn update_preserves_or_clears_rate_limit_and_quotas() {
+        let db = test_db();
+        let (record, _) = create_api_key(
+            &db,
+            CreatePluginApiKeyInput {
+                name: "Limited".to_string(),
+                rate_limit: Some(ApiKeyRateLimitConfig {
+                    rpm: Some(5),
+                    ..Default::default()
+                }),
+                max_total_cost_usd: Some("2.50".to_string()),
+                max_total_requests: Some(10),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(record.max_total_cost_usd.as_deref(), Some("2.5"));
+
+        // Omitted fields keep the stored limits.
+        let kept = update_api_key(
+            &db,
+            UpdatePluginApiKeyInput {
+                id: record.id.clone(),
+                remark: Some("note".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(kept.rate_limit, record.rate_limit);
+        assert_eq!(kept.max_total_cost_usd.as_deref(), Some("2.5"));
+        assert_eq!(kept.max_total_requests, Some(10));
+
+        // A new config replaces the stored one; 0 fields normalize away.
+        let updated = update_api_key(
+            &db,
+            UpdatePluginApiKeyInput {
+                id: record.id.clone(),
+                rate_limit: Some(ApiKeyRateLimitConfig {
+                    rpm: Some(0),
+                    rpd: Some(100),
+                    ..Default::default()
+                }),
+                max_total_cost_usd: Some(" 3.00 ".to_string()),
+                max_total_requests: Some(20),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let updated_rate = updated.rate_limit.clone().expect("rate limit");
+        assert_eq!(updated_rate.rpm, None);
+        assert_eq!(updated_rate.rpd, Some(100));
+        assert_eq!(updated.max_total_cost_usd.as_deref(), Some("3"));
+        assert_eq!(updated.max_total_requests, Some(20));
+
+        // Empty config / blank or zero quota values clear the stored limits.
+        let cleared = update_api_key(
+            &db,
+            UpdatePluginApiKeyInput {
+                id: record.id.clone(),
+                rate_limit: Some(ApiKeyRateLimitConfig::default()),
+                max_total_cost_usd: Some("".to_string()),
+                max_total_requests: Some(0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(cleared.rate_limit, None);
+        assert_eq!(cleared.max_total_cost_usd, None);
+        assert_eq!(cleared.max_total_requests, None);
+        let stored = get_api_key(&db, &record.id).unwrap().unwrap();
+        assert_eq!(stored.rate_limit, None);
+        assert_eq!(stored.max_total_cost_usd, None);
+        assert_eq!(stored.max_total_requests, None);
+    }
+
+    #[test]
+    fn update_rejects_invalid_limits_without_touching_the_record() {
+        let db = test_db();
+        let (record, _) = create_api_key(
+            &db,
+            CreatePluginApiKeyInput {
+                name: "Limited".to_string(),
+                rate_limit: Some(ApiKeyRateLimitConfig {
+                    rpm: Some(5),
+                    ..Default::default()
+                }),
+                max_total_cost_usd: Some("5".to_string()),
+                max_total_requests: Some(5),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let error = update_api_key(
+            &db,
+            UpdatePluginApiKeyInput {
+                id: record.id.clone(),
+                rate_limit: Some(ApiKeyRateLimitConfig {
+                    queue_timeout_ms: Some(100),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "queueSize and queueTimeoutMs require maxConcurrent to be set"
+        );
+
+        let error = update_api_key(
+            &db,
+            UpdatePluginApiKeyInput {
+                id: record.id.clone(),
+                max_total_cost_usd: Some("-0.5".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "maxTotalCostUsd must be greater than or equal to 0"
+        );
+
+        let error = update_api_key(
+            &db,
+            UpdatePluginApiKeyInput {
+                id: record.id.clone(),
+                max_total_cost_usd: Some("abc".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("maxTotalCostUsd"), "{error}");
+
+        let stored = get_api_key(&db, &record.id).unwrap().unwrap();
+        assert_eq!(stored.rate_limit, record.rate_limit);
+        assert_eq!(stored.max_total_cost_usd.as_deref(), Some("5"));
+        assert_eq!(stored.max_total_requests, Some(5));
     }
 }

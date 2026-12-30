@@ -612,6 +612,8 @@ async fn plugins(
         "plugins_delete_api_key" => invoke_rpc!(crate::plugins::api_keys::commands::__rpc_plugins_delete_api_key, app, args),
         "plugins_reveal_api_key" => invoke_rpc!(crate::plugins::api_keys::commands::__rpc_plugins_reveal_api_key, app, args),
         "plugins_get_api_key_usage" => invoke_rpc!(crate::plugins::api_keys::commands::__rpc_plugins_get_api_key_usage, app, args),
+        "plugins_get_api_key_limit_status" => invoke_rpc!(crate::plugins::api_keys::commands::__rpc_plugins_get_api_key_limit_status, app, args),
+        "plugins_reset_api_key_rate_limit" => invoke_rpc!(crate::plugins::api_keys::commands::__rpc_plugins_reset_api_key_rate_limit, app, args),
         "plugins_list_custom_channels" => invoke_rpc!(crate::plugins::custom_channels::__rpc_plugins_list_custom_channels, app, args),
         "plugins_create_custom_channel" => invoke_rpc!(crate::plugins::custom_channels::__rpc_plugins_create_custom_channel, app, args),
         "plugins_update_custom_channel" => invoke_rpc!(crate::plugins::custom_channels::__rpc_plugins_update_custom_channel, app, args),

@@ -10,6 +10,7 @@ import {
   BarChart3,
   Copy,
   Eye,
+  Gauge,
   Globe,
   KeyRound,
   MoreHorizontal,
@@ -59,6 +60,13 @@ import {
   type ApiKeyStatusFilter,
   type ApiKeyToolOption,
 } from '../utils/apiKeyHelpers';
+import {
+  formatApiKeyCostLimit,
+  formatApiKeyRateLimitSummaryChips,
+  getApiKeyQuotaSeverity,
+  parseApiKeyCostNumber,
+  type ApiKeyQuotaSeverity,
+} from '../utils/apiKeyLimitHelpers';
 import { formatPluginError } from '../utils/pluginFormatters';
 import { pruneDisabledApiKeyChannelOptions } from '../utils/pluginProviderSync';
 import { loadPluginProvidersShared } from '../utils/providerCache';
@@ -162,6 +170,10 @@ const PluginApiKeysView: React.FC<PluginApiKeysViewProps> = ({
     () => new Map(channelOptions.map((channel) => [channel.id, channel.name])),
     [channelOptions],
   );
+
+  const limitSummaryLabels = React.useMemo(() => ({
+    concurrency: t('plugins.apiKeys.limits.chip.concurrency'),
+  }), [t]);
 
   // Built-in search tools stay selectable even when the plugin tool listing
   // fails or returns nothing; plugin tools are appended on top when available.
@@ -849,6 +861,52 @@ const PluginApiKeysView: React.FC<PluginApiKeysViewProps> = ({
       i18n.language,
       t('plugins.apiKeys.neverUsed'),
     );
+    const maxTotalRequests = typeof item.maxTotalRequests === 'number'
+      && Number.isFinite(item.maxTotalRequests)
+      && item.maxTotalRequests > 0
+      ? Math.floor(item.maxTotalRequests)
+      : null;
+    const maxTotalCostNumber = parseApiKeyCostNumber(item.maxTotalCostUsd);
+    const maxTotalCost = maxTotalCostNumber !== null && maxTotalCostNumber > 0
+      ? maxTotalCostNumber
+      : null;
+    const currentTotalCost = parseApiKeyCostNumber(item.usage.totalCostUsd) ?? 0;
+    const requestSeverity: ApiKeyQuotaSeverity = maxTotalRequests !== null
+      ? getApiKeyQuotaSeverity(item.usage.requestCount, maxTotalRequests)
+      : 'normal';
+    const costSeverity: ApiKeyQuotaSeverity = maxTotalCost !== null
+      ? getApiKeyQuotaSeverity(currentTotalCost, maxTotalCost)
+      : 'normal';
+    const severityClassName = (severity: ApiKeyQuotaSeverity): string | undefined => {
+      if (severity === 'exhausted') {
+        return styles.severityExhausted;
+      }
+      if (severity === 'warning') {
+        return styles.severityWarning;
+      }
+      return undefined;
+    };
+    const requestText = maxTotalRequests !== null
+      ? t('plugins.apiKeys.limits.requestsProgress', {
+        current: item.usage.requestCount.toLocaleString(),
+        max: maxTotalRequests.toLocaleString(),
+      })
+      : t('plugins.apiKeys.requestsShort', {
+        value: item.usage.requestCount.toLocaleString(),
+      });
+    const costText = maxTotalCost !== null
+      ? `${formatUsdCost(item.usage.totalCostUsd)} / ${formatApiKeyCostLimit(item.maxTotalCostUsd)}`
+      : formatUsdCost(item.usage.totalCostUsd);
+    const rateLimitChips = formatApiKeyRateLimitSummaryChips(
+      item.rateLimit,
+      limitSummaryLabels,
+    );
+    const visibleRateLimitChips = rateLimitChips.slice(0, 2);
+    const rateLimitOverflow = rateLimitChips.length - visibleRateLimitChips.length;
+    const rateLimitTooltip = rateLimitChips.join(' · ');
+    const rateLimitSummary = `${visibleRateLimitChips.join(' · ')}${
+      rateLimitOverflow > 0 ? ` +${rateLimitOverflow}` : ''
+    }`;
     return (
       <div key={item.id} className={styles.tableRow}>
         <div className={styles.nameCell}>
@@ -904,14 +962,30 @@ const PluginApiKeysView: React.FC<PluginApiKeysViewProps> = ({
             aria-label={t('plugins.apiKeys.actions.usage')}
             onClick={() => setUsageTarget(item)}
           >
-            <span className={styles.usagePrimary}>
-              {t('plugins.apiKeys.requestsShort', { value: item.usage.requestCount.toLocaleString() })}
+            <span
+              className={[styles.usagePrimary, severityClassName(requestSeverity)]
+                .filter(Boolean)
+                .join(' ')}
+            >
+              {requestText}
             </span>
             <span className={styles.usageMeta}>
               {formatCompactTokenCount(item.usage.totalTokens)}
               {' · '}
-              {formatUsdCost(item.usage.totalCostUsd)}
+              <span className={severityClassName(costSeverity)}>{costText}</span>
             </span>
+            {rateLimitChips.length > 0 ? (
+              <Tooltip title={rateLimitTooltip}>
+                <span className={styles.usageLimitTag}>
+                  <Gauge
+                    size={10}
+                    aria-hidden="true"
+                    className={styles.usageLimitTagIcon}
+                  />
+                  <span className={styles.usageLimitTagText}>{rateLimitSummary}</span>
+                </span>
+              </Tooltip>
+            ) : null}
           </button>
         </div>
         <div className={styles.statusCell}>

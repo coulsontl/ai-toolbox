@@ -17,6 +17,7 @@ use crate::coding::proxy_gateway::usage_parser::{
 use crate::coding::proxy_gateway::usage_stats::{self, RecordRequestSummaryOutcome};
 use crate::host::Emitter;
 use chrono::{DateTime, Utc};
+use rust_decimal::Decimal;
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
 use std::sync::OnceLock;
@@ -439,6 +440,7 @@ fn record_gateway_observability_inner(
             Some(RecordRequestSummaryOutcome::Written {
                 request_id: detail.summary.trace_id.clone(),
                 collision: false,
+                total_cost_usd: Decimal::ZERO,
             })
         };
 
@@ -470,6 +472,7 @@ fn record_gateway_observability_inner(
             RecordRequestSummaryOutcome::Written {
                 request_id,
                 collision: _,
+                total_cost_usd,
             } => {
                 // The usage key can be envelope-derived or a collision fallback;
                 // adopt it before the live row disappears so both rows agree.
@@ -487,6 +490,16 @@ fn record_gateway_observability_inner(
                     upstream_response_body_snapshot.as_ref(),
                     &mut detail,
                 );
+                // Real-time API key cost quota write-back: only the exact cost of
+                // the row actually written is accumulated once.
+                if total_cost_usd > Decimal::ZERO {
+                    if let (Some(api_key_id), Some(manager)) = (
+                        response.api_key_id.as_deref(),
+                        context.plugin_manager.as_ref(),
+                    ) {
+                        manager.api_keys().record_usage_cost(api_key_id, total_cost_usd);
+                    }
+                }
                 emit_usage_recorded_event(context, &detail.summary);
             }
         }

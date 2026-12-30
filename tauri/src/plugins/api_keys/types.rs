@@ -5,7 +5,15 @@
 //! preview instead of the plaintext secret. The plaintext key leaves the
 //! backend only from creation, rotation and the explicit reveal command.
 
+use std::str::FromStr;
+
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
+
+use crate::plugins::channel_rate_limit::{
+    normalize_rate_limit_config, ChannelRateLimitConfig, ChannelRateLimitStatus, RateLimitScope,
+    RateLimitWindowMode,
+};
 
 /// Prefix shared by every generated key.
 pub const API_KEY_PREFIX: &str = "sk-atb-";
@@ -27,6 +35,121 @@ pub enum ApiKeyAccessScope {
     All,
     Selected,
     None,
+}
+
+/// Rate limit settings for one gateway API key.
+///
+/// Every key is its own rate-limit bucket (`RateLimitScope::Channel` in the
+/// shared runtime), so this shape deliberately omits `scope`, `rps` and
+/// per-model rules.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApiKeyRateLimitConfig {
+    #[serde(default)]
+    pub window_mode: RateLimitWindowMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rpm: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rph: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rpd: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tpm: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_size: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_timeout_ms: Option<u64>,
+}
+
+impl ApiKeyRateLimitConfig {
+    /// Project this key-scoped config onto the shared channel rate limit shape.
+    pub fn to_channel_rate_limit_config(&self) -> ChannelRateLimitConfig {
+        ChannelRateLimitConfig {
+            scope: RateLimitScope::Channel,
+            window_mode: self.window_mode,
+            rpm: self.rpm,
+            rph: self.rph,
+            rpd: self.rpd,
+            tpm: self.tpm,
+            max_concurrent: self.max_concurrent,
+            queue_size: self.queue_size,
+            queue_timeout_ms: self.queue_timeout_ms,
+            model_rules: Vec::new(),
+        }
+    }
+
+    /// Whether at least one limit dimension is configured.
+    pub fn is_active(&self) -> bool {
+        self.to_channel_rate_limit_config().is_active()
+    }
+}
+
+/// Normalize an API key rate limit config with the same rules as channel rate
+/// limits: `0` values become `None`, queue options require `maxConcurrent`,
+/// and a config with no active dimension collapses to `None` (clear).
+pub fn normalize_api_key_rate_limit_config(
+    input: Option<ApiKeyRateLimitConfig>,
+) -> Result<Option<ApiKeyRateLimitConfig>, String> {
+    let Some(config) = input else {
+        return Ok(None);
+    };
+    let Some(normalized) = normalize_rate_limit_config(Some(config.to_channel_rate_limit_config()))?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(ApiKeyRateLimitConfig {
+        window_mode: normalized.window_mode,
+        rpm: normalized.rpm,
+        rph: normalized.rph,
+        rpd: normalized.rpd,
+        tpm: normalized.tpm,
+        max_concurrent: normalized.max_concurrent,
+        queue_size: normalized.queue_size,
+        queue_timeout_ms: normalized.queue_timeout_ms,
+    }))
+}
+
+/// Normalize a total cost quota input.
+///
+/// `None`, blank strings and zero clear the quota. Negative or non-numeric
+/// values are rejected. Positive values are stored without trailing zeros
+/// (`"10.00"` -> `"10"`, `"2.50"` -> `"2.5"`, `"0.0500"` -> `"0.05"`).
+pub fn normalize_max_total_cost_usd(raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let value = Decimal::from_str(trimmed)
+        .map_err(|_| format!("maxTotalCostUsd must be a valid decimal number: '{trimmed}'"))?;
+    if value < Decimal::ZERO {
+        return Err("maxTotalCostUsd must be greater than or equal to 0".to_string());
+    }
+    if value == Decimal::ZERO {
+        return Ok(None);
+    }
+    Ok(Some(value.normalize().to_string()))
+}
+
+/// Parse a stored total cost quota for runtime checks. Missing, invalid or
+/// non-positive values mean no quota.
+pub fn parse_max_total_cost_usd(value: Option<&str>) -> Option<Decimal> {
+    let trimmed = value?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Decimal::from_str(trimmed)
+        .ok()
+        .filter(|value| *value > Decimal::ZERO)
+}
+
+/// Normalize a total request quota input: `0` clears the quota.
+pub fn normalize_max_total_requests(raw: Option<u64>) -> Option<u64> {
+    raw.filter(|value| *value > 0)
 }
 
 /// The persisted record (`plugin_entity` / `api_key`).
@@ -59,6 +182,15 @@ pub struct PluginApiKeyRecord {
     /// address; loopback connections are always exempt.
     #[serde(default)]
     pub allowed_ips: Vec<String>,
+    /// Optional rate limit applied to this key's gateway traffic.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit: Option<ApiKeyRateLimitConfig>,
+    /// Optional all-time cost quota in USD, stored as a normalized decimal string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_total_cost_usd: Option<String>,
+    /// Optional all-time request quota.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_total_requests: Option<u64>,
     #[serde(default)]
     pub created_at: String,
     #[serde(default)]
@@ -130,6 +262,12 @@ pub struct PluginApiKeyView {
     pub tool_scope: ApiKeyAccessScope,
     pub allowed_tool_names: Vec<String>,
     pub allowed_ips: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit: Option<ApiKeyRateLimitConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_total_cost_usd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_total_requests: Option<u64>,
     pub created_at: String,
     pub updated_at: String,
     pub usage: PluginApiKeyUsageSummary,
@@ -194,6 +332,27 @@ pub struct PluginApiKeyUsageDetail {
     pub by_channel: Vec<PluginApiKeyUsageBreakdownRow>,
 }
 
+/// Live limit status of one API key (`plugins_get_api_key_limit_status`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginApiKeyLimitStatus {
+    pub api_key_id: String,
+    pub configured: bool,
+    pub exhausted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit_config: Option<ApiKeyRateLimitConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit: Option<ChannelRateLimitStatus>,
+    pub total_cost_usd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_total_cost_usd: Option<String>,
+    pub cost_quota_exhausted: bool,
+    pub total_requests: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_total_requests: Option<u64>,
+    pub request_quota_exhausted: bool,
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreatePluginApiKeyInput {
@@ -213,6 +372,12 @@ pub struct CreatePluginApiKeyInput {
     pub allowed_tool_names: Option<Vec<String>>,
     #[serde(default)]
     pub allowed_ips: Option<Vec<String>>,
+    #[serde(default)]
+    pub rate_limit: Option<ApiKeyRateLimitConfig>,
+    #[serde(default)]
+    pub max_total_cost_usd: Option<String>,
+    #[serde(default)]
+    pub max_total_requests: Option<u64>,
     #[serde(default)]
     pub enabled: Option<bool>,
 }
@@ -238,6 +403,12 @@ pub struct UpdatePluginApiKeyInput {
     pub allowed_tool_names: Option<Vec<String>>,
     #[serde(default)]
     pub allowed_ips: Option<Vec<String>>,
+    #[serde(default)]
+    pub rate_limit: Option<ApiKeyRateLimitConfig>,
+    #[serde(default)]
+    pub max_total_cost_usd: Option<String>,
+    #[serde(default)]
+    pub max_total_requests: Option<u64>,
     #[serde(default)]
     pub enabled: Option<bool>,
 }
@@ -443,6 +614,9 @@ mod tests {
                 .map(|value| value.to_string())
                 .collect(),
             allowed_ips: Vec::new(),
+            rate_limit: None,
+            max_total_cost_usd: None,
+            max_total_requests: None,
             created_at: String::new(),
             updated_at: String::new(),
         }
@@ -497,5 +671,149 @@ mod tests {
             ApiKeyAccessScope::Selected
         );
         assert!(serde_json::from_str::<ApiKeyAccessScope>("\"All\"").is_err());
+    }
+
+    #[test]
+    fn api_key_rate_limit_config_normalizes_and_projects_to_channel_config() {
+        assert_eq!(normalize_api_key_rate_limit_config(None).unwrap(), None);
+        assert_eq!(
+            normalize_api_key_rate_limit_config(Some(ApiKeyRateLimitConfig::default())).unwrap(),
+            None
+        );
+        assert_eq!(
+            normalize_api_key_rate_limit_config(Some(ApiKeyRateLimitConfig {
+                rpm: Some(0),
+                rph: Some(0),
+                rpd: Some(0),
+                tpm: Some(0),
+                max_concurrent: Some(0),
+                queue_size: Some(0),
+                queue_timeout_ms: Some(0),
+                ..ApiKeyRateLimitConfig::default()
+            }))
+            .unwrap(),
+            None
+        );
+
+        let error = normalize_api_key_rate_limit_config(Some(ApiKeyRateLimitConfig {
+            queue_size: Some(2),
+            ..ApiKeyRateLimitConfig::default()
+        }))
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "queueSize and queueTimeoutMs require maxConcurrent to be set"
+        );
+        let error = normalize_api_key_rate_limit_config(Some(ApiKeyRateLimitConfig {
+            max_concurrent: Some(0),
+            queue_timeout_ms: Some(100),
+            ..ApiKeyRateLimitConfig::default()
+        }))
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "queueSize and queueTimeoutMs require maxConcurrent to be set"
+        );
+
+        let normalized = normalize_api_key_rate_limit_config(Some(ApiKeyRateLimitConfig {
+            window_mode: RateLimitWindowMode::Sliding,
+            rpm: Some(0),
+            rph: Some(5),
+            max_concurrent: Some(2),
+            queue_size: Some(0),
+            queue_timeout_ms: Some(0),
+            ..ApiKeyRateLimitConfig::default()
+        }))
+        .unwrap()
+        .unwrap();
+        assert_eq!(normalized.window_mode, RateLimitWindowMode::Sliding);
+        assert_eq!(normalized.rpm, None);
+        assert_eq!(normalized.rph, Some(5));
+        assert_eq!(normalized.max_concurrent, Some(2));
+        assert_eq!(normalized.queue_size, None);
+        assert_eq!(normalized.queue_timeout_ms, None);
+        assert!(normalized.is_active());
+
+        let channel = normalized.to_channel_rate_limit_config();
+        assert_eq!(channel.scope, RateLimitScope::Channel);
+        assert_eq!(channel.window_mode, RateLimitWindowMode::Sliding);
+        assert_eq!(channel.rph, Some(5));
+        assert_eq!(channel.max_concurrent, Some(2));
+        assert!(channel.model_rules.is_empty());
+        assert!(!ApiKeyRateLimitConfig::default().is_active());
+    }
+
+    #[test]
+    fn api_key_rate_limit_config_serializes_without_scope_rps_or_model_rules() {
+        let config = ApiKeyRateLimitConfig {
+            window_mode: RateLimitWindowMode::Sliding,
+            rpm: Some(10),
+            max_concurrent: Some(2),
+            ..ApiKeyRateLimitConfig::default()
+        };
+        let value = serde_json::to_value(&config).unwrap();
+        assert_eq!(value["windowMode"], "sliding");
+        assert_eq!(value["rpm"], 10);
+        assert_eq!(value["maxConcurrent"], 2);
+        assert!(value.get("scope").is_none());
+        assert!(value.get("rps").is_none());
+        assert!(value.get("modelRules").is_none());
+        assert!(value.get("rph").is_none());
+
+        let parsed: ApiKeyRateLimitConfig =
+            serde_json::from_str(r#"{"rph":5}"#).expect("defaults windowMode");
+        assert_eq!(parsed.window_mode, RateLimitWindowMode::Fixed);
+        assert_eq!(parsed.rph, Some(5));
+    }
+
+    #[test]
+    fn max_total_cost_normalization_trims_and_strips_trailing_zeros() {
+        assert_eq!(normalize_max_total_cost_usd(None).unwrap(), None);
+        assert_eq!(normalize_max_total_cost_usd(Some("")).unwrap(), None);
+        assert_eq!(normalize_max_total_cost_usd(Some("   ")).unwrap(), None);
+        assert_eq!(normalize_max_total_cost_usd(Some("0")).unwrap(), None);
+        assert_eq!(normalize_max_total_cost_usd(Some("0.00")).unwrap(), None);
+        assert_eq!(normalize_max_total_cost_usd(Some(" 10.00 ")).unwrap(), Some("10".to_string()));
+        assert_eq!(normalize_max_total_cost_usd(Some("2.50")).unwrap(), Some("2.5".to_string()));
+        assert_eq!(normalize_max_total_cost_usd(Some("0.0500")).unwrap(), Some("0.05".to_string()));
+        assert_eq!(
+            normalize_max_total_cost_usd(Some("0.0000001")).unwrap(),
+            Some("0.0000001".to_string())
+        );
+        assert_eq!(
+            normalize_max_total_cost_usd(Some("-1")).unwrap_err(),
+            "maxTotalCostUsd must be greater than or equal to 0"
+        );
+        assert_eq!(
+            normalize_max_total_cost_usd(Some("-0.01")).unwrap_err(),
+            "maxTotalCostUsd must be greater than or equal to 0"
+        );
+        for invalid in ["abc", "NaN", "Infinity", "1e5", "10..5"] {
+            assert!(
+                normalize_max_total_cost_usd(Some(invalid)).is_err(),
+                "expected rejection for {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn max_total_cost_parsing_requires_a_positive_decimal() {
+        assert_eq!(parse_max_total_cost_usd(None), None);
+        assert_eq!(parse_max_total_cost_usd(Some("")), None);
+        assert_eq!(parse_max_total_cost_usd(Some("0")), None);
+        assert_eq!(parse_max_total_cost_usd(Some("-2")), None);
+        assert_eq!(parse_max_total_cost_usd(Some("not-a-number")), None);
+        assert_eq!(
+            parse_max_total_cost_usd(Some("2.5")),
+            Some(Decimal::from_str("2.5").unwrap())
+        );
+    }
+
+    #[test]
+    fn max_total_requests_zero_clears_the_quota() {
+        assert_eq!(normalize_max_total_requests(None), None);
+        assert_eq!(normalize_max_total_requests(Some(0)), None);
+        assert_eq!(normalize_max_total_requests(Some(1)), Some(1));
+        assert_eq!(normalize_max_total_requests(Some(100)), Some(100));
     }
 }

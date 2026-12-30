@@ -402,6 +402,15 @@ pub(super) struct DebugHttpResponse {
     pub(super) rate_limit_lease: Option<super::channel_rate_limit::ChannelRateLimitLease>,
     /// Token recorder for TPM write-back once response usage is known.
     pub(super) rate_limit_recorder: Option<super::channel_rate_limit::RateLimitTokenRecorder>,
+    /// Concurrency permit held for the API key that authenticated this request.
+    /// Independent of the downstream channel lease; streaming responses move it
+    /// into an outer body stream wrapper instead. Boxed so the response struct
+    /// stays compact enough for deep debug-mode poll stacks.
+    pub(super) api_key_rate_limit_lease:
+        Option<Box<super::channel_rate_limit::ChannelRateLimitLease>>,
+    /// Token recorder for API key TPM write-back once response usage is known.
+    pub(super) api_key_rate_limit_recorder:
+        Option<Box<super::channel_rate_limit::RateLimitTokenRecorder>>,
     /// Present when this is a locally generated channel rate-limit 429.
     pub(super) rate_limit_rejection: Option<crate::plugins::channel_rate_limit::RateLimitRejection>,
 }
@@ -758,6 +767,8 @@ pub(super) fn json_response(
         api_key_id: None,
         rate_limit_lease: None,
         rate_limit_recorder: None,
+        api_key_rate_limit_lease: None,
+        api_key_rate_limit_recorder: None,
         rate_limit_rejection: None,
     }
 }
@@ -825,6 +836,8 @@ pub(super) fn empty_response(
         api_key_id: None,
         rate_limit_lease: None,
         rate_limit_recorder: None,
+        api_key_rate_limit_lease: None,
+        api_key_rate_limit_recorder: None,
         rate_limit_rejection: None,
     }
 }
@@ -1924,6 +1937,8 @@ mod tests {
             api_key_id: None,
             rate_limit_lease: None,
             rate_limit_recorder: None,
+            api_key_rate_limit_lease: None,
+            api_key_rate_limit_recorder: None,
             rate_limit_rejection: None,
             note: "streaming forwarded to provider id=provider-1 name=Provider One".to_string(),
         }

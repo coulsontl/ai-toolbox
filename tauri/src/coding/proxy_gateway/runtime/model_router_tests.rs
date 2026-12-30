@@ -209,6 +209,7 @@ fn create_test_plugin_key_with_ips(
             allowed_tool_names: None,
             allowed_ips: Some(allowed_ips.iter().map(|ip| ip.to_string()).collect()),
             enabled: Some(enabled),
+            ..CreatePluginApiKeyInput::default()
         },
     )
     .expect("create plugin API key");

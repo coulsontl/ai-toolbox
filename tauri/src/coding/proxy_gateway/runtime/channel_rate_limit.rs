@@ -24,11 +24,12 @@ use super::routes::GatewayRoute;
 use super::upstream::GatewayRequestOptions;
 use super::GatewayRuntimeContext;
 use crate::db::SqliteDbState;
+use crate::plugins::api_keys::runtime::{ApiKeyQuotaRejection, AuthenticatedApiKey};
 use crate::plugins::channel_rate_limit::{
     account_subject_key, credential_subject_key, ChannelConcurrencyPermits,
     ChannelRateLimitConfig, ChannelRateLimitEvaluation, ChannelRateLimitRuntime,
     RateLimitDimension, RateLimitRejection, RateLimitRuleLimits, RateLimitScope,
-    ResolvedRateLimitLayer, SubjectRateLimitEvaluation,
+    ResolvedRateLimitLayer, SubjectRateLimitEvaluation, CHANNEL_SUBJECT_KEY,
 };
 use crate::plugins::custom_channels;
 use crate::plugins::gateway_bridge::{self, PluginAccountStrategy};
@@ -327,6 +328,84 @@ pub(super) fn apply_local_rate_limit_rejection(
     response.rate_limit_rejection = Some(rejection.clone());
 }
 
+/// Stable error code for an API key rate-limit rejection, keyed by dimension.
+fn api_key_rate_limit_error_code(dimension: RateLimitDimension) -> &'static str {
+    match dimension {
+        RateLimitDimension::Rpm => "api_key_rpm_exhausted",
+        RateLimitDimension::Rph => "api_key_rph_exhausted",
+        RateLimitDimension::Rpd => "api_key_rpd_exhausted",
+        RateLimitDimension::Tpm => "api_key_tpm_exhausted",
+        RateLimitDimension::ConcurrencyQueueFull => "api_key_concurrency_queue_full",
+        RateLimitDimension::ConcurrencyQueueTimeout => "api_key_concurrency_queue_timeout",
+    }
+}
+
+fn api_key_rate_limit_message(rejection: &RateLimitRejection) -> String {
+    rejection
+        .message
+        .strip_prefix("Channel ")
+        .map(|rest| format!("API key {rest}"))
+        .unwrap_or_else(|| rejection.message.clone())
+}
+
+/// Build the synthetic local 429 response for an API key all-time quota
+/// rejection. Total quota exhaustion does not recover on its own, so no
+/// `Retry-After` header is attached.
+pub(super) fn api_key_quota_rejection_response(
+    route: &GatewayRoute,
+    rejection: &ApiKeyQuotaRejection,
+) -> DebugHttpResponse {
+    let message = rejection.message();
+    let mut response = json_response(
+        429,
+        "Too Many Requests",
+        json!({
+            "error": {
+                "message": message.clone(),
+                "type": "insufficient_quota",
+                "code": rejection.error_code(),
+            }
+        }),
+        route.route_name,
+        None,
+        &message,
+    );
+    response.cli_key = Some(route.cli_key);
+    response.error_category = Some(rejection.error_code().to_string());
+    response
+}
+
+/// Build the synthetic local 429 response for an API key rate-limit rejection.
+pub(super) fn api_key_rate_limit_response(
+    route: &GatewayRoute,
+    rejection: &RateLimitRejection,
+) -> DebugHttpResponse {
+    let code = api_key_rate_limit_error_code(rejection.dimension);
+    let message = api_key_rate_limit_message(rejection);
+    let mut response = json_response(
+        429,
+        "Too Many Requests",
+        json!({
+            "error": {
+                "message": message.clone(),
+                "type": "rate_limit_error",
+                "code": code,
+            }
+        }),
+        route.route_name,
+        None,
+        &message,
+    );
+    response.headers.push((
+        "Retry-After".to_string(),
+        rejection.retry_after_secs.to_string(),
+    ));
+    response.cli_key = Some(route.cli_key);
+    response.error_category = Some(code.to_string());
+    response.rate_limit_rejection = Some(rejection.clone());
+    response
+}
+
 // ---- lease / TPM recorder ---------------------------------------------------
 
 #[derive(Clone)]
@@ -451,17 +530,103 @@ pub(super) fn attach_rate_limit_lease(
     }
 }
 
-/// Write back TPM usage once the response usage is known.
-pub(super) fn record_response_rate_limit_tokens(response: &DebugHttpResponse) {
-    let Some(recorder) = response.rate_limit_recorder.as_ref() else {
-        return;
-    };
+/// Total tokens carried by a response, merging privacy usage when present.
+fn response_total_tokens(response: &DebugHttpResponse) -> Option<u64> {
     let mut usage = response.token_usage.clone();
     if let Some(privacy) = response.privacy.as_ref() {
         usage.merge_max(privacy.usage());
     }
-    if let Some(total_tokens) = usage.total_tokens() {
+    usage.total_tokens()
+}
+
+/// Write back API key TPM usage once the response usage is known.
+pub(super) fn record_api_key_rate_limit_tokens(response: &DebugHttpResponse) {
+    let Some(recorder) = response.api_key_rate_limit_recorder.as_deref() else {
+        return;
+    };
+    if let Some(total_tokens) = response_total_tokens(response) {
         recorder.record_tokens(total_tokens);
+    }
+}
+
+/// Write back TPM usage once the response usage is known. The downstream
+/// channel recorder and the API key recorder each receive the same total so a
+/// streamed response feeds both limiters when it ends.
+pub(super) fn record_response_rate_limit_tokens(response: &DebugHttpResponse) {
+    if response.rate_limit_recorder.is_none() && response.api_key_rate_limit_recorder.is_none() {
+        return;
+    }
+    let Some(total_tokens) = response_total_tokens(response) else {
+        return;
+    };
+    if let Some(recorder) = response.rate_limit_recorder.as_ref() {
+        recorder.record_tokens(total_tokens);
+    }
+    if let Some(recorder) = response.api_key_rate_limit_recorder.as_deref() {
+        recorder.record_tokens(total_tokens);
+    }
+}
+
+/// Admit one API-key-authenticated request against the key's own rate limit
+/// bucket. Returns `Ok(None)` when the key has no active rate limit so the hot
+/// path pays zero limiter work.
+pub(super) async fn admit_api_key_rate_limit(
+    limiter: &Arc<ChannelRateLimitRuntime>,
+    key: &AuthenticatedApiKey,
+) -> Result<Option<ChannelRateLimitLease>, RateLimitRejection> {
+    let Some(config) = key
+        .rate_limit
+        .as_ref()
+        .filter(|config| config.is_active())
+    else {
+        return Ok(None);
+    };
+    let limits = config.to_channel_rate_limit_config().limits();
+    let permits = limiter
+        .acquire_concurrency_layers(&key.id, &[(CHANNEL_SUBJECT_KEY, &limits)])
+        .await?;
+    if let Err(rejection) =
+        limiter.try_acquire_rate_layers(&key.id, &[(CHANNEL_SUBJECT_KEY, &limits)])
+    {
+        drop(permits);
+        return Err(rejection);
+    }
+    let tpm_subject_keys = if limits.tpm.is_some_and(|limit| limit > 0) {
+        vec![CHANNEL_SUBJECT_KEY.to_string()]
+    } else {
+        Vec::new()
+    };
+    Ok(Some(ChannelRateLimitLease::new(
+        Arc::clone(limiter),
+        key.id.clone(),
+        vec![CHANNEL_SUBJECT_KEY.to_string()],
+        tpm_subject_keys,
+        Vec::new(),
+        permits,
+        ChannelConcurrencyPermits::default(),
+    )))
+}
+
+/// Bind an API key rate-limit lease to the response without disturbing a
+/// downstream channel lease: streaming bodies get an outer wrapper so both
+/// leases release layer by layer, buffered responses hold the lease on the
+/// response and write back API key TPM immediately.
+pub(super) fn attach_api_key_rate_limit_lease(
+    response: &mut DebugHttpResponse,
+    lease: Option<ChannelRateLimitLease>,
+) {
+    let Some(lease) = lease else {
+        return;
+    };
+    response.api_key_rate_limit_recorder = Some(Box::new(lease.recorder()));
+    if let Some(body_stream) = response.body_stream.take() {
+        response.body_stream = Some(Box::pin(LeaseBoundStream {
+            inner: body_stream,
+            lease: Some(lease),
+        }));
+    } else {
+        response.api_key_rate_limit_lease = Some(Box::new(lease));
+        record_api_key_rate_limit_tokens(response);
     }
 }
 
