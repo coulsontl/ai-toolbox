@@ -8,6 +8,7 @@ import {
   ChevronsUp,
   CircleAlert,
   Link2,
+  Lock,
   Pencil,
   Plus,
   Power,
@@ -78,6 +79,7 @@ import ImportChannelModelsModal from './ImportChannelModelsModal';
 import ModelRouteAssociationsModal from './ModelRouteAssociationsModal';
 import ModelRouteEditorModal from './ModelRouteEditorModal';
 import ModelRouterSettingsModal from './ModelRouterSettingsModal';
+import ModelRouterStickySessionsModal from './ModelRouterStickySessionsModal';
 import PluginIcon from './PluginIcon';
 import PluginSearchInput from './PluginSearchInput';
 import styles from './PluginModelRoutesView.module.less';
@@ -181,6 +183,11 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
   const [importOpen, setImportOpen] = React.useState(false);
   const [settingsOpen, setSettingsOpen] = React.useState(false);
   const [addToCliOpen, setAddToCliOpen] = React.useState(false);
+  const [stickyOpen, setStickyOpen] = React.useState(false);
+  const [stickyScope, setStickyScope] = React.useState<{
+    modelId: string | null;
+    displayName: string | null;
+  }>({ modelId: null, displayName: null });
 
   React.useEffect(() => {
     setAccounts(initialAccounts);
@@ -594,6 +601,7 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
     setImportOpen(false);
     setSettingsOpen(false);
     setAddToCliOpen(false);
+    setStickyOpen(false);
     setProvidersSyncing(false);
     providersReloadSeqRef.current += 1;
     setProvidersReloading(false);
@@ -1179,6 +1187,11 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
     setEditorOpen(true);
   };
 
+  const openStickySessions = (scope: { modelId: string | null; displayName: string | null }) => {
+    setStickyScope(scope);
+    setStickyOpen(true);
+  };
+
   const openEdit = (route: PluginModelRouteRecord) => {
     setEditorTarget(route);
     setEditorOpen(true);
@@ -1292,6 +1305,19 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
             </div>
           ) : null}
           <div className={styles.actionsCell}>
+            <Tooltip title={t('plugins.routes.stickySessions.entry')}>
+              <button
+                type="button"
+                className={styles.rowIconButton}
+                aria-label={t('plugins.routes.stickySessions.entry')}
+                onClick={() => openStickySessions({
+                  modelId: route.modelId,
+                  displayName: route.displayName.trim() || route.modelId,
+                })}
+              >
+                <Lock size={14} />
+              </button>
+            </Tooltip>
             <Tooltip title={t('plugins.routes.edit')}>
               <button
                 type="button"
@@ -1341,6 +1367,14 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
               </button>
             </span>
           </Tooltip>
+          <button
+            type="button"
+            className={styles.actionButton}
+            onClick={() => openStickySessions({ modelId: null, displayName: null })}
+          >
+            <Lock size={15} aria-hidden="true" />
+            <span>{t('plugins.routes.stickySessions.entry')}</span>
+          </button>
           <button
             type="button"
             className={styles.actionButton}
@@ -1724,6 +1758,12 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
           setSettings(next);
           setSettingsOpen(false);
         }}
+      />
+      <ModelRouterStickySessionsModal
+        open={stickyOpen}
+        modelId={stickyScope.modelId}
+        modelDisplayName={stickyScope.displayName}
+        onClose={() => setStickyOpen(false)}
       />
       <AddPluginToCliModal
         open={addToCliOpen}

@@ -1616,6 +1616,61 @@ export interface PluginModelRouterSettingsInput {
   stickyTtlSecs: number;
 }
 
+/** One channel rule a sticky session can be force-rebound to. */
+export interface ModelRouterStickyRebindCandidate {
+  targetId: string;
+  providerId: string;
+  providerName: string;
+  targetModel: string;
+  priority: number;
+  weight: number;
+  cooling: boolean;
+  rateLimitExhausted: boolean;
+}
+
+/** One live sticky binding kept by the model router gateway. */
+export interface ModelRouterStickySessionView {
+  sessionKey: string;
+  sessionSource: string;
+  modelId: string;
+  modelDisplayName: string;
+  routeId: string | null;
+  effectiveStickyMode: ModelRouterDefaultStickyMode;
+  targetId: string;
+  providerId: string;
+  providerName: string;
+  targetModel: string;
+  accountKey: string | null;
+  accountDisplayName: string | null;
+  apiKeyId: string | null;
+  apiKeyName: string | null;
+  hitCount: number;
+  lastUsedAt: number;
+  remainingSecs: number;
+  rebindCandidates: ModelRouterStickyRebindCandidate[];
+}
+
+/** Live sticky-session snapshot for the whole router or one model. */
+export interface PluginModelRouterStickySnapshot {
+  stickyMode: ModelRouterDefaultStickyMode;
+  stickyTtlSecs: number;
+  totalCount: number;
+  sessions: ModelRouterStickySessionView[];
+}
+
+/** Force one sticky session onto another upstream rule. */
+export interface ModelRouterStickyRebindInput {
+  sessionKey: string;
+  modelId: string;
+  targetId: string;
+}
+
+/** Identify one sticky session. */
+export interface ModelRouterStickySessionKeyInput {
+  sessionKey: string;
+  modelId: string;
+}
+
 // ---- plugin gateway API keys -----------------------------------------------
 
 /** Token and cost counters for one API key. Costs arrive as decimal strings. */
@@ -2502,6 +2557,28 @@ export const savePluginModelRouterSettings = (
   input: PluginModelRouterSettingsInput,
 ): Promise<PluginModelRouterSettings> =>
   invoke<PluginModelRouterSettings>('plugins_model_router_save_settings', { input });
+
+export const listPluginModelRouterStickySessions = (
+  modelId?: string | null,
+): Promise<PluginModelRouterStickySnapshot> =>
+  invoke<PluginModelRouterStickySnapshot>('plugins_model_router_list_sticky_sessions', {
+    modelId: modelId ?? null,
+  });
+
+export const rebindPluginModelRouterStickySession = (
+  input: ModelRouterStickyRebindInput,
+): Promise<ModelRouterStickySessionView> =>
+  invoke<ModelRouterStickySessionView>('plugins_model_router_rebind_sticky_session', { input });
+
+export const deletePluginModelRouterStickySession = (
+  input: ModelRouterStickySessionKeyInput,
+): Promise<boolean> =>
+  invoke<boolean>('plugins_model_router_delete_sticky_session', { input });
+
+export const clearPluginModelRouterStickySessions = (
+  modelId?: string | null,
+): Promise<number> =>
+  invoke<number>('plugins_model_router_clear_sticky_sessions', { modelId: modelId ?? null });
 
 // ---- plugin gateway API keys -----------------------------------------------
 

@@ -275,6 +275,22 @@ impl CredentialSlotRouter {
         }
     }
 
+    /// Drop the sticky binding of `(scope, session_key)`.
+    ///
+    /// Returns `true` when a binding existed and was removed. Empty or
+    /// whitespace-only arguments are ignored and return `false`.
+    pub fn clear_sticky(&self, scope: &str, session_key: &str) -> bool {
+        let session_key = session_key.trim();
+        if scope.trim().is_empty() || session_key.is_empty() {
+            return false;
+        }
+        self.sticky
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&(scope.to_string(), session_key.to_string()))
+            .is_some()
+    }
+
     /// Skip `candidate` for `duration`.
     pub fn mark_cooldown(&self, scope: &str, candidate: &str, duration: Duration) {
         self.cooldowns
@@ -471,6 +487,38 @@ mod tests {
             router.select("demo", ChannelScheduleStrategy::Sticky, Some("s1"), &slots),
             Some(rebound),
             "the rebound slot stays bound to the session"
+        );
+    }
+
+    #[test]
+    fn clear_sticky_removes_one_session_binding_and_rejects_blank_keys() {
+        let router = CredentialSlotRouter::new();
+        let slots = candidates();
+        router.record_success(
+            "demo",
+            ChannelScheduleStrategy::Sticky,
+            Some("s1"),
+            "key-b",
+        );
+        router.record_success(
+            "demo",
+            ChannelScheduleStrategy::Sticky,
+            Some("s2"),
+            "key-c",
+        );
+
+        assert!(!router.clear_sticky("", "s1"));
+        assert!(!router.clear_sticky("demo", "   "));
+        assert!(!router.clear_sticky("   ", "s1"));
+        assert!(!router.clear_sticky("demo", "missing"));
+
+        assert!(router.clear_sticky("demo", "s1"));
+        assert!(!router.clear_sticky("demo", "s1"));
+        // The other session keeps its binding; a cleared session starts fresh
+        // (on a miss Sticky picks a random available candidate, never a stale one).
+        assert_eq!(
+            router.select("demo", ChannelScheduleStrategy::Sticky, Some("s2"), &slots),
+            Some("key-c".to_string())
         );
     }
 

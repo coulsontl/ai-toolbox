@@ -5060,6 +5060,47 @@ fn run_route(cli: &Cli, command: &RouteCommand) -> Result<Value, Failure> {
                     .body)
             }
         }
+        RouteCommand::StickyList { model } => {
+            if let Some(model) = model {
+                require_non_empty(model, "model id")?;
+            }
+            let path = sticky_list_path(model.as_deref());
+            Ok(client.request(Method::Get, &path, None)?.body)
+        }
+        RouteCommand::StickyRebind {
+            session,
+            model,
+            target,
+        } => {
+            let body = sticky_rebind_body(session, model, target)?;
+            Ok(client
+                .request(
+                    Method::Post,
+                    "/v1/plugins/model-router/sticky/rebind",
+                    Some(&body),
+                )?
+                .body)
+        }
+        RouteCommand::StickyDelete { session, model } => {
+            let body = sticky_delete_body(session, model)?;
+            Ok(client
+                .request(
+                    Method::Post,
+                    "/v1/plugins/model-router/sticky/delete",
+                    Some(&body),
+                )?
+                .body)
+        }
+        RouteCommand::StickyClear { model } => {
+            let body = sticky_clear_body(model.as_deref())?;
+            Ok(client
+                .request(
+                    Method::Post,
+                    "/v1/plugins/model-router/sticky/clear",
+                    Some(&body),
+                )?
+                .body)
+        }
     }
 }
 
@@ -5780,6 +5821,46 @@ fn route_settings_patch(
         patch["stickyTtlSecs"] = json!(value);
     }
     Ok(patch)
+}
+
+fn sticky_list_path(model: Option<&str>) -> String {
+    match model.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(model) => format!(
+            "/v1/plugins/model-router/sticky?modelId={}",
+            encode_query(model)
+        ),
+        None => "/v1/plugins/model-router/sticky".to_string(),
+    }
+}
+
+fn sticky_rebind_body(session: &str, model: &str, target: &str) -> Result<Value, Failure> {
+    let session = require_non_empty(session, "session key")?;
+    let model = require_non_empty(model, "model id")?;
+    let target = require_non_empty(target, "target id")?;
+    Ok(json!({
+        "sessionKey": session,
+        "modelId": model,
+        "targetId": target,
+    }))
+}
+
+fn sticky_delete_body(session: &str, model: &str) -> Result<Value, Failure> {
+    let session = require_non_empty(session, "session key")?;
+    let model = require_non_empty(model, "model id")?;
+    Ok(json!({
+        "sessionKey": session,
+        "modelId": model,
+    }))
+}
+
+fn sticky_clear_body(model: Option<&str>) -> Result<Value, Failure> {
+    match model {
+        Some(model) => {
+            let model = require_non_empty(model, "model id")?;
+            Ok(json!({ "modelId": model }))
+        }
+        None => Ok(json!({})),
+    }
 }
 
 /// Parse one repeatable `--endpoint <protocol>[@<baseUrl>][=<path>]` spec.
@@ -6717,6 +6798,41 @@ fn print_human(value: &Value) {
                 println!("removed:        {removed} records");
                 return;
             }
+        }
+        if object.contains_key("cleared")
+            && object.contains_key("modelId")
+            && object.len() == 2
+        {
+            let model = object
+                .get("modelId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .unwrap_or("all");
+            println!(
+                "cleared:        {}  model={model}",
+                object.get("cleared").and_then(Value::as_u64).unwrap_or(0)
+            );
+            return;
+        }
+        if object.contains_key("stickyMode")
+            && object.contains_key("stickyTtlSecs")
+            && object.contains_key("sessions")
+            && object.contains_key("totalCount")
+        {
+            for line in format_sticky_snapshot(object) {
+                println!("{line}");
+            }
+            return;
+        }
+        if object.contains_key("sessionKey")
+            && object.contains_key("targetId")
+            && object.contains_key("rebindCandidates")
+        {
+            for line in format_sticky_session_view(object) {
+                println!("{line}");
+            }
+            return;
         }
         if object.contains_key("running") && object.contains_key("discoveryFile") {
             println!("enabled:        {}", bool_text(object.get("enabled")));
@@ -8343,6 +8459,161 @@ fn format_routing_object_human(value: &Value, object: &Map<String, Value>) -> Op
         return Some(summarize_item(value));
     }
     None
+}
+
+fn non_blank_value(value: Option<&Value>) -> Option<String> {
+    value
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+/// One sticky-session row for `route sticky-list`:
+/// `<sessionKey>  model=<modelId>  target=<targetId>  provider=<name> (<id>)  ...`.
+fn summarize_sticky_session(session: &Map<String, Value>) -> String {
+    let provider_id = text(session.get("providerId"));
+    let provider_name = non_blank_value(session.get("providerName"));
+    let mut line = text(session.get("sessionKey"));
+    line.push_str(&format!("  model={}", text(session.get("modelId"))));
+    line.push_str(&format!("  target={}", text(session.get("targetId"))));
+    match provider_name.filter(|name| *name != provider_id) {
+        Some(name) => line.push_str(&format!("  provider={name} ({provider_id})")),
+        None => line.push_str(&format!("  provider={provider_id}")),
+    }
+    line.push_str(&format!(
+        "  targetModel={}",
+        text(session.get("targetModel"))
+    ));
+    if let Some(account) = non_blank_value(session.get("accountDisplayName"))
+        .or_else(|| non_blank_value(session.get("accountKey")))
+    {
+        line.push_str(&format!("  account={account}"));
+    }
+    if let Some(api_key) = non_blank_value(session.get("apiKeyName"))
+        .or_else(|| non_blank_value(session.get("apiKeyId")))
+    {
+        line.push_str(&format!("  apiKey={api_key}"));
+    }
+    line.push_str(&format!(
+        "  hits={}  remaining={}s",
+        session.get("hitCount").and_then(Value::as_u64).unwrap_or(0),
+        session.get("remainingSecs").and_then(Value::as_u64).unwrap_or(0)
+    ));
+    let candidates = session
+        .get("rebindCandidates")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0);
+    line.push_str(&format!("  candidates={candidates}"));
+    line
+}
+
+fn format_sticky_snapshot(object: &Map<String, Value>) -> Vec<String> {
+    let mut lines = vec![
+        format!("sticky mode:    {}", text(object.get("stickyMode"))),
+        format!(
+            "sticky ttl:     {}s",
+            object
+                .get("stickyTtlSecs")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+        ),
+        format!(
+            "sessions:       {}",
+            object
+                .get("totalCount")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+        ),
+    ];
+    let sessions = object
+        .get("sessions")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if sessions.is_empty() {
+        lines.push("(none)".to_string());
+        return lines;
+    }
+    for session in sessions.iter().filter_map(Value::as_object) {
+        lines.push(summarize_sticky_session(session));
+    }
+    lines
+}
+
+fn format_sticky_session_view(object: &Map<String, Value>) -> Vec<String> {
+    let mut lines = vec![
+        format!("session:        {}", text(object.get("sessionKey"))),
+        format!("source:         {}", text(object.get("sessionSource"))),
+        format!(
+            "model:          {} ({})",
+            text(object.get("modelId")),
+            non_blank_text(object.get("modelDisplayName"))
+        ),
+        format!(
+            "target:         {} -> {} ({}) / {}",
+            text(object.get("targetId")),
+            non_blank_text(object.get("providerName")),
+            text(object.get("providerId")),
+            text(object.get("targetModel"))
+        ),
+        format!(
+            "sticky mode:    {}",
+            text(object.get("effectiveStickyMode"))
+        ),
+        format!(
+            "hits:           {}   remaining={}s",
+            object.get("hitCount").and_then(Value::as_u64).unwrap_or(0),
+            object
+                .get("remainingSecs")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+        ),
+    ];
+    if let Some(account) = non_blank_value(object.get("accountDisplayName"))
+        .or_else(|| non_blank_value(object.get("accountKey")))
+    {
+        lines.push(format!("account:        {account}"));
+    }
+    if let Some(api_key) = non_blank_value(object.get("apiKeyName"))
+        .or_else(|| non_blank_value(object.get("apiKeyId")))
+    {
+        lines.push(format!("api key:        {api_key}"));
+    }
+    let candidates = object
+        .get("rebindCandidates")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if candidates.is_empty() {
+        lines.push("candidates:     (none)".to_string());
+    } else {
+        lines.push(format!("candidates:     {}", candidates.len()));
+        for candidate in candidates.iter().filter_map(Value::as_object) {
+            let provider_id = text(candidate.get("providerId"));
+            let provider_name = non_blank_value(candidate.get("providerName"));
+            let provider = match provider_name.filter(|name| *name != provider_id) {
+                Some(name) => format!("{name} ({provider_id})"),
+                None => provider_id,
+            };
+            let mut detail = format!(
+                "  {}  provider={provider}  model={}  priority={}  weight={}",
+                text(candidate.get("targetId")),
+                text(candidate.get("targetModel")),
+                candidate.get("priority").and_then(Value::as_i64).unwrap_or(0),
+                candidate.get("weight").and_then(Value::as_u64).unwrap_or(0),
+            );
+            if candidate.get("cooling").and_then(Value::as_bool) == Some(true) {
+                detail.push_str("  [cooling]");
+            }
+            if candidate.get("rateLimitExhausted").and_then(Value::as_bool) == Some(true) {
+                detail.push_str("  [rate-limited]");
+            }
+            lines.push(detail);
+        }
+    }
+    lines
 }
 
 /// `<account>  [<displayName>]  provider=<id>  auth=<type>  [enabled|disabled]  sort=<n>`
@@ -11985,6 +12256,124 @@ mod tests {
             let error = build_route_set_when_body(None, enabled, logic, &[], false).unwrap_err();
             assert_eq!(error.exit_code(), 2);
         }
+    }
+
+    #[test]
+    fn sticky_request_helpers_build_paths_and_bodies() {
+        assert_eq!(sticky_list_path(None), "/v1/plugins/model-router/sticky");
+        assert_eq!(
+            sticky_list_path(Some("   ")),
+            "/v1/plugins/model-router/sticky"
+        );
+        assert_eq!(
+            sticky_list_path(Some("gpt 4/o")),
+            "/v1/plugins/model-router/sticky?modelId=gpt%204%2Fo"
+        );
+
+        assert_eq!(
+            sticky_rebind_body(" session-1 ", " model-a ", " target-a ").unwrap(),
+            json!({
+                "sessionKey": "session-1",
+                "modelId": "model-a",
+                "targetId": "target-a",
+            })
+        );
+        assert_eq!(
+            sticky_delete_body("session-1", "model-a").unwrap(),
+            json!({"sessionKey": "session-1", "modelId": "model-a"})
+        );
+        assert_eq!(sticky_clear_body(None).unwrap(), json!({}));
+        assert_eq!(
+            sticky_clear_body(Some(" model-a ")).unwrap(),
+            json!({"modelId": "model-a"})
+        );
+
+        // Blank values fail locally as usage errors (exit 2).
+        for result in [
+            sticky_rebind_body(" ", "m", "t"),
+            sticky_rebind_body("s", "", "t"),
+            sticky_rebind_body("s", "m", "  "),
+            sticky_delete_body("", "m"),
+            sticky_delete_body("s", " "),
+            sticky_clear_body(Some("  ")),
+        ] {
+            let error = result.unwrap_err();
+            assert_eq!(error.exit_code(), 2);
+        }
+    }
+
+    #[test]
+    fn sticky_human_formatters_render_snapshot_and_session_view() {
+        let session = json!({
+            "sessionKey": "session-1",
+            "sessionSource": "header",
+            "modelId": "smart-model",
+            "modelDisplayName": "Smart Model",
+            "routeId": "route-1",
+            "effectiveStickyMode": "prefer_previous_channel",
+            "targetId": "target-a",
+            "providerId": "custom-a",
+            "providerName": "Channel A",
+            "targetModel": "vendor-a",
+            "accountKey": "account-1",
+            "accountDisplayName": "Primary",
+            "apiKeyId": "key-1",
+            "apiKeyName": "Gateway Key",
+            "hitCount": 3,
+            "lastUsedAt": 1_700_000_000,
+            "remainingSecs": 1200,
+            "rebindCandidates": [{
+                "targetId": "target-b",
+                "providerId": "custom-b",
+                "providerName": "Channel B",
+                "targetModel": "vendor-b",
+                "priority": 2,
+                "weight": 100,
+                "cooling": true,
+                "rateLimitExhausted": false,
+            }],
+        });
+        let snapshot = json!({
+            "stickyMode": "prefer_previous_channel",
+            "stickyTtlSecs": 1800,
+            "totalCount": 1,
+            "sessions": [session],
+        });
+        let lines = format_sticky_snapshot(snapshot.as_object().unwrap());
+        assert_eq!(lines[0], "sticky mode:    prefer_previous_channel");
+        assert_eq!(lines[1], "sticky ttl:     1800s");
+        assert_eq!(lines[2], "sessions:       1");
+        assert_eq!(
+            lines[3],
+            "session-1  model=smart-model  target=target-a  provider=Channel A (custom-a)  targetModel=vendor-a  account=Primary  apiKey=Gateway Key  hits=3  remaining=1200s  candidates=1"
+        );
+
+        let empty = json!({
+            "stickyMode": "disabled",
+            "stickyTtlSecs": 1800,
+            "totalCount": 0,
+            "sessions": [],
+        });
+        let lines = format_sticky_snapshot(empty.as_object().unwrap());
+        assert_eq!(lines[3], "(none)");
+
+        let view_lines = format_sticky_session_view(session.as_object().unwrap());
+        assert_eq!(view_lines[0], "session:        session-1");
+        assert_eq!(view_lines[1], "source:         header");
+        assert_eq!(view_lines[2], "model:          smart-model (Smart Model)");
+        assert_eq!(
+            view_lines[3],
+            "target:         target-a -> Channel A (custom-a) / vendor-a"
+        );
+        assert_eq!(view_lines[4], "sticky mode:    prefer_previous_channel");
+        assert_eq!(view_lines[5], "hits:           3   remaining=1200s");
+        assert_eq!(view_lines[6], "account:        Primary");
+        assert_eq!(view_lines[7], "api key:        Gateway Key");
+        assert_eq!(view_lines[8], "candidates:     1");
+        assert_eq!(
+            view_lines[9],
+            "  target-b  provider=Channel B (custom-b)  model=vendor-b  priority=2  weight=100  [cooling]"
+        );
     }
 
     #[test]

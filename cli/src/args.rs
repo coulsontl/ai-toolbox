@@ -2203,6 +2203,39 @@ pub enum RouteCommand {
         #[arg(long, value_name = "PATH|-")]
         json_body: Option<String>,
     },
+    /// List live model router sticky sessions (read-only)
+    StickyList {
+        /// Only list sessions bound to this public model id
+        #[arg(long)]
+        model: Option<String>,
+    },
+    /// Rebind one live sticky session to another target of its route
+    StickyRebind {
+        /// Sticky session key (from `aitoolbox route sticky-list`)
+        #[arg(long)]
+        session: String,
+        /// Public model id the session is bound to
+        #[arg(long)]
+        model: String,
+        /// Target id within the route
+        #[arg(long)]
+        target: String,
+    },
+    /// Delete one live sticky session
+    StickyDelete {
+        /// Sticky session key (from `aitoolbox route sticky-list`)
+        #[arg(long)]
+        session: String,
+        /// Public model id the session is bound to
+        #[arg(long)]
+        model: String,
+    },
+    /// Clear live sticky sessions for one model, or every model
+    StickyClear {
+        /// Only clear sessions of this public model id (omit for all models)
+        #[arg(long)]
+        model: Option<String>,
+    },
 }
 
 /// Partial custom-channel fields. API keys only enter through an environment
@@ -5007,6 +5040,120 @@ mod tests {
         assert_eq!(sticky_mode.as_deref(), Some("disabled"));
         assert_eq!(sticky_ttl, Some(600));
         assert!(json_body.is_none());
+    }
+
+    #[test]
+    fn parses_route_sticky_commands() {
+        let parsed = Cli::try_parse_from(["aitoolbox", "route", "sticky-list"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Route {
+                command: RouteCommand::StickyList { model: None }
+            }
+        ));
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "route",
+            "sticky-list",
+            "--model",
+            "smart-model",
+        ])
+        .unwrap();
+        let Command::Route {
+            command: RouteCommand::StickyList { model },
+        } = parsed.command
+        else {
+            panic!("expected `route sticky-list`");
+        };
+        assert_eq!(model.as_deref(), Some("smart-model"));
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "route",
+            "sticky-rebind",
+            "--session",
+            "session-1",
+            "--model",
+            "smart-model",
+            "--target",
+            "target-a",
+        ])
+        .unwrap();
+        let Command::Route {
+            command:
+                RouteCommand::StickyRebind {
+                    session,
+                    model,
+                    target,
+                },
+        } = parsed.command
+        else {
+            panic!("expected `route sticky-rebind`");
+        };
+        assert_eq!(session, "session-1");
+        assert_eq!(model, "smart-model");
+        assert_eq!(target, "target-a");
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "route",
+            "sticky-delete",
+            "--session",
+            "session-1",
+            "--model",
+            "smart-model",
+        ])
+        .unwrap();
+        let Command::Route {
+            command: RouteCommand::StickyDelete { session, model },
+        } = parsed.command
+        else {
+            panic!("expected `route sticky-delete`");
+        };
+        assert_eq!(session, "session-1");
+        assert_eq!(model, "smart-model");
+
+        let parsed = Cli::try_parse_from(["aitoolbox", "route", "sticky-clear"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Route {
+                command: RouteCommand::StickyClear { model: None }
+            }
+        ));
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "route",
+            "sticky-clear",
+            "--model",
+            "smart-model",
+        ])
+        .unwrap();
+        let Command::Route {
+            command: RouteCommand::StickyClear { model },
+        } = parsed.command
+        else {
+            panic!("expected `route sticky-clear`");
+        };
+        assert_eq!(model.as_deref(), Some("smart-model"));
+
+        // Required flags are enforced by clap.
+        for argv in [
+            vec!["aitoolbox", "route", "sticky-rebind", "--session", "s"],
+            vec![
+                "aitoolbox",
+                "route",
+                "sticky-rebind",
+                "--session",
+                "s",
+                "--model",
+                "m",
+            ],
+            vec!["aitoolbox", "route", "sticky-delete", "--session", "s"],
+            vec!["aitoolbox", "route", "sticky-delete", "--model", "m"],
+        ] {
+            assert!(Cli::try_parse_from(argv).is_err());
+        }
     }
 
     #[test]

@@ -377,6 +377,11 @@ impl PluginAccountRouter {
     pub fn cooling_down(&self, provider_id: &str) -> Vec<String> {
         self.inner.cooling_down(provider_id)
     }
+
+    /// Drop the sticky account binding of `(provider_id, session_key)`.
+    pub fn clear_sticky(&self, provider_id: &str, session_key: &str) -> bool {
+        self.inner.clear_sticky(provider_id, session_key)
+    }
 }
 
 /// Whether an account's cached quota snapshot says it has nothing left to

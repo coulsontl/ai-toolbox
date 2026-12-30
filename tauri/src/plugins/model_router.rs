@@ -15,10 +15,11 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use crate::coding::proxy_gateway::ProxyGatewayState;
 use crate::host::State;
 
 use crate::db::helpers::{db_delete, db_get, db_list, db_patch_fields, db_put};
@@ -369,6 +370,71 @@ pub struct PluginModelRouterSettingsInput {
     pub load_balancer_strategy: String,
     pub sticky_mode: String,
     pub sticky_ttl_secs: u64,
+}
+
+/// One route target a sticky session may be rebound to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelRouterStickyRebindCandidate {
+    pub target_id: String,
+    pub provider_id: String,
+    pub provider_name: String,
+    pub target_model: String,
+    pub priority: i32,
+    pub weight: u32,
+    pub cooling: bool,
+    pub rate_limit_exhausted: bool,
+}
+
+/// One live sticky-session binding as the management UI sees it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelRouterStickySessionView {
+    pub session_key: String,
+    pub session_source: String,
+    pub model_id: String,
+    pub model_display_name: String,
+    pub route_id: Option<String>,
+    pub effective_sticky_mode: String,
+    pub target_id: String,
+    pub provider_id: String,
+    pub provider_name: String,
+    pub target_model: String,
+    pub account_key: Option<String>,
+    pub account_display_name: Option<String>,
+    pub api_key_id: Option<String>,
+    pub api_key_name: Option<String>,
+    pub hit_count: u64,
+    pub last_used_at: i64,
+    pub remaining_secs: u64,
+    pub rebind_candidates: Vec<ModelRouterStickyRebindCandidate>,
+}
+
+/// Snapshot of every live model-router sticky session (optionally one model).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginModelRouterStickySnapshot {
+    pub sticky_mode: String,
+    pub sticky_ttl_secs: u64,
+    pub total_count: usize,
+    pub sessions: Vec<ModelRouterStickySessionView>,
+}
+
+/// Rebind one sticky session to another target of the same route.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelRouterStickyRebindInput {
+    pub session_key: String,
+    pub model_id: String,
+    pub target_id: String,
+}
+
+/// Identify one sticky session of a route.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelRouterStickySessionKeyInput {
+    pub session_key: String,
+    pub model_id: String,
 }
 
 // ---- storage ----------------------------------------------------------------
@@ -1343,7 +1409,81 @@ impl ModelRouterPolicy {
 #[derive(Clone, Debug)]
 struct StickyEntry {
     target_id: String,
+    provider_id: String,
+    target_model: String,
+    /// Plugin account key that served the request (`None` for custom
+    /// channels). Never stores a custom-channel API key.
+    account_key: Option<String>,
+    session_source: String,
+    api_key_id: Option<String>,
+    api_key_name: Option<String>,
+    hit_count: u64,
+    /// Unix milliseconds of the last successful request on this binding.
+    last_used_at: i64,
     expires_at: Instant,
+}
+
+impl StickyEntry {
+    fn snapshot(&self, session_key: &str, model_id: &str, now: Instant) -> StickyEntrySnapshot {
+        StickyEntrySnapshot {
+            session_key: session_key.to_string(),
+            model_id: model_id.to_string(),
+            target_id: self.target_id.clone(),
+            provider_id: self.provider_id.clone(),
+            target_model: self.target_model.clone(),
+            account_key: self.account_key.clone(),
+            session_source: self.session_source.clone(),
+            api_key_id: self.api_key_id.clone(),
+            api_key_name: self.api_key_name.clone(),
+            hit_count: self.hit_count,
+            last_used_at: self.last_used_at,
+            remaining_secs: self
+                .expires_at
+                .saturating_duration_since(now)
+                .as_secs(),
+            previous_provider_id: None,
+        }
+    }
+}
+
+/// Read-only snapshot of one live sticky-session binding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StickyEntrySnapshot {
+    pub session_key: String,
+    pub model_id: String,
+    pub target_id: String,
+    pub provider_id: String,
+    pub target_model: String,
+    pub account_key: Option<String>,
+    pub session_source: String,
+    pub api_key_id: Option<String>,
+    pub api_key_name: Option<String>,
+    pub hit_count: u64,
+    pub last_used_at: i64,
+    pub remaining_secs: u64,
+    /// Set by [`ModelRouterRuntime::rebind_sticky`] to the provider the
+    /// session was bound to before the rebind, so the caller can clear the old
+    /// channel's credential-level sticky binding. Always `None` in listings.
+    pub previous_provider_id: Option<String>,
+}
+
+/// Metadata recorded alongside a successful model-router attempt.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StickyRecordMeta<'a> {
+    pub provider_id: &'a str,
+    pub target_model: &'a str,
+    pub account_key: Option<&'a str>,
+    pub session_source: &'a str,
+    pub api_key_id: Option<&'a str>,
+    pub api_key_name: Option<&'a str>,
+    pub sticky_hit: bool,
+}
+
+fn unix_millis_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 #[derive(Default)]
@@ -1391,12 +1531,39 @@ impl ModelRouterRuntime {
     /// Pin the channel that served a request to its session. The failure
     /// counters reset here; a sticky entry is only written when a session key
     /// is known.
+    ///
+    /// Kept as a metadata-free compatibility wrapper for existing callers and
+    /// unit tests; gateway traffic uses [`Self::record_success_with_meta`].
     pub fn record_success(
         &self,
         session_key: Option<&str>,
         model_id: &str,
         target_id: &str,
         ttl: Duration,
+    ) {
+        self.record_success_with_meta(
+            session_key,
+            model_id,
+            target_id,
+            ttl,
+            StickyRecordMeta::default(),
+        );
+    }
+
+    /// Pin the channel that served a request to its session and record the
+    /// management metadata (provider, upstream model, account, API key, ...).
+    ///
+    /// When the same `(session_key, model_id)` already points at `target_id`,
+    /// `hit_count` advances only for a real sticky hit and the previous
+    /// `session_source` survives an empty update. A new binding or a switch to
+    /// a different target starts at `hit_count = 0`.
+    pub fn record_success_with_meta(
+        &self,
+        session_key: Option<&str>,
+        model_id: &str,
+        target_id: &str,
+        ttl: Duration,
+        meta: StickyRecordMeta<'_>,
     ) {
         let mut state = self.lock();
         let stats = state.targets.entry(target_id.to_string()).or_default();
@@ -1409,6 +1576,7 @@ impl ModelRouterRuntime {
             return;
         };
         let now = Instant::now();
+        let now_millis = unix_millis_now();
         state.sticky.retain(|_, entry| entry.expires_at > now);
         if state.sticky.len() >= STICKY_CAPACITY {
             if let Some(oldest) = state
@@ -1420,13 +1588,176 @@ impl ModelRouterRuntime {
                 state.sticky.remove(&oldest);
             }
         }
+        let key = (session_key.to_string(), model_id.to_string());
+        let (hit_count, session_source) = match state.sticky.get(&key) {
+            Some(existing) if existing.target_id == target_id => (
+                if meta.sticky_hit {
+                    existing.hit_count.saturating_add(1)
+                } else {
+                    existing.hit_count
+                },
+                if meta.session_source.trim().is_empty() {
+                    existing.session_source.clone()
+                } else {
+                    meta.session_source.to_string()
+                },
+            ),
+            _ => (0, meta.session_source.to_string()),
+        };
         state.sticky.insert(
-            (session_key.to_string(), model_id.to_string()),
+            key,
             StickyEntry {
                 target_id: target_id.to_string(),
+                provider_id: meta.provider_id.trim().to_string(),
+                target_model: meta.target_model.trim().to_string(),
+                account_key: meta
+                    .account_key
+                    .map(str::trim)
+                    .filter(|key| !key.is_empty())
+                    .map(str::to_string),
+                session_source,
+                api_key_id: meta
+                    .api_key_id
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_string),
+                api_key_name: meta
+                    .api_key_name
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_string),
+                hit_count,
+                last_used_at: now_millis,
                 expires_at: now + ttl,
             },
         );
+    }
+
+    /// Live sticky entries, optionally filtered to one model id, ordered by
+    /// most recently used first. Expired entries are purged before listing.
+    pub fn list_sticky_entries(&self, model_id: Option<&str>) -> Vec<StickyEntrySnapshot> {
+        let mut state = self.lock();
+        let now = Instant::now();
+        state.sticky.retain(|_, entry| entry.expires_at > now);
+        let model_filter = model_id.map(str::trim).filter(|id| !id.is_empty());
+        let mut snapshots: Vec<StickyEntrySnapshot> = state
+            .sticky
+            .iter()
+            .filter(|((_, entry_model), _)| {
+                model_filter.is_none_or(|filter| entry_model.trim() == filter)
+            })
+            .map(|((session_key, entry_model), entry)| {
+                entry.snapshot(session_key, entry_model, now)
+            })
+            .collect();
+        snapshots.sort_by(|left, right| {
+            right
+                .last_used_at
+                .cmp(&left.last_used_at)
+                .then_with(|| left.session_key.cmp(&right.session_key))
+                .then_with(|| left.model_id.cmp(&right.model_id))
+        });
+        snapshots
+    }
+
+    /// Move one live sticky binding to `new_target` and refresh its TTL.
+    ///
+    /// The account binding is cleared (the new channel's account is picked
+    /// again), `hit_count` resets to 0, and the session identity metadata
+    /// (`session_source`, `api_key_id`, `api_key_name`) is preserved. The
+    /// returned snapshot carries the previous provider id so the caller can
+    /// clear the old channel's credential-level sticky binding.
+    pub fn rebind_sticky(
+        &self,
+        session_key: &str,
+        model_id: &str,
+        new_target: &ModelRouteTarget,
+        ttl: Duration,
+    ) -> Result<StickyEntrySnapshot, String> {
+        let session_key = session_key.trim();
+        let model_id = model_id.trim();
+        if session_key.is_empty() || model_id.is_empty() {
+            return Err(
+                "Sticky session not found: session_key and model_id are required".to_string(),
+            );
+        }
+        let target_id = new_target.id.trim();
+        if target_id.is_empty() {
+            return Err("Model route target id cannot be empty".to_string());
+        }
+        let mut state = self.lock();
+        let now = Instant::now();
+        let key = (session_key.to_string(), model_id.to_string());
+        let live = state
+            .sticky
+            .get(&key)
+            .is_some_and(|entry| entry.expires_at > now);
+        if !live {
+            state.sticky.remove(&key);
+            return Err(format!(
+                "Sticky session for model '{model_id}' and session '{session_key}' was not found"
+            ));
+        }
+        let existing = state.sticky.get(&key).expect("live sticky entry");
+        let previous_provider_id = existing.provider_id.clone();
+        let updated = StickyEntry {
+            target_id: target_id.to_string(),
+            provider_id: new_target.provider_id.trim().to_string(),
+            target_model: new_target.target_model.trim().to_string(),
+            account_key: None,
+            session_source: existing.session_source.clone(),
+            api_key_id: existing.api_key_id.clone(),
+            api_key_name: existing.api_key_name.clone(),
+            hit_count: 0,
+            last_used_at: unix_millis_now(),
+            expires_at: now + ttl,
+        };
+        let mut snapshot = updated.snapshot(session_key, model_id, now);
+        snapshot.previous_provider_id = Some(previous_provider_id);
+        state.sticky.insert(key, updated);
+        Ok(snapshot)
+    }
+
+    /// Remove one sticky binding, returning the provider id it was bound to.
+    /// Missing or already-expired entries return `None`.
+    pub fn remove_sticky(&self, session_key: &str, model_id: &str) -> Option<String> {
+        let session_key = session_key.trim();
+        let model_id = model_id.trim();
+        if session_key.is_empty() || model_id.is_empty() {
+            return None;
+        }
+        let mut state = self.lock();
+        let entry = state
+            .sticky
+            .remove(&(session_key.to_string(), model_id.to_string()))?;
+        (entry.expires_at > Instant::now()).then_some(entry.provider_id)
+    }
+
+    /// Remove every live sticky binding (optionally only one model id).
+    ///
+    /// Returns the removed `(provider_id, session_key)` pairs so the caller
+    /// can clear each channel's credential-level sticky binding.
+    pub fn clear_sticky(&self, model_id: Option<&str>) -> Vec<(String, String)> {
+        let mut state = self.lock();
+        let now = Instant::now();
+        state.sticky.retain(|_, entry| entry.expires_at > now);
+        let model_filter = model_id.map(str::trim).filter(|id| !id.is_empty());
+        let keys: Vec<(String, String)> = state
+            .sticky
+            .keys()
+            .filter(|(_, entry_model)| {
+                model_filter.is_none_or(|filter| entry_model.trim() == filter)
+            })
+            .cloned()
+            .collect();
+        let mut cleared = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let Some(entry) = state.sticky.remove(&key) {
+                cleared.push((entry.provider_id, key.0));
+            }
+        }
+        cleared.sort();
+        cleared
     }
 
     /// Number of live sticky entries. Test-only: capacity is an internal
@@ -2003,6 +2334,15 @@ fn adaptive_score(
 /// JSON body's `prompt_cache_key` and then `metadata.user_id` are used. Only
 /// non-empty strings count.
 pub fn extract_session_key(headers: &[(String, String)], body: &[u8]) -> Option<String> {
+    extract_session_key_with_source(headers, body).map(|(key, _)| key)
+}
+
+/// Same as [`extract_session_key`], additionally reporting where the key came
+/// from (the canonical header name or JSON path).
+pub fn extract_session_key_with_source(
+    headers: &[(String, String)],
+    body: &[u8],
+) -> Option<(String, &'static str)> {
     const HEADER_NAMES: [&str; 6] = [
         "x-magpie-session",
         "x-claude-code-session-id",
@@ -2018,7 +2358,7 @@ pub fn extract_session_key(headers: &[(String, String)], body: &[u8]) -> Option<
             .map(|(_, value)| value.trim())
             .filter(|value| !value.is_empty())
         {
-            return Some(value.to_string());
+            return Some((value.to_string(), name));
         }
     }
     let value: Value = serde_json::from_slice(body).ok()?;
@@ -2028,14 +2368,14 @@ pub fn extract_session_key(headers: &[(String, String)], body: &[u8]) -> Option<
         .map(str::trim)
         .filter(|key| !key.is_empty())
     {
-        return Some(key.to_string());
+        return Some((key.to_string(), "prompt_cache_key"));
     }
     value
         .pointer("/metadata/user_id")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|key| !key.is_empty())
-        .map(str::to_string)
+        .map(|key| (key.to_string(), "metadata.user_id"))
 }
 
 // ---- commands ---------------------------------------------------------------
@@ -2155,6 +2495,525 @@ pub fn plugins_model_router_save_settings(
     let sticky_mode = normalize_global_sticky_mode(&input.sticky_mode)?;
     store::set_model_router_settings(manager.db(), &strategy, &sticky_mode, input.sticky_ttl_secs)?;
     read_model_router_settings(manager.inner(), Some(gateway.inner()))
+}
+
+// ---- sticky session management ----------------------------------------------
+
+/// Everything the sticky-session views need, loaded without starting Bun.
+struct StickyViewContext {
+    routes: HashMap<String, PluginModelRouteRecord>,
+    availability: RouteChannelAvailability,
+    provider_names: HashMap<String, String>,
+    account_display_names: HashMap<(String, String), String>,
+    api_keys_by_id: HashMap<String, super::api_keys::types::PluginApiKeyRecord>,
+    policy: ModelRouterPolicy,
+}
+
+fn load_sticky_view_context(manager: &PluginManagerState) -> Result<StickyViewContext, String> {
+    let db = manager.db();
+    let settings = store::get_plugin_settings(db)?;
+    let policy = ModelRouterPolicy::from_settings(&settings);
+    let routes = list_model_routes(db)?
+        .into_iter()
+        .map(|route| (route.model_id.trim().to_string(), route))
+        .collect();
+    let availability = RouteChannelAvailability::load(db, Some(manager))?;
+    let mut provider_names = super::checkin::store::provider_display_names(manager);
+    for record in super::custom_channels::list_custom_channel_records(db)? {
+        let name = record.name.trim();
+        if !name.is_empty() {
+            provider_names.insert(record.id.clone(), name.to_string());
+        }
+    }
+    let mut account_display_names = HashMap::new();
+    if let Ok(accounts) = super::gateway_bridge::list_account_summaries(manager) {
+        for account in accounts {
+            let name = account.display_name.trim();
+            if !name.is_empty() {
+                account_display_names.insert(
+                    (
+                        account.provider.trim().to_string(),
+                        account.account.trim().to_string(),
+                    ),
+                    name.to_string(),
+                );
+            }
+        }
+    }
+    let api_keys_by_id = super::api_keys::store::list_api_keys(db)?
+        .into_iter()
+        .map(|record| (record.id.clone(), record))
+        .collect();
+    Ok(StickyViewContext {
+        routes,
+        availability,
+        provider_names,
+        account_display_names,
+        api_keys_by_id,
+        policy,
+    })
+}
+
+fn provider_display_name(provider_id: &str, names: &HashMap<String, String>) -> String {
+    let provider_id = provider_id.trim();
+    names
+        .get(provider_id)
+        .map(|name| name.trim())
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| provider_id.to_string())
+}
+
+fn push_rate_limit_model_candidate(candidates: &mut Vec<String>, model: &str) {
+    let trimmed = model.trim();
+    if trimmed.is_empty()
+        || candidates
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+    {
+        return;
+    }
+    candidates.push(trimmed.to_string());
+}
+
+/// Read-only channel rate-limit exhaustion check for one route target.
+///
+/// Mirrors the gateway's pre-evaluation (channel default + matched model rule,
+/// per-credential subjects when configured) without consuming any counter.
+fn sticky_target_rate_limit_exhausted(
+    manager: &PluginManagerState,
+    db: &SqliteDbState,
+    provider_id: &str,
+    target_model: &str,
+    route_model_id: &str,
+) -> bool {
+    let limiter = manager.rate_limiter();
+    if !limiter.has_any_active_config(db) {
+        return false;
+    }
+    let Some(config) = limiter.get_cached_channel_config(db, provider_id) else {
+        return false;
+    };
+    let mut candidates = Vec::new();
+    push_rate_limit_model_candidate(&mut candidates, target_model);
+    push_rate_limit_model_candidate(&mut candidates, route_model_id);
+    if super::custom_channels::is_custom_provider(provider_id, None) {
+        let needs_record = config.needs_credential_subjects() || !config.model_rules.is_empty();
+        let record = if needs_record {
+            match super::custom_channels::get_custom_channel_record(db, provider_id) {
+                Ok(Some(record)) => Some(record),
+                _ => return false,
+            }
+        } else {
+            None
+        };
+        let subjects: Vec<String> = match record.as_ref() {
+            Some(record) if config.needs_credential_subjects() => {
+                let keys = record.active_api_keys();
+                if keys.is_empty() {
+                    vec![super::channel_rate_limit::credential_subject_key(
+                        &record.api_key,
+                    )]
+                } else {
+                    keys.iter()
+                        .map(|key| super::channel_rate_limit::credential_subject_key(key))
+                        .collect()
+                }
+            }
+            _ => Vec::new(),
+        };
+        if let Some(record) = record.as_ref().filter(|_| !config.model_rules.is_empty()) {
+            for model in &record.models {
+                let id = model.id.trim();
+                let api_id = model.api_id.trim();
+                let matched = candidates.iter().any(|candidate| {
+                    (!id.is_empty() && candidate.eq_ignore_ascii_case(id))
+                        || (!api_id.is_empty() && candidate.eq_ignore_ascii_case(api_id))
+                });
+                if matched {
+                    push_rate_limit_model_candidate(&mut candidates, id);
+                    push_rate_limit_model_candidate(&mut candidates, api_id);
+                }
+            }
+        }
+        let candidate_refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
+        return limiter
+            .evaluate_channel_for_models(provider_id, &config, &subjects, &candidate_refs)
+            .exhausted;
+    }
+    if !config.model_rules.is_empty() {
+        for row in manager.gateway().cached_provider_rows() {
+            if row.id.trim() != provider_id.trim() {
+                continue;
+            }
+            for model in &row.models {
+                let id = model.id.trim();
+                let api_id = model.api_id.trim();
+                let matched = candidates.iter().any(|candidate| {
+                    (!id.is_empty() && candidate.eq_ignore_ascii_case(id))
+                        || (!api_id.is_empty() && candidate.eq_ignore_ascii_case(api_id))
+                });
+                if matched {
+                    push_rate_limit_model_candidate(&mut candidates, id);
+                    push_rate_limit_model_candidate(&mut candidates, api_id);
+                }
+            }
+        }
+    }
+    let subjects: Vec<String> = if config.needs_credential_subjects() {
+        let accounts =
+            super::gateway_bridge::enabled_accounts(manager, provider_id).unwrap_or_default();
+        if accounts.is_empty() {
+            vec![super::channel_rate_limit::account_subject_key(
+                provider_id,
+            )]
+        } else {
+            accounts
+                .iter()
+                .map(|account| super::channel_rate_limit::account_subject_key(account))
+                .collect()
+        }
+    } else {
+        Vec::new()
+    };
+    let candidate_refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
+    limiter
+        .evaluate_channel_for_models(provider_id, &config, &subjects, &candidate_refs)
+        .exhausted
+}
+
+fn sticky_rebind_candidates(
+    entry: &StickyEntrySnapshot,
+    route: &PluginModelRouteRecord,
+    context: &StickyViewContext,
+    manager: &PluginManagerState,
+    gateway: Option<&ProxyGatewayState>,
+) -> Vec<ModelRouterStickyRebindCandidate> {
+    // A disabled route cannot be rebound (`model_router_rebind_sticky_session`
+    // rejects it), so never advertise candidates that would only fail.
+    if !route.enabled {
+        return Vec::new();
+    }
+    let api_key_record = match entry
+        .api_key_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        Some(key_id) => match context.api_keys_by_id.get(key_id) {
+            Some(record) if record.enabled => Some(record),
+            // A deleted or disabled key cannot authorize any rebind target.
+            _ => return Vec::new(),
+        },
+        None => None,
+    };
+    let db = manager.db();
+    let mut candidates = Vec::new();
+    for target in &route.targets {
+        if !target.enabled {
+            continue;
+        }
+        if target.id.trim() == entry.target_id.trim() {
+            continue;
+        }
+        if !context.availability.target_available(target) {
+            continue;
+        }
+        if let Some(record) = api_key_record {
+            if !record.allows_channel(&target.provider_id) {
+                continue;
+            }
+        }
+        let cooling = gateway.is_some_and(|gateway| {
+            gateway.is_provider_model_cooling(&target.provider_id, &target.target_model)
+        });
+        let rate_limit_exhausted = sticky_target_rate_limit_exhausted(
+            manager,
+            db,
+            &target.provider_id,
+            &target.target_model,
+            &route.model_id,
+        );
+        candidates.push(ModelRouterStickyRebindCandidate {
+            target_id: target.id.clone(),
+            provider_id: target.provider_id.clone(),
+            provider_name: provider_display_name(&target.provider_id, &context.provider_names),
+            target_model: target.target_model.clone(),
+            priority: target.priority,
+            weight: target.weight,
+            cooling,
+            rate_limit_exhausted,
+        });
+    }
+    candidates.sort_by_key(|candidate| candidate.priority);
+    candidates
+}
+
+fn build_sticky_session_view(
+    entry: &StickyEntrySnapshot,
+    context: &StickyViewContext,
+    manager: &PluginManagerState,
+    gateway: Option<&ProxyGatewayState>,
+) -> ModelRouterStickySessionView {
+    let model_id = entry.model_id.trim();
+    let route = context.routes.get(model_id);
+    let model_display_name = route
+        .map(|route| {
+            let display = route.display_name.trim();
+            if display.is_empty() {
+                route.model_id.trim().to_string()
+            } else {
+                display.to_string()
+            }
+        })
+        .unwrap_or_else(|| model_id.to_string());
+    let effective_sticky_mode = match route {
+        Some(route) => context.policy.effective_sticky_mode(route).to_string(),
+        None => context.policy.sticky_mode.clone(),
+    };
+    let provider_id = entry.provider_id.trim().to_string();
+    let account_display_name = entry
+        .account_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|account| !account.is_empty())
+        .and_then(|account| {
+            context
+                .account_display_names
+                .get(&(provider_id.clone(), account.to_string()))
+                .cloned()
+        });
+    let api_key_name = entry
+        .api_key_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .and_then(|id| context.api_keys_by_id.get(id))
+        .map(|record| record.name.clone())
+        .or_else(|| entry.api_key_name.clone());
+    let rebind_candidates = route
+        .map(|route| sticky_rebind_candidates(entry, route, context, manager, gateway))
+        .unwrap_or_default();
+    ModelRouterStickySessionView {
+        session_key: entry.session_key.clone(),
+        session_source: entry.session_source.clone(),
+        model_id: model_id.to_string(),
+        model_display_name,
+        route_id: route.map(|route| route.id.clone()),
+        effective_sticky_mode,
+        target_id: entry.target_id.clone(),
+        provider_id: provider_id.clone(),
+        provider_name: provider_display_name(&provider_id, &context.provider_names),
+        target_model: entry.target_model.clone(),
+        account_key: entry.account_key.clone(),
+        account_display_name,
+        api_key_id: entry.api_key_id.clone(),
+        api_key_name,
+        hit_count: entry.hit_count,
+        last_used_at: entry.last_used_at,
+        remaining_secs: entry.remaining_secs,
+        rebind_candidates,
+    }
+}
+
+fn clear_channel_credential_sticky(
+    manager: &PluginManagerState,
+    provider_id: &str,
+    session_key: &str,
+) {
+    let provider_id = provider_id.trim();
+    let session_key = session_key.trim();
+    if provider_id.is_empty() || session_key.is_empty() {
+        return;
+    }
+    manager
+        .gateway()
+        .accounts
+        .clear_sticky(provider_id, session_key);
+    super::custom_channels::clear_custom_channel_key_sticky(provider_id, session_key);
+}
+
+/// Snapshot of live model-router sticky sessions, optionally for one model id.
+/// Every lookup reads SQLite or in-memory caches; the Bun host is never started.
+pub fn model_router_sticky_snapshot(
+    manager: &PluginManagerState,
+    gateway: Option<&ProxyGatewayState>,
+    model_id: Option<&str>,
+) -> Result<PluginModelRouterStickySnapshot, String> {
+    let model_filter = model_id.map(str::trim).filter(|id| !id.is_empty());
+    let context = load_sticky_view_context(manager)?;
+    let entries = manager.model_router().list_sticky_entries(model_filter);
+    let sessions: Vec<ModelRouterStickySessionView> = entries
+        .iter()
+        .map(|entry| build_sticky_session_view(entry, &context, manager, gateway))
+        .collect();
+    Ok(PluginModelRouterStickySnapshot {
+        sticky_mode: context.policy.sticky_mode.clone(),
+        sticky_ttl_secs: context.policy.sticky_ttl_secs,
+        total_count: sessions.len(),
+        sessions,
+    })
+}
+
+/// Rebind one live sticky session to another target of its route.
+///
+/// Validates the route, target, channel availability and (when the binding
+/// came through a plugin API key) that the key still exists, is enabled and
+/// may use the target channel. Clears the old channel's credential-level
+/// sticky binding before returning the updated view.
+pub fn model_router_rebind_sticky_session(
+    manager: &PluginManagerState,
+    gateway: Option<&ProxyGatewayState>,
+    input: &ModelRouterStickyRebindInput,
+) -> Result<ModelRouterStickySessionView, String> {
+    let session_key = input.session_key.trim();
+    let model_id = input.model_id.trim();
+    let target_id = input.target_id.trim();
+    if session_key.is_empty() {
+        return Err("session_key cannot be empty".to_string());
+    }
+    if model_id.is_empty() {
+        return Err("model_id cannot be empty".to_string());
+    }
+    if target_id.is_empty() {
+        return Err("target_id cannot be empty".to_string());
+    }
+    let db = manager.db();
+    let context = load_sticky_view_context(manager)?;
+    let entries = manager.model_router().list_sticky_entries(Some(model_id));
+    let current = entries
+        .into_iter()
+        .find(|entry| entry.session_key == session_key)
+        .ok_or_else(|| {
+            format!(
+                "Sticky session for model '{model_id}' and session '{session_key}' was not found"
+            )
+        })?;
+    let route = context
+        .routes
+        .get(model_id)
+        .cloned()
+        .ok_or_else(|| format!("Model route '{model_id}' was not found"))?;
+    if !route.enabled {
+        return Err(format!("Model route '{model_id}' is disabled"));
+    }
+    let target = route
+        .targets
+        .iter()
+        .find(|target| target.id.trim() == target_id)
+        .cloned()
+        .ok_or_else(|| format!("Model route target '{target_id}' was not found"))?;
+    if !target.enabled {
+        return Err(format!("Model route target '{target_id}' is disabled"));
+    }
+    if target.id.trim() == current.target_id.trim() {
+        return Err(format!(
+            "Sticky session is already bound to target '{target_id}'"
+        ));
+    }
+    if !context.availability.target_available(&target) {
+        return Err(format!(
+            "Model route target '{target_id}' is not available"
+        ));
+    }
+    if let Some(key_id) = current
+        .api_key_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        let record = super::api_keys::store::get_api_key(db, key_id)?
+            .ok_or_else(|| format!("API key '{key_id}' was not found"))?;
+        if !record.enabled {
+            return Err(format!("API key '{key_id}' is disabled"));
+        }
+        if !record.allows_channel(&target.provider_id) {
+            return Err(format!(
+                "API key '{key_id}' is not allowed to use channel '{}'",
+                target.provider_id.trim()
+            ));
+        }
+    }
+    let ttl = context.policy.sticky_ttl();
+    let snapshot = manager
+        .model_router()
+        .rebind_sticky(session_key, model_id, &target, ttl)?;
+    let old_provider_id = snapshot
+        .previous_provider_id
+        .clone()
+        .unwrap_or_else(|| current.provider_id.clone());
+    clear_channel_credential_sticky(manager, &old_provider_id, session_key);
+    Ok(build_sticky_session_view(
+        &snapshot, &context, manager, gateway,
+    ))
+}
+
+/// Delete one sticky session and clear its old channel's credential sticky.
+pub fn model_router_delete_sticky_session(
+    manager: &PluginManagerState,
+    input: &ModelRouterStickySessionKeyInput,
+) -> Result<bool, String> {
+    let session_key = input.session_key.trim();
+    let model_id = input.model_id.trim();
+    if session_key.is_empty() {
+        return Err("session_key cannot be empty".to_string());
+    }
+    if model_id.is_empty() {
+        return Err("model_id cannot be empty".to_string());
+    }
+    let Some(provider_id) = manager.model_router().remove_sticky(session_key, model_id) else {
+        return Ok(false);
+    };
+    clear_channel_credential_sticky(manager, &provider_id, session_key);
+    Ok(true)
+}
+
+/// Clear sticky sessions of one model (or every model) and clear each old
+/// channel's credential-level sticky binding.
+pub fn model_router_clear_sticky_sessions(
+    manager: &PluginManagerState,
+    model_id: Option<&str>,
+) -> Result<usize, String> {
+    let model_filter = model_id.map(str::trim).filter(|id| !id.is_empty());
+    let cleared = manager.model_router().clear_sticky(model_filter);
+    for (provider_id, session_key) in &cleared {
+        clear_channel_credential_sticky(manager, provider_id, session_key);
+    }
+    Ok(cleared.len())
+}
+
+#[ai_toolbox_rpc_macros::command]
+pub fn plugins_model_router_list_sticky_sessions(
+    manager: State<'_, PluginManagerState>,
+    gateway: State<'_, crate::coding::proxy_gateway::ProxyGatewayState>,
+    model_id: Option<String>,
+) -> Result<PluginModelRouterStickySnapshot, String> {
+    model_router_sticky_snapshot(manager.inner(), Some(gateway.inner()), model_id.as_deref())
+}
+
+#[ai_toolbox_rpc_macros::command]
+pub fn plugins_model_router_rebind_sticky_session(
+    manager: State<'_, PluginManagerState>,
+    gateway: State<'_, crate::coding::proxy_gateway::ProxyGatewayState>,
+    input: ModelRouterStickyRebindInput,
+) -> Result<ModelRouterStickySessionView, String> {
+    model_router_rebind_sticky_session(manager.inner(), Some(gateway.inner()), &input)
+}
+
+#[ai_toolbox_rpc_macros::command]
+pub fn plugins_model_router_delete_sticky_session(
+    manager: State<'_, PluginManagerState>,
+    input: ModelRouterStickySessionKeyInput,
+) -> Result<bool, String> {
+    model_router_delete_sticky_session(manager.inner(), &input)
+}
+
+#[ai_toolbox_rpc_macros::command]
+pub fn plugins_model_router_clear_sticky_sessions(
+    manager: State<'_, PluginManagerState>,
+    model_id: Option<String>,
+) -> Result<usize, String> {
+    model_router_clear_sticky_sessions(manager.inner(), model_id.as_deref())
 }
 
 #[cfg(test)]
@@ -4694,5 +5553,874 @@ mod tests {
         let off_entry = find_entry("router-card-thinking-off");
         assert!(off_entry.reasoning_efforts.is_empty());
         assert!(!off_entry.supports_thinking);
+    }
+
+    #[test]
+    fn session_key_source_reports_headers_and_body_paths() {
+        for (header, expected_source) in [
+            ("x-magpie-session", "x-magpie-session"),
+            ("X-Claude-Code-Session-Id", "x-claude-code-session-id"),
+            ("x-session-id", "x-session-id"),
+            ("session_id", "session_id"),
+            ("x-openai-conversation-id", "x-openai-conversation-id"),
+            ("conversation-id", "conversation-id"),
+        ] {
+            let headers = vec![(header.to_string(), format!("value-{expected_source}"))];
+            let (key, source) =
+                extract_session_key_with_source(&headers, b"{}").expect("header session key");
+            assert_eq!(key, format!("value-{expected_source}"));
+            assert_eq!(source, expected_source);
+            assert_eq!(extract_session_key(&headers, b"{}"), Some(key));
+        }
+
+        let (key, source) =
+            extract_session_key_with_source(&[], br#"{"prompt_cache_key":"cache-1"}"#)
+                .expect("prompt_cache_key");
+        assert_eq!((key.as_str(), source), ("cache-1", "prompt_cache_key"));
+
+        let (key, source) =
+            extract_session_key_with_source(&[], br#"{"metadata":{"user_id":"user-1"}}"#)
+                .expect("metadata.user_id");
+        assert_eq!((key.as_str(), source), ("user-1", "metadata.user_id"));
+
+        // Earlier canonical headers win over later ones; body order is
+        // prompt_cache_key before metadata.user_id.
+        let headers = vec![
+            ("x-session-id".to_string(), "later".to_string()),
+            ("x-magpie-session".to_string(), "earlier".to_string()),
+        ];
+        let (key, source) = extract_session_key_with_source(&headers, b"{}").unwrap();
+        assert_eq!((key.as_str(), source), ("earlier", "x-magpie-session"));
+        let (key, source) = extract_session_key_with_source(
+            &[],
+            br#"{"prompt_cache_key":"cache-2","metadata":{"user_id":"user-2"}}"#,
+        )
+        .unwrap();
+        assert_eq!((key.as_str(), source), ("cache-2", "prompt_cache_key"));
+    }
+
+    #[test]
+    fn sticky_meta_tracks_hit_count_last_used_and_source() {
+        let runtime = ModelRouterRuntime::new();
+        let ttl = Duration::from_secs(600);
+        runtime.record_success_with_meta(
+            Some("s1"),
+            "m1",
+            "a",
+            ttl,
+            StickyRecordMeta {
+                provider_id: "channel-a",
+                target_model: "vendor-a",
+                account_key: Some("account-a"),
+                session_source: "x-session-id",
+                api_key_id: Some("key-1"),
+                api_key_name: Some("Key One"),
+                sticky_hit: false,
+            },
+        );
+        let entries = runtime.list_sticky_entries(None);
+        assert_eq!(entries.len(), 1);
+        let entry = &entries[0];
+        assert_eq!(entry.session_key, "s1");
+        assert_eq!(entry.model_id, "m1");
+        assert_eq!(entry.target_id, "a");
+        assert_eq!(entry.provider_id, "channel-a");
+        assert_eq!(entry.target_model, "vendor-a");
+        assert_eq!(entry.account_key.as_deref(), Some("account-a"));
+        assert_eq!(entry.session_source, "x-session-id");
+        assert_eq!(entry.api_key_id.as_deref(), Some("key-1"));
+        assert_eq!(entry.api_key_name.as_deref(), Some("Key One"));
+        assert_eq!(entry.hit_count, 0);
+        assert!(entry.last_used_at > 0);
+        assert!(entry.remaining_secs > 0 && entry.remaining_secs <= 600);
+        assert_eq!(entry.previous_provider_id, None);
+
+        // Same target + sticky_hit increments; an empty source keeps the old
+        // value and a later non-empty source updates it.
+        runtime.record_success_with_meta(
+            Some("s1"),
+            "m1",
+            "a",
+            ttl,
+            StickyRecordMeta {
+                provider_id: "channel-a",
+                target_model: "vendor-a",
+                account_key: Some("account-b"),
+                session_source: "",
+                api_key_id: None,
+                api_key_name: None,
+                sticky_hit: true,
+            },
+        );
+        let entry = runtime.list_sticky_entries(Some("m1")).remove(0);
+        assert_eq!(entry.hit_count, 1);
+        assert_eq!(entry.session_source, "x-session-id");
+        assert_eq!(entry.account_key.as_deref(), Some("account-b"));
+
+        runtime.record_success_with_meta(
+            Some("s1"),
+            "m1",
+            "a",
+            ttl,
+            StickyRecordMeta {
+                provider_id: "channel-a",
+                target_model: "vendor-a",
+                account_key: Some("account-b"),
+                session_source: "prompt_cache_key",
+                api_key_id: None,
+                api_key_name: None,
+                sticky_hit: true,
+            },
+        );
+        let entry = runtime.list_sticky_entries(Some("m1")).remove(0);
+        assert_eq!(entry.hit_count, 2);
+        assert_eq!(entry.session_source, "prompt_cache_key");
+
+        // Switching target resets hit_count.
+        runtime.record_success_with_meta(
+            Some("s1"),
+            "m1",
+            "b",
+            ttl,
+            StickyRecordMeta {
+                provider_id: "channel-b",
+                target_model: "vendor-b",
+                account_key: None,
+                session_source: "x-session-id",
+                api_key_id: Some("key-1"),
+                api_key_name: Some("Key One"),
+                sticky_hit: false,
+            },
+        );
+        let entry = runtime.list_sticky_entries(Some("m1")).remove(0);
+        assert_eq!(entry.target_id, "b");
+        assert_eq!(entry.hit_count, 0);
+        assert_eq!(entry.account_key, None);
+    }
+
+    #[test]
+    fn sticky_listing_filters_by_model_sorts_by_last_used_and_purges_expired() {
+        let runtime = ModelRouterRuntime::new();
+        let ttl = Duration::from_secs(600);
+        let record = |session: &str, model: &str| {
+            runtime.record_success_with_meta(
+                Some(session),
+                model,
+                "a",
+                ttl,
+                StickyRecordMeta {
+                    provider_id: "channel-a",
+                    target_model: "vendor",
+                    ..StickyRecordMeta::default()
+                },
+            );
+        };
+        record("s-old", "m1");
+        std::thread::sleep(Duration::from_millis(10));
+        record("s-new", "m1");
+        std::thread::sleep(Duration::from_millis(10));
+        record("s-other", "m2");
+        runtime.record_success(Some("s-expired"), "m1", "a", Duration::ZERO);
+
+        let all = runtime.list_sticky_entries(None);
+        assert_eq!(
+            all.iter()
+                .map(|entry| entry.session_key.as_str())
+                .collect::<Vec<_>>(),
+            vec!["s-other", "s-new", "s-old"]
+        );
+        let m1 = runtime.list_sticky_entries(Some("m1"));
+        assert_eq!(
+            m1.iter()
+                .map(|entry| entry.session_key.as_str())
+                .collect::<Vec<_>>(),
+            vec!["s-new", "s-old"]
+        );
+        assert!(runtime.list_sticky_entries(Some("missing")).is_empty());
+        assert_eq!(runtime.sticky_entry_count(), 3, "expired entry is purged");
+    }
+
+    #[test]
+    fn rebind_remove_and_clear_sticky_runtime() {
+        let runtime = ModelRouterRuntime::new();
+        let ttl = Duration::from_secs(600);
+        runtime.record_success_with_meta(
+            Some("s1"),
+            "m1",
+            "a",
+            ttl,
+            StickyRecordMeta {
+                provider_id: "channel-a",
+                target_model: "vendor-a",
+                account_key: Some("acct-a"),
+                session_source: "x-session-id",
+                api_key_id: Some("key-1"),
+                api_key_name: Some("Key One"),
+                sticky_hit: false,
+            },
+        );
+        let target_b = ModelRouteTarget {
+            id: "b".to_string(),
+            plugin_spec: String::new(),
+            provider_id: "channel-b".to_string(),
+            target_model: "vendor-b".to_string(),
+            priority: 0,
+            weight: 100,
+            enabled: true,
+            when: None,
+        };
+        let snapshot = runtime.rebind_sticky("s1", "m1", &target_b, ttl).unwrap();
+        assert_eq!(snapshot.target_id, "b");
+        assert_eq!(snapshot.provider_id, "channel-b");
+        assert_eq!(snapshot.target_model, "vendor-b");
+        assert_eq!(snapshot.account_key, None);
+        assert_eq!(snapshot.hit_count, 0);
+        assert_eq!(snapshot.session_source, "x-session-id");
+        assert_eq!(snapshot.api_key_id.as_deref(), Some("key-1"));
+        assert_eq!(snapshot.api_key_name.as_deref(), Some("Key One"));
+        assert_eq!(snapshot.previous_provider_id.as_deref(), Some("channel-a"));
+        assert!(snapshot.remaining_secs > 0);
+
+        let missing_error = runtime
+            .rebind_sticky("missing", "m1", &target_b, ttl)
+            .expect_err("missing binding");
+        assert!(missing_error.contains("not found"), "{missing_error}");
+        runtime.record_success(Some("expired"), "m1", "a", Duration::ZERO);
+        let expired_error = runtime
+            .rebind_sticky("expired", "m1", &target_b, ttl)
+            .expect_err("expired binding");
+        assert!(expired_error.contains("not found"), "{expired_error}");
+
+        assert_eq!(runtime.remove_sticky("missing", "m1"), None);
+        assert_eq!(
+            runtime.remove_sticky("s1", "m1").as_deref(),
+            Some("channel-b")
+        );
+        assert_eq!(runtime.remove_sticky("s1", "m1"), None);
+
+        runtime.record_success_with_meta(
+            Some("s2"),
+            "m1",
+            "a",
+            ttl,
+            StickyRecordMeta {
+                provider_id: "channel-a",
+                target_model: "vendor-a",
+                ..StickyRecordMeta::default()
+            },
+        );
+        runtime.record_success_with_meta(
+            Some("s3"),
+            "m2",
+            "c",
+            ttl,
+            StickyRecordMeta {
+                provider_id: "channel-c",
+                target_model: "vendor-c",
+                ..StickyRecordMeta::default()
+            },
+        );
+        runtime.record_success(Some("gone"), "m1", "a", Duration::ZERO);
+        assert_eq!(
+            runtime.clear_sticky(Some("m1")),
+            vec![("channel-a".to_string(), "s2".to_string())]
+        );
+        assert_eq!(runtime.list_sticky_entries(Some("m2")).len(), 1);
+        assert_eq!(
+            runtime.clear_sticky(None),
+            vec![("channel-c".to_string(), "s3".to_string())]
+        );
+        assert!(runtime.list_sticky_entries(None).is_empty());
+    }
+
+    fn sticky_test_manager() -> (tempfile::TempDir, SqliteDbState, PluginManagerState) {
+        let root = tempfile::tempdir().expect("temp dir");
+        let db = test_db();
+        let manager = crate::plugins::PluginManager::new(db.clone(), root.path().join("app-data"));
+        manager.paths().ensure_dirs().expect("plugin dirs");
+        (root, db, manager)
+    }
+
+    fn custom_channel_target(
+        id: &str,
+        provider_id: &str,
+        target_model: &str,
+        priority: i32,
+        enabled: bool,
+    ) -> ModelRouteTargetInput {
+        ModelRouteTargetInput {
+            id: Some(id.to_string()),
+            plugin_spec: Some(
+                crate::plugins::custom_channels::CUSTOM_CHANNEL_PLUGIN_SPEC.to_string(),
+            ),
+            provider_id: provider_id.to_string(),
+            target_model: target_model.to_string(),
+            priority: Some(priority),
+            weight: Some(100),
+            enabled: Some(enabled),
+            when: None,
+        }
+    }
+
+    fn record_test_sticky(
+        manager: &PluginManagerState,
+        session_key: &str,
+        model_id: &str,
+        target_id: &str,
+        provider_id: &str,
+        target_model: &str,
+        api_key: Option<&crate::plugins::api_keys::types::PluginApiKeyRecord>,
+        sticky_hit: bool,
+    ) {
+        manager.model_router().record_success_with_meta(
+            Some(session_key),
+            model_id,
+            target_id,
+            Duration::from_secs(600),
+            StickyRecordMeta {
+                provider_id,
+                target_model,
+                account_key: None,
+                session_source: "x-session-id",
+                api_key_id: api_key.map(|key| key.id.as_str()),
+                api_key_name: api_key.map(|key| key.name.as_str()),
+                sticky_hit,
+            },
+        );
+    }
+
+    #[test]
+    fn sticky_snapshot_reports_session_metadata_and_filters_rebind_candidates() {
+        let (_root, db, manager) = sticky_test_manager();
+        let channel_a = create_test_custom_channel_with_models(
+            &db,
+            "Channel A",
+            vec![custom_model("upstream", "upstream")],
+        );
+        let channel_b = create_test_custom_channel_with_models(
+            &db,
+            "Channel B",
+            vec![custom_model("upstream", "upstream")],
+        );
+        let channel_disabled = create_test_custom_channel_with_models(
+            &db,
+            "Channel Disabled",
+            vec![custom_model("upstream", "upstream")],
+        );
+        set_test_custom_channel_enabled(&db, &channel_disabled, false);
+        let mut input = route_input(
+            "sticky-model",
+            vec![
+                custom_channel_target("target-a", &channel_a, "upstream", 0, true),
+                custom_channel_target("target-a2", &channel_a, "upstream", 1, true),
+                custom_channel_target("target-b", &channel_b, "upstream", 1, true),
+                custom_channel_target("target-disabled", &channel_disabled, "upstream", 2, true),
+                custom_channel_target("target-off", &channel_b, "upstream", 3, false),
+            ],
+        );
+        input.display_name = Some("Sticky Model".to_string());
+        input.sticky_mode = Some("prefer_previous_channel".to_string());
+        let route = upsert_model_route(&db, input).expect("route");
+
+        let (key, _) = crate::plugins::api_keys::store::create_api_key(
+            &db,
+            crate::plugins::api_keys::types::CreatePluginApiKeyInput {
+                name: "Scoped Key".to_string(),
+                channel_scope: Some(crate::plugins::api_keys::types::ApiKeyAccessScope::Selected),
+                allowed_channel_ids: Some(vec![channel_a.clone()]),
+                ..Default::default()
+            },
+        )
+        .expect("api key");
+
+        record_test_sticky(
+            &manager,
+            "session-1",
+            "sticky-model",
+            "target-a",
+            &channel_a,
+            "upstream",
+            Some(&key),
+            false,
+        );
+        manager.model_router().record_success_with_meta(
+            Some("expired-session"),
+            "sticky-model",
+            "target-a",
+            Duration::ZERO,
+            StickyRecordMeta::default(),
+        );
+
+        let snapshot = model_router_sticky_snapshot(&manager, None, Some("sticky-model"))
+            .expect("sticky snapshot");
+        assert_eq!(snapshot.sticky_mode, "prefer_previous_channel");
+        assert_eq!(snapshot.sticky_ttl_secs, 1800);
+        assert_eq!(snapshot.total_count, 1);
+        let view = &snapshot.sessions[0];
+        assert_eq!(view.session_key, "session-1");
+        assert_eq!(view.session_source, "x-session-id");
+        assert_eq!(view.model_id, "sticky-model");
+        assert_eq!(view.model_display_name, "Sticky Model");
+        assert_eq!(view.route_id.as_deref(), Some(route.id.as_str()));
+        assert_eq!(view.effective_sticky_mode, "prefer_previous_channel");
+        assert_eq!(view.target_id, "target-a");
+        assert_eq!(view.provider_id, channel_a);
+        assert_eq!(view.provider_name, "Channel A");
+        assert_eq!(view.target_model, "upstream");
+        assert_eq!(view.account_key, None);
+        assert_eq!(view.account_display_name, None);
+        assert_eq!(view.api_key_id.as_deref(), Some(key.id.as_str()));
+        assert_eq!(view.api_key_name.as_deref(), Some("Scoped Key"));
+        assert_eq!(view.hit_count, 0);
+        assert!(view.last_used_at > 0);
+        assert!(view.remaining_secs > 0);
+        // Only target-a2 is enabled, available and allowed by the scoped key.
+        assert_eq!(view.rebind_candidates.len(), 1);
+        let candidate = &view.rebind_candidates[0];
+        assert_eq!(candidate.target_id, "target-a2");
+        assert_eq!(candidate.provider_id, channel_a);
+        assert_eq!(candidate.provider_name, "Channel A");
+        assert_eq!(candidate.target_model, "upstream");
+        assert_eq!(candidate.priority, 1);
+        assert_eq!(candidate.weight, 100);
+        assert!(!candidate.cooling);
+        assert!(!candidate.rate_limit_exhausted);
+
+        // A disabled route cannot be rebound, so it advertises no candidates.
+        set_model_route_enabled(&db, &route.id, false).unwrap();
+        let disabled_snapshot = model_router_sticky_snapshot(&manager, None, None).unwrap();
+        assert!(disabled_snapshot.sessions[0].rebind_candidates.is_empty());
+        set_model_route_enabled(&db, &route.id, true).unwrap();
+
+        // A disabled or deleted API key cannot authorize any rebind candidate.
+        crate::plugins::api_keys::store::set_api_key_enabled(&db, &key.id, false).unwrap();
+        let snapshot = model_router_sticky_snapshot(&manager, None, None).unwrap();
+        assert!(snapshot.sessions[0].rebind_candidates.is_empty());
+        crate::plugins::api_keys::store::delete_api_key(&db, &key.id).unwrap();
+        let snapshot = model_router_sticky_snapshot(&manager, None, None).unwrap();
+        assert!(snapshot.sessions[0].rebind_candidates.is_empty());
+    }
+
+    #[test]
+    fn sticky_snapshot_marks_rate_limit_exhausted_candidates() {
+        let (_root, db, manager) = sticky_test_manager();
+        let limited_config = crate::plugins::channel_rate_limit::ChannelRateLimitConfig {
+            rpm: Some(1),
+            ..Default::default()
+        };
+        let channel_limited = crate::plugins::custom_channels::create_custom_channel(
+            &db,
+            crate::plugins::custom_channels::CustomChannelCreateInput {
+                name: "Limited".to_string(),
+                protocol: "openai-chat".to_string(),
+                base_url: "https://limited.example.com/v1".to_string(),
+                api_key: "sk-limited".to_string(),
+                key_strategy: None,
+                header_overrides: None,
+                body_overrides: None,
+                transform_options: None,
+                endpoints: None,
+                model_protocols: None,
+                tags: None,
+                models: vec![custom_model("upstream", "upstream")],
+                auto_sync_models: None,
+                auto_sync_model_pattern: None,
+                usage_query: None,
+                enabled: Some(true),
+                remark: None,
+                proxy: None,
+                rate_limit: Some(limited_config.clone()),
+            },
+        )
+        .expect("create limited channel")
+        .id;
+        let channel_free = create_test_custom_channel_with_models(
+            &db,
+            "Free",
+            vec![custom_model("upstream", "upstream")],
+        );
+        upsert_model_route(
+            &db,
+            route_input(
+                "rate-limited-model",
+                vec![
+                    custom_channel_target("target-limited", &channel_limited, "upstream", 0, true),
+                    custom_channel_target("target-free", &channel_free, "upstream", 1, true),
+                ],
+            ),
+        )
+        .unwrap();
+        record_test_sticky(
+            &manager,
+            "rate-session",
+            "rate-limited-model",
+            "target-free",
+            &channel_free,
+            "upstream",
+            None,
+            false,
+        );
+        crate::plugins::channel_rate_limit::bump_rate_limit_config_generation();
+        manager
+            .rate_limiter()
+            .try_acquire_rate(
+                &channel_limited,
+                crate::plugins::channel_rate_limit::CHANNEL_SUBJECT_KEY,
+                &limited_config,
+            )
+            .expect("consume the single allowed request");
+
+        let snapshot = model_router_sticky_snapshot(&manager, None, None).unwrap();
+        let view = &snapshot.sessions[0];
+        assert_eq!(view.rebind_candidates.len(), 1);
+        let candidate = &view.rebind_candidates[0];
+        assert_eq!(candidate.target_id, "target-limited");
+        assert!(candidate.rate_limit_exhausted);
+        assert!(!candidate.cooling);
+    }
+
+    #[test]
+    fn model_router_rebind_sticky_session_validates_target_and_api_key_scope() {
+        let (_root, db, manager) = sticky_test_manager();
+        let channel_a = create_test_custom_channel_with_models(
+            &db,
+            "Channel A",
+            vec![custom_model("upstream", "upstream")],
+        );
+        let channel_b = create_test_custom_channel_with_models(
+            &db,
+            "Channel B",
+            vec![custom_model("upstream", "upstream")],
+        );
+        let route = upsert_model_route(
+            &db,
+            route_input(
+                "sticky-model",
+                vec![
+                    custom_channel_target("target-a", &channel_a, "upstream", 0, true),
+                    custom_channel_target("target-b", &channel_b, "upstream", 1, true),
+                ],
+            ),
+        )
+        .unwrap();
+        let (key, _) = crate::plugins::api_keys::store::create_api_key(
+            &db,
+            crate::plugins::api_keys::types::CreatePluginApiKeyInput {
+                name: "Scoped Key".to_string(),
+                channel_scope: Some(crate::plugins::api_keys::types::ApiKeyAccessScope::Selected),
+                allowed_channel_ids: Some(vec![channel_a.clone()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        record_test_sticky(
+            &manager,
+            "session-1",
+            "sticky-model",
+            "target-a",
+            &channel_a,
+            "upstream",
+            Some(&key),
+            false,
+        );
+        let rebind = |session_key: &str, target_id: &str| {
+            model_router_rebind_sticky_session(
+                &manager,
+                None,
+                &ModelRouterStickyRebindInput {
+                    session_key: session_key.to_string(),
+                    model_id: "sticky-model".to_string(),
+                    target_id: target_id.to_string(),
+                },
+            )
+        };
+
+        let denied = rebind("session-1", "target-b").expect_err("scoped key denies channel-b");
+        assert!(denied.contains("not allowed"), "{denied}");
+        let same = rebind("session-1", "target-a").expect_err("same target");
+        assert!(same.contains("already bound"), "{same}");
+        let missing_target = rebind("session-1", "missing").expect_err("missing target");
+        assert!(missing_target.contains("not found"), "{missing_target}");
+        let missing_session = rebind("nope", "target-b").expect_err("missing session");
+        assert!(missing_session.contains("not found"), "{missing_session}");
+        let empty = rebind("  ", "target-b").expect_err("empty session");
+        assert!(empty.contains("cannot be empty"), "{empty}");
+
+        // Route disabled.
+        set_model_route_enabled(&db, &route.id, false).unwrap();
+        let disabled_route = rebind("session-1", "target-a2").expect_err("disabled route");
+        assert!(disabled_route.contains("disabled"), "{disabled_route}");
+        set_model_route_enabled(&db, &route.id, true).unwrap();
+
+        // Target disabled.
+        upsert_model_route(
+            &db,
+            PluginModelRouteUpsertInput {
+                id: Some(route.id.clone()),
+                model_id: "sticky-model".to_string(),
+                targets: Some(vec![
+                    custom_channel_target("target-a", &channel_a, "upstream", 0, true),
+                    custom_channel_target("target-b", &channel_b, "upstream", 1, false),
+                ]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let disabled_target = rebind("session-1", "target-b").expect_err("disabled target");
+        assert!(disabled_target.contains("disabled"), "{disabled_target}");
+
+        // Unavailable channel.
+        upsert_model_route(
+            &db,
+            PluginModelRouteUpsertInput {
+                id: Some(route.id.clone()),
+                model_id: "sticky-model".to_string(),
+                targets: Some(vec![
+                    custom_channel_target("target-a", &channel_a, "upstream", 0, true),
+                    custom_channel_target("target-b", &channel_b, "upstream", 1, true),
+                ]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        set_test_custom_channel_enabled(&db, &channel_b, false);
+        let unavailable = rebind("session-1", "target-b").expect_err("disabled channel");
+        assert!(unavailable.contains("not available"), "{unavailable}");
+        set_test_custom_channel_enabled(&db, &channel_b, true);
+
+        // Disabled API key and deleted API key.
+        crate::plugins::api_keys::store::set_api_key_enabled(&db, &key.id, false).unwrap();
+        let key_disabled = rebind("session-1", "target-b").expect_err("disabled key");
+        assert!(key_disabled.contains("disabled"), "{key_disabled}");
+        crate::plugins::api_keys::store::set_api_key_enabled(&db, &key.id, true).unwrap();
+        crate::plugins::api_keys::store::delete_api_key(&db, &key.id).unwrap();
+        let key_missing = rebind("session-1", "target-b").expect_err("deleted key");
+        assert!(key_missing.contains("not found"), "{key_missing}");
+    }
+
+    #[test]
+    fn model_router_rebind_sticky_session_clears_old_channel_credential_sticky() {
+        let (_root, db, manager) = sticky_test_manager();
+        let channel_a = create_test_custom_channel_with_models(
+            &db,
+            "Channel A",
+            vec![custom_model("upstream", "upstream")],
+        );
+        let channel_b = create_test_custom_channel_with_models(
+            &db,
+            "Channel B",
+            vec![custom_model("upstream", "upstream")],
+        );
+        upsert_model_route(
+            &db,
+            route_input(
+                "sticky-model",
+                vec![
+                    custom_channel_target("target-a", &channel_a, "upstream", 0, true),
+                    custom_channel_target("target-b", &channel_b, "upstream", 1, true),
+                ],
+            ),
+        )
+        .unwrap();
+        record_test_sticky(
+            &manager,
+            "session-1",
+            "sticky-model",
+            "target-a",
+            &channel_a,
+            "upstream",
+            None,
+            false,
+        );
+        manager.gateway().accounts.record_success(
+            &channel_a,
+            super::super::credential_schedule::ChannelScheduleStrategy::Sticky,
+            Some("session-1"),
+            "account-a",
+        );
+        crate::plugins::custom_channels::record_custom_channel_key_success(
+            &channel_a,
+            "sticky",
+            Some("session-1"),
+            "sk-test-channel",
+        );
+
+        let view = model_router_rebind_sticky_session(
+            &manager,
+            None,
+            &ModelRouterStickyRebindInput {
+                session_key: "session-1".to_string(),
+                model_id: "sticky-model".to_string(),
+                target_id: "target-b".to_string(),
+            },
+        )
+        .expect("rebind succeeds");
+        assert_eq!(view.target_id, "target-b");
+        assert_eq!(view.provider_id, channel_b);
+        assert_eq!(view.provider_name, "Channel B");
+        assert_eq!(view.account_key, None);
+        assert_eq!(view.hit_count, 0);
+        assert_eq!(view.session_source, "x-session-id");
+        assert_eq!(view.rebind_candidates.len(), 1);
+        assert_eq!(view.rebind_candidates[0].target_id, "target-a");
+        assert_eq!(view.rebind_candidates[0].provider_name, "Channel A");
+
+        // Both credential-level routers were cleared for the old channel.
+        assert!(
+            !manager
+                .gateway()
+                .accounts
+                .clear_sticky(&channel_a, "session-1"),
+            "plugin account sticky binding must be cleared"
+        );
+        assert!(
+            !crate::plugins::custom_channels::clear_custom_channel_key_sticky(
+                &channel_a,
+                "session-1"
+            ),
+            "custom channel key sticky binding must be cleared"
+        );
+        let entries = manager.model_router().list_sticky_entries(Some("sticky-model"));
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].target_id, "target-b");
+    }
+
+    #[test]
+    fn model_router_delete_and_clear_sticky_sessions_clear_channel_credential_sticky() {
+        let (_root, db, manager) = sticky_test_manager();
+        let channel_a = create_test_custom_channel_with_models(
+            &db,
+            "Channel A",
+            vec![custom_model("upstream", "upstream")],
+        );
+        let channel_b = create_test_custom_channel_with_models(
+            &db,
+            "Channel B",
+            vec![custom_model("upstream", "upstream")],
+        );
+        upsert_model_route(
+            &db,
+            route_input(
+                "model-one",
+                vec![custom_channel_target(
+                    "target-a",
+                    &channel_a,
+                    "upstream",
+                    0,
+                    true,
+                )],
+            ),
+        )
+        .unwrap();
+        upsert_model_route(
+            &db,
+            route_input(
+                "model-two",
+                vec![custom_channel_target(
+                    "target-b",
+                    &channel_b,
+                    "upstream",
+                    0,
+                    true,
+                )],
+            ),
+        )
+        .unwrap();
+        record_test_sticky(
+            &manager,
+            "s1",
+            "model-one",
+            "target-a",
+            &channel_a,
+            "upstream",
+            None,
+            false,
+        );
+        record_test_sticky(
+            &manager,
+            "s2",
+            "model-two",
+            "target-b",
+            &channel_b,
+            "upstream",
+            None,
+            false,
+        );
+        manager.gateway().accounts.record_success(
+            &channel_a,
+            super::super::credential_schedule::ChannelScheduleStrategy::Sticky,
+            Some("s1"),
+            "account-a",
+        );
+        crate::plugins::custom_channels::record_custom_channel_key_success(
+            &channel_a,
+            "sticky",
+            Some("s1"),
+            "sk-test-channel",
+        );
+        manager.gateway().accounts.record_success(
+            &channel_b,
+            super::super::credential_schedule::ChannelScheduleStrategy::Sticky,
+            Some("s2"),
+            "account-b",
+        );
+        crate::plugins::custom_channels::record_custom_channel_key_success(
+            &channel_b,
+            "sticky",
+            Some("s2"),
+            "sk-test-channel",
+        );
+
+        let delete_input = ModelRouterStickySessionKeyInput {
+            session_key: "s1".to_string(),
+            model_id: "model-one".to_string(),
+        };
+        assert!(model_router_delete_sticky_session(&manager, &delete_input).unwrap());
+        assert!(!model_router_delete_sticky_session(&manager, &delete_input).unwrap());
+        assert!(!manager.gateway().accounts.clear_sticky(&channel_a, "s1"));
+        assert!(!crate::plugins::custom_channels::clear_custom_channel_key_sticky(
+            &channel_a,
+            "s1"
+        ));
+
+        assert_eq!(
+            model_router_clear_sticky_sessions(&manager, Some("model-two")).unwrap(),
+            1
+        );
+        assert!(manager
+            .model_router()
+            .list_sticky_entries(None)
+            .is_empty());
+        assert!(!manager.gateway().accounts.clear_sticky(&channel_b, "s2"));
+        assert!(!crate::plugins::custom_channels::clear_custom_channel_key_sticky(
+            &channel_b,
+            "s2"
+        ));
+
+        record_test_sticky(
+            &manager,
+            "s3",
+            "model-one",
+            "target-a",
+            &channel_a,
+            "upstream",
+            None,
+            false,
+        );
+        record_test_sticky(
+            &manager,
+            "s4",
+            "model-two",
+            "target-b",
+            &channel_b,
+            "upstream",
+            None,
+            false,
+        );
+        assert_eq!(model_router_clear_sticky_sessions(&manager, None).unwrap(), 2);
+        assert!(manager
+            .model_router()
+            .list_sticky_entries(None)
+            .is_empty());
     }
 }

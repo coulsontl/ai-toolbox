@@ -5022,7 +5022,10 @@ async fn forward_non_chat_model_router(
     };
     refresh_health_registry(context);
 
-    let session_key = model_router::extract_session_key(&request.headers, &request.body);
+    let (session_key, session_source) =
+        model_router::extract_session_key_with_source(&request.headers, &request.body)
+            .map(|(key, source)| (Some(key), Some(source)))
+            .unwrap_or((None, None));
     let mut condition_context =
         model_router::route_has_enabled_conditions(&route_record).then(|| {
             model_router::ModelRouteEvalContext::from_http_request(
@@ -5534,11 +5537,20 @@ async fn forward_non_chat_model_router(
                     continue;
                 }
                 if !options.disable_health_mutation {
-                    manager.model_router().record_success(
+                    manager.model_router().record_success_with_meta(
                         session_key.as_deref(),
                         &route_record.model_id,
                         &target.id,
                         policy.sticky_ttl(),
+                        model_router::StickyRecordMeta {
+                            provider_id: &target.provider_id,
+                            target_model: &target.target_model,
+                            account_key: response.plugin_account.as_deref(),
+                            session_source: session_source.unwrap_or_default(),
+                            api_key_id: auth_key.map(|key| key.id.as_str()),
+                            api_key_name: auth_key.map(|key| key.name.as_str()),
+                            sticky_hit: sticky_hit.unwrap_or(false),
+                        },
                     );
                     health_changed |= record_health_success(context, &health_key);
                 }

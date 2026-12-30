@@ -948,9 +948,9 @@ test('buildModelRouteTableGridLayout includes visible tracks and shrinks minWidt
   assert.equal(
     full.gridTemplateColumns,
     '24px minmax(140px, 1.15fr) minmax(160px, 1.35fr) minmax(120px, 0.9fr) '
-      + 'minmax(82px, 0.55fr) 48px 72px',
+      + 'minmax(82px, 0.55fr) 48px 104px',
   );
-  assert.equal(full.minWidth, 730);
+  assert.equal(full.minWidth, 762);
 
   const compact = buildModelRouteTableGridLayout({
     ...DEFAULT_MODEL_ROUTE_COLUMN_VISIBILITY,
@@ -959,9 +959,9 @@ test('buildModelRouteTableGridLayout includes visible tracks and shrinks minWidt
   });
   assert.equal(
     compact.gridTemplateColumns,
-    '24px minmax(140px, 1.15fr) minmax(120px, 0.9fr) minmax(82px, 0.55fr) 72px',
+    '24px minmax(140px, 1.15fr) minmax(120px, 0.9fr) minmax(82px, 0.55fr) 104px',
   );
-  assert.equal(compact.minWidth, 24 + 140 + 120 + 82 + 72 + 24 + 4 * 10);
+  assert.equal(compact.minWidth, 24 + 140 + 120 + 82 + 104 + 24 + 4 * 10);
   assert.ok(compact.minWidth < full.minWidth);
 
   const minimal = buildModelRouteTableGridLayout({
@@ -970,8 +970,8 @@ test('buildModelRouteTableGridLayout includes visible tracks and shrinks minWidt
     associatedChannels: false,
     enabled: false,
   });
-  assert.equal(minimal.gridTemplateColumns, '24px minmax(140px, 1.15fr) 72px');
-  assert.equal(minimal.minWidth, 24 + 140 + 72 + 24 + 2 * 10);
+  assert.equal(minimal.gridTemplateColumns, '24px minmax(140px, 1.15fr) 104px');
+  assert.equal(minimal.minWidth, 24 + 140 + 104 + 24 + 2 * 10);
   assert.ok(minimal.minWidth < compact.minWidth);
 });
 

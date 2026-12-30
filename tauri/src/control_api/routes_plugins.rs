@@ -84,7 +84,8 @@ pub async fn dispatch(
         return super::routes_plugins_personas::dispatch(context, method, segments, &body).await;
     }
     if super::routes_plugins_routing::is_routing_route(segments) {
-        return super::routes_plugins_routing::dispatch(context, method, segments, &body).await;
+        return super::routes_plugins_routing::dispatch(context, method, segments, query, &body)
+            .await;
     }
     if super::routes_plugins_readers::is_reader_route(segments) {
         return super::routes_plugins_readers::dispatch(context, method, segments, query, &body)
@@ -2272,6 +2273,10 @@ mod tests {
             vec!["plugins", "model-routes"],
             vec!["plugins", "model-routes", "route-1", "enable"],
             vec!["plugins", "model-router", "settings"],
+            vec!["plugins", "model-router", "sticky"],
+            vec!["plugins", "model-router", "sticky", "rebind"],
+            vec!["plugins", "model-router", "sticky", "delete"],
+            vec!["plugins", "model-router", "sticky", "clear"],
             vec!["plugins", "custom-channels"],
             vec!["plugins", "custom-channels", "custom-1", "test"],
         ] {

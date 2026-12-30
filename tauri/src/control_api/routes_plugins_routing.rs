@@ -17,6 +17,8 @@
 //! - A write body containing `***` is rejected before approval so a masked
 //!   read cannot be echoed back into storage.
 
+use std::collections::HashMap;
+
 use hyper::Method;
 use serde_json::{json, Map, Value};
 use crate::host::Manager;
@@ -24,7 +26,7 @@ use crate::host::Manager;
 use super::approval::RiskLevel;
 use super::error::{ApiError, ApiResult};
 use super::redact::{contains_redacted, is_secret_header_name, REDACTED};
-use super::routes::{approve_write, redacted};
+use super::routes::{approve_write, redacted, reject_unknown_fields};
 use super::ServerContext;
 use crate::plugins::channel_usage::{
     self, DetectCustomChannelUsageInput, RefreshCustomChannelUsageInput,
@@ -36,7 +38,8 @@ use crate::plugins::custom_channels::{
     TestCustomChannelModelInput,
 };
 use crate::plugins::model_router::{
-    self, PluginModelRouteImportItem, PluginModelRouteRecord, PluginModelRouteUpsertInput,
+    self, ModelRouterStickyRebindInput, ModelRouterStickySessionKeyInput,
+    PluginModelRouteImportItem, PluginModelRouteRecord, PluginModelRouteUpsertInput,
     PluginModelRouterSettings, PluginModelRouterSettingsInput,
 };
 use crate::plugins::model_router_conditions::{normalize_target_when, ModelRouteTargetWhen};
@@ -56,11 +59,14 @@ pub async fn dispatch(
     context: &ServerContext,
     method: &Method,
     segments: &[String],
+    query: &HashMap<String, String>,
     body: &Value,
 ) -> ApiResult<Value> {
     match segments.get(1).map(String::as_str) {
         Some("model-routes") => model_routes(context, method, segments, body).await,
-        Some("model-router") => model_router_settings(context, method, segments, body).await,
+        Some("model-router") => {
+            model_router_routes(context, method, segments, query, body).await
+        }
         Some("custom-channels") => custom_channels_routes(context, method, segments, body).await,
         _ => Err(ApiError::not_found(format!(
             "Unknown plugin route '/{}'",
@@ -383,13 +389,61 @@ fn parse_import_request(body: &Value) -> ApiResult<(Vec<PluginModelRouteImportIt
     Ok((items, merge_existing))
 }
 
-// ---- Model router settings --------------------------------------------------
+// ---- Model router settings & sticky sessions -------------------------------
 
 fn is_model_router_settings_path(segments: &[String]) -> bool {
     segments.len() == 3
         && segments.first().map(String::as_str) == Some("plugins")
         && segments.get(1).map(String::as_str) == Some("model-router")
         && segments.get(2).map(String::as_str) == Some("settings")
+}
+
+fn is_model_router_sticky_path(segments: &[String]) -> bool {
+    segments.len() == 3
+        && segments.first().map(String::as_str) == Some("plugins")
+        && segments.get(1).map(String::as_str) == Some("model-router")
+        && segments.get(2).map(String::as_str) == Some("sticky")
+}
+
+fn is_model_router_sticky_action_path(segments: &[String]) -> bool {
+    segments.len() == 4
+        && segments.first().map(String::as_str) == Some("plugins")
+        && segments.get(1).map(String::as_str) == Some("model-router")
+        && segments.get(2).map(String::as_str) == Some("sticky")
+        && matches!(
+            segments.get(3).map(String::as_str),
+            Some("rebind") | Some("delete") | Some("clear")
+        )
+}
+
+async fn model_router_routes(
+    context: &ServerContext,
+    method: &Method,
+    segments: &[String],
+    query: &HashMap<String, String>,
+    body: &Value,
+) -> ApiResult<Value> {
+    if is_model_router_settings_path(segments) {
+        return model_router_settings(context, method, segments, body).await;
+    }
+    if is_model_router_sticky_path(segments) {
+        if method != &Method::GET {
+            return Err(routing_route_error(method, segments));
+        }
+        return list_sticky_sessions(context, query);
+    }
+    if is_model_router_sticky_action_path(segments) {
+        return match (method, segments.get(3).map(String::as_str)) {
+            (&Method::POST, Some("rebind")) => rebind_sticky_session(context, body).await,
+            (&Method::POST, Some("delete")) => delete_sticky_session(context, body).await,
+            (&Method::POST, Some("clear")) => clear_sticky_sessions(context, body).await,
+            _ => Err(routing_route_error(method, segments)),
+        };
+    }
+    Err(ApiError::not_found(format!(
+        "Unknown plugin routing path '/{}'",
+        segments.join("/")
+    )))
 }
 
 async fn model_router_settings(
@@ -482,6 +536,318 @@ fn parse_router_settings_input(
         ));
     }
     Ok(input)
+}
+
+// ---- Model router sticky sessions -------------------------------------------
+
+const STICKY_QUERY_PARAMS: [&str; 2] = ["modelId", "model"];
+
+/// `GET /v1/plugins/model-router/sticky` (L0): read-only snapshot of live
+/// sticky sessions, optionally filtered to one public model id.
+fn list_sticky_sessions(
+    context: &ServerContext,
+    query: &HashMap<String, String>,
+) -> ApiResult<Value> {
+    let model_id = parse_sticky_query(query)?;
+    let snapshot = model_router::plugins_model_router_list_sticky_sessions(
+        manager_state(context),
+        gateway_state(context),
+        model_id,
+    )
+    .map_err(ApiError::from)?;
+    Ok(redacted(serde_json::to_value(snapshot)?))
+}
+
+fn parse_sticky_query(query: &HashMap<String, String>) -> ApiResult<Option<String>> {
+    for key in query.keys() {
+        if !STICKY_QUERY_PARAMS.contains(&key.as_str()) {
+            return Err(ApiError::bad_request(format!(
+                "Unknown sticky session query parameter '{key}'; only modelId is accepted"
+            )));
+        }
+    }
+    let model_id = optional_sticky_query_value(query, "modelId")?;
+    let model_alias = optional_sticky_query_value(query, "model")?;
+    match (model_id, model_alias) {
+        (Some(model_id), Some(model_alias)) if model_id != model_alias => {
+            Err(ApiError::bad_request(
+                "'modelId' and 'model' must match when both are provided",
+            ))
+        }
+        (Some(model_id), _) => Ok(Some(model_id)),
+        (None, model_alias) => Ok(model_alias),
+    }
+}
+
+fn optional_sticky_query_value(
+    query: &HashMap<String, String>,
+    key: &str,
+) -> ApiResult<Option<String>> {
+    match query.get(key) {
+        None => Ok(None),
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(ApiError::bad_request(format!(
+                    "'{key}' must not be empty"
+                )));
+            }
+            Ok(Some(trimmed.to_string()))
+        }
+    }
+}
+
+/// `POST /v1/plugins/model-router/sticky/rebind` (L1).
+///
+/// The body is validated and the target binding is pre-checked before approval
+/// so a typo in the session key, model id, target id or a key permission
+/// violation never opens a desktop prompt. The write itself still goes through
+/// `plugins_model_router_rebind_sticky_session`.
+async fn rebind_sticky_session(context: &ServerContext, body: &Value) -> ApiResult<Value> {
+    let input = parse_sticky_rebind_body(body)?;
+    validate_sticky_rebind_target(context, &input)?;
+    approve_write(
+        context,
+        RiskLevel::L1,
+        "plugin.model_router.sticky_rebind",
+        format!(
+            "Rebind model router sticky session for model '{}'",
+            input.model_id
+        ),
+        Some(input.model_id.clone()),
+        false,
+    )
+    .await?;
+    let view = model_router::plugins_model_router_rebind_sticky_session(
+        manager_state(context),
+        gateway_state(context),
+        input,
+    )
+    .map_err(command_error)?;
+    Ok(redacted(serde_json::to_value(view)?))
+}
+
+fn parse_sticky_rebind_body(body: &Value) -> ApiResult<ModelRouterStickyRebindInput> {
+    let object = body
+        .as_object()
+        .ok_or_else(|| ApiError::bad_request("Request body must be a JSON object"))?;
+    reject_unknown_fields(
+        object,
+        &["sessionKey", "modelId", "targetId"],
+        "sticky session rebind",
+    )?;
+    Ok(ModelRouterStickyRebindInput {
+        session_key: required_sticky_string(object, "sessionKey")?,
+        model_id: required_sticky_string(object, "modelId")?,
+        target_id: required_sticky_string(object, "targetId")?,
+    })
+}
+
+/// Pre-approval validation for `sticky/rebind`: the live binding, route, target
+/// and (when the binding came through a plugin API key) the key permission must
+/// all be valid before a desktop prompt appears.
+fn validate_sticky_rebind_target(
+    context: &ServerContext,
+    input: &ModelRouterStickyRebindInput,
+) -> ApiResult<()> {
+    let snapshot = model_router::plugins_model_router_list_sticky_sessions(
+        manager_state(context),
+        gateway_state(context),
+        Some(input.model_id.clone()),
+    )
+    .map_err(ApiError::from)?;
+    let current = snapshot
+        .sessions
+        .into_iter()
+        .find(|session| session.session_key == input.session_key)
+        .ok_or_else(|| {
+            ApiError::not_found(format!(
+                "Sticky session for model '{}' and session '{}' was not found",
+                input.model_id, input.session_key
+            ))
+        })?;
+    let manager = manager_state(context);
+    let route = model_router::get_model_route_by_model_id(manager.db(), &input.model_id)
+        .map_err(ApiError::from)?
+        .ok_or_else(|| {
+            ApiError::not_found(format!(
+                "Model route '{}' was not found",
+                input.model_id
+            ))
+        })?;
+    let target_provider_id =
+        validate_sticky_rebind_route(&route, &current.target_id, input)?;
+    if let Some(key_id) = current
+        .api_key_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        let record = crate::plugins::api_keys::store::get_api_key(manager.db(), key_id)
+            .map_err(ApiError::from)?
+            .ok_or_else(|| ApiError::not_found(format!("API key '{key_id}' was not found")))?;
+        validate_sticky_rebind_api_key(&record, &target_provider_id, key_id)?;
+    }
+    Ok(())
+}
+
+/// Pure route/target checks shared with tests; returns the target provider id.
+fn validate_sticky_rebind_route(
+    route: &PluginModelRouteRecord,
+    current_target_id: &str,
+    input: &ModelRouterStickyRebindInput,
+) -> ApiResult<String> {
+    if !route.enabled {
+        return Err(ApiError::bad_request(format!(
+            "Model route '{}' is disabled",
+            route.model_id
+        )));
+    }
+    let Some(target) = route
+        .targets
+        .iter()
+        .find(|target| target.id.trim() == input.target_id)
+    else {
+        return Err(ApiError::not_found(format!(
+            "Model route target '{}' was not found",
+            input.target_id
+        )));
+    };
+    if !target.enabled {
+        return Err(ApiError::bad_request(format!(
+            "Model route target '{}' is disabled",
+            input.target_id
+        )));
+    }
+    if target.id.trim() == current_target_id.trim() {
+        return Err(ApiError::bad_request(format!(
+            "Sticky session is already bound to target '{}'",
+            input.target_id
+        )));
+    }
+    Ok(target.provider_id.clone())
+}
+
+fn validate_sticky_rebind_api_key(
+    record: &crate::plugins::api_keys::types::PluginApiKeyRecord,
+    target_provider_id: &str,
+    key_id: &str,
+) -> ApiResult<()> {
+    if !record.enabled {
+        return Err(ApiError::bad_request(format!(
+            "API key '{key_id}' is disabled"
+        )));
+    }
+    if !record.allows_channel(target_provider_id) {
+        return Err(ApiError::bad_request(format!(
+            "API key '{key_id}' is not allowed to use channel '{}'",
+            target_provider_id.trim()
+        )));
+    }
+    Ok(())
+}
+
+/// `POST /v1/plugins/model-router/sticky/delete` (L1).
+async fn delete_sticky_session(context: &ServerContext, body: &Value) -> ApiResult<Value> {
+    let input = parse_sticky_delete_body(body)?;
+    approve_write(
+        context,
+        RiskLevel::L1,
+        "plugin.model_router.sticky_delete",
+        format!(
+            "Remove model router sticky session for model '{}'",
+            input.model_id
+        ),
+        Some(input.model_id.clone()),
+        false,
+    )
+    .await?;
+    let removed = model_router::plugins_model_router_delete_sticky_session(
+        manager_state(context),
+        input,
+    )
+    .map_err(command_error)?;
+    Ok(redacted(json!({ "removed": removed })))
+}
+
+fn parse_sticky_delete_body(body: &Value) -> ApiResult<ModelRouterStickySessionKeyInput> {
+    let object = body
+        .as_object()
+        .ok_or_else(|| ApiError::bad_request("Request body must be a JSON object"))?;
+    reject_unknown_fields(
+        object,
+        &["sessionKey", "modelId"],
+        "sticky session delete",
+    )?;
+    Ok(ModelRouterStickySessionKeyInput {
+        session_key: required_sticky_string(object, "sessionKey")?,
+        model_id: required_sticky_string(object, "modelId")?,
+    })
+}
+
+/// `POST /v1/plugins/model-router/sticky/clear` (L1).
+async fn clear_sticky_sessions(context: &ServerContext, body: &Value) -> ApiResult<Value> {
+    let model_id = parse_sticky_clear_body(body)?;
+    let summary = match &model_id {
+        Some(model_id) => {
+            format!("Clear model router sticky sessions for model '{model_id}'")
+        }
+        None => "Clear all model router sticky sessions".to_string(),
+    };
+    approve_write(
+        context,
+        RiskLevel::L1,
+        "plugin.model_router.sticky_clear",
+        summary,
+        model_id.clone(),
+        false,
+    )
+    .await?;
+    let cleared = model_router::plugins_model_router_clear_sticky_sessions(
+        manager_state(context),
+        model_id.clone(),
+    )
+    .map_err(command_error)?;
+    Ok(redacted(json!({ "cleared": cleared, "modelId": model_id })))
+}
+
+fn parse_sticky_clear_body(body: &Value) -> ApiResult<Option<String>> {
+    let object = match body {
+        Value::Null => return Ok(None),
+        Value::Object(object) => object,
+        _ => return Err(ApiError::bad_request("Request body must be a JSON object")),
+    };
+    reject_unknown_fields(object, &["modelId"], "sticky session clear")?;
+    match object.get("modelId") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(ApiError::bad_request("'modelId' must not be empty"));
+            }
+            Ok(Some(trimmed.to_string()))
+        }
+        Some(_) => Err(ApiError::bad_request("'modelId' must be a string or null")),
+    }
+}
+
+fn required_sticky_string(object: &Map<String, Value>, key: &str) -> ApiResult<String> {
+    match object.get(key) {
+        Some(Value::String(value)) => {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                Err(ApiError::bad_request(format!(
+                    "'{key}' must not be empty"
+                )))
+            } else {
+                Ok(trimmed.to_string())
+            }
+        }
+        Some(_) => Err(ApiError::bad_request(format!(
+            "'{key}' must be a non-empty string"
+        ))),
+        None => Err(ApiError::bad_request(format!("'{key}' is required"))),
+    }
 }
 
 // ---- Custom channels --------------------------------------------------------
@@ -1494,6 +1860,11 @@ pub(crate) fn command_error(message: String) -> ApiError {
         "usage query mode",
         "path configuration",
         "no active api key",
+        // model_router sticky-session rebind validation.
+        "is disabled",
+        "is already bound",
+        "is not available",
+        "is not allowed to use channel",
     ]
     .iter()
     .any(|needle| lowered.contains(needle));
@@ -1513,6 +1884,8 @@ fn is_known_routing_path(segments: &[String]) -> bool {
             | ["plugins", "model-routes", _, "enable" | "disable"]
             | ["plugins", "model-routes", _, "targets", _, "when"]
             | ["plugins", "model-router", "settings"]
+            | ["plugins", "model-router", "sticky"]
+            | ["plugins", "model-router", "sticky", "rebind" | "delete" | "clear"]
             | ["plugins", "custom-channels"]
             | ["plugins", "custom-channels", _]
             | [
@@ -3332,5 +3705,355 @@ mod tests {
         .expect("create custom channel");
         let found = require_custom_channel_record(&db, &created.id).expect("existing channel");
         assert_eq!(found.id, created.id);
+    }
+
+    #[test]
+    fn sticky_routes_are_reserved_and_method_checked() {
+        for parts in [
+            vec!["plugins", "model-router", "sticky"],
+            vec!["plugins", "model-router", "sticky", "rebind"],
+            vec!["plugins", "model-router", "sticky", "delete"],
+            vec!["plugins", "model-router", "sticky", "clear"],
+        ] {
+            let path = segments(&parts);
+            assert!(is_routing_route(&path), "/{} must stay reserved", parts.join("/"));
+            assert!(is_known_routing_path(&path), "/{} must be known", parts.join("/"));
+            assert_eq!(
+                routing_route_error(&Method::GET, &path).status,
+                405,
+                "/{} must report 405 on a wrong method",
+                parts.join("/")
+            );
+            let error = routing_route_error(&Method::DELETE, &path);
+            assert_eq!(error.code, "method_not_allowed");
+        }
+        assert!(is_model_router_sticky_path(&segments(&[
+            "plugins",
+            "model-router",
+            "sticky"
+        ])));
+        assert!(!is_model_router_sticky_path(&segments(&[
+            "plugins",
+            "model-router",
+            "sticky",
+            "rebind"
+        ])));
+        for action in ["rebind", "delete", "clear"] {
+            assert!(is_model_router_sticky_action_path(&segments(&[
+                "plugins",
+                "model-router",
+                "sticky",
+                action
+            ])));
+        }
+        for parts in [
+            vec!["plugins", "model-router", "sticky", "bogus"],
+            vec!["plugins", "model-router", "sticky", "rebind", "extra"],
+            vec!["plugins", "model-router", "sticky", "clear", "extra"],
+            vec!["plugins", "model-router", "sticky", "settings"],
+        ] {
+            let error = routing_route_error(&Method::POST, &segments(&parts));
+            assert_eq!(error.status, 404, "/{} must be 404", parts.join("/"));
+        }
+    }
+
+    #[test]
+    fn sticky_query_and_body_parsers_are_strict() {
+        let query = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
+            pairs
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect()
+        };
+
+        assert_eq!(parse_sticky_query(&query(&[])).unwrap(), None);
+        assert_eq!(
+            parse_sticky_query(&query(&[("modelId", " smart-model ")])).unwrap(),
+            Some("smart-model".to_string())
+        );
+        assert_eq!(
+            parse_sticky_query(&query(&[("model", "smart-model")])).unwrap(),
+            Some("smart-model".to_string())
+        );
+        assert_eq!(
+            parse_sticky_query(&query(&[
+                ("modelId", "smart-model"),
+                ("model", "smart-model")
+            ]))
+            .unwrap(),
+            Some("smart-model".to_string())
+        );
+        for bad in [
+            query(&[("modelId", "")]),
+            query(&[("modelId", "   ")]),
+            query(&[("model", "")]),
+            query(&[("modelId", "a"), ("model", "b")]),
+            query(&[("unknown", "x")]),
+            query(&[("modelId", "m"), ("extra", "1")]),
+        ] {
+            assert_eq!(
+                parse_sticky_query(&bad).unwrap_err().status,
+                400,
+                "{bad:?}"
+            );
+        }
+
+        let rebind = parse_sticky_rebind_body(&json!({
+            "sessionKey": " session-1 ",
+            "modelId": " smart-model ",
+            "targetId": " target-a ",
+        }))
+        .unwrap();
+        assert_eq!(rebind.session_key, "session-1");
+        assert_eq!(rebind.model_id, "smart-model");
+        assert_eq!(rebind.target_id, "target-a");
+        for body in [
+            json!([]),
+            json!("body"),
+            json!({}),
+            json!({"sessionKey": "s", "modelId": "m"}),
+            json!({"sessionKey": "s", "modelId": "m", "targetId": "t", "extra": true}),
+            json!({"sessionKey": "", "modelId": "m", "targetId": "t"}),
+            json!({"sessionKey": "  ", "modelId": "m", "targetId": "t"}),
+            json!({"sessionKey": "s", "modelId": 1, "targetId": "t"}),
+            json!({"sessionKey": "s", "modelId": "m", "targetId": null}),
+        ] {
+            assert_eq!(
+                parse_sticky_rebind_body(&body).unwrap_err().status,
+                400,
+                "{body}"
+            );
+        }
+
+        let delete = parse_sticky_delete_body(&json!({
+            "sessionKey": "session-1",
+            "modelId": "smart-model",
+        }))
+        .unwrap();
+        assert_eq!(delete.session_key, "session-1");
+        assert_eq!(delete.model_id, "smart-model");
+        for body in [
+            json!([]),
+            json!({}),
+            json!({"sessionKey": "s"}),
+            json!({"sessionKey": "s", "modelId": "m", "targetId": "t"}),
+            json!({"sessionKey": "", "modelId": "m"}),
+            json!({"sessionKey": "s", "modelId": " "}),
+            json!({"sessionKey": 1, "modelId": "m"}),
+        ] {
+            assert_eq!(
+                parse_sticky_delete_body(&body).unwrap_err().status,
+                400,
+                "{body}"
+            );
+        }
+
+        assert_eq!(parse_sticky_clear_body(&Value::Null).unwrap(), None);
+        assert_eq!(parse_sticky_clear_body(&json!({})).unwrap(), None);
+        assert_eq!(
+            parse_sticky_clear_body(&json!({"modelId": null})).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_sticky_clear_body(&json!({"modelId": " smart-model "})).unwrap(),
+            Some("smart-model".to_string())
+        );
+        for body in [
+            json!([]),
+            json!("model"),
+            json!({"unknown": true}),
+            json!({"modelId": ""}),
+            json!({"modelId": "  "}),
+            json!({"modelId": 42}),
+            json!({"modelId": true}),
+            json!({"modelId": "m", "extra": true}),
+        ] {
+            assert_eq!(
+                parse_sticky_clear_body(&body).unwrap_err().status,
+                400,
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn sticky_rebind_precheck_validates_route_target_and_api_key() {
+        let db = crate::db::SqliteDbState::in_memory_for_test().expect("in-memory database");
+        let route = model_router::upsert_model_route(
+            &db,
+            parse_json_input(
+                &json!({
+                    "modelId": "sticky-model",
+                    "targets": [
+                        {"providerId": "channel-a", "targetModel": "vendor-a"},
+                        {"providerId": "channel-b", "targetModel": "vendor-b"},
+                    ],
+                }),
+                "model route",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let first_target = route.targets[0].id.clone();
+        let second_target = route.targets[1].id.clone();
+        let input = ModelRouterStickyRebindInput {
+            session_key: "session-1".to_string(),
+            model_id: "sticky-model".to_string(),
+            target_id: second_target.clone(),
+        };
+
+        assert_eq!(
+            validate_sticky_rebind_route(&route, &first_target, &input).unwrap(),
+            "channel-b"
+        );
+
+        let same_target = ModelRouterStickyRebindInput {
+            target_id: first_target.clone(),
+            ..input.clone()
+        };
+        assert_eq!(
+            validate_sticky_rebind_route(&route, &first_target, &same_target)
+                .unwrap_err()
+                .status,
+            400
+        );
+
+        let missing_target = ModelRouterStickyRebindInput {
+            target_id: "missing-target".to_string(),
+            ..input.clone()
+        };
+        assert_eq!(
+            validate_sticky_rebind_route(&route, &first_target, &missing_target)
+                .unwrap_err()
+                .status,
+            404
+        );
+
+        let mut disabled_route = route.clone();
+        disabled_route.enabled = false;
+        assert_eq!(
+            validate_sticky_rebind_route(&disabled_route, &first_target, &input)
+                .unwrap_err()
+                .status,
+            400
+        );
+
+        let mut disabled_target = route.clone();
+        disabled_target.targets[1].enabled = false;
+        assert_eq!(
+            validate_sticky_rebind_route(&disabled_target, &first_target, &input)
+                .unwrap_err()
+                .status,
+            400
+        );
+
+        let mut key: crate::plugins::api_keys::types::PluginApiKeyRecord =
+            serde_json::from_value(json!({
+                "id": "key-1",
+                "name": "Demo",
+                "key": "sk-demo-key",
+            }))
+            .unwrap();
+        assert!(validate_sticky_rebind_api_key(&key, "channel-b", "key-1").is_ok());
+
+        key.allowed_channel_ids = vec!["channel-a".to_string()];
+        assert_eq!(
+            validate_sticky_rebind_api_key(&key, "channel-b", "key-1")
+                .unwrap_err()
+                .status,
+            400
+        );
+        assert!(validate_sticky_rebind_api_key(&key, "channel-a", "key-1").is_ok());
+
+        key.enabled = false;
+        assert_eq!(
+            validate_sticky_rebind_api_key(&key, "channel-a", "key-1")
+                .unwrap_err()
+                .status,
+            400
+        );
+    }
+
+    #[test]
+    fn sticky_session_responses_keep_display_metadata_and_mask_credentials() {
+        let view = model_router::ModelRouterStickySessionView {
+            session_key: "session-0123456789abcdef0123456789abcdef".to_string(),
+            session_source: "header".to_string(),
+            model_id: "smart-model".to_string(),
+            model_display_name: "Smart Model".to_string(),
+            route_id: Some("route-1".to_string()),
+            effective_sticky_mode: "prefer_previous_channel".to_string(),
+            target_id: "target-a".to_string(),
+            provider_id: "custom-demo".to_string(),
+            provider_name: "Demo Channel".to_string(),
+            target_model: "vendor-a".to_string(),
+            account_key: Some("account-0123456789abcdef0123456789abcdef".to_string()),
+            account_display_name: Some("Primary Account".to_string()),
+            api_key_id: Some("key-1".to_string()),
+            api_key_name: Some("Primary Gateway Key".to_string()),
+            hit_count: 3,
+            last_used_at: 1_700_000_000,
+            remaining_secs: 1200,
+            rebind_candidates: vec![model_router::ModelRouterStickyRebindCandidate {
+                target_id: "target-b".to_string(),
+                provider_id: "custom-b".to_string(),
+                provider_name: "Backup Channel".to_string(),
+                target_model: "vendor-b".to_string(),
+                priority: 1,
+                weight: 100,
+                cooling: false,
+                rate_limit_exhausted: false,
+            }],
+        };
+        let snapshot = redacted(json!({
+            "stickyMode": "prefer_previous_channel",
+            "stickyTtlSecs": 1800,
+            "totalCount": 1,
+            "sessions": [serde_json::to_value(view).unwrap()],
+        }));
+
+        assert_eq!(
+            snapshot["sessions"][0]["sessionKey"],
+            "session-0123456789abcdef0123456789abcdef"
+        );
+        assert_eq!(
+            snapshot["sessions"][0]["accountKey"],
+            "account-0123456789abcdef0123456789abcdef"
+        );
+        assert_eq!(snapshot["sessions"][0]["apiKeyId"], "key-1");
+        assert_eq!(
+            snapshot["sessions"][0]["apiKeyName"],
+            "Primary Gateway Key"
+        );
+        assert_eq!(
+            snapshot["sessions"][0]["rebindCandidates"][0]["targetId"],
+            "target-b"
+        );
+        assert_eq!(
+            snapshot["sessions"][0]["rebindCandidates"][0]["providerName"],
+            "Backup Channel"
+        );
+
+        // Real credentials in the same payload are still masked at the boundary.
+        let mixed = redacted(json!({
+            "sessions": snapshot["sessions"].clone(),
+            "apiKey": "sk-real-secret",
+            "secretKey": "sk-atb-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcd",
+            "accessToken": "tok-real-secret",
+            "sessionToken": "sess-token-secret",
+        }));
+        assert_eq!(mixed["apiKey"], "***");
+        assert_eq!(mixed["secretKey"], "***");
+        assert_eq!(mixed["accessToken"], "***");
+        assert_eq!(mixed["sessionToken"], "***");
+        let text = mixed.to_string();
+        for secret in [
+            "sk-real-secret",
+            "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789",
+            "tok-real-secret",
+            "sess-token-secret",
+        ] {
+            assert!(!text.contains(secret), "'{secret}' leaked in {text}");
+        }
     }
 }

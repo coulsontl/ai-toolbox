@@ -3724,6 +3724,106 @@ fn model_router_sticky_hit_is_recorded_on_the_attempt() {
 }
 
 #[test]
+fn model_router_records_sticky_session_metadata_on_success() {
+    let (_dir, db, context) = setup(vec![provider_row("channel-a"), provider_row("channel-b")]);
+    install_route_with_sticky_mode(
+        &db,
+        "smart-model",
+        "failover",
+        "prefer_previous_channel",
+        vec![
+            target_with_id("target-a", "channel-a", 100, 0),
+            target_with_id("target-b", "channel-b", 100, 1),
+        ],
+    );
+    enable_plugin_api_key_auth(&db, &context);
+    let (key_id, secret) =
+        create_test_plugin_key(&db, "Sticky Meta Key", &["channel-a", "channel-b"], true);
+    let manager = context.plugin_manager.as_ref().expect("plugin manager");
+    manager
+        .api_keys()
+        .refresh(&db)
+        .expect("refresh plugin API keys");
+    let _guard = install_test_sender(|provider_id, upstream_model_id, _protocol, _base_url| {
+        Box::pin(async move {
+            let mut response = ok_response(&provider_id, &upstream_model_id);
+            response.plugin_account = Some(format!("{provider_id}#account"));
+            Ok(response)
+        })
+    });
+
+    let request = with_api_key(chat_request(Some("sticky-meta-session")), &secret);
+    let first = crate::host::async_runtime::block_on(route_request(&request, &context));
+    assert_eq!(first.status_code, 200);
+    assert_eq!(first.provider_id.as_deref(), Some("channel-a"));
+
+    let entries = manager.model_router().list_sticky_entries(Some("smart-model"));
+    assert_eq!(entries.len(), 1);
+    let entry = &entries[0];
+    assert_eq!(entry.session_key, "sticky-meta-session");
+    assert_eq!(entry.session_source, "x-session-id");
+    assert_eq!(entry.target_id, "target-a");
+    assert_eq!(entry.provider_id, "channel-a");
+    assert_eq!(entry.target_model, "vendor-model");
+    assert_eq!(entry.account_key.as_deref(), Some("channel-a#account"));
+    assert_eq!(entry.api_key_id.as_deref(), Some(key_id.as_str()));
+    assert_eq!(entry.api_key_name.as_deref(), Some("Sticky Meta Key"));
+    assert_eq!(entry.hit_count, 0);
+    assert!(entry.last_used_at > 0);
+    assert!(entry.remaining_secs > 0);
+
+    let second = crate::host::async_runtime::block_on(route_request(&request, &context));
+    assert_eq!(second.status_code, 200);
+    assert_eq!(second.provider_id.as_deref(), Some("channel-a"));
+    let entries = manager.model_router().list_sticky_entries(Some("smart-model"));
+    assert_eq!(entries[0].hit_count, 1);
+
+    // Body `prompt_cache_key` records its own source; a header still wins when
+    // both are present.
+    let body = chat_body(json!({
+        "model": "smart-model",
+        "prompt_cache_key": "cache-session",
+        "messages": [{"role": "user", "content": "hi"}],
+    }));
+    let body_request = with_api_key(
+        debug_request("POST", "/plugin/model-router/v1/chat/completions", &body),
+        &secret,
+    );
+    let third = crate::host::async_runtime::block_on(route_request(&body_request, &context));
+    assert_eq!(third.status_code, 200);
+    let entries = manager.model_router().list_sticky_entries(Some("smart-model"));
+    let body_entry = entries
+        .iter()
+        .find(|entry| entry.session_key == "cache-session")
+        .expect("body session entry");
+    assert_eq!(body_entry.session_source, "prompt_cache_key");
+
+    let mut header_request = with_api_key(
+        debug_request(
+            "POST",
+            "/plugin/model-router/v1/chat/completions",
+            &chat_body(json!({
+                "model": "smart-model",
+                "prompt_cache_key": "ignored-cache-session",
+                "messages": [{"role": "user", "content": "hi"}],
+            })),
+        ),
+        &secret,
+    );
+    header_request
+        .headers
+        .push(("x-magpie-session".to_string(), "header-session".to_string()));
+    let fourth = crate::host::async_runtime::block_on(route_request(&header_request, &context));
+    assert_eq!(fourth.status_code, 200);
+    let entries = manager.model_router().list_sticky_entries(Some("smart-model"));
+    let header_entry = entries
+        .iter()
+        .find(|entry| entry.session_key == "header-session")
+        .expect("header session entry");
+    assert_eq!(header_entry.session_source, "x-magpie-session");
+}
+
+#[test]
 fn model_router_transport_failure_then_success_records_both_attempts() {
     let (_dir, db, context) = setup(vec![provider_row("channel-a"), provider_row("channel-b")]);
     install_route(

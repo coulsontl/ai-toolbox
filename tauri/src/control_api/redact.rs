@@ -202,6 +202,11 @@ fn is_secret_key(key: &str, value: &Value) -> bool {
         // Search source identifiers (`<pluginId>:<searchId>`) can exceed the
         // generic `*key` length heuristic; they are names, not credentials.
         || normalized == "sourcekey"
+        // Model-router sticky-session views expose session/account identifiers
+        // that the management UI uses to target rebind/delete actions; they
+        // are display metadata, not credentials.
+        || normalized == "sessionkey"
+        || normalized == "accountkey"
     {
         return false;
     }
@@ -1477,6 +1482,49 @@ mod tests {
         // their placeholder tokens readable.
         let body = value["nested"]["body"].as_str().unwrap();
         assert!(body.contains("{{apiKey}}"), "{body}");
+    }
+
+    #[test]
+    fn sticky_session_identifiers_survive_redaction_while_credentials_stay_masked() {
+        let session_key = "session-0123456789abcdef0123456789abcdef";
+        let account_key = "account-0123456789abcdef0123456789abcdef";
+        let mut value = json!({
+            "sessionKey": session_key,
+            "accountKey": account_key,
+            "apiKeyId": "key-1",
+            "apiKeyName": "Primary Gateway Key",
+            "secretKey": "sk-atb-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcd",
+            "apiKey": "sk-real-secret",
+            "accessToken": "tok-real-secret",
+            "sessionToken": "sess-token-secret",
+            "apiKeys": ["sk-one", "sk-two"],
+        });
+
+        redact_value(&mut value);
+
+        assert_eq!(value["sessionKey"], session_key);
+        assert_eq!(value["accountKey"], account_key);
+        assert_eq!(value["apiKeyId"], "key-1");
+        assert_eq!(value["apiKeyName"], "Primary Gateway Key");
+        assert_eq!(value["secretKey"], REDACTED);
+        assert_eq!(value["apiKey"], REDACTED);
+        assert_eq!(value["accessToken"], REDACTED);
+        assert_eq!(value["sessionToken"], REDACTED);
+        assert_eq!(value["apiKeys"], json!(["***", "***"]));
+        let text = value.to_string();
+        for secret in [
+            "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789",
+            "sk-real-secret",
+            "tok-real-secret",
+            "sess-token-secret",
+            "sk-one",
+            "sk-two",
+        ] {
+            assert!(!text.contains(secret), "'{secret}' leaked in {text}");
+        }
+        // The session header is still credential-shaped for HTTP headers.
+        assert!(is_secret_header_name("X-Session-Key"));
+        assert!(is_secret_header_name("Session-Key"));
     }
 
     #[test]

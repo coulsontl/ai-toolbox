@@ -595,6 +595,10 @@ pub fn invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
         model_router::plugins_model_routes_resolve_cost,
         model_router::plugins_model_router_get_settings,
         model_router::plugins_model_router_save_settings,
+        model_router::plugins_model_router_list_sticky_sessions,
+        model_router::plugins_model_router_rebind_sticky_session,
+        model_router::plugins_model_router_delete_sticky_session,
+        model_router::plugins_model_router_clear_sticky_sessions,
         // Plugin providers -> coding CLI tabs
         cli_integration::plugins_list_cli_targets,
         cli_integration::plugins_add_provider_to_cli,

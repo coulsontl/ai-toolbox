@@ -211,6 +211,19 @@ impl PluginApiKeyRecord {
         }
     }
 
+    /// Whether this key may use `provider_id` under its effective channel scope.
+    /// Mirrors [`super::AuthenticatedApiKey::allows_channel`] for DB records.
+    pub fn allows_channel(&self, provider_id: &str) -> bool {
+        match self.effective_channel_scope() {
+            ApiKeyAccessScope::All => true,
+            ApiKeyAccessScope::None => false,
+            ApiKeyAccessScope::Selected => self
+                .allowed_channel_ids
+                .iter()
+                .any(|id| id.trim() == provider_id.trim()),
+        }
+    }
+
     /// Tool scope with legacy fallback: an explicit tool list selects tools;
     /// otherwise an unrestricted-channel key keeps every tool (so existing
     /// global/MCP keys keep working), while a channel-restricted legacy key

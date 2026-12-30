@@ -302,6 +302,19 @@ impl ProxyGatewayState {
             .map(|runtime| runtime.context.self_loopback_listen_addrs())
             .unwrap_or_default()
     }
+
+    /// Read-only check whether `provider_id` / `upstream_model` is cooling
+    /// down in the running gateway health registry for any CLI key.
+    ///
+    /// Returns `false` while the gateway is stopped or when no entry is
+    /// cooling. Used by model-router sticky-session management without
+    /// mutating or persisting health state.
+    pub fn is_provider_model_cooling(&self, provider_id: &str, upstream_model: &str) -> bool {
+        let Ok(manager) = self.manager.lock() else {
+            return false;
+        };
+        manager.is_provider_model_cooling(provider_id, upstream_model)
+    }
 }
 
 pub struct ProxyGatewayManager {
@@ -818,6 +831,18 @@ impl ProxyGatewayManager {
             None => Ok(false),
         }
     }
+
+    /// Whether `provider_id` / `upstream_model` is cooling down for any CLI
+    /// key in the live health registry. `false` while stopped.
+    pub fn is_provider_model_cooling(&self, provider_id: &str, upstream_model: &str) -> bool {
+        self.runtime
+            .as_ref()
+            .is_some_and(|runtime| {
+                runtime
+                    .context
+                    .is_provider_model_cooling(provider_id, upstream_model)
+            })
+    }
 }
 
 pub struct ProxyGatewayRuntime {
@@ -1277,6 +1302,47 @@ impl GatewayRuntimeContext {
             registry.save(path)?;
         }
         Ok(true)
+    }
+
+    /// Whether `provider_id` / `upstream_model` is cooling down under any CLI
+    /// key. Model-router health keys embed the route's `cli_key`, so checking
+    /// every CLI family keeps this lookup independent of which pipeline a
+    /// `/plugin/model-router` route borrowed.
+    fn is_provider_model_cooling(&self, provider_id: &str, upstream_model: &str) -> bool {
+        const ALL_CLI_KEYS: [GatewayCliKey; 10] = [
+            GatewayCliKey::Claude,
+            GatewayCliKey::ClaudeDesktop,
+            GatewayCliKey::Codex,
+            GatewayCliKey::Grok,
+            GatewayCliKey::Kimi,
+            GatewayCliKey::Gemini,
+            GatewayCliKey::Antigravity,
+            GatewayCliKey::OpenCode,
+            GatewayCliKey::Workbuddy,
+            GatewayCliKey::Codebuddy,
+        ];
+        let Some(registry) = self.health_registry.as_ref() else {
+            return false;
+        };
+        let Ok(registry) = registry.lock() else {
+            return false;
+        };
+        let now = Utc::now();
+        let provider_id = provider_id.trim();
+        let upstream_model = upstream_model.trim();
+        if provider_id.is_empty() || upstream_model.is_empty() {
+            return false;
+        }
+        ALL_CLI_KEYS.into_iter().any(|cli_key| {
+            !registry.is_model_available(
+                &super::types::ProviderModelHealthKey {
+                    cli_key,
+                    provider_id: provider_id.to_string(),
+                    upstream_model_id: upstream_model.to_string(),
+                },
+                now,
+            )
+        })
     }
 
     /// Publish the settings the listener was actually bound with.

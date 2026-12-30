@@ -688,6 +688,11 @@ pub fn record_custom_channel_key_success(
     );
 }
 
+/// Drop the sticky API-key binding of `(provider_id, session_key)`.
+pub fn clear_custom_channel_key_sticky(provider_id: &str, session_key: &str) -> bool {
+    custom_channel_key_router().clear_sticky(provider_id, session_key)
+}
+
 fn table() -> DbTable {
     DbTable::PluginEntity(PluginEntityKind::CustomChannel)
 }

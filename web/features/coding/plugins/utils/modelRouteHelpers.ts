@@ -863,8 +863,9 @@ const MODEL_ROUTE_TABLE_SELECT_TRACK = '24px';
 const MODEL_ROUTE_TABLE_SELECT_MIN_WIDTH = 24;
 const MODEL_ROUTE_TABLE_NAME_TRACK = 'minmax(140px, 1.15fr)';
 const MODEL_ROUTE_TABLE_NAME_MIN_WIDTH = 140;
-const MODEL_ROUTE_TABLE_ACTIONS_TRACK = '72px';
-const MODEL_ROUTE_TABLE_ACTIONS_MIN_WIDTH = 72;
+// Three 28px row actions (sticky sessions / edit / delete) plus gaps.
+const MODEL_ROUTE_TABLE_ACTIONS_TRACK = '104px';
+const MODEL_ROUTE_TABLE_ACTIONS_MIN_WIDTH = 104;
 
 const MODEL_ROUTE_OPTIONAL_COLUMN_LAYOUT: Readonly<
   Record<ModelRouteOptionalColumnKey, { track: string; minWidth: number }>
