@@ -126,8 +126,11 @@ const ChannelRateLimitModal: React.FC<ChannelRateLimitModalProps> = ({
     void loadStatus(channelId, false);
   }, [channelId, initialConfig, loadStatus, open]);
 
-  const validationIssue = validateRateLimitDraft(draft);
-  const validationError = formatRateLimitValidationError(t, validationIssue);
+  const channelValidationIssue = validateRateLimitDraft(draft, {
+    includeModelRules: false,
+  });
+  const channelValidationError = formatRateLimitValidationError(t, channelValidationIssue);
+  const validationIssue = channelValidationIssue ?? validateRateLimitDraft(draft);
   const liveConfig = status?.config ?? null;
   const configured = status
     ? hasActiveRateLimit(status.config)
@@ -211,7 +214,6 @@ const ChannelRateLimitModal: React.FC<ChannelRateLimitModalProps> = ({
       return;
     }
     if (validationIssue) {
-      setFormError(validationError);
       return;
     }
     setSaving(true);
@@ -541,7 +543,7 @@ const ChannelRateLimitModal: React.FC<ChannelRateLimitModalProps> = ({
         <ChannelRateLimitFields
           value={draft}
           onChange={handleDraftChange}
-          validationError={validationError}
+          validationError={channelValidationError}
           credentialLabel={credentialLabel}
           availableModels={availableModels}
           showModelRules
