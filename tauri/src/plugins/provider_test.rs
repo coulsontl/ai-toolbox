@@ -148,10 +148,29 @@ pub async fn test_plugin_provider_model(
         config_value_mode: None,
         vision_probe: false,
     };
-    let (url, body) = build_probe_request(&request, &upstream_model_id)?;
+    let (url, mut body) = build_probe_request(&request, &upstream_model_id)?;
+    let overlays = match crate::plugins::store::get_provider_request_overlays(
+        manager.db(),
+        &provider_id,
+    ) {
+        Ok(overlays) => overlays,
+        Err(error) => {
+            log::warn!(
+                "Failed to load request overlays for plugin provider '{}': {error}",
+                provider_id
+            );
+            crate::plugins::types::PluginProviderRequestOverlays::default()
+        }
+    };
+    let mut headers = probe_headers(endpoint.target_protocol);
+    apply_probe_request_overlays(
+        &mut body,
+        &mut headers,
+        endpoint.target_protocol,
+        &overlays,
+    );
     let body_bytes = serde_json::to_vec(&body)
         .map_err(|error| format!("Failed to encode the probe body: {error}"))?;
-    let headers = probe_headers(endpoint.target_protocol);
     let request_headers = header_map_value(&headers);
     let request_body = serde_json::to_string(&body).unwrap_or_else(|_| body.to_string());
     let timeout = Duration::from_secs(input.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS).max(1));
@@ -281,6 +300,60 @@ fn probe_headers(protocol: AiProtocol) -> HeaderMap {
     headers
 }
 
+/// Apply a plugin provider channel's stored transform options, body overrides
+/// and header overrides to a probe request before it reaches the Bun host, so
+/// the probe exercises the same shaped request the gateway forwards.
+fn apply_probe_request_overlays(
+    body: &mut Value,
+    headers: &mut HeaderMap,
+    target_protocol: AiProtocol,
+    overlays: &crate::plugins::types::PluginProviderRequestOverlays,
+) {
+    if !overlays.transform_options.is_empty() {
+        crate::plugins::custom_channels::apply_custom_transform_options(
+            &overlays.transform_options,
+            target_protocol,
+            body,
+        );
+    }
+    if !overlays.body_overrides.is_empty() {
+        crate::plugins::custom_channels::apply_custom_body_overrides(
+            &overlays.body_overrides,
+            body,
+        );
+    }
+    if !overlays.header_overrides.is_empty() {
+        let mut pairs: Vec<(String, String)> = headers
+            .iter()
+            .filter_map(|(name, value)| {
+                value
+                    .to_str()
+                    .ok()
+                    .map(|value| (name.as_str().to_string(), value.to_string()))
+            })
+            .collect();
+        crate::plugins::custom_channels::apply_header_overrides_to_vec(
+            &mut pairs,
+            &overlays.header_overrides,
+        );
+        *headers = probe_header_map(&pairs);
+    }
+}
+
+fn probe_header_map(pairs: &[(String, String)]) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    for (name, value) in pairs {
+        let (Ok(name), Ok(value)) = (
+            reqwest::header::HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_str(value),
+        ) else {
+            continue;
+        };
+        headers.insert(name, value);
+    }
+    headers
+}
+
 /// Drain a plugin reply stream up to `limit` bytes.
 ///
 /// Reading stops at the cap; dropping the stream aborts the host transfer,
@@ -338,6 +411,7 @@ pub async fn plugins_test_provider_model(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn probe_request(npm: &str) -> ConnectivityTestRequest {
         ConnectivityTestRequest {
@@ -418,6 +492,89 @@ mod tests {
         let chat = probe_headers(AiProtocol::OpenAiChat);
         assert!(chat.get("anthropic-version").is_none());
         assert_eq!(chat.get(CONTENT_TYPE).unwrap(), "application/json");
+    }
+
+    #[test]
+    fn probe_overlays_apply_transform_body_and_headers() {
+        use crate::coding::proxy_gateway::types::{
+            CustomBodyOverride, CustomHeaderOverride, CustomTransformOptions,
+            ReasoningEffortMappingRule,
+        };
+        use crate::plugins::types::PluginProviderRequestOverlays;
+
+        let mut body = json!({
+            "model": "qwen3-coder",
+            "messages": [{"role": "developer", "content": "be brief"}],
+            "stop": "END",
+            "reasoning_effort": "high"
+        });
+        let mut headers = probe_headers(AiProtocol::OpenAiChat);
+        headers.insert("x-session-id", HeaderValue::from_static("abc"));
+        let overlays = PluginProviderRequestOverlays {
+            header_overrides: vec![
+                CustomHeaderOverride {
+                    op: "set".to_string(),
+                    name: "Content-Type".to_string(),
+                    value: "application/vnd.custom+json".to_string(),
+                    ..CustomHeaderOverride::default()
+                },
+                CustomHeaderOverride {
+                    op: "rename".to_string(),
+                    from: "x-session-id".to_string(),
+                    to: "x-mapped-session".to_string(),
+                    ..CustomHeaderOverride::default()
+                },
+            ],
+            body_overrides: vec![CustomBodyOverride {
+                op: "set".to_string(),
+                path: "metadata.tier".to_string(),
+                value: Some(json!("gold")),
+                ..CustomBodyOverride::default()
+            }],
+            transform_options: CustomTransformOptions {
+                force_array_stop: true,
+                replace_developer_role_with_system: true,
+                reasoning_effort_mapping: vec![ReasoningEffortMappingRule {
+                    from: "high".to_string(),
+                    to: "medium".to_string(),
+                }],
+                ..CustomTransformOptions::default()
+            },
+        };
+        apply_probe_request_overlays(&mut body, &mut headers, AiProtocol::OpenAiChat, &overlays);
+        assert_eq!(body["stop"], json!(["END"]));
+        assert_eq!(body["metadata"]["tier"], json!("gold"));
+        assert_eq!(body["reasoning_effort"], json!("medium"));
+        assert_eq!(body["messages"][0]["role"], json!("system"));
+        assert_eq!(
+            headers
+                .get(CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("application/vnd.custom+json")
+        );
+        assert_eq!(
+            headers
+                .get("x-mapped-session")
+                .and_then(|value| value.to_str().ok()),
+            Some("abc")
+        );
+        assert!(headers.get("x-session-id").is_none());
+
+        // Empty overlays leave the probe request untouched.
+        let original = body.clone();
+        let mut untouched_headers = probe_headers(AiProtocol::OpenAiChat);
+        let original_content_type = untouched_headers.get(CONTENT_TYPE).unwrap().clone();
+        apply_probe_request_overlays(
+            &mut body,
+            &mut untouched_headers,
+            AiProtocol::OpenAiChat,
+            &PluginProviderRequestOverlays::default(),
+        );
+        assert_eq!(body, original);
+        assert_eq!(
+            untouched_headers.get(CONTENT_TYPE),
+            Some(&original_content_type)
+        );
     }
 
     #[test]

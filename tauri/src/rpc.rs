@@ -534,6 +534,8 @@ async fn plugins(
         "plugins_set_provider_proxy" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_set_provider_proxy, app, args),
         "plugins_set_account_proxy" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_set_account_proxy, app, args),
         "plugins_set_provider_tags" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_set_provider_tags, app, args),
+        "plugins_set_provider_overrides" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_set_provider_overrides, app, args),
+        "plugins_set_provider_transform_options" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_set_provider_transform_options, app, args),
         "plugins_bulk_manage_channel_tags" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_bulk_manage_channel_tags, app, args),
         "plugins_set_channel_rate_limit" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_set_channel_rate_limit, app, args),
         "plugins_get_channel_rate_limit_status" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_get_channel_rate_limit_status, app, args),

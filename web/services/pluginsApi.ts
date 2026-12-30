@@ -1062,6 +1062,12 @@ export interface PluginProviderRow {
   proxy?: ProxySelection | null;
   /** Channel-level rate limit configuration; missing/null disables limiting. */
   rateLimit?: ChannelRateLimitConfig | null;
+  /** Channel-level request header override rules applied before requests enter the plugin. */
+  headerOverrides?: CustomHeaderOverride[];
+  /** Channel-level request body override rules applied before requests enter the plugin. */
+  bodyOverrides?: CustomBodyOverride[];
+  /** Channel-level request transform options applied before requests enter the plugin. */
+  transformOptions?: CustomChannelTransformOptions;
   signedIn: boolean;
   authType: string;
   accountId: string;
@@ -1069,6 +1075,12 @@ export interface PluginProviderRow {
   listError: string;
   accounts: PluginProviderAccount[];
   models: PluginProviderModel[];
+}
+
+/** Saved request header/body overrides returned by `plugins_set_provider_overrides`. */
+export interface PluginProviderOverridesPayload {
+  headerOverrides: CustomHeaderOverride[];
+  bodyOverrides: CustomBodyOverride[];
 }
 
 /** One CLI tab a plugin provider can be added to. */
@@ -2473,6 +2485,28 @@ export const setPluginProviderProxy = (
 ): Promise<void> =>
   invoke<void>('plugins_set_provider_proxy', { providerId, proxy });
 
+/** Persist request header/body overrides of one plugin channel. */
+export const setPluginProviderOverrides = (
+  providerId: string,
+  headerOverrides: CustomHeaderOverride[],
+  bodyOverrides: CustomBodyOverride[],
+): Promise<PluginProviderOverridesPayload> =>
+  invoke<PluginProviderOverridesPayload>('plugins_set_provider_overrides', {
+    providerId,
+    headerOverrides,
+    bodyOverrides,
+  });
+
+/** Persist request transform options of one plugin channel. */
+export const setPluginProviderTransformOptions = (
+  providerId: string,
+  transformOptions: CustomChannelTransformOptions,
+): Promise<CustomChannelTransformOptions> =>
+  invoke<CustomChannelTransformOptions>('plugins_set_provider_transform_options', {
+    providerId,
+    transformOptions,
+  });
+
 /** Persist one account's proxy override; `null` restores channel/global inheritance. */
 export const setPluginAccountProxy = (
   providerId: string,
@@ -2779,6 +2813,9 @@ export interface CustomTransformOptions {
   replaceDeveloperRoleWithSystem: boolean;
   reasoningEffortMapping: ReasoningEffortMappingRule[];
 }
+
+/** Alias used by the plugin channel override/transform contract. */
+export type CustomChannelTransformOptions = CustomTransformOptions;
 
 /** One custom channel as stored by the backend. */
 export interface CustomChannelView {

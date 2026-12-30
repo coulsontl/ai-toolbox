@@ -15,6 +15,7 @@ import {
   ArrowUp,
   ArrowUpAZ,
   ArrowUpDown,
+  Boxes,
   CalendarCheck,
   Check,
   ChevronDown,
@@ -173,9 +174,15 @@ import CustomChannelEditorModal from './CustomChannelEditorModal';
 import CustomChannelEndpointsModal from './CustomChannelEndpointsModal';
 import CustomChannelKeysModal from './CustomChannelKeysModal';
 import CustomChannelModelsModal from './CustomChannelModelsModal';
-import CustomChannelOverrideModal from './CustomChannelOverrideModal';
+import CustomChannelOverrideModal, {
+  type CustomChannelOverrideSaveResult,
+  type CustomChannelOverrideTarget,
+} from './CustomChannelOverrideModal';
 import CustomChannelTestModal from './CustomChannelTestModal';
-import CustomChannelTransformModal from './CustomChannelTransformModal';
+import CustomChannelTransformModal, {
+  type CustomChannelTransformSaveResult,
+  type CustomChannelTransformTarget,
+} from './CustomChannelTransformModal';
 import CustomChannelUsageModal from './CustomChannelUsageModal';
 import EndpointProtocolBadges from './EndpointProtocolBadges';
 import PluginIcon from './PluginIcon';
@@ -396,8 +403,12 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
   const [modelsChannel, setModelsChannel] = React.useState<CustomChannelView | null>(null);
   const [testChannel, setTestChannel] = React.useState<CustomChannelView | null>(null);
   const [testProvider, setTestProvider] = React.useState<PluginProviderRow | null>(null);
-  const [overrideChannel, setOverrideChannel] = React.useState<CustomChannelView | null>(null);
-  const [transformChannel, setTransformChannel] = React.useState<CustomChannelView | null>(null);
+  const [overrideTarget, setOverrideTarget] = React.useState<CustomChannelOverrideTarget | null>(
+    null,
+  );
+  const [transformTarget, setTransformTarget] = React.useState<CustomChannelTransformTarget | null>(
+    null,
+  );
   const [endpointsChannel, setEndpointsChannel] = React.useState<CustomChannelView | null>(null);
   const [keysChannel, setKeysChannel] = React.useState<CustomChannelView | null>(null);
   const [usageChannel, setUsageChannel] = React.useState<CustomChannelView | null>(null);
@@ -908,8 +919,8 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
     setModelsChannel(null);
     setTestChannel(null);
     setTestProvider(null);
-    setOverrideChannel(null);
-    setTransformChannel(null);
+    setOverrideTarget(null);
+    setTransformTarget(null);
     setEndpointsChannel(null);
     setKeysChannel(null);
     setUsageChannel(null);
@@ -1807,12 +1818,69 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
       current?.id === saved.id ? saved : current
     );
     setTestChannel(keepSavedChannel);
-    setOverrideChannel(keepSavedChannel);
-    setTransformChannel(keepSavedChannel);
     setEndpointsChannel(keepSavedChannel);
     setKeysChannel(keepSavedChannel);
     setUsageChannel(keepSavedChannel);
+    setOverrideTarget((current) => (
+      current?.kind === 'custom' && current.id === saved.id
+        ? {
+          id: saved.id,
+          name: saved.name,
+          kind: 'custom',
+          headerOverrides: saved.headerOverrides,
+          bodyOverrides: saved.bodyOverrides,
+        }
+        : current
+    ));
+    setTransformTarget((current) => (
+      current?.kind === 'custom' && current.id === saved.id
+        ? {
+          id: saved.id,
+          name: saved.name,
+          kind: 'custom',
+          transformOptions: saved.transformOptions,
+        }
+        : current
+    ));
     void notifyCustomChannelsChanged();
+  };
+
+  const handleOverrideSaved = (result: CustomChannelOverrideSaveResult) => {
+    if (result.kind === 'custom') {
+      handleCustomChannelModalSaved(result.channel);
+      return;
+    }
+    const { providerId, headerOverrides, bodyOverrides } = result;
+    setPluginProviders((current) => current.map((provider) => (
+      provider.id === providerId
+        ? { ...provider, headerOverrides, bodyOverrides }
+        : provider
+    )));
+    setOverrideTarget((current) => (
+      current?.kind === 'plugin' && current.id === providerId
+        ? { ...current, headerOverrides, bodyOverrides }
+        : current
+    ));
+    invalidatePluginProvidersCache();
+  };
+
+  const handleTransformSaved = (result: CustomChannelTransformSaveResult) => {
+    if (result.kind === 'custom') {
+      handleCustomChannelModalSaved(result.channel);
+      return;
+    }
+    const { providerId, transformOptions } = result;
+    setPluginProviders((current) => current.map((provider) => (
+      provider.id === providerId
+        ? { ...provider, transformOptions }
+        : provider
+    )));
+    setTransformTarget((current) => (
+      current?.kind === 'plugin' && current.id === providerId
+        ? { ...current, transformOptions }
+        : current
+    ));
+    invalidatePluginProvidersCache();
   };
 
   const openRateLimitModal = React.useCallback((target: {
@@ -1884,11 +1952,25 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
           })),
         });
         break;
+      case 'models':
+        setModelsChannel(channel);
+        break;
       case 'overrides':
-        setOverrideChannel(channel);
+        setOverrideTarget({
+          id: channel.id,
+          name: channel.name,
+          kind: 'custom',
+          headerOverrides: channel.headerOverrides,
+          bodyOverrides: channel.bodyOverrides,
+        });
         break;
       case 'transform':
-        setTransformChannel(channel);
+        setTransformTarget({
+          id: channel.id,
+          name: channel.name,
+          kind: 'custom',
+          transformOptions: channel.transformOptions,
+        });
         break;
       case 'endpoints':
         setEndpointsChannel(channel);
@@ -1925,6 +2007,11 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
         : undefined,
     },
     { type: 'divider' },
+    {
+      key: 'models',
+      icon: <Boxes size={14} aria-hidden="true" />,
+      label: t('plugins.accounts.custom.manageModels'),
+    },
     {
       key: 'overrides',
       icon: <SlidersHorizontal size={14} aria-hidden="true" />,
@@ -2008,11 +2095,11 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
           setTestChannel((current) => (
             current?.id === channel.id ? null : current
           ));
-          setOverrideChannel((current) => (
-            current?.id === channel.id ? null : current
+          setOverrideTarget((current) => (
+            current?.kind === 'custom' && current.id === channel.id ? null : current
           ));
-          setTransformChannel((current) => (
-            current?.id === channel.id ? null : current
+          setTransformTarget((current) => (
+            current?.kind === 'custom' && current.id === channel.id ? null : current
           ));
           setEndpointsChannel((current) => (
             current?.id === channel.id ? null : current
@@ -2243,6 +2330,25 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
       });
       return;
     }
+    if (key === 'overrides') {
+      setOverrideTarget({
+        id: provider.id,
+        name: provider.name || provider.id,
+        kind: 'plugin',
+        headerOverrides: provider.headerOverrides,
+        bodyOverrides: provider.bodyOverrides,
+      });
+      return;
+    }
+    if (key === 'transform') {
+      setTransformTarget({
+        id: provider.id,
+        name: provider.name || provider.id,
+        kind: 'plugin',
+        transformOptions: provider.transformOptions,
+      });
+      return;
+    }
     if (key.startsWith('plugin-action:')) {
       const actionKey = key.slice('plugin-action:'.length);
       const action = providerMenuActions.find(
@@ -2298,6 +2404,16 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
         key: 'rate-limit',
         icon: <Gauge size={14} aria-hidden="true" />,
         label: t('plugins.accounts.rateLimit.menuItem'),
+      },
+      {
+        key: 'overrides',
+        icon: <SlidersHorizontal size={14} aria-hidden="true" />,
+        label: t('plugins.accounts.custom.menu.overrides'),
+      },
+      {
+        key: 'transform',
+        icon: <ArrowLeftRight size={14} aria-hidden="true" />,
+        label: t('plugins.accounts.custom.menu.transform'),
       },
     ];
     if (providerMenuActions.length > 0 && onTriggerAction) {
@@ -3012,13 +3128,16 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
         >
           {customChannel ? (
             <>
-              <button
-                type="button"
-                className={styles.rowTextButton}
-                onClick={() => setModelsChannel(customChannel)}
-              >
-                {t('plugins.accounts.custom.manageModels')}
-              </button>
+              <Tooltip title={t('plugins.accounts.custom.manageModels')}>
+                <button
+                  type="button"
+                  className={styles.rowIconButton}
+                  aria-label={t('plugins.accounts.custom.manageModels')}
+                  onClick={() => setModelsChannel(customChannel)}
+                >
+                  <Boxes size={14} aria-hidden="true" />
+                </button>
+              </Tooltip>
               <Tooltip title={t('plugins.accounts.custom.edit')}>
                 <button
                   type="button"
@@ -3811,17 +3930,17 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
       />
 
       <CustomChannelOverrideModal
-        open={active && Boolean(overrideChannel)}
-        channel={overrideChannel}
-        onClose={() => setOverrideChannel(null)}
-        onSaved={handleCustomChannelModalSaved}
+        open={active && Boolean(overrideTarget)}
+        target={overrideTarget}
+        onClose={() => setOverrideTarget(null)}
+        onSaved={handleOverrideSaved}
       />
 
       <CustomChannelTransformModal
-        open={active && Boolean(transformChannel)}
-        channel={transformChannel}
-        onClose={() => setTransformChannel(null)}
-        onSaved={handleCustomChannelModalSaved}
+        open={active && Boolean(transformTarget)}
+        target={transformTarget}
+        onClose={() => setTransformTarget(null)}
+        onSaved={handleTransformSaved}
       />
 
       <CustomChannelEndpointsModal

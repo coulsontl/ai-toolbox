@@ -14,6 +14,9 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::coding::proxy_gateway::types::{
+    CustomBodyOverride, CustomHeaderOverride, CustomTransformOptions,
+};
 use crate::db::helpers::{db_delete, db_get, db_list, db_patch_fields, db_put};
 use crate::db::schema::{DbTable, OrderDirection, OrderField, OrderSpec, PluginEntityKind};
 use crate::db::SqliteDbState;
@@ -26,13 +29,17 @@ use super::market::{
 use super::channel_rate_limit::{
     bump_rate_limit_config_generation, normalize_rate_limit_config, ChannelRateLimitConfig,
 };
+use super::custom_channels::{
+    normalize_body_overrides, normalize_header_overrides, normalize_transform_options,
+};
 use super::paths::PluginPaths;
 use super::search_hub::types::{normalize_search_config, PluginSearchConfig};
 use super::types::{
     normalize_channel_tags, normalize_channel_tags_lenient, normalize_list_sort_mode,
     normalize_order_ids, normalize_reader_idle_timeout_secs, normalize_reader_job_timeout_secs,
     normalize_reader_max_file_size_mb, InstalledPluginRecord, MarketSourceRecord,
-    PluginAccountMetaRecord, PluginListSortState, PluginProviderOptionValue, PluginSettings,
+    PluginAccountMetaRecord, PluginListSortState, PluginProviderOptionValue,
+    PluginProviderOverrides, PluginProviderRequestOverlays, PluginSettings,
 };
 
 const SETTINGS_RECORD_ID: &str = "settings";
@@ -386,6 +393,12 @@ pub fn save_plugin_settings(
         // Channel rate limits are written by `set_provider_rate_limit`; a full
         // settings save must never clear the stored map.
         next.provider_rate_limits = existing.provider_rate_limits;
+        // Channel request overlays are written by `set_provider_overrides` /
+        // `set_provider_transform_options`; a full settings save must never
+        // clear the stored maps.
+        next.provider_header_overrides = existing.provider_header_overrides;
+        next.provider_body_overrides = existing.provider_body_overrides;
+        next.provider_transform_options = existing.provider_transform_options;
         // The update timestamp is backend-owned. Preserve it even when the caller
         // sends a stale value, so a full save can never roll back a fresher check.
         next.last_auto_update_check_at = existing.last_auto_update_check_at;
@@ -1047,6 +1060,121 @@ pub fn set_provider_tags(
     Ok(normalized)
 }
 
+/// Persist one plugin provider channel's request header/body overrides and
+/// return the normalized pair.
+///
+/// Empty normalized lists remove the corresponding provider entries so the
+/// stored maps never carry dead keys. This is the only writer of
+/// `PluginSettings.provider_header_overrides` /
+/// `PluginSettings.provider_body_overrides`; `save_plugin_settings` preserves
+/// whatever is stored here.
+pub fn set_provider_overrides(
+    db: &SqliteDbState,
+    provider_id: &str,
+    header_overrides: Vec<CustomHeaderOverride>,
+    body_overrides: Vec<CustomBodyOverride>,
+) -> Result<PluginProviderOverrides, String> {
+    let provider_id = provider_id.trim();
+    if provider_id.is_empty() {
+        return Err("Provider id cannot be empty".to_string());
+    }
+    let header_overrides = normalize_header_overrides(header_overrides);
+    let body_overrides = normalize_body_overrides(body_overrides)?;
+    db.with_conn(|conn| {
+        let mut settings = read_plugin_settings_from_conn(conn)?;
+        if header_overrides.is_empty() {
+            settings.provider_header_overrides.remove(provider_id);
+        } else {
+            settings
+                .provider_header_overrides
+                .insert(provider_id.to_string(), header_overrides.clone());
+        }
+        if body_overrides.is_empty() {
+            settings.provider_body_overrides.remove(provider_id);
+        } else {
+            settings
+                .provider_body_overrides
+                .insert(provider_id.to_string(), body_overrides.clone());
+        }
+        let value = record_to_value(&settings)?;
+        db_put(
+            conn,
+            table(PluginEntityKind::Settings),
+            SETTINGS_RECORD_ID,
+            &value,
+        )
+    })?;
+    Ok(PluginProviderOverrides {
+        header_overrides,
+        body_overrides,
+    })
+}
+
+/// Persist one plugin provider channel's request-shape transform options and
+/// return the normalized value.
+///
+/// A no-op (`CustomTransformOptions::is_empty`) removes the provider entry.
+/// This is the only writer of `PluginSettings.provider_transform_options`;
+/// `save_plugin_settings` preserves whatever is stored here.
+pub fn set_provider_transform_options(
+    db: &SqliteDbState,
+    provider_id: &str,
+    transform_options: CustomTransformOptions,
+) -> Result<CustomTransformOptions, String> {
+    let provider_id = provider_id.trim();
+    if provider_id.is_empty() {
+        return Err("Provider id cannot be empty".to_string());
+    }
+    let normalized = normalize_transform_options(transform_options)?;
+    db.with_conn(|conn| {
+        let mut settings = read_plugin_settings_from_conn(conn)?;
+        if normalized.is_empty() {
+            settings.provider_transform_options.remove(provider_id);
+        } else {
+            settings
+                .provider_transform_options
+                .insert(provider_id.to_string(), normalized.clone());
+        }
+        let value = record_to_value(&settings)?;
+        db_put(
+            conn,
+            table(PluginEntityKind::Settings),
+            SETTINGS_RECORD_ID,
+            &value,
+        )
+    })?;
+    Ok(normalized)
+}
+
+/// Read the request overlays stored for one plugin provider channel. Unknown
+/// providers yield empty defaults.
+pub fn get_provider_request_overlays(
+    db: &SqliteDbState,
+    provider_id: &str,
+) -> Result<PluginProviderRequestOverlays, String> {
+    let provider_id = provider_id.trim();
+    if provider_id.is_empty() {
+        return Ok(PluginProviderRequestOverlays::default());
+    }
+    let settings = get_plugin_settings(db)?;
+    Ok(PluginProviderRequestOverlays {
+        header_overrides: settings
+            .provider_header_overrides
+            .get(provider_id)
+            .cloned()
+            .unwrap_or_default(),
+        body_overrides: settings
+            .provider_body_overrides
+            .get(provider_id)
+            .cloned()
+            .unwrap_or_default(),
+        transform_options: settings
+            .provider_transform_options
+            .get(provider_id)
+            .cloned()
+            .unwrap_or_default(),
+    })
+}
 /// Add and/or remove tags on several plugin providers through an
 /// already-locked connection, without committing. Every target is validated
 /// before the settings row is written; the caller owns the enclosing
@@ -2076,6 +2204,163 @@ mod tests {
             })
         );
         assert_eq!(saved.npm_registry, "https://registry.npmmirror.com");
+    }
+
+    #[test]
+    fn provider_request_overlays_persist_normalize_and_survive_generic_saves() {
+        use crate::coding::proxy_gateway::types::ReasoningEffortMappingRule;
+        let db = test_db();
+
+        // Unknown providers and blank ids yield empty defaults.
+        assert_eq!(
+            get_provider_request_overlays(&db, "missing").unwrap(),
+            PluginProviderRequestOverlays::default()
+        );
+        assert_eq!(
+            get_provider_request_overlays(&db, "  ").unwrap(),
+            PluginProviderRequestOverlays::default()
+        );
+
+        let saved = set_provider_overrides(
+            &db,
+            " demo ",
+            vec![
+                CustomHeaderOverride {
+                    op: " SET ".to_string(),
+                    name: " X-Test ".to_string(),
+                    value: " one ".to_string(),
+                    from: String::new(),
+                    to: String::new(),
+                },
+                CustomHeaderOverride {
+                    op: "delete".to_string(),
+                    name: " ".to_string(),
+                    ..CustomHeaderOverride::default()
+                },
+            ],
+            vec![CustomBodyOverride {
+                op: " SET ".to_string(),
+                path: " a.b ".to_string(),
+                value: Some(json!(1)),
+                ..CustomBodyOverride::default()
+            }],
+        )
+        .unwrap();
+        assert_eq!(saved.header_overrides.len(), 1);
+        assert_eq!(saved.header_overrides[0].op, "set");
+        assert_eq!(saved.header_overrides[0].name, "X-Test");
+        assert_eq!(saved.header_overrides[0].value, "one");
+        assert_eq!(saved.body_overrides.len(), 1);
+        assert_eq!(saved.body_overrides[0].op, "set");
+        assert_eq!(saved.body_overrides[0].path, "a.b");
+        assert_eq!(
+            get_provider_request_overlays(&db, "demo").unwrap(),
+            PluginProviderRequestOverlays {
+                header_overrides: saved.header_overrides.clone(),
+                body_overrides: saved.body_overrides.clone(),
+                transform_options: CustomTransformOptions::default(),
+            }
+        );
+
+        // Invalid body overrides / blank ids are rejected without writing.
+        assert!(set_provider_overrides(
+            &db,
+            "demo",
+            Vec::new(),
+            vec![CustomBodyOverride {
+                op: "bogus".to_string(),
+                ..CustomBodyOverride::default()
+            }],
+        )
+        .is_err());
+        assert!(set_provider_overrides(&db, "  ", Vec::new(), Vec::new()).is_err());
+        assert_eq!(
+            get_provider_request_overlays(&db, "demo")
+                .unwrap()
+                .body_overrides,
+            saved.body_overrides
+        );
+
+        // Transform options trim mappings, drop blank rows and reject duplicates.
+        let normalized = set_provider_transform_options(
+            &db,
+            "demo",
+            CustomTransformOptions {
+                force_array_inputs: true,
+                reasoning_effort_mapping: vec![
+                    ReasoningEffortMappingRule {
+                        from: " HIGH ".to_string(),
+                        to: " max ".to_string(),
+                    },
+                    ReasoningEffortMappingRule {
+                        from: " ".to_string(),
+                        to: "low".to_string(),
+                    },
+                ],
+                ..CustomTransformOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(normalized.force_array_inputs);
+        assert_eq!(
+            normalized.reasoning_effort_mapping,
+            vec![ReasoningEffortMappingRule {
+                from: "HIGH".to_string(),
+                to: "max".to_string(),
+            }]
+        );
+        assert!(set_provider_transform_options(
+            &db,
+            "demo",
+            CustomTransformOptions {
+                reasoning_effort_mapping: vec![
+                    ReasoningEffortMappingRule {
+                        from: "high".to_string(),
+                        to: "one".to_string(),
+                    },
+                    ReasoningEffortMappingRule {
+                        from: "HIGH".to_string(),
+                        to: "two".to_string(),
+                    },
+                ],
+                ..CustomTransformOptions::default()
+            },
+        )
+        .is_err());
+        assert_eq!(
+            get_provider_request_overlays(&db, "demo")
+                .unwrap()
+                .transform_options,
+            normalized
+        );
+
+        // A generic settings save must preserve all three overlay maps.
+        let mut stale = get_plugin_settings(&db).unwrap();
+        stale.provider_header_overrides.clear();
+        stale.provider_body_overrides.clear();
+        stale.provider_transform_options.clear();
+        stale.npm_registry = "https://registry.npmmirror.com".to_string();
+        let stored = save_plugin_settings(&db, &stale).unwrap();
+        assert_eq!(stored.provider_header_overrides.get("demo"), Some(&saved.header_overrides));
+        assert_eq!(stored.provider_body_overrides.get("demo"), Some(&saved.body_overrides));
+        assert_eq!(stored.provider_transform_options.get("demo"), Some(&normalized));
+        assert_eq!(stored.npm_registry, "https://registry.npmmirror.com");
+
+        // Empty lists / no-op transform options remove the provider entries.
+        let cleared = set_provider_overrides(&db, "demo", Vec::new(), Vec::new()).unwrap();
+        assert!(cleared.header_overrides.is_empty());
+        assert!(cleared.body_overrides.is_empty());
+        let cleared_options =
+            set_provider_transform_options(&db, "demo", CustomTransformOptions::default()).unwrap();
+        assert!(cleared_options.is_empty());
+        let settings = get_plugin_settings(&db).unwrap();
+        assert!(!settings.provider_header_overrides.contains_key("demo"));
+        assert!(!settings.provider_body_overrides.contains_key("demo"));
+        assert!(!settings.provider_transform_options.contains_key("demo"));
+        assert_eq!(
+            get_provider_request_overlays(&db, "demo").unwrap(),
+            PluginProviderRequestOverlays::default()
+        );
     }
 
     #[test]

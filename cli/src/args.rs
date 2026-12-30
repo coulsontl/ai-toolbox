@@ -253,6 +253,38 @@ pub enum PluginCommand {
         #[arg(long)]
         proxy_id: Option<String>,
     },
+    /// Replace one plugin provider channel's header/body request overrides
+    #[command(group(
+        ArgGroup::new("provider_overrides_change")
+            .required(true)
+            .multiple(false)
+            .args(["json_body", "clear"])
+    ))]
+    ProviderOverrides {
+        provider: String,
+        /// JSON object with headerOverrides/bodyOverrides (file path or - for stdin)
+        #[arg(long, value_name = "PATH|-")]
+        json_body: Option<String>,
+        /// Clear both headerOverrides and bodyOverrides
+        #[arg(long)]
+        clear: bool,
+    },
+    /// Replace one plugin provider channel's request transform options
+    #[command(group(
+        ArgGroup::new("provider_transform_options_change")
+            .required(true)
+            .multiple(false)
+            .args(["json_body", "clear"])
+    ))]
+    ProviderTransformOptions {
+        provider: String,
+        /// JSON object with transform options (file path or - for stdin)
+        #[arg(long, value_name = "PATH|-")]
+        json_body: Option<String>,
+        /// Clear transform options back to defaults
+        #[arg(long)]
+        clear: bool,
+    },
     /// Set the proxy override for one plugin account
     AccountProxy {
         provider: String,
@@ -7835,6 +7867,75 @@ mod tests {
         assert_eq!(mode, "profile");
         assert_eq!(proxy_id.as_deref(), Some("corp"));
         assert!(try_parse_plugin(&["provider-proxy", "demo"]).is_err());
+
+        let PluginCommand::ProviderOverrides {
+            provider,
+            json_body,
+            clear,
+        } = parse_plugin(&["provider-overrides", "demo", "--json-body", "overrides.json"])
+        else {
+            panic!("expected `plugin provider-overrides`");
+        };
+        assert_eq!(provider, "demo");
+        assert_eq!(json_body.as_deref(), Some("overrides.json"));
+        assert!(!clear);
+        let PluginCommand::ProviderOverrides {
+            provider,
+            json_body,
+            clear,
+        } = parse_plugin(&["provider-overrides", "demo", "--clear"])
+        else {
+            panic!("expected `plugin provider-overrides --clear`");
+        };
+        assert_eq!(provider, "demo");
+        assert!(json_body.is_none());
+        assert!(clear);
+        assert!(try_parse_plugin(&["provider-overrides", "demo"]).is_err());
+        assert!(try_parse_plugin(&[
+            "provider-overrides",
+            "demo",
+            "--clear",
+            "--json-body",
+            "overrides.json"
+        ])
+        .is_err());
+
+        let PluginCommand::ProviderTransformOptions {
+            provider,
+            json_body,
+            clear,
+        } = parse_plugin(&[
+            "provider-transform-options",
+            "demo",
+            "--json-body",
+            "transform.json",
+        ])
+        else {
+            panic!("expected `plugin provider-transform-options`");
+        };
+        assert_eq!(provider, "demo");
+        assert_eq!(json_body.as_deref(), Some("transform.json"));
+        assert!(!clear);
+        let PluginCommand::ProviderTransformOptions {
+            provider,
+            json_body,
+            clear,
+        } = parse_plugin(&["provider-transform-options", "demo", "--clear"])
+        else {
+            panic!("expected `plugin provider-transform-options --clear`");
+        };
+        assert_eq!(provider, "demo");
+        assert!(json_body.is_none());
+        assert!(clear);
+        assert!(try_parse_plugin(&["provider-transform-options", "demo"]).is_err());
+        assert!(try_parse_plugin(&[
+            "provider-transform-options",
+            "demo",
+            "--clear",
+            "--json-body",
+            "transform.json"
+        ])
+        .is_err());
 
         let PluginCommand::AccountProxy {
             provider,

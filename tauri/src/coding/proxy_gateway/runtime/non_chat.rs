@@ -56,7 +56,7 @@ use super::GatewayRuntimeContext;
 use crate::coding::proxy_gateway::model_health::{self, GatewayFailureKind};
 use crate::coding::proxy_gateway::transformer::AiProtocol;
 use crate::coding::proxy_gateway::types::{
-    CustomHeaderOverride, GatewayCliKey, GatewayProviderAttempt,
+    CustomBodyOverride, CustomHeaderOverride, GatewayCliKey, GatewayProviderAttempt,
 };
 use crate::coding::proxy_gateway::usage_parser::{from_non_chat_response_body, TokenUsage};
 use crate::db::SqliteDbState;
@@ -2976,6 +2976,46 @@ fn header_map_pairs(headers: &HeaderMap) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Load the request overlays stored for a plugin provider channel. A store
+/// failure degrades to no overlays so a broken settings row never blocks
+/// forwarding.
+pub(super) fn load_plugin_provider_request_overlays(
+    db: &SqliteDbState,
+    provider_id: &str,
+) -> crate::plugins::types::PluginProviderRequestOverlays {
+    match crate::plugins::store::get_provider_request_overlays(db, provider_id) {
+        Ok(overlays) => overlays,
+        Err(error) => {
+            log::warn!(
+                "Failed to load request overlays for plugin provider '{}': {error}",
+                provider_id
+            );
+            crate::plugins::types::PluginProviderRequestOverlays::default()
+        }
+    }
+}
+
+/// Apply channel-level header overrides to plugin request headers with the
+/// same case-insensitive replace semantics custom channels use.
+pub(super) fn apply_plugin_request_header_overrides(
+    headers: &mut HeaderMap,
+    overrides: &[CustomHeaderOverride],
+) {
+    if overrides.is_empty() {
+        return;
+    }
+    let mut pairs = header_map_pairs(headers);
+    custom_channels::apply_header_overrides_to_vec(&mut pairs, overrides);
+    *headers = build_header_map(&pairs);
+}
+
+/// Apply channel-level body overrides to a JSON plugin request body.
+pub(super) fn apply_plugin_body_overrides(body: &mut Value, overrides: &[CustomBodyOverride]) {
+    if !overrides.is_empty() {
+        custom_channels::apply_custom_body_overrides(overrides, body);
+    }
+}
+
 /// Collect a whole plugin reply body with the same timeout and size guard as
 /// a direct upstream response. Bun already decoded any content encoding.
 async fn collect_plugin_reply_body(
@@ -3495,6 +3535,7 @@ async fn execute_non_chat_endpoint(
                 context,
                 manager,
                 request,
+                db,
                 route,
                 &effective_endpoint,
                 inbound,
@@ -3681,6 +3722,7 @@ async fn execute_plugin_non_chat_endpoint(
     context: &GatewayRuntimeContext,
     manager: &PluginManagerState,
     request: &DebugHttpRequest,
+    db: &SqliteDbState,
     route: &GatewayRoute,
     endpoint: &PluginNonChatEndpoint,
     inbound: &InboundNonChatRequest,
@@ -3694,6 +3736,7 @@ async fn execute_plugin_non_chat_endpoint(
                 context,
                 manager,
                 request,
+                db,
                 route,
                 endpoint,
                 inbound,
@@ -3721,10 +3764,13 @@ async fn execute_plugin_non_chat_endpoint(
     .map_err(|message| GatewayForwardError::new(message, GatewayFailureKind::GatewayParse))?;
     ensure_plugin_non_chat_loopback(&url, context).await?;
 
+    let overlays = load_plugin_provider_request_overlays(db, &endpoint.reference.provider_id);
     let accept_header = accept_header_for(inbound);
     let (body_bytes, request_content_type) = match &prepared.body {
         PreparedRequestBody::Json(value) => {
-            let body_bytes = serde_json::to_vec(value).map_err(|error| {
+            let mut final_body = value.clone();
+            apply_plugin_body_overrides(&mut final_body, &overlays.body_overrides);
+            let body_bytes = serde_json::to_vec(&final_body).map_err(|error| {
                 GatewayForwardError::new(
                     format!("Failed to serialize non-chat request body: {error}"),
                     GatewayFailureKind::GatewayParse,
@@ -3736,7 +3782,8 @@ async fn execute_plugin_non_chat_endpoint(
             (body.clone(), content_type.clone())
         }
     };
-    let headers = build_plugin_request_headers(request, &request_content_type, accept_header);
+    let mut headers = build_plugin_request_headers(request, &request_content_type, accept_header);
+    apply_plugin_request_header_overrides(&mut headers, &overlays.header_overrides);
     let session_key = model_router::extract_session_key(&request.headers, &request.body);
     let timeout_secs = effective_app_config_for_route(&settings, route)
         .non_streaming_timeout_secs
@@ -3819,6 +3866,7 @@ async fn execute_plugin_gemini_image_endpoint(
     context: &GatewayRuntimeContext,
     manager: &PluginManagerState,
     request: &DebugHttpRequest,
+    db: &SqliteDbState,
     route: &GatewayRoute,
     endpoint: &PluginNonChatEndpoint,
     inbound: &InboundNonChatRequest,
@@ -3859,8 +3907,10 @@ async fn execute_plugin_gemini_image_endpoint(
     };
     let settings = context.settings_snapshot();
     let identity = NonChatEndpointIdentity::from_plugin(&endpoint.target);
-    let upstream_body_value =
+    let overlays = load_plugin_provider_request_overlays(db, &endpoint.reference.provider_id);
+    let mut upstream_body_value =
         gemini_image::build_gemini_generate_content_body(&input, upstream_model_id);
+    apply_plugin_body_overrides(&mut upstream_body_value, &overlays.body_overrides);
     let request_body_bytes = serde_json::to_vec(&upstream_body_value).map_err(|error| {
         GatewayForwardError::new(
             format!("Failed to serialize Gemini image request body: {error}"),
@@ -3870,7 +3920,9 @@ async fn execute_plugin_gemini_image_endpoint(
     let target_url =
         gemini_image::build_gemini_image_target_url(&endpoint.base_url, upstream_model_id);
     ensure_plugin_url_string_loopback(&target_url, context).await?;
-    let headers = build_plugin_request_headers(request, "application/json", "application/json");
+    let mut headers =
+        build_plugin_request_headers(request, "application/json", "application/json");
+    apply_plugin_request_header_overrides(&mut headers, &overlays.header_overrides);
     let capture_headers = settings.store_headers.then(|| header_map_pairs(&headers));
     let session_key = model_router::extract_session_key(&request.headers, &request.body);
     let timeout_secs = effective_app_config_for_route(&settings, route)
@@ -4578,7 +4630,9 @@ async fn route_video_task_request(
             Some(endpoint.initial_account.as_str()),
         );
     }
-    let headers = build_plugin_request_headers(request, "", "application/json");
+    let overlays = load_plugin_provider_request_overlays(db, &endpoint.reference.provider_id);
+    let mut headers = build_plugin_request_headers(request, "", "application/json");
+    apply_plugin_request_header_overrides(&mut headers, &overlays.header_overrides);
     let timeout_secs = effective_app_config_for_route(&settings, route)
         .non_streaming_timeout_secs
         .max(1);

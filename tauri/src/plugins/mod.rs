@@ -472,6 +472,8 @@ pub fn invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
         commands::plugins_set_provider_proxy,
         commands::plugins_set_account_proxy,
         commands::plugins_set_provider_tags,
+        commands::plugins_set_provider_overrides,
+        commands::plugins_set_provider_transform_options,
         commands::plugins_bulk_manage_channel_tags,
         commands::plugins_set_channel_rate_limit,
         commands::plugins_get_channel_rate_limit_status,

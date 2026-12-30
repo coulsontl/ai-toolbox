@@ -2,7 +2,13 @@ import React from 'react';
 import { App, Checkbox, Modal, Tooltip } from '@/ui';
 import { ArrowRight, Plus, Trash2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
-import { updateCustomChannel, type CustomChannelView } from '@/services';
+import InlineNotice from '@/components/common/InlineNotice';
+import {
+  setPluginProviderTransformOptions,
+  updateCustomChannel,
+  type CustomChannelTransformOptions,
+  type CustomChannelView,
+} from '@/services';
 import ImeSafeAutoComplete from '@/components/common/ImeSafeAutoComplete';
 import {
   DEFAULT_CUSTOM_TRANSFORM_OPTIONS,
@@ -14,11 +20,27 @@ import {
 import { formatPluginError } from '../utils/pluginFormatters';
 import styles from './CustomChannelModals.module.less';
 
+/** Generic transform-editing target shared by custom channels and plugin channels. */
+export interface CustomChannelTransformTarget {
+  id: string;
+  name: string;
+  kind: 'custom' | 'plugin';
+  transformOptions?: CustomChannelTransformOptions;
+}
+
+export type CustomChannelTransformSaveResult =
+  | { kind: 'custom'; channel: CustomChannelView }
+  | {
+    kind: 'plugin';
+    providerId: string;
+    transformOptions: CustomChannelTransformOptions;
+  };
+
 interface CustomChannelTransformModalProps {
   open: boolean;
-  channel: CustomChannelView | null;
+  target: CustomChannelTransformTarget | null;
   onClose: () => void;
-  onSaved: (channel: CustomChannelView) => void;
+  onSaved: (result: CustomChannelTransformSaveResult) => void;
 }
 
 interface ReasoningMappingDraft {
@@ -31,7 +53,7 @@ const REASONING_EFFORT_OPTIONS = REASONING_EFFORT_VALUES.map((value) => ({ value
 /** Protocol-normalization switches and reasoning-effort translation rules. */
 const CustomChannelTransformModal: React.FC<CustomChannelTransformModalProps> = ({
   open,
-  channel,
+  target,
   onClose,
   onSaved,
 }) => {
@@ -55,11 +77,15 @@ const CustomChannelTransformModal: React.FC<CustomChannelTransformModalProps> = 
       lastInitRef.current = null;
       return;
     }
-    if (!channel || lastInitRef.current === channel.id) {
+    if (!target) {
       return;
     }
-    lastInitRef.current = channel.id;
-    const options = channel.transformOptions ?? DEFAULT_CUSTOM_TRANSFORM_OPTIONS;
+    const targetKey = `${target.kind}:${target.id}`;
+    if (lastInitRef.current === targetKey) {
+      return;
+    }
+    lastInitRef.current = targetKey;
+    const options = target.transformOptions ?? DEFAULT_CUSTOM_TRANSFORM_OPTIONS;
     setForceArrayInstructions(Boolean(options.forceArrayInstructions));
     setForceArrayInputs(Boolean(options.forceArrayInputs));
     setForceArrayStop(Boolean(options.forceArrayStop));
@@ -70,7 +96,7 @@ const CustomChannelTransformModal: React.FC<CustomChannelTransformModalProps> = 
     setMappingError(null);
     setSaving(false);
     setFormError(null);
-  }, [channel, open]);
+  }, [target, open]);
 
   const mappingIssueLabel = (issue: ReasoningEffortMappingIssue): string => {
     switch (issue) {
@@ -103,23 +129,36 @@ const CustomChannelTransformModal: React.FC<CustomChannelTransformModalProps> = 
   };
 
   const handleSave = async () => {
-    if (!channel) {
+    if (!target) {
       return;
     }
+    const transformOptions: CustomChannelTransformOptions = {
+      forceArrayInstructions,
+      forceArrayInputs,
+      forceArrayStop,
+      replaceDeveloperRoleWithSystem,
+      reasoningEffortMapping: normalizeReasoningEffortMapping(mappings),
+    };
     setSaving(true);
     setFormError(null);
     try {
-      const saved = await updateCustomChannel({
-        id: channel.id,
-        transformOptions: {
-          forceArrayInstructions,
-          forceArrayInputs,
-          forceArrayStop,
-          replaceDeveloperRoleWithSystem,
-          reasoningEffortMapping: normalizeReasoningEffortMapping(mappings),
-        },
-      });
-      onSaved(saved);
+      if (target.kind === 'plugin') {
+        const saved = await setPluginProviderTransformOptions(
+          target.id,
+          transformOptions,
+        );
+        onSaved({
+          kind: 'plugin',
+          providerId: target.id,
+          transformOptions: saved,
+        });
+      } else {
+        const saved = await updateCustomChannel({
+          id: target.id,
+          transformOptions,
+        });
+        onSaved({ kind: 'custom', channel: saved });
+      }
       message.success(t('plugins.accounts.custom.transformModal.saved'));
       onClose();
     } catch (error) {
@@ -133,9 +172,9 @@ const CustomChannelTransformModal: React.FC<CustomChannelTransformModalProps> = 
 
   return (
     <Modal
-      open={open && Boolean(channel)}
-      title={channel
-        ? t('plugins.accounts.custom.transformModal.title', { name: channel.name })
+      open={open && Boolean(target)}
+      title={target
+        ? t('plugins.accounts.custom.transformModal.title', { name: target.name })
         : ''}
       width="min(820px, 92vw)"
       footer={null}
@@ -144,6 +183,13 @@ const CustomChannelTransformModal: React.FC<CustomChannelTransformModalProps> = 
       rootClassName={styles.modalRoot}
     >
       <div className={styles.content}>
+        {target?.kind === 'plugin' ? (
+          <InlineNotice
+            type="info"
+            title={t('plugins.accounts.custom.transformModal.pluginNotice')}
+          />
+        ) : null}
+
         <div className={styles.sectionCard}>
           <h3 className={styles.modalSectionTitle}>
             {t('plugins.accounts.custom.transformModal.sectionNormalize')}
@@ -293,7 +339,7 @@ const CustomChannelTransformModal: React.FC<CustomChannelTransformModalProps> = 
           <button
             type="button"
             className={`${styles.actionButton} ${styles.actionButtonPrimary}`}
-            disabled={saving || !channel}
+            disabled={saving || !target}
             onClick={() => void handleSave()}
           >
             <span>

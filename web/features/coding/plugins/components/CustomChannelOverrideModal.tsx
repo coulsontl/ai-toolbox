@@ -2,8 +2,10 @@ import React from 'react';
 import { App, Input, InputNumber, Modal, Select, Tooltip } from '@/ui';
 import { Plus, Trash2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import InlineNotice from '@/components/common/InlineNotice';
 import { SegmentedTabs } from '@/components/common/SegmentedTabs';
 import {
+  setPluginProviderOverrides,
   updateCustomChannel,
   type CustomBodyOverride,
   type CustomBodyOverrideOp,
@@ -24,11 +26,29 @@ import {
 import { formatPluginError } from '../utils/pluginFormatters';
 import styles from './CustomChannelModals.module.less';
 
+/** Generic override-editing target shared by custom channels and plugin channels. */
+export interface CustomChannelOverrideTarget {
+  id: string;
+  name: string;
+  kind: 'custom' | 'plugin';
+  headerOverrides?: CustomHeaderOverride[];
+  bodyOverrides?: CustomBodyOverride[];
+}
+
+export type CustomChannelOverrideSaveResult =
+  | { kind: 'custom'; channel: CustomChannelView }
+  | {
+    kind: 'plugin';
+    providerId: string;
+    headerOverrides: CustomHeaderOverride[];
+    bodyOverrides: CustomBodyOverride[];
+  };
+
 interface CustomChannelOverrideModalProps {
   open: boolean;
-  channel: CustomChannelView | null;
+  target: CustomChannelOverrideTarget | null;
   onClose: () => void;
-  onSaved: (channel: CustomChannelView) => void;
+  onSaved: (result: CustomChannelOverrideSaveResult) => void;
 }
 
 type OverrideTab = 'headers' | 'body';
@@ -147,7 +167,7 @@ function isBlankBodyDraft(draft: BodyOverrideDraft): boolean {
 /** Header/body override rules applied right before a request reaches upstream. */
 const CustomChannelOverrideModal: React.FC<CustomChannelOverrideModalProps> = ({
   open,
-  channel,
+  target,
   onClose,
   onSaved,
 }) => {
@@ -166,16 +186,20 @@ const CustomChannelOverrideModal: React.FC<CustomChannelOverrideModalProps> = ({
       lastInitRef.current = null;
       return;
     }
-    if (!channel || lastInitRef.current === channel.id) {
+    if (!target) {
       return;
     }
-    lastInitRef.current = channel.id;
+    const targetKey = `${target.kind}:${target.id}`;
+    if (lastInitRef.current === targetKey) {
+      return;
+    }
+    lastInitRef.current = targetKey;
     setTab('headers');
-    setHeaderRows((channel.headerOverrides ?? []).map((row) => ({ ...row })));
-    setBodyRows((channel.bodyOverrides ?? []).map(toBodyDraft));
+    setHeaderRows((target.headerOverrides ?? []).map((row) => ({ ...row })));
+    setBodyRows((target.bodyOverrides ?? []).map(toBodyDraft));
     setSaving(false);
     setFormError(null);
-  }, [channel, open]);
+  }, [target, open]);
 
   const headerOpOptions = React.useMemo(() => [
     { value: 'set' as const, label: t('plugins.accounts.custom.overridesModal.opSet') },
@@ -219,7 +243,7 @@ const CustomChannelOverrideModal: React.FC<CustomChannelOverrideModalProps> = ({
   };
 
   const handleSave = async () => {
-    if (!channel) {
+    if (!target) {
       return;
     }
 
@@ -258,12 +282,27 @@ const CustomChannelOverrideModal: React.FC<CustomChannelOverrideModalProps> = ({
     setSaving(true);
     setFormError(null);
     try {
-      const saved = await updateCustomChannel({
-        id: channel.id,
-        headerOverrides: sanitizeHeaderOverrides(headerRows),
-        bodyOverrides: bodyPayload,
-      });
-      onSaved(saved);
+      const headerPayload = sanitizeHeaderOverrides(headerRows);
+      if (target.kind === 'plugin') {
+        const saved = await setPluginProviderOverrides(
+          target.id,
+          headerPayload,
+          bodyPayload,
+        );
+        onSaved({
+          kind: 'plugin',
+          providerId: target.id,
+          headerOverrides: saved.headerOverrides,
+          bodyOverrides: saved.bodyOverrides,
+        });
+      } else {
+        const saved = await updateCustomChannel({
+          id: target.id,
+          headerOverrides: headerPayload,
+          bodyOverrides: bodyPayload,
+        });
+        onSaved({ kind: 'custom', channel: saved });
+      }
       message.success(t('plugins.accounts.custom.overridesModal.saved'));
       onClose();
     } catch (error) {
@@ -564,9 +603,9 @@ const CustomChannelOverrideModal: React.FC<CustomChannelOverrideModalProps> = ({
 
   return (
     <Modal
-      open={open && Boolean(channel)}
-      title={channel
-        ? t('plugins.accounts.custom.overridesModal.title', { name: channel.name })
+      open={open && Boolean(target)}
+      title={target
+        ? t('plugins.accounts.custom.overridesModal.title', { name: target.name })
         : ''}
       width="min(960px, 92vw)"
       footer={null}
@@ -575,10 +614,17 @@ const CustomChannelOverrideModal: React.FC<CustomChannelOverrideModalProps> = ({
       rootClassName={styles.modalRoot}
     >
       <div className={styles.content}>
+        {target?.kind === 'plugin' ? (
+          <InlineNotice
+            type="info"
+            title={t('plugins.accounts.custom.overridesModal.pluginNotice')}
+          />
+        ) : null}
+
         <SegmentedTabs<OverrideTab>
           role="tablist"
           ariaLabel={t('plugins.accounts.custom.overridesModal.title', {
-            name: channel?.name ?? '',
+            name: target?.name ?? '',
           })}
           value={tab}
           options={[
@@ -610,7 +656,7 @@ const CustomChannelOverrideModal: React.FC<CustomChannelOverrideModalProps> = ({
           <button
             type="button"
             className={`${styles.actionButton} ${styles.actionButtonPrimary}`}
-            disabled={saving || !channel}
+            disabled={saving || !target}
             onClick={() => void handleSave()}
           >
             <span>

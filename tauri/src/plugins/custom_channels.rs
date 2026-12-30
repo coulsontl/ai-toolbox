@@ -1313,7 +1313,9 @@ fn normalize_api_key_list(keys: Vec<String>) -> Vec<String> {
 /// Header names/values are still validated again by the runtime injector,
 /// which silently skips malformed entries; this only removes rows that could
 /// never do anything.
-fn normalize_header_overrides(overrides: Vec<CustomHeaderOverride>) -> Vec<CustomHeaderOverride> {
+pub(crate) fn normalize_header_overrides(
+    overrides: Vec<CustomHeaderOverride>,
+) -> Vec<CustomHeaderOverride> {
     overrides
         .into_iter()
         .filter_map(|row| {
@@ -1353,7 +1355,7 @@ const BODY_OVERRIDE_OPS: &[&str] = &[
 
 /// Trim body overrides and reject rows the runtime could not execute:
 /// unknown ops or a missing required field.
-fn normalize_body_overrides(
+pub(crate) fn normalize_body_overrides(
     overrides: Vec<CustomBodyOverride>,
 ) -> Result<Vec<CustomBodyOverride>, String> {
     overrides
@@ -1407,7 +1409,7 @@ fn normalize_body_overrides(
 
 /// Trim reasoning-effort mappings, drop blank rows and reject duplicate
 /// sources (case-insensitive).
-fn normalize_transform_options(
+pub(crate) fn normalize_transform_options(
     options: CustomTransformOptions,
 ) -> Result<CustomTransformOptions, String> {
     let mut mappings = Vec::with_capacity(options.reasoning_effort_mapping.len());

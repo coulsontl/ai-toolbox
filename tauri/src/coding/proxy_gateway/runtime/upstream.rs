@@ -103,6 +103,7 @@ use crate::plugins::model_router::{
     self as model_router, is_model_router_provider, matches_target_when, ModelRouteEvalContext,
     ModelRouteRateLimitHint, ModelRouteTarget, ModelRouterPolicy,
 };
+use crate::plugins::types::PluginProviderRequestOverlays;
 use crate::settings::proxy_pool::ProxySelection;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
@@ -4756,6 +4757,62 @@ fn custom_channel_provider_meta(endpoint: &CustomChannelEndpoint) -> ProviderGat
         proxy: endpoint.proxy.clone(),
         ..ProviderGatewayMeta::default()
     }
+}
+
+/// Apply the stored request overlays of a plugin provider channel onto the
+/// in-flight provider meta before body conversion and header construction.
+///
+/// Channel-level header overrides act as the baseline; any CLI takeover rows
+/// already on `provider.meta.custom_headers` are appended after them so
+/// `inject_custom_headers` (which applies rows in order) still lets the CLI
+/// card fine-tune the channel baseline. Re-applying the same overlays to an
+/// already prepared provider is a no-op, which matters when a route retries
+/// the same provider struct.
+fn apply_plugin_provider_request_overlays(
+    provider: &mut UpstreamProvider,
+    overlays: &PluginProviderRequestOverlays,
+) {
+    if !overlays.header_overrides.is_empty() {
+        provider.meta.custom_headers = match provider.meta.custom_headers.take() {
+            Some(existing) if existing.starts_with(&overlays.header_overrides) => Some(existing),
+            Some(existing) => {
+                let mut merged = overlays.header_overrides.clone();
+                merged.extend(existing);
+                Some(merged)
+            }
+            None => Some(overlays.header_overrides.clone()),
+        };
+    }
+    if !overlays.body_overrides.is_empty() {
+        provider.meta.body_overrides = Some(overlays.body_overrides.clone());
+    }
+    if !overlays.transform_options.is_empty() {
+        if !overlays.transform_options.reasoning_effort_mapping.is_empty() {
+            provider.meta.preserve_reasoning_effort = Some(true);
+        }
+        provider.meta.transform_options = Some(overlays.transform_options.clone());
+    }
+}
+
+/// Load a plugin provider channel's stored request overlays and apply them to
+/// the in-flight provider meta. A store failure degrades to no overlays so a
+/// broken settings row never blocks forwarding.
+fn load_plugin_provider_request_overlays(
+    db: &SqliteDbState,
+    provider: &mut UpstreamProvider,
+    provider_id: &str,
+) {
+    let overlays = match crate::plugins::store::get_provider_request_overlays(db, provider_id) {
+        Ok(overlays) => overlays,
+        Err(error) => {
+            log::warn!(
+                "Failed to load request overlays for plugin provider '{}': {error}",
+                provider_id
+            );
+            PluginProviderRequestOverlays::default()
+        }
+    };
+    apply_plugin_provider_request_overlays(provider, &overlays);
 }
 
 /// Apply a custom channel's transform options and body overrides to the final
@@ -10743,6 +10800,10 @@ async fn send_upstream_request_inner(
             resolved_endpoint_account = Some(initial_plugin_account.clone());
             plugin_account = Some(initial_plugin_account);
             plugin_endpoint = Some(endpoint);
+            // Channel-level header/body overrides and transform options run in
+            // pure Rust before the request reaches the Bun plugin host, so the
+            // host forwards the already-shaped request unchanged.
+            load_plugin_provider_request_overlays(db, provider, &reference.provider_id);
         }
     } else {
         // A failover run can move from a plugin channel to a plain API-key
@@ -42671,6 +42732,263 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
             sent["reasoning_effort"], "medium",
             "reasoningEffortMapping must rewrite the actual upstream body: {request}"
         );
+    }
+
+    #[test]
+    fn plugin_provider_overlays_reach_body_and_headers_before_the_bun_host() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        crate::plugins::store::set_provider_overrides(
+            &db,
+            "demo",
+            vec![CustomHeaderOverride {
+                op: "set".to_string(),
+                name: "X-Channel-Test".to_string(),
+                value: "on".to_string(),
+                ..CustomHeaderOverride::default()
+            }],
+            vec![CustomBodyOverride {
+                op: "set".to_string(),
+                path: "metadata.tier".to_string(),
+                value: Some(json!("gold")),
+                ..CustomBodyOverride::default()
+            }],
+        )
+        .unwrap();
+        crate::plugins::store::set_provider_transform_options(
+            &db,
+            "demo",
+            CustomTransformOptions {
+                force_array_stop: true,
+                ..CustomTransformOptions::default()
+            },
+        )
+        .unwrap();
+
+        let mut provider = UpstreamProvider {
+            target_protocol: AiProtocol::OpenAiChat,
+            auth_strategy: ProviderAuthStrategy::Bearer,
+            plugin_provider: Some(PluginProviderRef {
+                plugin_spec: "@demo/plugin".to_string(),
+                provider_id: "demo".to_string(),
+                account_key: None,
+                account_strategy: PluginAccountStrategy::AutoRotate,
+            }),
+            ..provider_for_cli(GatewayCliKey::OpenCode)
+        };
+        load_plugin_provider_request_overlays(&db, &mut provider, "demo");
+
+        let body = br#"{"model":"model-a","messages":[{"role":"user","content":"hi"}],"stop":"END"}"#;
+        let request = debug_request_with_path("POST", "/opencode/v1/chat/completions", body);
+        let mut upstream_body = body.to_vec();
+        apply_custom_channel_body_overlays(&provider, &mut upstream_body)
+            .expect("apply plugin provider body overlays");
+        let sent: Value = serde_json::from_slice(&upstream_body).unwrap();
+        assert_eq!(sent["stop"], json!(["END"]));
+        assert_eq!(sent["metadata"]["tier"], json!("gold"));
+
+        let headers = build_upstream_headers(&request, &provider, Some(&upstream_body)).unwrap();
+        assert_eq!(
+            headers
+                .get("x-channel-test")
+                .and_then(|value| value.to_str().ok()),
+            Some("on")
+        );
+    }
+
+    #[test]
+    fn plugin_provider_cli_takeover_headers_merge_channel_before_cli() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        crate::plugins::store::set_provider_overrides(
+            &db,
+            "demo",
+            vec![
+                CustomHeaderOverride {
+                    op: "set".to_string(),
+                    name: "User-Agent".to_string(),
+                    value: "channel-agent".to_string(),
+                    ..CustomHeaderOverride::default()
+                },
+                CustomHeaderOverride {
+                    op: "set".to_string(),
+                    name: "X-Channel".to_string(),
+                    value: "baseline".to_string(),
+                    ..CustomHeaderOverride::default()
+                },
+            ],
+            Vec::new(),
+        )
+        .unwrap();
+        let mut provider = UpstreamProvider {
+            meta: ProviderGatewayMeta {
+                custom_headers: Some(vec![ua_set("cli-agent")]),
+                ..ProviderGatewayMeta::default()
+            },
+            ..provider_for_cli(GatewayCliKey::Claude)
+        };
+
+        load_plugin_provider_request_overlays(&db, &mut provider, "demo");
+        let merged = provider.meta.custom_headers.as_ref().unwrap();
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0].name, "User-Agent");
+        assert_eq!(merged[0].value, "channel-agent");
+        assert_eq!(merged[1].name, "X-Channel");
+        assert_eq!(merged[2].value, "cli-agent");
+
+        // Re-applying the same overlays is a no-op for retry loops that reuse
+        // the provider struct.
+        load_plugin_provider_request_overlays(&db, &mut provider, "demo");
+        assert_eq!(provider.meta.custom_headers.as_ref().unwrap().len(), 3);
+
+        let body = br#"{"model":"claude-sonnet-4-6","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#;
+        let request = debug_request_with_headers(body, vec![("User-Agent", "old-agent")]);
+        let headers = build_upstream_headers(&request, &provider, Some(body)).unwrap();
+        assert_eq!(
+            headers
+                .get("user-agent")
+                .and_then(|value| value.to_str().ok()),
+            Some("cli-agent"),
+            "CLI takeover rows are injected after channel rows and win"
+        );
+        assert_eq!(
+            headers
+                .get("x-channel")
+                .and_then(|value| value.to_str().ok()),
+            Some("baseline")
+        );
+    }
+
+    #[test]
+    fn plugin_provider_reasoning_mapping_sets_preserve_flag_and_keeps_existing_when_absent() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        crate::plugins::store::set_provider_transform_options(
+            &db,
+            "demo",
+            CustomTransformOptions {
+                reasoning_effort_mapping: vec![ReasoningEffortMappingRule {
+                    from: "high".to_string(),
+                    to: "medium".to_string(),
+                }],
+                ..CustomTransformOptions::default()
+            },
+        )
+        .unwrap();
+        let mut provider = provider_for_cli(GatewayCliKey::Kimi);
+        load_plugin_provider_request_overlays(&db, &mut provider, "demo");
+        assert_eq!(provider.meta.preserve_reasoning_effort, Some(true));
+        assert!(provider.meta.transform_options.is_some());
+
+        // Transform options without a reasoning mapping leave the existing
+        // preserve flag untouched.
+        crate::plugins::store::set_provider_transform_options(
+            &db,
+            "demo",
+            CustomTransformOptions {
+                force_array_stop: true,
+                ..CustomTransformOptions::default()
+            },
+        )
+        .unwrap();
+        let mut provider = UpstreamProvider {
+            meta: ProviderGatewayMeta {
+                preserve_reasoning_effort: Some(false),
+                ..ProviderGatewayMeta::default()
+            },
+            ..provider_for_cli(GatewayCliKey::Kimi)
+        };
+        load_plugin_provider_request_overlays(&db, &mut provider, "demo");
+        assert_eq!(provider.meta.preserve_reasoning_effort, Some(false));
+        assert!(provider
+            .meta
+            .transform_options
+            .as_ref()
+            .is_some_and(|options| options.force_array_stop));
+    }
+
+    #[test]
+    fn plugin_provider_overlays_apply_to_model_router_target_provider_shape() {
+        use crate::plugins::gateway_bridge::{PluginModelInfo, PluginProviderRow};
+
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let manager = crate::plugins::PluginManager::new(db.clone(), root.path().join("app-data"));
+        manager
+            .gateway()
+            .seed_provider_rows_for_test(vec![PluginProviderRow {
+                id: "demo".to_string(),
+                spec: "@demo/test-plugin".to_string(),
+                name: "Demo".to_string(),
+                api: "https://api.example.com".to_string(),
+                npm: "@ai-sdk/openai-compatible".to_string(),
+                models: vec![PluginModelInfo {
+                    id: "model-a".to_string(),
+                    name: "Model A".to_string(),
+                    npm: "@ai-sdk/openai-compatible".to_string(),
+                    ..PluginModelInfo::default()
+                }],
+                ..PluginProviderRow::default()
+            }]);
+        crate::plugins::store::set_provider_overrides(
+            &db,
+            "demo",
+            vec![CustomHeaderOverride {
+                op: "set".to_string(),
+                name: "X-Router-Test".to_string(),
+                value: "yes".to_string(),
+                ..CustomHeaderOverride::default()
+            }],
+            vec![CustomBodyOverride {
+                op: "set".to_string(),
+                path: "metadata.router".to_string(),
+                value: Some(json!(true)),
+                ..CustomBodyOverride::default()
+            }],
+        )
+        .unwrap();
+        let route = gateway_route(GatewayCliKey::OpenCode, "/v1/chat/completions");
+        let endpoint = crate::host::async_runtime::block_on(
+            custom_channels::resolve_channel_endpoint(
+                Some(&manager),
+                &db,
+                Some("@demo/test-plugin"),
+                "demo",
+                "model-a",
+                None,
+                AiProtocol::OpenAiChat,
+            ),
+        )
+        .expect("resolve plugin endpoint");
+        let ChannelEndpoint::PluginHost(endpoint) = endpoint else {
+            panic!("expected a plugin host endpoint");
+        };
+        // The exact provider shape the model router builds for a plugin host
+        // target before handing it to `send_model_router_target_request`.
+        let mut provider = UpstreamProvider {
+            supports_websockets: None,
+            cli_key: route.cli_key,
+            id: endpoint.provider_id.clone(),
+            name: endpoint.provider_name.clone(),
+            base_url: endpoint.base_url.clone(),
+            api_key: "plugin-managed".to_string(),
+            target_protocol: endpoint.target_protocol,
+            auth_strategy: ProviderAuthStrategy::Bearer,
+            is_full_url: false,
+            custom_path: None,
+            sort_index: None,
+            meta: ProviderGatewayMeta::default(),
+            model_mapping: UpstreamModelMapping::default(),
+            plugin_provider: Some(PluginProviderRef {
+                plugin_spec: endpoint.plugin_spec.clone(),
+                provider_id: endpoint.provider_id.clone(),
+                account_key: None,
+                account_strategy: PluginAccountStrategy::AutoRotate,
+            }),
+        };
+        load_plugin_provider_request_overlays(&db, &mut provider, "demo");
+        let headers = provider.meta.custom_headers.as_ref().unwrap();
+        assert_eq!(headers.len(), 1);
+        assert_eq!(headers[0].name, "X-Router-Test");
+        let body_overrides = provider.meta.body_overrides.as_ref().unwrap();
+        assert_eq!(body_overrides[0].path, "metadata.router");
     }
 
     #[test]

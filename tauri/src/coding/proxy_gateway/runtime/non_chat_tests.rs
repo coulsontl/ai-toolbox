@@ -6067,6 +6067,75 @@ fn plugin_url_and_reference_helpers_follow_the_plugin_contract() {
 }
 
 #[test]
+fn plugin_provider_overlays_apply_to_non_chat_headers_and_json_body() {
+    use super::non_chat::{
+        apply_plugin_body_overrides, apply_plugin_request_header_overrides,
+        build_plugin_request_headers, load_plugin_provider_request_overlays,
+    };
+
+    let (_dir, db, _context) = setup();
+    crate::plugins::store::set_provider_overrides(
+        &db,
+        "demo",
+        vec![
+            header_override("set", "X-Channel-Test", "on"),
+            header_override("set", "Content-Type", "application/vnd.custom+json"),
+            CustomHeaderOverride {
+                op: "rename".to_string(),
+                from: "x-magpie-session".to_string(),
+                to: "x-mapped-session".to_string(),
+                ..CustomHeaderOverride::default()
+            },
+        ],
+        vec![body_override("set", "metadata.tier", json!("gold"))],
+    )
+    .unwrap();
+
+    let mut request = debug_request(
+        "/plugin/demo/v1/embeddings",
+        &json!({"model": "model-a", "input": "hi"}),
+    );
+    request
+        .headers
+        .push(("X-Magpie-Session".to_string(), "session-1".to_string()));
+    let overlays = load_plugin_provider_request_overlays(&db, "demo");
+    let mut headers =
+        build_plugin_request_headers(&request, "application/json", "application/json");
+    apply_plugin_request_header_overrides(&mut headers, &overlays.header_overrides);
+    assert_eq!(
+        headers
+            .get("x-channel-test")
+            .and_then(|value| value.to_str().ok()),
+        Some("on")
+    );
+    assert_eq!(
+        headers
+            .get("content-type")
+            .and_then(|value| value.to_str().ok()),
+        Some("application/vnd.custom+json")
+    );
+    assert_eq!(
+        headers
+            .get("x-mapped-session")
+            .and_then(|value| value.to_str().ok()),
+        Some("session-1")
+    );
+    assert!(headers.get("x-magpie-session").is_none());
+
+    let mut body = json!({"model": "model-a", "input": "hi"});
+    apply_plugin_body_overrides(&mut body, &overlays.body_overrides);
+    assert_eq!(body["metadata"]["tier"], json!("gold"));
+
+    // Unknown providers yield empty overlays and leave headers/body untouched.
+    let empty = load_plugin_provider_request_overlays(&db, "missing");
+    assert!(empty.header_overrides.is_empty());
+    assert!(empty.body_overrides.is_empty());
+    let mut untouched = json!({"model": "model-a"});
+    apply_plugin_body_overrides(&mut untouched, &empty.body_overrides);
+    assert_eq!(untouched, json!({"model": "model-a"}));
+}
+
+#[test]
 fn plugin_video_task_record_binds_the_serving_account() {
     let (_dir, db, _context) = setup();
     let request = debug_request(

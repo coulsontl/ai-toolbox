@@ -323,6 +323,37 @@ pub(crate) fn is_secret_header_name(name: &str) -> bool {
         || is_secret_key(name, &Value::Null)
 }
 
+/// Masks credential-shaped header values inside serialized header-override
+/// rows (`set` rows on secret-named headers become `***`; unused `value` text
+/// on non-`set` rows is cleared).
+pub(crate) fn mask_secret_header_overrides(value: &mut Value) {
+    let Some(rows) = value.as_array_mut() else {
+        return;
+    };
+    for row in rows {
+        let Some(object) = row.as_object_mut() else {
+            continue;
+        };
+        let is_set = object
+            .get("op")
+            .and_then(Value::as_str)
+            .is_some_and(|op| op.trim().eq_ignore_ascii_case("set"));
+        let secret_name = object
+            .get("name")
+            .and_then(Value::as_str)
+            .is_some_and(is_secret_header_name);
+        if is_set && secret_name {
+            object.insert("value".to_string(), Value::String(REDACTED.to_string()));
+        } else if !is_set {
+            // Non-`set` ops (`delete`/`rename`/`copy`) never use `value`; clear
+            // any stale string so legacy records cannot echo unused text.
+            if object.get("value").is_some() {
+                object.insert("value".to_string(), Value::String(String::new()));
+            }
+        }
+    }
+}
+
 /// Redacts obvious secret assignments inside a textual config blob.
 ///
 /// JSON, TOML and YAML are handled structurally first so keys stored in an

@@ -25,7 +25,9 @@ use crate::host::Manager;
 
 use super::approval::RiskLevel;
 use super::error::{ApiError, ApiResult};
-use super::redact::{contains_redacted, is_secret_header_name, REDACTED};
+use super::redact::{
+    contains_redacted, is_secret_header_name, mask_secret_header_overrides, REDACTED,
+};
 use super::routes::{approve_write, redacted, reject_unknown_fields};
 use super::ServerContext;
 use crate::plugins::channel_usage::{
@@ -1262,34 +1264,6 @@ fn mask_usage_query_secret_headers(value: &mut Value) {
     for (name, header_value) in headers.iter_mut() {
         if is_secret_header_name(name) {
             *header_value = Value::String(REDACTED.to_string());
-        }
-    }
-}
-
-fn mask_secret_header_overrides(value: &mut Value) {
-    let Some(rows) = value.as_array_mut() else {
-        return;
-    };
-    for row in rows {
-        let Some(object) = row.as_object_mut() else {
-            continue;
-        };
-        let is_set = object
-            .get("op")
-            .and_then(Value::as_str)
-            .is_some_and(|op| op.trim().eq_ignore_ascii_case("set"));
-        let secret_name = object
-            .get("name")
-            .and_then(Value::as_str)
-            .is_some_and(is_secret_header_name);
-        if is_set && secret_name {
-            object.insert("value".to_string(), Value::String(REDACTED.to_string()));
-        } else if !is_set {
-            // Non-`set` ops (`delete`/`rename`/`copy`) never use `value`; clear
-            // any stale string so legacy records cannot echo unused text.
-            if object.get("value").is_some() {
-                object.insert("value".to_string(), Value::String(String::new()));
-            }
         }
     }
 }

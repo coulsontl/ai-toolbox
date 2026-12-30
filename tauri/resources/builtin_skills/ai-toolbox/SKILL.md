@@ -124,6 +124,8 @@ aitoolbox plugin search config   # 搜索路由/缓存/MCP 预算配置（GET；
 aitoolbox plugin search query "rust"  # 实时测试 web_search（L0，socket 超时下限 180s）
 aitoolbox plugin provider-account-strategy demo --strategy sticky  # 渠道账号策略（L1）
 aitoolbox plugin provider-proxy demo --mode system  # 渠道代理（L1；account-proxy 设账号级覆盖）
+aitoolbox plugin provider-overrides demo --json-body overrides.json  # 渠道请求头/请求体覆盖（L1；--clear 清空，在 Bun 宿主前生效）
+aitoolbox plugin provider-transform-options demo --json-body transform.json  # 渠道请求转换选项（L1；--clear 清空，reasoning 映射同步启用 preserveReasoningEffort）
 aitoolbox plugin channel-sort --mode name_asc  # 插件渠道列表排序（L1；page-sort 设页面排序）
 aitoolbox plugin api-keys list   # 网关 API 密钥：验证开关、非本机监听、IP 白名单、掩码预览、限流/额度与用量（L0）
 aitoolbox plugin api-keys network --allow-remote true --allow-ip 192.0.2.0/24  # 允许局域网访问（需先开启验证，L1）

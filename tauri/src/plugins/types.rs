@@ -10,6 +10,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::coding::proxy_gateway::types::{
+    CustomBodyOverride, CustomHeaderOverride, CustomTransformOptions,
+};
 use crate::plugins::channel_rate_limit::ChannelRateLimitConfig;
 use crate::plugins::custom_channels::CustomChannelView;
 use crate::plugins::search_hub::types::PluginSearchConfig;
@@ -1632,6 +1635,21 @@ pub struct PluginSettings {
     /// preserves the stored map.
     #[serde(default)]
     pub provider_rate_limits: HashMap<String, ChannelRateLimitConfig>,
+    /// Explicit per-channel request header overrides, keyed by provider id.
+    /// Written by `store::set_provider_overrides`; the generic settings save
+    /// preserves the stored map.
+    #[serde(default)]
+    pub provider_header_overrides: HashMap<String, Vec<CustomHeaderOverride>>,
+    /// Explicit per-channel request body overrides, keyed by provider id.
+    /// Written by `store::set_provider_overrides`; the generic settings save
+    /// preserves the stored map.
+    #[serde(default)]
+    pub provider_body_overrides: HashMap<String, Vec<CustomBodyOverride>>,
+    /// Explicit per-channel request-shape transform options, keyed by provider
+    /// id. Written by `store::set_provider_transform_options`; the generic
+    /// settings save preserves the stored map.
+    #[serde(default)]
+    pub provider_transform_options: HashMap<String, CustomTransformOptions>,
     /// Whether the background pass checks enabled, unpinned npm plugins.
     #[serde(default)]
     pub auto_update_enabled: bool,
@@ -1735,6 +1753,9 @@ impl Default for PluginSettings {
             provider_tags: HashMap::new(),
             provider_proxies: HashMap::new(),
             provider_rate_limits: HashMap::new(),
+            provider_header_overrides: HashMap::new(),
+            provider_body_overrides: HashMap::new(),
+            provider_transform_options: HashMap::new(),
             auto_update_enabled: false,
             auto_update_interval_hours: default_auto_update_interval_hours(),
             last_auto_update_check_at: None,
@@ -1756,6 +1777,29 @@ impl Default for PluginSettings {
             dismissed_manifest_tasks: Vec::new(),
         }
     }
+}
+
+/// Saved request overlay operations for one plugin provider channel.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginProviderOverrides {
+    #[serde(default)]
+    pub header_overrides: Vec<CustomHeaderOverride>,
+    #[serde(default)]
+    pub body_overrides: Vec<CustomBodyOverride>,
+}
+
+/// Request overlays loaded for one plugin provider channel right before the
+/// gateway forwards a request (chat, non-chat and connectivity probe).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginProviderRequestOverlays {
+    #[serde(default)]
+    pub header_overrides: Vec<CustomHeaderOverride>,
+    #[serde(default)]
+    pub body_overrides: Vec<CustomBodyOverride>,
+    #[serde(default)]
+    pub transform_options: CustomTransformOptions,
 }
 
 /// Per-provider gateway options supplied to a plugin.

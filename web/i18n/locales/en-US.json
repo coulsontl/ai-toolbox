@@ -7877,6 +7877,7 @@
         },
         "overridesModal": {
           "title": "Override settings · {{name}}",
+          "pluginNotice": "Override rules apply before the request enters the plugin; headers the plugin injects or a custom fetch may override fields with the same name.",
           "tabHeaders": "Request header overrides",
           "tabBody": "Request body overrides",
           "op": "Operation",
@@ -7924,6 +7925,7 @@
         },
         "transformModal": {
           "title": "Transform options · {{name}}",
+          "pluginNotice": "Transform options apply before the request enters the plugin; some plugins with a built-in custom fetch may rewrite the request body again.",
           "sectionNormalize": "Request body normalization",
           "sectionReasoning": "Reasoning effort mapping",
           "forceArrayInstructions": "Force instructions / system to arrays",

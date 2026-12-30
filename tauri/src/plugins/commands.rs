@@ -5,6 +5,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use crate::host::{AppHandle, Emitter, Manager, State};
 use serde_json::{json, Value};
 
+use crate::coding::proxy_gateway::types::{
+    CustomBodyOverride, CustomHeaderOverride, CustomTransformOptions,
+};
 use crate::db::SqliteDbState;
 use crate::settings::proxy_pool::ProxySelection;
 
@@ -45,7 +48,7 @@ use super::types::{
     ExtensionFsGrant, ExtensionProcessGrant, ExtensionTrayItemsSnapshot, GatewayHookStateDto,
     InstalledPluginRecord, MarketPluginListing, MarketSourceRecord, PluginAccountMetaRecord,
     PluginKind, PluginListSortState, PluginPagePolicyPatch, PluginPagePolicyView,
-    PluginPageSession, PluginProviderOptionValue, PluginSettings,
+    PluginPageSession, PluginProviderOptionValue, PluginProviderOverrides, PluginSettings,
     PluginToolDto,
     PluginToolsSummaryDto, PluginTrayMenuItem, ReaderProbeInput, ReaderProbeResult,
     ReaderRuntimePathProbe, RegisteredPluginAction, RegisteredPluginGatewayWidget,
@@ -109,6 +112,9 @@ fn attach_provider_settings(db: &SqliteDbState, listing: Value) -> Result<Value,
     let provider_tags = settings.provider_tags;
     let provider_proxies = settings.provider_proxies;
     let provider_rate_limits = settings.provider_rate_limits;
+    let provider_header_overrides = settings.provider_header_overrides;
+    let provider_body_overrides = settings.provider_body_overrides;
+    let provider_transform_options = settings.provider_transform_options;
     let Some(rows) = listing.as_array() else {
         return Ok(listing);
     };
@@ -152,6 +158,25 @@ fn attach_provider_settings(db: &SqliteDbState, listing: Value) -> Result<Value,
                     .and_then(|config| serde_json::to_value(config).ok())
                     .unwrap_or(Value::Null);
                 object.insert("rateLimit".to_string(), rate_limit);
+                let header_overrides = provider_header_overrides
+                    .get(&provider_id)
+                    .and_then(|rows| serde_json::to_value(rows).ok())
+                    .unwrap_or_else(|| Value::Array(Vec::new()));
+                object.insert("headerOverrides".to_string(), header_overrides);
+                let body_overrides = provider_body_overrides
+                    .get(&provider_id)
+                    .and_then(|rows| serde_json::to_value(rows).ok())
+                    .unwrap_or_else(|| Value::Array(Vec::new()));
+                object.insert("bodyOverrides".to_string(), body_overrides);
+                let transform_options = provider_transform_options
+                    .get(&provider_id)
+                    .cloned()
+                    .unwrap_or_default();
+                object.insert(
+                    "transformOptions".to_string(),
+                    serde_json::to_value(&transform_options)
+                        .unwrap_or_else(|_| empty_json_object()),
+                );
             }
             row
         })
@@ -2917,6 +2942,64 @@ pub fn plugins_set_provider_tags(
     store::set_provider_tags(manager.db(), &provider_id, &tags)
 }
 
+/// Shared implementation of [`plugins_set_provider_overrides`], split from the
+/// command so it can be unit tested without a Tauri runtime.
+fn set_provider_overrides_for_manager(
+    manager: &PluginManager,
+    provider_id: &str,
+    header_overrides: Vec<CustomHeaderOverride>,
+    body_overrides: Vec<CustomBodyOverride>,
+) -> Result<PluginProviderOverrides, String> {
+    let saved =
+        store::set_provider_overrides(manager.db(), provider_id, header_overrides, body_overrides)?;
+    manager.gateway().clear_provider_cache();
+    Ok(saved)
+}
+
+/// Shared implementation of [`plugins_set_provider_transform_options`], split
+/// from the command so it can be unit tested without a Tauri runtime.
+fn set_provider_transform_options_for_manager(
+    manager: &PluginManager,
+    provider_id: &str,
+    transform_options: CustomTransformOptions,
+) -> Result<CustomTransformOptions, String> {
+    let saved = store::set_provider_transform_options(manager.db(), provider_id, transform_options)?;
+    manager.gateway().clear_provider_cache();
+    Ok(saved)
+}
+
+/// Persist one provider channel's request header/body overrides and return the
+/// normalized pair.
+#[ai_toolbox_rpc_macros::command]
+pub fn plugins_set_provider_overrides(
+    manager: State<'_, PluginManagerState>,
+    provider_id: String,
+    header_overrides: Vec<CustomHeaderOverride>,
+    body_overrides: Vec<CustomBodyOverride>,
+) -> Result<PluginProviderOverrides, String> {
+    set_provider_overrides_for_manager(
+        manager.inner().as_ref(),
+        &provider_id,
+        header_overrides,
+        body_overrides,
+    )
+}
+
+/// Persist one provider channel's request-shape transform options and return
+/// the normalized value.
+#[ai_toolbox_rpc_macros::command]
+pub fn plugins_set_provider_transform_options(
+    manager: State<'_, PluginManagerState>,
+    provider_id: String,
+    transform_options: CustomTransformOptions,
+) -> Result<CustomTransformOptions, String> {
+    set_provider_transform_options_for_manager(
+        manager.inner().as_ref(),
+        &provider_id,
+        transform_options,
+    )
+}
+
 /// Shared implementation of bulk channel tag management, split from the
 /// command so it can be unit tested without a Tauri runtime.
 fn bulk_manage_channel_tags_for_db(
@@ -3982,6 +4065,131 @@ mod tests {
         assert_eq!(rows[0]["rateLimit"]["maxConcurrent"], 2);
         assert_eq!(rows[0]["rateLimit"]["scope"], "channel");
         assert_eq!(rows[1]["rateLimit"], Value::Null);
+    }
+
+    #[test]
+    fn provider_listing_carries_channel_overrides_and_transform_options() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        store::set_provider_overrides(
+            &db,
+            "demo",
+            vec![CustomHeaderOverride {
+                op: "set".to_string(),
+                name: "X-Test".to_string(),
+                value: "1".to_string(),
+                ..CustomHeaderOverride::default()
+            }],
+            vec![CustomBodyOverride {
+                op: "set".to_string(),
+                path: "temperature".to_string(),
+                value: Some(json!(0.2)),
+                ..CustomBodyOverride::default()
+            }],
+        )
+        .unwrap();
+        store::set_provider_transform_options(
+            &db,
+            "demo",
+            CustomTransformOptions {
+                force_array_inputs: true,
+                ..CustomTransformOptions::default()
+            },
+        )
+        .unwrap();
+
+        let merged = attach_provider_settings(
+            &db,
+            json!([
+                {"id": "demo", "name": "Demo"},
+                {"id": "unknown", "name": "Unknown"},
+            ]),
+        )
+        .unwrap();
+        let rows = merged.as_array().unwrap();
+        assert_eq!(rows[0]["headerOverrides"][0]["name"], "X-Test");
+        assert_eq!(rows[0]["bodyOverrides"][0]["path"], "temperature");
+        assert_eq!(rows[0]["transformOptions"]["forceArrayInputs"], true);
+        assert_eq!(rows[1]["headerOverrides"], json!([]));
+        assert_eq!(rows[1]["bodyOverrides"], json!([]));
+        assert_eq!(
+            rows[1]["transformOptions"],
+            json!(CustomTransformOptions::default())
+        );
+    }
+
+    #[test]
+    fn provider_overlay_commands_persist_and_clear_the_provider_cache() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let manager = PluginManager::new(db.clone(), root.path().join("app-data"));
+        let gateway = manager.gateway();
+        let generation = gateway.provider_listing_generation();
+        assert!(gateway.store_raw_provider_listing_if_current(
+            json!([{"id": "demo", "name": "Demo"}]),
+            generation,
+        ));
+        assert_eq!(gateway.cached_provider_rows().len(), 1);
+
+        let saved = set_provider_overrides_for_manager(
+            &manager,
+            " demo ",
+            vec![CustomHeaderOverride {
+                op: "set".to_string(),
+                name: " X-Test ".to_string(),
+                value: " one ".to_string(),
+                ..CustomHeaderOverride::default()
+            }],
+            vec![CustomBodyOverride {
+                op: "set".to_string(),
+                path: "temperature".to_string(),
+                value: Some(json!(0.2)),
+                ..CustomBodyOverride::default()
+            }],
+        )
+        .unwrap();
+        assert_eq!(saved.header_overrides[0].name, "X-Test");
+        assert!(gateway.cached_provider_rows().is_empty());
+
+        let generation = gateway.provider_listing_generation();
+        assert!(gateway.store_raw_provider_listing_if_current(
+            json!([{"id": "demo", "name": "Demo"}]),
+            generation,
+        ));
+        assert_eq!(gateway.cached_provider_rows().len(), 1);
+        let saved = set_provider_transform_options_for_manager(
+            &manager,
+            "demo",
+            CustomTransformOptions {
+                force_array_instructions: true,
+                ..CustomTransformOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(saved.force_array_instructions);
+        assert!(gateway.cached_provider_rows().is_empty());
+
+        let overlays = store::get_provider_request_overlays(&db, "demo").unwrap();
+        assert_eq!(overlays.header_overrides[0].name, "X-Test");
+        assert_eq!(overlays.body_overrides[0].path, "temperature");
+        assert!(overlays.transform_options.force_array_instructions);
+
+        // Invalid writes fail before touching the cache.
+        let generation = gateway.provider_listing_generation();
+        assert!(gateway.store_raw_provider_listing_if_current(
+            json!([{"id": "demo", "name": "Demo"}]),
+            generation,
+        ));
+        assert!(set_provider_overrides_for_manager(
+            &manager,
+            "demo",
+            Vec::new(),
+            vec![CustomBodyOverride {
+                op: "bogus".to_string(),
+                ..CustomBodyOverride::default()
+            }],
+        )
+        .is_err());
+        assert_eq!(gateway.cached_provider_rows().len(), 1);
     }
 
     #[test]

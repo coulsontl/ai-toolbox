@@ -10,11 +10,16 @@ use crate::host::Manager;
 
 use super::approval::RiskLevel;
 use super::error::{ApiError, ApiResult};
+use super::redact::mask_secret_header_overrides;
 use super::routes::{
     approve_write, body_bool, body_optional_string, body_string, redacted, reject_unknown_fields,
 };
 use super::ServerContext;
+use crate::coding::proxy_gateway::types::{
+    CustomBodyOverride, CustomHeaderOverride, CustomTransformOptions,
+};
 use crate::plugins::credential_schedule::normalize_schedule_strategy;
+use crate::plugins::custom_channels;
 use crate::plugins::installer;
 use crate::plugins::store;
 use crate::settings::proxy_pool::{normalize_proxy_selection, ProxySelection};
@@ -532,6 +537,18 @@ async fn dispatch_nested(
             if is_provider_action_route(segments, "proxy") =>
         {
             set_provider_proxy(context, provider, &body).await
+        }
+        // /plugins/providers/:provider/overrides
+        (&Method::PUT, "providers", provider, "overrides")
+            if is_provider_action_route(segments, "overrides") =>
+        {
+            set_provider_overrides(context, provider, &body).await
+        }
+        // /plugins/providers/:provider/transform-options
+        (&Method::PUT, "providers", provider, "transform-options")
+            if is_provider_action_route(segments, "transform-options") =>
+        {
+            set_provider_transform_options(context, provider, &body).await
         }
         // /plugins/providers/:provider/accounts/order
         (&Method::PUT, "providers", provider, "accounts")
@@ -1558,6 +1575,210 @@ async fn set_provider_proxy(
     )
     .map_err(ApiError::from)?;
     Ok(redacted(json!({ "provider": provider, "proxy": normalized })))
+}
+
+/// Parsed `PUT /v1/plugins/providers/:provider/overrides` body. `None` means
+/// the field was omitted and the stored half must be preserved.
+#[derive(Debug, Default)]
+struct ProviderOverridesPatch {
+    header_overrides: Option<Vec<CustomHeaderOverride>>,
+    body_overrides: Option<Vec<CustomBodyOverride>>,
+}
+
+fn header_overrides_contain_redacted(value: &Value) -> bool {
+    value.as_array().is_some_and(|rows| {
+        rows.iter().any(|row| {
+            row.get("value")
+                .and_then(Value::as_str)
+                .is_some_and(|text| text.contains(super::redact::REDACTED))
+        })
+    })
+}
+
+fn parse_provider_overrides_body(body: &Value) -> ApiResult<ProviderOverridesPatch> {
+    let object = require_object(body)?;
+    reject_unknown_fields(
+        object,
+        &["headerOverrides", "bodyOverrides"],
+        "provider overrides",
+    )?;
+    let header_overrides = match object.get("headerOverrides") {
+        None => None,
+        Some(raw @ Value::Array(_)) => {
+            if header_overrides_contain_redacted(raw) {
+                return Err(ApiError::bad_request(
+                    "Credential fields must not contain the redaction placeholder '***'; omit the field to keep the stored value",
+                ));
+            }
+            let parsed: Vec<CustomHeaderOverride> =
+                serde_json::from_value(raw.clone()).map_err(|error| {
+                    ApiError::bad_request(format!("Invalid 'headerOverrides': {error}"))
+                })?;
+            Some(custom_channels::normalize_header_overrides(parsed))
+        }
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "'headerOverrides' must be an array of objects",
+            ))
+        }
+    };
+    let body_overrides = match object.get("bodyOverrides") {
+        None => None,
+        Some(raw @ Value::Array(_)) => {
+            let parsed: Vec<CustomBodyOverride> =
+                serde_json::from_value(raw.clone()).map_err(|error| {
+                    ApiError::bad_request(format!("Invalid 'bodyOverrides': {error}"))
+                })?;
+            Some(
+                custom_channels::normalize_body_overrides(parsed)
+                    .map_err(ApiError::bad_request)?,
+            )
+        }
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "'bodyOverrides' must be an array of objects",
+            ))
+        }
+    };
+    if header_overrides.is_none() && body_overrides.is_none() {
+        return Err(ApiError::bad_request(
+            "Provide at least one of 'headerOverrides' or 'bodyOverrides'",
+        ));
+    }
+    Ok(ProviderOverridesPatch {
+        header_overrides,
+        body_overrides,
+    })
+}
+
+fn merge_provider_overrides_patch(
+    db: &crate::db::SqliteDbState,
+    provider: &str,
+    patch: ProviderOverridesPatch,
+) -> ApiResult<(Vec<CustomHeaderOverride>, Vec<CustomBodyOverride>)> {
+    let current = if patch.header_overrides.is_none() || patch.body_overrides.is_none() {
+        Some(store::get_provider_request_overlays(db, provider).map_err(ApiError::from)?)
+    } else {
+        None
+    };
+    let header_overrides = patch
+        .header_overrides
+        .or_else(|| {
+            current
+                .as_ref()
+                .map(|overlays| overlays.header_overrides.clone())
+        })
+        .unwrap_or_default();
+    let body_overrides = patch
+        .body_overrides
+        .or_else(|| {
+            current
+                .as_ref()
+                .map(|overlays| overlays.body_overrides.clone())
+        })
+        .unwrap_or_default();
+    Ok((header_overrides, body_overrides))
+}
+
+async fn set_provider_overrides(
+    context: &ServerContext,
+    raw_provider: &str,
+    body: &Value,
+) -> ApiResult<Value> {
+    let provider = require_path_id(raw_provider, "provider")?;
+    let patch = parse_provider_overrides_body(body)?;
+    let (header_overrides, body_overrides) =
+        merge_provider_overrides_patch(manager_state(context).db(), provider, patch)?;
+    approve_write(
+        context,
+        RiskLevel::L1,
+        "plugin.provider.overrides",
+        format!(
+            "Update plugin provider '{provider}' request overrides ({} header, {} body)",
+            header_overrides.len(),
+            body_overrides.len()
+        ),
+        Some(provider.to_string()),
+        false,
+    )
+    .await?;
+    let saved = plugin_commands::plugins_set_provider_overrides(
+        manager_state(context),
+        provider.to_string(),
+        header_overrides,
+        body_overrides,
+    )
+    .map_err(ApiError::from)?;
+    let mut header_overrides = serde_json::to_value(&saved.header_overrides)?;
+    mask_secret_header_overrides(&mut header_overrides);
+    let body_overrides = serde_json::to_value(&saved.body_overrides)?;
+    Ok(redacted(json!({
+        "provider": provider,
+        "headerOverrides": header_overrides,
+        "bodyOverrides": body_overrides,
+    })))
+}
+
+const PROVIDER_TRANSFORM_OPTION_FIELDS: &[&str] = &[
+    "forceArrayInstructions",
+    "forceArrayInputs",
+    "forceArrayStop",
+    "replaceDeveloperRoleWithSystem",
+    "reasoningEffortMapping",
+];
+
+fn parse_provider_transform_options_body(body: &Value) -> ApiResult<CustomTransformOptions> {
+    let object = require_object(body)?;
+    reject_unknown_fields(
+        object,
+        PROVIDER_TRANSFORM_OPTION_FIELDS,
+        "transform options",
+    )?;
+    if let Some(Value::Array(rows)) = object.get("reasoningEffortMapping") {
+        for row in rows {
+            let row_object = row.as_object().ok_or_else(|| {
+                ApiError::bad_request("'reasoningEffortMapping' entries must be objects")
+            })?;
+            for key in row_object.keys() {
+                if key != "from" && key != "to" {
+                    return Err(ApiError::bad_request(format!(
+                        "Unknown reasoning effort mapping field '{key}'; only 'from' and 'to' are accepted"
+                    )));
+                }
+            }
+        }
+    }
+    let parsed: CustomTransformOptions = serde_json::from_value(body.clone())
+        .map_err(|error| ApiError::bad_request(format!("Invalid transform options: {error}")))?;
+    custom_channels::normalize_transform_options(parsed).map_err(ApiError::bad_request)
+}
+
+async fn set_provider_transform_options(
+    context: &ServerContext,
+    raw_provider: &str,
+    body: &Value,
+) -> ApiResult<Value> {
+    let provider = require_path_id(raw_provider, "provider")?;
+    let normalized = parse_provider_transform_options_body(body)?;
+    approve_write(
+        context,
+        RiskLevel::L1,
+        "plugin.provider.transform_options",
+        format!("Update plugin provider '{provider}' request transform options"),
+        Some(provider.to_string()),
+        false,
+    )
+    .await?;
+    let saved = plugin_commands::plugins_set_provider_transform_options(
+        manager_state(context),
+        provider.to_string(),
+        normalized,
+    )
+    .map_err(ApiError::from)?;
+    Ok(redacted(json!({
+        "provider": provider,
+        "transformOptions": saved,
+    })))
 }
 
 fn parse_account_proxy_body(
@@ -2739,6 +2960,171 @@ mod tests {
             .find(|meta| meta.id == "demo#2")
             .unwrap();
         assert_eq!(meta.proxy, None);
+    }
+
+    #[test]
+    fn provider_overrides_body_validates_and_normalizes() {
+        let patch = parse_provider_overrides_body(&json!({
+            "headerOverrides": [
+                {"op": " SET ", "name": " X-Test ", "value": " one "},
+                {"op": "delete", "name": " "}
+            ],
+            "bodyOverrides": [{"op": "set", "path": " temperature ", "value": 0.2}]
+        }))
+        .unwrap();
+        let headers = patch.header_overrides.unwrap();
+        assert_eq!(headers.len(), 1);
+        assert_eq!(headers[0].op, "set");
+        assert_eq!(headers[0].name, "X-Test");
+        assert_eq!(headers[0].value, "one");
+        let body = patch.body_overrides.unwrap();
+        assert_eq!(body[0].path, "temperature");
+
+        let only_headers = parse_provider_overrides_body(&json!({"headerOverrides": []})).unwrap();
+        assert!(only_headers.header_overrides.unwrap().is_empty());
+        assert!(only_headers.body_overrides.is_none());
+        let only_body = parse_provider_overrides_body(&json!({"bodyOverrides": []})).unwrap();
+        assert!(only_body.header_overrides.is_none());
+        assert!(only_body.body_overrides.unwrap().is_empty());
+
+        for body in [
+            json!([]),
+            json!({}),
+            json!({"extra": true}),
+            json!({"headerOverrides": "x"}),
+            json!({"headerOverrides": null}),
+            json!({"bodyOverrides": {}}),
+            json!({"headerOverrides": [{"op": 1}]}),
+            json!({"headerOverrides": [{"op": "set", "name": "Authorization", "value": "***"}]}),
+            json!({"bodyOverrides": [{"op": "bogus", "path": "a"}]}),
+            json!({"bodyOverrides": [{"op": "set"}]}),
+        ] {
+            let error = parse_provider_overrides_body(&body).unwrap_err();
+            assert_eq!(error.status, 400, "{body}");
+        }
+    }
+
+    #[test]
+    fn provider_transform_options_body_validates_fields_and_mappings() {
+        let parsed = parse_provider_transform_options_body(&json!({
+            "forceArrayInputs": true,
+            "reasoningEffortMapping": [{"from": " high ", "to": " medium "}]
+        }))
+        .unwrap();
+        assert!(parsed.force_array_inputs);
+        assert_eq!(parsed.reasoning_effort_mapping[0].from, "high");
+        assert_eq!(parsed.reasoning_effort_mapping[0].to, "medium");
+        assert!(parse_provider_transform_options_body(&json!({}))
+            .unwrap()
+            .is_empty());
+
+        for body in [
+            json!([]),
+            json!({"unknown": true}),
+            json!({"forceArrayInputs": "yes"}),
+            json!({"reasoningEffortMapping": [{"from": "high", "to": "low", "extra": 1}]}),
+            json!({"reasoningEffortMapping": [{"from": "high"}]}),
+            json!({"reasoningEffortMapping": [
+                {"from": "high", "to": "one"},
+                {"from": "HIGH", "to": "two"}
+            ]}),
+        ] {
+            let error = parse_provider_transform_options_body(&body).unwrap_err();
+            assert_eq!(error.status, 400, "{body}");
+        }
+    }
+
+    #[cfg(feature = "desktop")]
+    #[tokio::test]
+    async fn provider_overlay_commands_persist_partial_updates_and_mask_secrets() {
+        let (_dir, db, manager) = test_plugin_app();
+        let app = tauri::test::mock_app();
+        app.manage(manager);
+
+        let patch = parse_provider_overrides_body(&json!({
+            "headerOverrides": [
+                {"op": "set", "name": "Authorization", "value": "Bearer secret"},
+                {"op": "set", "name": "X-Test", "value": "on"}
+            ],
+            "bodyOverrides": [{"op": "set", "path": "temperature", "value": 0.2}]
+        }))
+        .unwrap();
+        let (headers, body) = merge_provider_overrides_patch(&db, "demo", patch).unwrap();
+        let saved = plugin_commands::plugins_set_provider_overrides(
+            app.state::<PluginManagerState>(),
+            "demo".to_string(),
+            headers,
+            body,
+        )
+        .unwrap();
+        assert_eq!(saved.header_overrides.len(), 2);
+        assert_eq!(saved.body_overrides.len(), 1);
+        let stored = store::get_provider_request_overlays(&db, "demo").unwrap();
+        assert_eq!(stored.header_overrides, saved.header_overrides);
+        assert_eq!(stored.header_overrides[0].value, "Bearer secret");
+
+        // Response masking replaces credential-shaped header values with ***.
+        let mut response_headers = serde_json::to_value(&saved.header_overrides).unwrap();
+        mask_secret_header_overrides(&mut response_headers);
+        let payload = redacted(json!({
+            "provider": "demo",
+            "headerOverrides": response_headers,
+            "bodyOverrides": serde_json::to_value(&saved.body_overrides).unwrap(),
+        }));
+        assert_eq!(payload["headerOverrides"][0]["value"], "***");
+        assert_eq!(payload["headerOverrides"][1]["value"], "on");
+        assert!(!payload.to_string().contains("Bearer secret"));
+
+        // Supplying only headerOverrides preserves the stored body overrides.
+        let header_only = parse_provider_overrides_body(&json!({
+            "headerOverrides": [{"op": "set", "name": "X-New", "value": "yes"}]
+        }))
+        .unwrap();
+        let (headers, body) = merge_provider_overrides_patch(&db, "demo", header_only).unwrap();
+        let saved = plugin_commands::plugins_set_provider_overrides(
+            app.state::<PluginManagerState>(),
+            "demo".to_string(),
+            headers,
+            body,
+        )
+        .unwrap();
+        assert_eq!(saved.header_overrides[0].name, "X-New");
+        assert_eq!(saved.body_overrides.len(), 1);
+        assert_eq!(saved.body_overrides[0].path, "temperature");
+
+        // Transform options normalize on write and clear with an empty object.
+        let options = parse_provider_transform_options_body(&json!({
+            "forceArrayStop": true,
+            "reasoningEffortMapping": [{"from": "high", "to": "medium"}]
+        }))
+        .unwrap();
+        let saved_options = plugin_commands::plugins_set_provider_transform_options(
+            app.state::<PluginManagerState>(),
+            "demo".to_string(),
+            options,
+        )
+        .unwrap();
+        assert!(saved_options.force_array_stop);
+        assert_eq!(saved_options.reasoning_effort_mapping.len(), 1);
+        assert_eq!(
+            store::get_provider_request_overlays(&db, "demo")
+                .unwrap()
+                .transform_options,
+            saved_options
+        );
+        let cleared = parse_provider_transform_options_body(&json!({})).unwrap();
+        assert!(cleared.is_empty());
+        let saved_cleared = plugin_commands::plugins_set_provider_transform_options(
+            app.state::<PluginManagerState>(),
+            "demo".to_string(),
+            cleared,
+        )
+        .unwrap();
+        assert!(saved_cleared.is_empty());
+        assert!(store::get_provider_request_overlays(&db, "demo")
+            .unwrap()
+            .transform_options
+            .is_empty());
     }
 
     #[test]

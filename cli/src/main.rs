@@ -273,6 +273,30 @@ fn validate_plugin_command(command: &PluginCommand) -> Result<(), Failure> {
             require_non_empty(provider, "provider")?;
             require_non_empty(mode, "proxy mode")?;
         }
+        PluginCommand::ProviderOverrides {
+            provider,
+            json_body,
+            clear,
+        } => {
+            require_non_empty(provider, "provider")?;
+            if !*clear {
+                if let Some(json_body) = json_body {
+                    require_non_empty(json_body, "--json-body")?;
+                }
+            }
+        }
+        PluginCommand::ProviderTransformOptions {
+            provider,
+            json_body,
+            clear,
+        } => {
+            require_non_empty(provider, "provider")?;
+            if !*clear {
+                if let Some(json_body) = json_body {
+                    require_non_empty(json_body, "--json-body")?;
+                }
+            }
+        }
         PluginCommand::AccountProxy {
             provider,
             account,
@@ -1196,6 +1220,56 @@ fn run_plugin(cli: &Cli, command: &PluginCommand) -> Result<Value, Failure> {
                 .request(
                     Method::Put,
                     &format!("/v1/plugins/providers/{}/proxy", encode_segment(provider)),
+                    Some(&body),
+                )?
+                .body)
+        }
+        PluginCommand::ProviderOverrides {
+            provider,
+            json_body,
+            clear,
+        } => {
+            let provider = require_non_empty(provider, "provider")?;
+            let body = if *clear {
+                json!({ "headerOverrides": [], "bodyOverrides": [] })
+            } else {
+                read_json_object_source(
+                    json_body.as_deref().unwrap_or_default(),
+                    "--json-body",
+                )?
+            };
+            Ok(client
+                .request(
+                    Method::Put,
+                    &format!(
+                        "/v1/plugins/providers/{}/overrides",
+                        encode_segment(provider)
+                    ),
+                    Some(&body),
+                )?
+                .body)
+        }
+        PluginCommand::ProviderTransformOptions {
+            provider,
+            json_body,
+            clear,
+        } => {
+            let provider = require_non_empty(provider, "provider")?;
+            let body = if *clear {
+                json!({})
+            } else {
+                read_json_object_source(
+                    json_body.as_deref().unwrap_or_default(),
+                    "--json-body",
+                )?
+            };
+            Ok(client
+                .request(
+                    Method::Put,
+                    &format!(
+                        "/v1/plugins/providers/{}/transform-options",
+                        encode_segment(provider)
+                    ),
                     Some(&body),
                 )?
                 .body)
@@ -6183,6 +6257,18 @@ fn parse_json_object(raw: &str, flag: &str) -> Result<Value, Failure> {
     Ok(value)
 }
 
+fn read_json_object_source(source: &str, flag: &str) -> Result<Value, Failure> {
+    let text = read_source(source)?;
+    let value: Value = serde_json::from_str(&text)
+        .map_err(|error| Failure::Usage(format!("{flag} is not valid JSON: {error}")))?;
+    if !value.is_object() {
+        return Err(Failure::Usage(format!(
+            "{flag} must contain a JSON object"
+        )));
+    }
+    Ok(value)
+}
+
 fn check_cli_key(raw: &str) -> Result<(), Failure> {
     let normalized = raw.trim().to_ascii_lowercase().replace(['-', ' '], "_");
     let known = matches!(
@@ -7138,6 +7224,17 @@ fn format_plugin_ops_human(object: &Map<String, Value>) -> Option<Vec<String>> {
     if object.contains_key("provider") && object.contains_key("proxy") {
         return Some(format_proxy_result(object, false));
     }
+    if object.contains_key("provider")
+        && object.get("headerOverrides").is_some_and(Value::is_array)
+        && object.get("bodyOverrides").is_some_and(Value::is_array)
+    {
+        return Some(format_provider_overrides_result(object));
+    }
+    if object.contains_key("provider")
+        && object.get("transformOptions").is_some_and(Value::is_object)
+    {
+        return Some(format_provider_transform_options_result(object));
+    }
     if object.len() == 2
         && object.contains_key("provider")
         && object.contains_key("strategy")
@@ -7853,6 +7950,144 @@ fn format_proxy_result(object: &Map<String, Value>, include_account: bool) -> Ve
     };
     lines.push(format!("proxy:          {proxy}"));
     lines
+}
+
+fn summarize_header_override_row(row: &Value) -> String {
+    let Some(row) = row.as_object() else {
+        return row.to_string();
+    };
+    let op = text(row.get("op"));
+    match op.as_str() {
+        "set" => format!("set {} = {}", text(row.get("name")), text(row.get("value"))),
+        "delete" => format!("delete {}", text(row.get("name"))),
+        "rename" | "copy" => format!(
+            "{op} {} -> {}",
+            text(row.get("from")),
+            text(row.get("to"))
+        ),
+        _ => op,
+    }
+}
+
+fn summarize_body_override_row(row: &Value) -> String {
+    let Some(row) = row.as_object() else {
+        return row.to_string();
+    };
+    let op = text(row.get("op"));
+    let path = text(row.get("path"));
+    match op.as_str() {
+        "set" | "set_if_absent" | "array_append" | "array_prepend" | "array_insert" => {
+            let value = row
+                .get("value")
+                .map(Value::to_string)
+                .unwrap_or_else(|| "-".to_string());
+            format!("{op} {path} = {value}")
+        }
+        "delete" => format!("delete {path}"),
+        "rename" | "copy" => format!(
+            "{op} {} -> {}",
+            text(row.get("from")),
+            text(row.get("to"))
+        ),
+        "array_remove" => {
+            let matcher = row.get("match").and_then(Value::as_object);
+            let match_path = matcher
+                .map(|matcher| text(matcher.get("path")))
+                .unwrap_or_else(|| "-".to_string());
+            let match_eq = matcher
+                .map(|matcher| text(matcher.get("eq")))
+                .unwrap_or_else(|| "-".to_string());
+            format!("array_remove {path} where {match_path} == {match_eq}")
+        }
+        _ => op,
+    }
+}
+
+fn format_provider_overrides_result(object: &Map<String, Value>) -> Vec<String> {
+    let header_rows = object
+        .get("headerOverrides")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let body_rows = object
+        .get("bodyOverrides")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let mut lines = vec![
+        format!("provider:       {}", text(object.get("provider"))),
+        format!("header overrides: {}", header_rows.len()),
+    ];
+    for (index, row) in header_rows.iter().enumerate() {
+        lines.push(format!(
+            "  [{}] {}",
+            index + 1,
+            summarize_header_override_row(row)
+        ));
+    }
+    lines.push(format!("body overrides: {}", body_rows.len()));
+    for (index, row) in body_rows.iter().enumerate() {
+        lines.push(format!(
+            "  [{}] {}",
+            index + 1,
+            summarize_body_override_row(row)
+        ));
+    }
+    lines
+}
+
+fn format_provider_transform_options_result(object: &Map<String, Value>) -> Vec<String> {
+    let options = object
+        .get("transformOptions")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let mut enabled = Vec::new();
+    for key in [
+        "forceArrayInstructions",
+        "forceArrayInputs",
+        "forceArrayStop",
+        "replaceDeveloperRoleWithSystem",
+    ] {
+        if options.get(key).and_then(Value::as_bool) == Some(true) {
+            enabled.push(key.to_string());
+        }
+    }
+    let mappings = options
+        .get("reasoningEffortMapping")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| {
+                    let row = row.as_object()?;
+                    Some(format!(
+                        "{} -> {}",
+                        text(row.get("from")),
+                        text(row.get("to"))
+                    ))
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    vec![
+        format!("provider:       {}", text(object.get("provider"))),
+        format!(
+            "transform options: {}",
+            if enabled.is_empty() {
+                "(none)".to_string()
+            } else {
+                enabled.join(", ")
+            }
+        ),
+        format!(
+            "reasoning mapping: {}",
+            if mappings.is_empty() {
+                "(none)".to_string()
+            } else {
+                mappings.join(", ")
+            }
+        ),
+    ]
 }
 
 fn format_plugin_account_meta(object: &Map<String, Value>) -> Vec<String> {
@@ -15847,6 +16082,91 @@ mod tests {
         assert_eq!(body, json!({ "mode": "direct" }));
         assert!(body.get("proxyId").is_none());
 
+        let overrides_path = write_temp_json(
+            "provider-overrides",
+            &json!({
+                "headerOverrides": [
+                    {"op": "set", "name": "X-Test", "value": "on"}
+                ],
+                "bodyOverrides": [
+                    {"op": "set", "path": "metadata.tier", "value": "gold"}
+                ]
+            }),
+        );
+        let (_, request) = run_plugin_mock(
+            &[
+                "provider-overrides",
+                "demo id",
+                "--json-body",
+                overrides_path.to_str().unwrap(),
+            ],
+            json!({ "provider": "demo id", "headerOverrides": [], "bodyOverrides": [] }),
+        );
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "PUT");
+        assert_eq!(path, "/v1/plugins/providers/demo%20id/overrides");
+        assert_eq!(
+            body,
+            json!({
+                "headerOverrides": [
+                    {"op": "set", "name": "X-Test", "value": "on"}
+                ],
+                "bodyOverrides": [
+                    {"op": "set", "path": "metadata.tier", "value": "gold"}
+                ]
+            })
+        );
+        std::fs::remove_file(&overrides_path).ok();
+
+        let (_, request) = run_plugin_mock(
+            &["provider-overrides", "demo", "--clear"],
+            json!({ "provider": "demo", "headerOverrides": [], "bodyOverrides": [] }),
+        );
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "PUT");
+        assert_eq!(path, "/v1/plugins/providers/demo/overrides");
+        assert_eq!(
+            body,
+            json!({ "headerOverrides": [], "bodyOverrides": [] })
+        );
+
+        let transform_path = write_temp_json(
+            "provider-transform-options",
+            &json!({ "forceArrayInputs": true }),
+        );
+        let (_, request) = run_plugin_mock(
+            &[
+                "provider-transform-options",
+                "demo",
+                "--json-body",
+                transform_path.to_str().unwrap(),
+            ],
+            json!({
+                "provider": "demo",
+                "transformOptions": {
+                    "forceArrayInstructions": false,
+                    "forceArrayInputs": true,
+                    "forceArrayStop": false,
+                    "replaceDeveloperRoleWithSystem": false,
+                    "reasoningEffortMapping": []
+                }
+            }),
+        );
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "PUT");
+        assert_eq!(path, "/v1/plugins/providers/demo/transform-options");
+        assert_eq!(body, json!({ "forceArrayInputs": true }));
+        std::fs::remove_file(&transform_path).ok();
+
+        let (_, request) = run_plugin_mock(
+            &["provider-transform-options", "demo", "--clear"],
+            json!({ "provider": "demo", "transformOptions": {} }),
+        );
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "PUT");
+        assert_eq!(path, "/v1/plugins/providers/demo/transform-options");
+        assert_eq!(body, json!({}));
+
         let (_, request) = run_plugin_mock(
             &[
                 "account-proxy",
@@ -16210,6 +16530,8 @@ mod tests {
                 "sticky",
             ],
             vec!["provider-proxy", " ", "--mode", "direct"],
+            vec!["provider-overrides", " ", "--clear"],
+            vec!["provider-transform-options", " ", "--clear"],
             vec![
                 "account-proxy",
                 "demo",
@@ -16694,6 +17016,79 @@ mod tests {
             format_plugin_ops_human(json!({ "provider": "demo", "proxy": null }).as_object().unwrap())
                 .unwrap(),
             vec!["provider:       demo", "proxy:          none"]
+        );
+        assert_eq!(
+            format_plugin_ops_human(
+                json!({
+                    "provider": "demo",
+                    "headerOverrides": [
+                        {"op": "set", "name": "Authorization", "value": "***"},
+                        {"op": "rename", "from": "x-a", "to": "x-b"}
+                    ],
+                    "bodyOverrides": [
+                        {"op": "set", "path": "metadata.tier", "value": "gold"},
+                        {"op": "delete", "path": "old.field"}
+                    ]
+                })
+                .as_object()
+                .unwrap()
+            )
+            .unwrap(),
+            vec![
+                "provider:       demo",
+                "header overrides: 2",
+                "  [1] set Authorization = ***",
+                "  [2] rename x-a -> x-b",
+                "body overrides: 2",
+                "  [1] set metadata.tier = \"gold\"",
+                "  [2] delete old.field",
+            ]
+        );
+        assert_eq!(
+            format_plugin_ops_human(
+                json!({
+                    "provider": "demo",
+                    "transformOptions": {
+                        "forceArrayInstructions": false,
+                        "forceArrayInputs": true,
+                        "forceArrayStop": true,
+                        "replaceDeveloperRoleWithSystem": false,
+                        "reasoningEffortMapping": [
+                            {"from": "high", "to": "medium"}
+                        ]
+                    }
+                })
+                .as_object()
+                .unwrap()
+            )
+            .unwrap(),
+            vec![
+                "provider:       demo",
+                "transform options: forceArrayInputs, forceArrayStop",
+                "reasoning mapping: high -> medium",
+            ]
+        );
+        assert_eq!(
+            format_plugin_ops_human(
+                json!({
+                    "provider": "demo",
+                    "transformOptions": {
+                        "forceArrayInstructions": false,
+                        "forceArrayInputs": false,
+                        "forceArrayStop": false,
+                        "replaceDeveloperRoleWithSystem": false,
+                        "reasoningEffortMapping": []
+                    }
+                })
+                .as_object()
+                .unwrap()
+            )
+            .unwrap(),
+            vec![
+                "provider:       demo",
+                "transform options: (none)",
+                "reasoning mapping: (none)",
+            ]
         );
         assert_eq!(
             format_plugin_ops_human(
