@@ -329,6 +329,9 @@ impl PluginManager {
         if let Err(error) = self.rate_limiter.flush_if_dirty() {
             log::warn!("Failed to flush channel rate limit state before restore: {error}");
         }
+        // A backup restore overwrites plugin rows directly; force the next
+        // request to reload rate limit configs from the restored database.
+        channel_rate_limit::bump_rate_limit_config_generation();
         self.host.stop_for_restore().await;
     }
 
@@ -753,5 +756,15 @@ mod tests {
         let db = SqliteDbState::in_memory_for_test().unwrap();
         let manager = PluginManager::new(db, PathBuf::from("/data/app"));
         assert_eq!(manager.proxy_url().await.unwrap(), "");
+    }
+
+    #[tokio::test]
+    async fn stop_runtimes_for_restore_invalidates_cached_rate_limit_configs() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let manager = PluginManager::new(db, temp.path().join("app-data"));
+        let before = channel_rate_limit::rate_limit_config_generation();
+        manager.stop_runtimes_for_restore().await;
+        assert!(channel_rate_limit::rate_limit_config_generation() > before);
     }
 }

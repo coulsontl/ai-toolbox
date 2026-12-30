@@ -23,7 +23,9 @@ use super::market::{
     is_builtin_market_id, BUILTIN_MARKET_ID, BUILTIN_MARKET_NAME, BUILTIN_MARKET_URL,
     GITHUB_DISCOVER_MARKET_ID, GITHUB_DISCOVER_MARKET_NAME, GITHUB_DISCOVER_MARKET_URL,
 };
-use super::channel_rate_limit::{normalize_rate_limit_config, ChannelRateLimitConfig};
+use super::channel_rate_limit::{
+    bump_rate_limit_config_generation, normalize_rate_limit_config, ChannelRateLimitConfig,
+};
 use super::paths::PluginPaths;
 use super::search_hub::types::{normalize_search_config, PluginSearchConfig};
 use super::types::{
@@ -966,6 +968,7 @@ pub fn set_provider_rate_limit(
             &value,
         )
     })?;
+    bump_rate_limit_config_generation();
     Ok(normalized)
 }
 

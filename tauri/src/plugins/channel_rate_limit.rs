@@ -16,14 +16,33 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Days, Local, TimeZone, Timelike};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::oneshot;
+
+use crate::db::SqliteDbState;
+
+use super::{custom_channels, store};
+
+/// Process-wide generation of the persisted rate limit configuration. Every
+/// write that can change a channel's stored config bumps it, so each runtime
+/// knows when its in-memory snapshot is stale without touching SQLite.
+static RATE_LIMIT_CONFIG_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+/// Invalidate every runtime's cached rate limit configuration.
+pub fn bump_rate_limit_config_generation() {
+    RATE_LIMIT_CONFIG_GENERATION.fetch_add(1, Ordering::Release);
+}
+
+/// Current configuration generation (read by tests and diagnostics).
+pub fn rate_limit_config_generation() -> u64 {
+    RATE_LIMIT_CONFIG_GENERATION.load(Ordering::Acquire)
+}
 
 /// Minimum interval between background persistence passes.
 const FLUSH_INTERVAL: Duration = Duration::from_secs(5);
@@ -1074,6 +1093,24 @@ impl ChannelConcurrencyLimiter {
         }
     }
 
+    /// Try to take a concurrency slot without queueing.
+    ///
+    /// Returns `None` when the layer is saturated or someone is already
+    /// waiting (strict FIFO: a new caller never jumps an existing queue).
+    pub fn try_acquire_immediate(&self) -> Option<ChannelConcurrencyPermit> {
+        let mut state = lock_mutex(&self.inner.state);
+        if self.inner.capacity > 0
+            && state.in_flight < self.inner.capacity
+            && state.waiters.is_empty()
+        {
+            state.in_flight += 1;
+            return Some(ChannelConcurrencyPermit {
+                limiter: Some(self.clone()),
+            });
+        }
+        None
+    }
+
     fn release(&self) {
         let mut state = lock_mutex(&self.inner.state);
         release_slot_locked(&mut state);
@@ -1095,6 +1132,11 @@ pub struct SubjectRateLimitEvaluation {
     /// Highest utilization ratio across configured dimensions (0.0..=1.0).
     pub max_ratio: f64,
     pub rejection: Option<RateLimitRejection>,
+    /// True when the concurrency limit is saturated (`in_flight >= maxConcurrent`),
+    /// so a new request would have to wait in the queue instead of running now.
+    pub concurrency_busy: bool,
+    /// Current queue depth when `concurrency_busy` is true; 0 otherwise.
+    pub concurrency_waiting: u32,
 }
 
 /// Result of evaluating a whole channel (including per-credential aggregation).
@@ -1106,6 +1148,11 @@ pub struct ChannelRateLimitEvaluation {
     /// Shortest wait until a subject frees up when every subject is exhausted.
     pub retry_after_secs: u64,
     pub rejection: Option<RateLimitRejection>,
+    /// True when every non-exhausted subject is concurrency-saturated and a
+    /// request would have to queue. False as soon as any subject has a free slot.
+    pub concurrency_busy: bool,
+    /// Shallowest queue among the busy subjects when `concurrency_busy` is true.
+    pub concurrency_waiting: u32,
 }
 
 /// Live status of one configured rate dimension.
@@ -1331,10 +1378,21 @@ impl RuntimeState {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+struct ConfigCacheSnapshot {
+    loaded_generation: u64,
+    configs: HashMap<String, ChannelRateLimitConfig>,
+}
+
 struct RuntimeShared {
     state_path: PathBuf,
     state: Mutex<RuntimeState>,
     flush_lock: Mutex<()>,
+    /// Process-wide generation the snapshot was loaded from plus every active
+    /// channel config found in SQLite at that generation.
+    config_cache: RwLock<ConfigCacheSnapshot>,
+    /// Fast atomic mirror of "the loaded snapshot has at least one config".
+    has_any_config: AtomicBool,
 }
 
 /// Unified rate limit runtime shared by gateway requests and Tauri commands.
@@ -1352,8 +1410,123 @@ impl ChannelRateLimitRuntime {
                 state_path,
                 state: Mutex::new(state),
                 flush_lock: Mutex::new(()),
+                config_cache: RwLock::new(ConfigCacheSnapshot::default()),
+                has_any_config: AtomicBool::new(false),
             }),
         }
+    }
+
+    fn refresh_config_cache(&self, db: &SqliteDbState) {
+        let generation = RATE_LIMIT_CONFIG_GENERATION.load(Ordering::Acquire);
+        {
+            let snapshot = self
+                .shared
+                .config_cache
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if snapshot.loaded_generation == generation {
+                return;
+            }
+        }
+        let mut configs = HashMap::new();
+        let settings = match store::get_plugin_settings(db) {
+            Ok(settings) => settings,
+            Err(error) => {
+                log::warn!("Failed to load plugin rate limit configs: {error}");
+                // Keep the previous snapshot and generation so a transient
+                // SQLite error is retried instead of caching an empty config.
+                return;
+            }
+        };
+        for (provider_id, config) in settings.provider_rate_limits {
+            if config.is_active() {
+                configs.insert(provider_id, config);
+            }
+        }
+        let records = match custom_channels::list_custom_channel_records(db) {
+            Ok(records) => records,
+            Err(error) => {
+                log::warn!("Failed to load custom channel rate limit configs: {error}");
+                return;
+            }
+        };
+        for record in records {
+            if let Some(config) = record.rate_limit.filter(ChannelRateLimitConfig::is_active) {
+                configs.insert(record.id, config);
+            }
+        }
+        let has_any = !configs.is_empty();
+        let mut snapshot = self
+            .shared
+            .config_cache
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if snapshot.loaded_generation > generation {
+            // A concurrent call already loaded a newer generation.
+            return;
+        }
+        snapshot.configs = configs;
+        snapshot.loaded_generation = generation;
+        self.shared
+            .has_any_config
+            .store(has_any, Ordering::Release);
+    }
+
+    /// Cached active configuration of one plugin provider or custom channel.
+    ///
+    /// Steady state is a single atomic generation read plus a read lock on the
+    /// in-memory snapshot: no SQLite lock and no file IO.
+    pub fn get_cached_channel_config(
+        &self,
+        db: &SqliteDbState,
+        channel_id: &str,
+    ) -> Option<ChannelRateLimitConfig> {
+        let channel_id = channel_id.trim();
+        if channel_id.is_empty() {
+            return None;
+        }
+        let generation = RATE_LIMIT_CONFIG_GENERATION.load(Ordering::Acquire);
+        {
+            let snapshot = self
+                .shared
+                .config_cache
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if snapshot.loaded_generation == generation {
+                if !self.shared.has_any_config.load(Ordering::Acquire) {
+                    return None;
+                }
+                return snapshot.configs.get(channel_id).cloned();
+            }
+        }
+        self.refresh_config_cache(db);
+        let snapshot = self
+            .shared
+            .config_cache
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !self.shared.has_any_config.load(Ordering::Acquire) {
+            return None;
+        }
+        snapshot.configs.get(channel_id).cloned()
+    }
+
+    /// Whether any channel currently has an active rate limit configuration.
+    /// When false, callers on the hot path can skip all per-request lookups.
+    pub fn has_any_active_config(&self, db: &SqliteDbState) -> bool {
+        let generation = RATE_LIMIT_CONFIG_GENERATION.load(Ordering::Acquire);
+        {
+            let snapshot = self
+                .shared
+                .config_cache
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if snapshot.loaded_generation == generation {
+                return self.shared.has_any_config.load(Ordering::Acquire);
+            }
+        }
+        self.refresh_config_cache(db);
+        self.shared.has_any_config.load(Ordering::Acquire)
     }
 
     /// Path of the persisted state file.
@@ -1442,6 +1615,33 @@ impl ChannelRateLimitRuntime {
             permits.push(permit);
         }
         Ok(ChannelConcurrencyPermits(permits))
+    }
+
+    /// Try to acquire every concurrency layer without waiting. Layers without
+    /// a concurrency limit receive a no-op permit. When any layer is busy the
+    /// permits already acquired for earlier layers are dropped immediately and
+    /// `None` is returned.
+    pub fn try_acquire_concurrency_layers_immediate(
+        &self,
+        channel_id: &str,
+        layers: &[(&str, &RateLimitRuleLimits)],
+    ) -> Option<ChannelConcurrencyPermits> {
+        let mut permits = Vec::with_capacity(layers.len());
+        for &(subject_key, limits) in layers {
+            if !limits.has_concurrency_limit() {
+                permits.push(ChannelConcurrencyPermit { limiter: None });
+                continue;
+            }
+            let limiter = self
+                .shared
+                .concurrency_limiter_for(channel_id, subject_key, limits);
+            let Some(permit) = limiter.try_acquire_immediate() else {
+                drop(permits);
+                return None;
+            };
+            permits.push(permit);
+        }
+        Some(ChannelConcurrencyPermits(permits))
     }
 
     /// Rebuild or remove concurrency limiters for a channel after its config
@@ -1543,6 +1743,33 @@ impl ChannelRateLimitRuntime {
         }
     }
 
+    /// Sync runtime limiters and clean counters after a channel rate limit save.
+    ///
+    /// Clearing a config wipes every counter of the channel so re-enabling it
+    /// starts fresh; changing a config keeps the current counters (raising or
+    /// lowering a limit must not lose usage), except for model rules removed by
+    /// the edit whose own buckets are dropped. The channel default bucket and
+    /// every surviving model bucket stay untouched.
+    pub fn apply_saved_config(
+        &self,
+        channel_id: &str,
+        previous: Option<&ChannelRateLimitConfig>,
+        saved: Option<&ChannelRateLimitConfig>,
+    ) {
+        self.sync_channel_config(channel_id, saved);
+        if saved.is_none() {
+            if let Err(error) = self.reset_channel(channel_id, None) {
+                log::warn!(
+                    "Failed to reset channel rate limit counters for '{channel_id}': {error}"
+                );
+            }
+        } else if let Err(error) = self.clear_removed_model_buckets(channel_id, previous, saved) {
+            log::warn!(
+                "Failed to clear removed model rate limit buckets for '{channel_id}': {error}"
+            );
+        }
+    }
+
     /// Evaluate one subject for candidate routing / load balancing.
     pub fn evaluate_subject(
         &self,
@@ -1567,6 +1794,8 @@ impl ChannelRateLimitRuntime {
         let mut max_ratio = 0.0_f64;
         let mut best_rejection: Option<RateLimitRejection> = None;
         let mut any_layer = false;
+        let mut concurrency_busy = false;
+        let mut concurrency_waiting = 0_u32;
         for (subject_key, limits) in layers {
             if !limits.is_active() {
                 continue;
@@ -1576,6 +1805,8 @@ impl ChannelRateLimitRuntime {
                 self.shared
                     .evaluate_subject_limits_at(channel_id, subject_key, limits, &now);
             max_ratio = max_ratio.max(evaluation.max_ratio);
+            concurrency_busy |= evaluation.concurrency_busy;
+            concurrency_waiting = concurrency_waiting.max(evaluation.concurrency_waiting);
             if let Some(rejection) = evaluation.rejection {
                 update_best_rejection(&mut best_rejection, rejection);
             }
@@ -1587,6 +1818,8 @@ impl ChannelRateLimitRuntime {
             exhausted: best_rejection.is_some(),
             max_ratio,
             rejection: best_rejection,
+            concurrency_busy,
+            concurrency_waiting,
         }
     }
 
@@ -1679,6 +1912,73 @@ impl ChannelRateLimitRuntime {
         self.shared.flush_sync()
     }
 
+    /// Clear the request/token counters of model rule buckets that existed in
+    /// `previous` but are no longer part of `next`, keeping the channel
+    /// default bucket and every surviving model bucket untouched.
+    pub fn clear_removed_model_buckets(
+        &self,
+        channel_id: &str,
+        previous: Option<&ChannelRateLimitConfig>,
+        next: Option<&ChannelRateLimitConfig>,
+    ) -> Result<(), String> {
+        let channel_id = channel_id.trim();
+        if channel_id.is_empty() {
+            return Ok(());
+        }
+        let Some(previous) = previous.filter(|config| config.is_active()) else {
+            return Ok(());
+        };
+        let next_model_ids: HashSet<String> = next
+            .filter(|config| config.is_active())
+            .map(|config| {
+                config
+                    .model_rules
+                    .iter()
+                    .flat_map(|rule| rule.model_ids.iter())
+                    .map(|model_id| model_id.trim().to_ascii_lowercase())
+                    .filter(|model_id| !model_id.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let removed: HashSet<String> = previous
+            .model_rules
+            .iter()
+            .flat_map(|rule| rule.model_ids.iter())
+            .map(|model_id| model_id.trim().to_ascii_lowercase())
+            .filter(|model_id| !model_id.is_empty() && !next_model_ids.contains(model_id))
+            .collect();
+        if removed.is_empty() {
+            return Ok(());
+        }
+        let subject_matches_removed = |subject_key: &str| -> bool {
+            let Some(rest) = subject_key.strip_prefix("model:") else {
+                return false;
+            };
+            let model_part = rest.split('|').next().unwrap_or(rest);
+            removed.contains(model_part)
+        };
+        let changed = {
+            let mut guard = lock_mutex(&self.shared.state);
+            let Some(subjects) = guard.rate.get_mut(channel_id) else {
+                return Ok(());
+            };
+            let before = subjects.len();
+            subjects.retain(|subject_key, _| !subject_matches_removed(subject_key));
+            let changed = subjects.len() != before;
+            if subjects.is_empty() {
+                guard.rate.remove(channel_id);
+            }
+            if changed {
+                guard.dirty = true;
+            }
+            changed
+        };
+        if changed {
+            self.shared.flush_sync()?;
+        }
+        Ok(())
+    }
+
     /// Persist state only when something changed since the last flush.
     pub fn flush_if_dirty(&self) -> Result<(), String> {
         let dirty = lock_mutex(&self.shared.state).dirty;
@@ -1686,6 +1986,21 @@ impl ChannelRateLimitRuntime {
             return Ok(());
         }
         self.shared.flush_sync()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn total_tpm_event_count(&self, channel_id: &str) -> usize {
+        let guard = lock_mutex(&self.shared.state);
+        guard
+            .rate
+            .get(channel_id)
+            .map(|subjects| {
+                subjects
+                    .values()
+                    .map(|subject| subject.tpm_events.len())
+                    .sum()
+            })
+            .unwrap_or(0)
     }
 }
 
@@ -1858,9 +2173,13 @@ impl RuntimeShared {
             (max_ratio, rejection, limiter)
         };
 
+        let mut concurrency_busy = false;
+        let mut concurrency_waiting = 0_u32;
         if let Some(capacity) = active_u32(limits.max_concurrent) {
             let (in_flight, waiting) = limiter.map(|limiter| limiter.stats()).unwrap_or((0, 0));
             let ratio = if in_flight >= capacity {
+                concurrency_busy = true;
+                concurrency_waiting = waiting;
                 1.0
             } else {
                 in_flight as f64 / capacity as f64
@@ -1887,6 +2206,8 @@ impl RuntimeShared {
             exhausted: rejection.is_some(),
             max_ratio,
             rejection,
+            concurrency_busy,
+            concurrency_waiting,
         }
     }
 
@@ -1906,6 +2227,8 @@ impl RuntimeShared {
 
         // Channel-scoped layers apply to every credential and are evaluated once.
         let mut fixed_max_ratio = 0.0_f64;
+        let mut fixed_busy = false;
+        let mut fixed_waiting = 0_u32;
         let mut fixed_rejections: Vec<RateLimitRejection> = Vec::new();
         if let Some(limits) = channel_limits
             .as_ref()
@@ -1914,6 +2237,10 @@ impl RuntimeShared {
             let evaluation =
                 self.evaluate_subject_limits_at(channel_id, CHANNEL_SUBJECT_KEY, limits, now);
             fixed_max_ratio = fixed_max_ratio.max(evaluation.max_ratio);
+            if evaluation.concurrency_busy {
+                fixed_busy = true;
+                fixed_waiting = fixed_waiting.max(evaluation.concurrency_waiting);
+            }
             if let Some(rejection) = evaluation.rejection {
                 fixed_rejections.push(rejection);
             }
@@ -1928,6 +2255,10 @@ impl RuntimeShared {
             let evaluation =
                 self.evaluate_subject_limits_at(channel_id, &subject_key, limits, now);
             fixed_max_ratio = fixed_max_ratio.max(evaluation.max_ratio);
+            if evaluation.concurrency_busy {
+                fixed_busy = true;
+                fixed_waiting = fixed_waiting.max(evaluation.concurrency_waiting);
+            }
             if let Some(rejection) = evaluation.rejection {
                 fixed_rejections.push(rejection);
             }
@@ -1946,6 +2277,8 @@ impl RuntimeShared {
                 max_ratio: fixed_max_ratio,
                 retry_after_secs,
                 rejection: best_rejection,
+                concurrency_busy: fixed_busy,
+                concurrency_waiting: fixed_waiting,
             };
         }
 
@@ -1968,6 +2301,8 @@ impl RuntimeShared {
                 max_ratio: fixed_max_ratio,
                 retry_after_secs: 0,
                 rejection: None,
+                concurrency_busy: fixed_busy,
+                concurrency_waiting: fixed_waiting,
             };
         }
 
@@ -1982,18 +2317,26 @@ impl RuntimeShared {
                 max_ratio: fixed_max_ratio,
                 retry_after_secs: 0,
                 rejection: None,
+                concurrency_busy: fixed_busy,
+                concurrency_waiting: fixed_waiting,
             };
         }
 
-        let mut available_ratios: Vec<f64> = Vec::new();
+        let mut ready_ratios: Vec<f64> = Vec::new();
+        let mut busy_ratios: Vec<f64> = Vec::new();
+        let mut busy_waitings: Vec<u32> = Vec::new();
         let mut rejections: Vec<RateLimitRejection> = Vec::new();
         for credential in credentials {
             let mut credential_ratio = fixed_max_ratio;
+            let mut credential_busy = fixed_busy;
+            let mut credential_waiting = fixed_waiting;
             let mut credential_rejections: Vec<RateLimitRejection> = Vec::new();
             if let Some(limits) = channel_per_credential {
                 let evaluation =
                     self.evaluate_subject_limits_at(channel_id, credential, limits, now);
                 credential_ratio = credential_ratio.max(evaluation.max_ratio);
+                credential_busy |= evaluation.concurrency_busy;
+                credential_waiting = credential_waiting.max(evaluation.concurrency_waiting);
                 if let Some(rejection) = evaluation.rejection {
                     credential_rejections.push(rejection);
                 }
@@ -2003,25 +2346,47 @@ impl RuntimeShared {
                 let evaluation =
                     self.evaluate_subject_limits_at(channel_id, &subject_key, limits, now);
                 credential_ratio = credential_ratio.max(evaluation.max_ratio);
+                credential_busy |= evaluation.concurrency_busy;
+                credential_waiting = credential_waiting.max(evaluation.concurrency_waiting);
                 if let Some(rejection) = evaluation.rejection {
                     credential_rejections.push(rejection);
                 }
             }
             if credential_rejections.is_empty() {
-                available_ratios.push(credential_ratio);
+                if credential_busy {
+                    busy_ratios.push(credential_ratio);
+                    busy_waitings.push(credential_waiting);
+                } else {
+                    ready_ratios.push(credential_ratio);
+                }
             } else {
                 rejections.extend(credential_rejections);
             }
         }
-        if !available_ratios.is_empty() {
-            let max_ratio = available_ratios
-                .into_iter()
-                .fold(f64::INFINITY, f64::min);
+        // Any credential with a free concurrency slot serves the request
+        // immediately; only when every non-exhausted credential is saturated
+        // does the channel become "busy" (reporting its shallowest queue).
+        if !ready_ratios.is_empty() {
+            let max_ratio = ready_ratios.into_iter().fold(f64::INFINITY, f64::min);
             return ChannelRateLimitEvaluation {
                 exhausted: false,
                 max_ratio,
                 retry_after_secs: 0,
                 rejection: None,
+                concurrency_busy: false,
+                concurrency_waiting: 0,
+            };
+        }
+        if !busy_ratios.is_empty() {
+            let max_ratio = busy_ratios.into_iter().fold(f64::INFINITY, f64::min);
+            let concurrency_waiting = busy_waitings.into_iter().min().unwrap_or(0);
+            return ChannelRateLimitEvaluation {
+                exhausted: false,
+                max_ratio,
+                retry_after_secs: 0,
+                rejection: None,
+                concurrency_busy: true,
+                concurrency_waiting,
             };
         }
         let mut best_rejection: Option<RateLimitRejection> = None;
@@ -2037,6 +2402,8 @@ impl RuntimeShared {
             max_ratio: 1.0,
             retry_after_secs,
             rejection: best_rejection,
+            concurrency_busy: false,
+            concurrency_waiting: 0,
         }
     }
 
@@ -4509,5 +4876,407 @@ mod tests {
             1
         );
         assert!(!status.models[1].exhausted);
+    }
+
+    #[test]
+    fn try_acquire_immediate_respects_capacity_and_releases_on_drop() {
+        let limits = RateLimitRuleLimits {
+            max_concurrent: Some(1),
+            queue_size: Some(1),
+            ..Default::default()
+        };
+        let limiter = ChannelConcurrencyLimiter::from_limits(&limits, "subject");
+        let permit = limiter
+            .try_acquire_immediate()
+            .expect("first immediate slot");
+        assert_eq!(limiter.stats(), (1, 0));
+        assert!(
+            limiter.try_acquire_immediate().is_none(),
+            "a saturated limiter must report busy"
+        );
+        drop(permit);
+        assert_eq!(limiter.stats(), (0, 0));
+        assert!(limiter.try_acquire_immediate().is_some());
+    }
+
+    #[test]
+    fn try_acquire_concurrency_layers_immediate_releases_partial_permits() {
+        let (_dir, runtime) = runtime_in_tempdir();
+        let channel_limits = RateLimitRuleLimits {
+            max_concurrent: Some(1),
+            queue_size: Some(1),
+            ..Default::default()
+        };
+        let model_limits = RateLimitRuleLimits {
+            max_concurrent: Some(1),
+            queue_size: Some(1),
+            ..Default::default()
+        };
+        let layers = [("", &channel_limits), ("model:a", &model_limits)];
+        let hold_channel_only = [("", &channel_limits)];
+        let hold_model_only = [("model:a", &model_limits)];
+
+        let both = runtime
+            .try_acquire_concurrency_layers_immediate("ch", &layers)
+            .expect("both idle");
+        assert!(
+            runtime
+                .try_acquire_concurrency_layers_immediate("ch", &layers)
+                .is_none()
+        );
+        drop(both);
+
+        let channel_permit = runtime
+            .try_acquire_concurrency_layers_immediate("ch", &hold_channel_only)
+            .expect("channel layer idle");
+        assert!(
+            runtime
+                .try_acquire_concurrency_layers_immediate("ch", &layers)
+                .is_none(),
+            "failing on the first layer must release any earlier permits"
+        );
+        assert!(
+            runtime
+                .try_acquire_concurrency_layers_immediate("ch", &hold_model_only)
+                .is_some(),
+            "model layer must remain free after a failed partial acquisition"
+        );
+        drop(channel_permit);
+        assert!(runtime
+            .try_acquire_concurrency_layers_immediate("ch", &layers)
+            .is_some());
+    }
+
+    #[test]
+    fn clear_removed_model_buckets_drops_removed_channel_and_credential_buckets() {
+        let (_dir, runtime) = runtime_in_tempdir();
+        let previous = normalize_rate_limit_config(Some(ChannelRateLimitConfig {
+            rpm: Some(10),
+            model_rules: vec![
+                ChannelModelRateLimitRule {
+                    model_ids: vec!["model-a".to_string()],
+                    scope: RateLimitScope::PerCredential,
+                    rpm: Some(1),
+                    ..Default::default()
+                },
+                ChannelModelRateLimitRule {
+                    model_ids: vec!["model-b".to_string()],
+                    scope: RateLimitScope::Channel,
+                    rpm: Some(1),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }))
+        .unwrap()
+        .unwrap();
+        let next = normalize_rate_limit_config(Some(ChannelRateLimitConfig {
+            rpm: Some(10),
+            model_rules: vec![ChannelModelRateLimitRule {
+                model_ids: vec!["model-b".to_string()],
+                scope: RateLimitScope::Channel,
+                rpm: Some(1),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }))
+        .unwrap()
+        .unwrap();
+
+        let credential = credential_subject_key("sk-test");
+        let layers_a = previous.resolve_layers(&["model-a"], &credential);
+        let refs_a = layer_refs(&layers_a);
+        runtime
+            .try_acquire_rate_layers("ch", &refs_a)
+            .expect("model-a request");
+        let layers_b = previous.resolve_layers(&["model-b"], "");
+        let refs_b = layer_refs(&layers_b);
+        runtime
+            .try_acquire_rate_layers("ch", &refs_b)
+            .expect("model-b request");
+
+        let model_a_limits = previous.model_rules[0].limits();
+        let model_a_subject = model_credential_subject_key("model-a", &credential);
+        let model_b_limits = previous.model_rules[1].limits();
+        assert!(
+            runtime
+                .evaluate_credential_layers("ch", &[(&model_a_subject, &model_a_limits)])
+                .exhausted
+        );
+        assert!(
+            runtime
+                .evaluate_credential_layers("ch", &[("model:model-b", &model_b_limits)])
+                .exhausted
+        );
+
+        runtime
+            .clear_removed_model_buckets("ch", Some(&previous), Some(&next))
+            .expect("clear removed model buckets");
+
+        assert!(
+            !runtime
+                .evaluate_credential_layers("ch", &[(&model_a_subject, &model_a_limits)])
+                .exhausted,
+            "the removed per-credential model bucket must be dropped"
+        );
+        assert!(
+            runtime
+                .evaluate_credential_layers("ch", &[("model:model-b", &model_b_limits)])
+                .exhausted,
+            "the surviving model bucket must keep its counters"
+        );
+        let status = runtime.get_channel_status("ch", Some(&next), &[]);
+        assert_eq!(
+            status
+                .overall
+                .as_ref()
+                .expect("channel default status")
+                .rpm
+                .as_ref()
+                .expect("channel rpm")
+                .current,
+            2,
+            "the channel default bucket must be preserved"
+        );
+        assert_eq!(status.models.len(), 1);
+        assert_eq!(status.models[0].model_id, "model-b");
+        assert!(status.models[0].exhausted);
+    }
+
+    #[test]
+    fn apply_saved_config_resets_cleared_channel_and_drops_removed_model_buckets() {
+        let (_dir, runtime) = runtime_in_tempdir();
+        let previous = normalize_rate_limit_config(Some(ChannelRateLimitConfig {
+            rpm: Some(2),
+            model_rules: vec![
+                ChannelModelRateLimitRule {
+                    model_ids: vec!["model-a".to_string()],
+                    rpm: Some(1),
+                    ..Default::default()
+                },
+                ChannelModelRateLimitRule {
+                    model_ids: vec!["model-b".to_string()],
+                    rpm: Some(1),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }))
+        .unwrap()
+        .unwrap();
+        let next = normalize_rate_limit_config(Some(ChannelRateLimitConfig {
+            rpm: Some(2),
+            model_rules: vec![ChannelModelRateLimitRule {
+                model_ids: vec!["model-b".to_string()],
+                rpm: Some(1),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }))
+        .unwrap()
+        .unwrap();
+
+        let model_a_limits = previous.model_rules[0].limits();
+        let model_b_limits = previous.model_rules[1].limits();
+        for model in ["model-a", "model-b"] {
+            let layers = previous.resolve_layers(&[model], "");
+            runtime
+                .try_acquire_rate_layers("ch", &layer_refs(&layers))
+                .expect("model request");
+        }
+        assert!(
+            runtime
+                .evaluate_credential_layers("ch", &[("model:model-a", &model_a_limits)])
+                .exhausted
+        );
+        assert!(
+            runtime
+                .evaluate_credential_layers("ch", &[("model:model-b", &model_b_limits)])
+                .exhausted
+        );
+        assert!(
+            runtime
+                .evaluate_subject("ch", CHANNEL_SUBJECT_KEY, &next)
+                .exhausted
+        );
+
+        // Removing model-a keeps the channel default and model-b counters.
+        runtime.apply_saved_config("ch", Some(&previous), Some(&next));
+        assert!(
+            !runtime
+                .evaluate_credential_layers("ch", &[("model:model-a", &model_a_limits)])
+                .exhausted
+        );
+        assert!(
+            runtime
+                .evaluate_credential_layers("ch", &[("model:model-b", &model_b_limits)])
+                .exhausted
+        );
+        assert!(
+            runtime
+                .evaluate_subject("ch", CHANNEL_SUBJECT_KEY, &next)
+                .exhausted
+        );
+
+        // Clearing the config resets every counter of the channel.
+        runtime.apply_saved_config("ch", Some(&next), None);
+        assert!(
+            !runtime
+                .evaluate_credential_layers("ch", &[("model:model-b", &model_b_limits)])
+                .exhausted
+        );
+        let cleared = runtime.evaluate_subject("ch", CHANNEL_SUBJECT_KEY, &next);
+        assert!(!cleared.exhausted);
+        assert_eq!(cleared.max_ratio, 0.0);
+    }
+
+    fn spawn_waiting_acquire(
+        limiter: ChannelConcurrencyLimiter,
+        config: ChannelRateLimitConfig,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let _permit = limiter.acquire(&config).await;
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        })
+    }
+
+    #[tokio::test]
+    async fn evaluate_subject_reports_concurrency_busy_and_waiting_depth() {
+        let (_dir, runtime) = runtime_in_tempdir();
+        let config = ChannelRateLimitConfig {
+            scope: RateLimitScope::Channel,
+            max_concurrent: Some(1),
+            queue_size: Some(3),
+            ..ChannelRateLimitConfig::default()
+        };
+        let initial = runtime.evaluate_subject("ch", CHANNEL_SUBJECT_KEY, &config);
+        assert!(!initial.concurrency_busy);
+        assert_eq!(initial.concurrency_waiting, 0);
+        assert_eq!(initial.max_ratio, 0.0);
+
+        let permit = runtime
+            .acquire_concurrency("ch", CHANNEL_SUBJECT_KEY, &config)
+            .await
+            .expect("acquire the single slot");
+
+        // Saturated slot with an empty queue: busy, nothing waiting yet.
+        let saturated = runtime.evaluate_subject("ch", CHANNEL_SUBJECT_KEY, &config);
+        assert!(saturated.concurrency_busy);
+        assert_eq!(saturated.concurrency_waiting, 0);
+        assert_eq!(saturated.max_ratio, 1.0);
+        assert!(!saturated.exhausted);
+
+        let limiter = runtime.shared.concurrency_limiter_for(
+            "ch",
+            CHANNEL_SUBJECT_KEY,
+            &config.limits(),
+        );
+        let mut waiters = Vec::new();
+        for _ in 0..3 {
+            waiters.push(spawn_waiting_acquire(limiter.clone(), config.clone()));
+        }
+        wait_for_waiting(&limiter, 3).await;
+
+        // Queue full: exhausted takes precedence while busy/waiting still
+        // report the real depth.
+        let queue_full = runtime.evaluate_subject("ch", CHANNEL_SUBJECT_KEY, &config);
+        assert!(queue_full.exhausted);
+        assert!(queue_full.concurrency_busy);
+        assert_eq!(queue_full.concurrency_waiting, 3);
+        assert_eq!(
+            queue_full.rejection.expect("rejection").dimension,
+            RateLimitDimension::ConcurrencyQueueFull
+        );
+
+        // Cancelling one waiter leaves room in the queue: no longer exhausted,
+        // still busy with the shallower depth.
+        let cancelled = waiters.pop().expect("third waiter handle");
+        cancelled.abort();
+        let _ = cancelled.await;
+        wait_for_waiting(&limiter, 2).await;
+        let two_waiting = runtime.evaluate_subject("ch", CHANNEL_SUBJECT_KEY, &config);
+        assert!(!two_waiting.exhausted);
+        assert!(two_waiting.concurrency_busy);
+        assert_eq!(two_waiting.concurrency_waiting, 2);
+
+        for waiter in waiters {
+            waiter.abort();
+            let _ = waiter.await;
+        }
+        wait_for_stats(&limiter, (1, 0)).await;
+        drop(permit);
+        wait_for_stats(&limiter, (0, 0)).await;
+        let idle = runtime.evaluate_subject("ch", CHANNEL_SUBJECT_KEY, &config);
+        assert!(!idle.concurrency_busy);
+        assert_eq!(idle.concurrency_waiting, 0);
+    }
+
+    #[tokio::test]
+    async fn evaluate_channel_per_credential_aggregates_concurrency_busy_across_credentials() {
+        let (_dir, runtime) = runtime_in_tempdir();
+        let config = ChannelRateLimitConfig {
+            scope: RateLimitScope::PerCredential,
+            max_concurrent: Some(1),
+            queue_size: Some(10),
+            ..ChannelRateLimitConfig::default()
+        };
+        let subject_a = credential_subject_key("sk-cred-a");
+        let subject_b = credential_subject_key("sk-cred-b");
+        let subjects = vec![subject_a.clone(), subject_b.clone()];
+
+        let permit_a = runtime
+            .acquire_concurrency("ch", &subject_a, &config)
+            .await
+            .expect("credential A slot");
+        // One busy credential plus one idle credential: the channel can serve
+        // immediately, and its ratio comes from the ready credential.
+        let one_busy = runtime.evaluate_channel_for_models("ch", &config, &subjects, &[]);
+        assert!(!one_busy.exhausted);
+        assert!(!one_busy.concurrency_busy);
+        assert_eq!(one_busy.concurrency_waiting, 0);
+        assert_eq!(one_busy.max_ratio, 0.0);
+
+        let permit_b = runtime
+            .acquire_concurrency("ch", &subject_b, &config)
+            .await
+            .expect("credential B slot");
+        let all_saturated = runtime.evaluate_channel_for_models("ch", &config, &subjects, &[]);
+        assert!(!all_saturated.exhausted);
+        assert!(all_saturated.concurrency_busy);
+        assert_eq!(all_saturated.concurrency_waiting, 0);
+        assert_eq!(all_saturated.max_ratio, 1.0);
+
+        // Queue three waiters on A and one on B: the channel reports the
+        // shallowest queue among the busy credentials.
+        let limiter_a =
+            runtime
+                .shared
+                .concurrency_limiter_for("ch", &subject_a, &config.limits());
+        let limiter_b =
+            runtime
+                .shared
+                .concurrency_limiter_for("ch", &subject_b, &config.limits());
+        let mut waiters = Vec::new();
+        for _ in 0..3 {
+            waiters.push(spawn_waiting_acquire(limiter_a.clone(), config.clone()));
+        }
+        wait_for_waiting(&limiter_a, 3).await;
+        waiters.push(spawn_waiting_acquire(limiter_b.clone(), config.clone()));
+        wait_for_waiting(&limiter_b, 1).await;
+
+        let all_busy = runtime.evaluate_channel_for_models("ch", &config, &subjects, &[]);
+        assert!(!all_busy.exhausted);
+        assert!(all_busy.concurrency_busy);
+        assert_eq!(all_busy.concurrency_waiting, 1);
+        assert_eq!(all_busy.max_ratio, 1.0);
+
+        for waiter in waiters {
+            waiter.abort();
+            let _ = waiter.await;
+        }
+        drop(permit_a);
+        drop(permit_b);
+        wait_for_stats(&limiter_a, (0, 0)).await;
+        wait_for_stats(&limiter_b, (0, 0)).await;
     }
 }

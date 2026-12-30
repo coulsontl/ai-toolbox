@@ -32,7 +32,6 @@ use crate::plugins::channel_rate_limit::{
 };
 use crate::plugins::custom_channels;
 use crate::plugins::gateway_bridge::{self, PluginAccountStrategy};
-use crate::plugins::store;
 
 fn lock_mutex<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
@@ -85,12 +84,12 @@ pub(super) fn request_is_rate_limit_exempt(
 // ---- configuration lookups --------------------------------------------------
 
 pub(super) fn provider_rate_limit_config(
+    limiter: &ChannelRateLimitRuntime,
     db: &SqliteDbState,
     provider_id: &str,
 ) -> Option<ChannelRateLimitConfig> {
-    store::get_provider_rate_limit(db, provider_id)
-        .ok()
-        .flatten()
+    limiter
+        .get_cached_channel_config(db, provider_id)
         .filter(ChannelRateLimitConfig::is_active)
 }
 
@@ -140,61 +139,102 @@ pub(super) fn evaluate_channel_rate_limit(
     candidate_models: &[&str],
 ) -> Option<ChannelRateLimitEvaluation> {
     let manager = context.plugin_manager.as_ref()?;
+    let limiter = manager.rate_limiter();
+    if !limiter.has_any_active_config(db) {
+        return None;
+    }
+    let config = limiter.get_cached_channel_config(db, provider_id)?;
     if custom_channels::is_custom_provider(provider_id, None) {
-        let record = custom_channels::get_custom_channel_record(db, provider_id)
-            .ok()
-            .flatten()?;
-        let config = record
-            .rate_limit
-            .clone()
-            .filter(ChannelRateLimitConfig::is_active)?;
-        let keys = record.active_api_keys();
-        let subjects: Vec<String> = if keys.is_empty() {
-            vec![credential_subject_key(&record.api_key)]
+        let mut candidates = rate_limit_candidate_models(candidate_models);
+        let needs_record = config.needs_credential_subjects() || !config.model_rules.is_empty();
+        let record = if needs_record {
+            match custom_channels::get_custom_channel_record(db, provider_id) {
+                Ok(Some(record)) => Some(record),
+                _ => return None,
+            }
         } else {
-            keys.iter()
-                .map(|key| credential_subject_key(key))
-                .collect()
+            None
+        };
+        let subjects: Vec<String> = match record.as_ref() {
+            Some(record) if config.needs_credential_subjects() => {
+                let keys = record.active_api_keys();
+                if keys.is_empty() {
+                    vec![credential_subject_key(&record.api_key)]
+                } else {
+                    keys.iter()
+                        .map(|key| credential_subject_key(key))
+                        .collect()
+                }
+            }
+            _ => Vec::new(),
         };
         // A custom channel maps public model ids to vendor `api_id`s. Include
         // both sides of the matching mapping so a rule configured on either
         // alias applies during route pre-evaluation too.
-        let mut candidates = rate_limit_candidate_models(candidate_models);
-        for model in &record.models {
-            let id = model.id.trim();
-            let api_id = model.api_id.trim();
-            let matched = candidates.iter().any(|candidate| {
-                (!id.is_empty() && candidate.eq_ignore_ascii_case(id))
-                    || (!api_id.is_empty() && candidate.eq_ignore_ascii_case(api_id))
-            });
-            if matched {
-                push_rate_limit_candidate_model(&mut candidates, id);
-                push_rate_limit_candidate_model(&mut candidates, api_id);
+        if let Some(record) = record.as_ref().filter(|_| !config.model_rules.is_empty()) {
+            for model in &record.models {
+                let id = model.id.trim();
+                let api_id = model.api_id.trim();
+                let matched = candidates.iter().any(|candidate| {
+                    (!id.is_empty() && candidate.eq_ignore_ascii_case(id))
+                        || (!api_id.is_empty() && candidate.eq_ignore_ascii_case(api_id))
+                });
+                if matched {
+                    push_rate_limit_candidate_model(&mut candidates, id);
+                    push_rate_limit_candidate_model(&mut candidates, api_id);
+                }
             }
         }
         let candidate_refs = candidate_model_refs(&candidates);
-        return Some(manager.rate_limiter().evaluate_channel_for_models(
+        return Some(limiter.evaluate_channel_for_models(
             provider_id,
             &config,
             &subjects,
             &candidate_refs,
         ));
     }
-    let config = provider_rate_limit_config(db, provider_id)?;
-    let accounts = gateway_bridge::enabled_accounts(manager, provider_id).unwrap_or_default();
-    let subjects: Vec<String> = if accounts.is_empty() {
-        vec![account_subject_key(provider_id)]
+    let mut candidates = rate_limit_candidate_models(candidate_models);
+    if !config.model_rules.is_empty() {
+        // Map a plugin model's public id to the vendor `apiId` declared on the
+        // cached provider listing (pure memory; never starts the Bun host) so a
+        // model rule configured on either spelling applies during pre-eval.
+        for row in manager.gateway().cached_provider_rows() {
+            if row.id.trim() != provider_id.trim() {
+                continue;
+            }
+            for model in &row.models {
+                let id = model.id.trim();
+                let api_id = model.api_id.trim();
+                let matched = candidates.iter().any(|candidate| {
+                    (!id.is_empty() && candidate.eq_ignore_ascii_case(id))
+                        || (!api_id.is_empty() && candidate.eq_ignore_ascii_case(api_id))
+                });
+                if matched {
+                    push_rate_limit_candidate_model(&mut candidates, id);
+                    push_rate_limit_candidate_model(&mut candidates, api_id);
+                }
+            }
+        }
+    }
+    let subjects: Vec<String> = if config.needs_credential_subjects() {
+        let accounts = gateway_bridge::enabled_accounts(manager, provider_id).unwrap_or_default();
+        if accounts.is_empty() {
+            vec![account_subject_key(provider_id)]
+        } else {
+            accounts
+                .iter()
+                .map(|account| account_subject_key(account))
+                .collect()
+        }
     } else {
-        accounts
-            .iter()
-            .map(|account| account_subject_key(account))
-            .collect()
+        Vec::new()
     };
-    Some(manager.rate_limiter().evaluate_channel_for_models(
+    let candidate_refs = candidate_model_refs(&candidates);
+    Some(limiter.evaluate_channel_for_models(
         provider_id,
         &config,
         &subjects,
-        candidate_models,
+        &candidate_refs,
     ))
 }
 
@@ -293,11 +333,17 @@ pub(super) fn apply_local_rate_limit_rejection(
 pub(super) struct RateLimitTokenRecorder {
     limiter: Arc<ChannelRateLimitRuntime>,
     channel_id: String,
+    /// Only layers whose matched limits configure a non-zero TPM write back
+    /// token usage. When empty, a completed request does zero work and never
+    /// creates `tpm_events` entries.
     subject_keys: Vec<String>,
 }
 
 impl RateLimitTokenRecorder {
     pub(super) fn record_tokens(&self, total_tokens: u64) {
+        if self.subject_keys.is_empty() {
+            return;
+        }
         for subject_key in &self.subject_keys {
             self.limiter
                 .record_tokens(&self.channel_id, subject_key, total_tokens);
@@ -311,6 +357,7 @@ impl RateLimitTokenRecorder {
 pub(super) struct ChannelRateLimitLease {
     recorder: RateLimitTokenRecorder,
     channel_subject_keys: Vec<String>,
+    channel_tpm_subject_keys: Vec<String>,
     channel_permits: ChannelConcurrencyPermits,
     _credential_permits: ChannelConcurrencyPermits,
 }
@@ -320,15 +367,17 @@ impl ChannelRateLimitLease {
         limiter: Arc<ChannelRateLimitRuntime>,
         channel_id: String,
         channel_subject_keys: Vec<String>,
-        credential_subject_keys: Vec<String>,
+        channel_tpm_subject_keys: Vec<String>,
+        credential_tpm_subject_keys: Vec<String>,
         channel_permits: ChannelConcurrencyPermits,
         credential_permits: ChannelConcurrencyPermits,
     ) -> Self {
-        let mut subject_keys =
-            Vec::with_capacity(channel_subject_keys.len() + credential_subject_keys.len());
-        for subject_key in channel_subject_keys
+        let mut subject_keys = Vec::with_capacity(
+            channel_tpm_subject_keys.len() + credential_tpm_subject_keys.len(),
+        );
+        for subject_key in channel_tpm_subject_keys
             .iter()
-            .chain(credential_subject_keys.iter())
+            .chain(credential_tpm_subject_keys.iter())
         {
             if !subject_keys.contains(subject_key) {
                 subject_keys.push(subject_key.clone());
@@ -341,6 +390,7 @@ impl ChannelRateLimitLease {
                 subject_keys,
             },
             channel_subject_keys,
+            channel_tpm_subject_keys,
             channel_permits,
             _credential_permits: credential_permits,
         }
@@ -352,8 +402,12 @@ impl ChannelRateLimitLease {
 
     /// Take the channel-scoped part out of a lease while the credential-scoped
     /// part is dropped (releasing its permits).
-    fn into_channel_scoped(self) -> (Vec<String>, ChannelConcurrencyPermits) {
-        (self.channel_subject_keys, self.channel_permits)
+    fn into_channel_scoped(self) -> (Vec<String>, Vec<String>, ChannelConcurrencyPermits) {
+        (
+            self.channel_subject_keys,
+            self.channel_tpm_subject_keys,
+            self.channel_permits,
+        )
     }
 }
 
@@ -478,12 +532,16 @@ impl RateLimitAdmissionCore {
     fn release_credential_lease(&self) {
         let mut slot = lock_mutex(&self.lease_slot);
         if let Some(lease) = slot.take() {
-            let (subject_keys, channel_permits) = lease.into_channel_scoped();
-            if !subject_keys.is_empty() || !channel_permits.is_empty() {
+            let (subject_keys, tpm_subject_keys, channel_permits) = lease.into_channel_scoped();
+            if !subject_keys.is_empty()
+                || !tpm_subject_keys.is_empty()
+                || !channel_permits.is_empty()
+            {
                 *slot = Some(ChannelRateLimitLease::new(
                     Arc::clone(&self.limiter),
                     self.channel_id.clone(),
                     subject_keys,
+                    tpm_subject_keys,
                     Vec::new(),
                     channel_permits,
                     ChannelConcurrencyPermits::default(),
@@ -496,19 +554,76 @@ impl RateLimitAdmissionCore {
     fn restore_channel_lease(
         &self,
         subject_keys: Vec<String>,
+        tpm_subject_keys: Vec<String>,
         channel_permits: ChannelConcurrencyPermits,
     ) {
-        if subject_keys.is_empty() && channel_permits.is_empty() {
+        if subject_keys.is_empty() && tpm_subject_keys.is_empty() && channel_permits.is_empty() {
             return;
         }
         *lock_mutex(&self.lease_slot) = Some(ChannelRateLimitLease::new(
             Arc::clone(&self.limiter),
             self.channel_id.clone(),
             subject_keys,
+            tpm_subject_keys,
             Vec::new(),
             channel_permits,
             ChannelConcurrencyPermits::default(),
         ));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn install_lease(
+        &self,
+        to_acquire: &[&ResolvedRateLimitLayer],
+        new_permits: ChannelConcurrencyPermits,
+        preserved_subject_keys: Vec<String>,
+        preserved_tpm_subject_keys: Vec<String>,
+        preserved_permits: ChannelConcurrencyPermits,
+        has_channel_layers: bool,
+        credential_subject_key: &str,
+    ) {
+        let mut new_channel_subject_keys = Vec::new();
+        let mut new_channel_tpm_subject_keys = Vec::new();
+        let mut new_credential_tpm_subject_keys = Vec::new();
+        let mut new_channel_permits = ChannelConcurrencyPermits::default();
+        let mut new_credential_permits = ChannelConcurrencyPermits::default();
+        for (layer, permit) in to_acquire.iter().zip(new_permits.into_vec()) {
+            let writes_tpm = layer.limits.tpm.is_some_and(|limit| limit > 0);
+            match layer.limits.scope {
+                RateLimitScope::Channel => {
+                    if writes_tpm {
+                        new_channel_tpm_subject_keys.push(layer.subject_key.clone());
+                    }
+                    new_channel_subject_keys.push(layer.subject_key.clone());
+                    new_channel_permits.push(permit);
+                }
+                RateLimitScope::PerCredential => {
+                    if writes_tpm {
+                        new_credential_tpm_subject_keys.push(layer.subject_key.clone());
+                    }
+                    new_credential_permits.push(permit);
+                }
+            }
+        }
+        let mut channel_subject_keys = preserved_subject_keys;
+        channel_subject_keys.extend(new_channel_subject_keys);
+        let mut channel_tpm_subject_keys = preserved_tpm_subject_keys;
+        channel_tpm_subject_keys.extend(new_channel_tpm_subject_keys);
+        let mut channel_permits = preserved_permits;
+        channel_permits.extend(new_channel_permits);
+        let lease = ChannelRateLimitLease::new(
+            Arc::clone(&self.limiter),
+            self.channel_id.clone(),
+            channel_subject_keys,
+            channel_tpm_subject_keys,
+            new_credential_tpm_subject_keys,
+            channel_permits,
+            new_credential_permits,
+        );
+        *lock_mutex(&self.lease_slot) = Some(lease);
+        let mut state = lock_mutex(&self.state);
+        state.channel_scoped_admitted = state.channel_scoped_admitted || has_channel_layers;
+        state.admitted_credential = Some(credential_subject_key.to_string());
     }
 
     /// Admit one credential across every resolved layer. Concurrency is taken
@@ -547,11 +662,11 @@ impl RateLimitAdmissionCore {
         // Switching credentials: release the previous credential's lease parts
         // before waiting on the new credential's slots; channel-scoped parts
         // stay held.
-        let (preserved_subject_keys, preserved_permits) = {
+        let (preserved_subject_keys, preserved_tpm_subject_keys, preserved_permits) = {
             let mut slot = lock_mutex(&self.lease_slot);
             match slot.take() {
                 Some(lease) => lease.into_channel_scoped(),
-                None => (Vec::new(), ChannelConcurrencyPermits::default()),
+                None => (Vec::new(), Vec::new(), ChannelConcurrencyPermits::default()),
             }
         };
         let to_acquire: Vec<&ResolvedRateLimitLayer> = resolved
@@ -572,7 +687,11 @@ impl RateLimitAdmissionCore {
         {
             Ok(permits) => permits,
             Err(rejection) => {
-                self.restore_channel_lease(preserved_subject_keys, preserved_permits);
+                self.restore_channel_lease(
+                    preserved_subject_keys,
+                    preserved_tpm_subject_keys,
+                    preserved_permits,
+                );
                 lock_mutex(&self.state).admitted_credential = None;
                 return Err(rejection);
             }
@@ -582,44 +701,124 @@ impl RateLimitAdmissionCore {
             .try_acquire_rate_layers(&self.channel_id, &refs)
         {
             drop(new_permits);
-            self.restore_channel_lease(preserved_subject_keys, preserved_permits);
+            self.restore_channel_lease(
+                preserved_subject_keys,
+                preserved_tpm_subject_keys,
+                preserved_permits,
+            );
             lock_mutex(&self.state).admitted_credential = None;
             return Err(rejection);
         }
-        let mut new_channel_subject_keys = Vec::new();
-        let mut new_credential_subject_keys = Vec::new();
-        let mut new_channel_permits = ChannelConcurrencyPermits::default();
-        let mut new_credential_permits = ChannelConcurrencyPermits::default();
-        for (layer, permit) in to_acquire.iter().zip(new_permits.into_vec()) {
-            match layer.limits.scope {
-                RateLimitScope::Channel => {
-                    new_channel_subject_keys.push(layer.subject_key.clone());
-                    new_channel_permits.push(permit);
-                }
-                RateLimitScope::PerCredential => {
-                    new_credential_subject_keys.push(layer.subject_key.clone());
-                    new_credential_permits.push(permit);
-                }
-            }
-        }
-        let mut channel_subject_keys = preserved_subject_keys;
-        channel_subject_keys.extend(new_channel_subject_keys);
-        let mut channel_permits = preserved_permits;
-        channel_permits.extend(new_channel_permits);
-        let lease = ChannelRateLimitLease::new(
-            Arc::clone(&self.limiter),
-            self.channel_id.clone(),
-            channel_subject_keys,
-            new_credential_subject_keys,
-            channel_permits,
-            new_credential_permits,
+        self.install_lease(
+            &to_acquire,
+            new_permits,
+            preserved_subject_keys,
+            preserved_tpm_subject_keys,
+            preserved_permits,
+            has_channel_layers,
+            credential_subject_key,
         );
-        *lock_mutex(&self.lease_slot) = Some(lease);
-        let mut state = lock_mutex(&self.state);
-        state.channel_scoped_admitted = state.channel_scoped_admitted || has_channel_layers;
-        state.admitted_credential = Some(credential_subject_key.to_string());
         Ok(())
     }
+
+    /// Non-blocking counterpart of [`Self::admit`]: try every needed
+    /// concurrency layer immediately and only then record the rate windows.
+    /// A saturated concurrency layer restores any preserved channel lease and
+    /// returns `ConcurrencyBusy` without consuming rate quota; a rate
+    /// rejection releases the just-acquired concurrency permits.
+    fn try_admit_immediate(&self, credential_subject_key: &str) -> ImmediateAdmitResult {
+        let resolved = self.resolved_layers(credential_subject_key);
+        if resolved.is_empty() {
+            return ImmediateAdmitResult::Admitted;
+        }
+        let (channel_admitted, same_credential) = {
+            let state = lock_mutex(&self.state);
+            (
+                state.channel_scoped_admitted,
+                state.admitted_credential.as_deref() == Some(credential_subject_key),
+            )
+        };
+        if same_credential {
+            return ImmediateAdmitResult::Admitted;
+        }
+        let has_channel_layers = resolved
+            .iter()
+            .any(|layer| layer.limits.scope == RateLimitScope::Channel);
+        let has_credential_layers = resolved
+            .iter()
+            .any(|layer| layer.limits.scope == RateLimitScope::PerCredential);
+        let needs_channel_acquisition = !channel_admitted && has_channel_layers;
+        let needs_credential_acquisition = has_credential_layers;
+        if !needs_channel_acquisition && !needs_credential_acquisition {
+            lock_mutex(&self.state).admitted_credential = Some(credential_subject_key.to_string());
+            return ImmediateAdmitResult::Admitted;
+        }
+        let (preserved_subject_keys, preserved_tpm_subject_keys, preserved_permits) = {
+            let mut slot = lock_mutex(&self.lease_slot);
+            match slot.take() {
+                Some(lease) => lease.into_channel_scoped(),
+                None => (Vec::new(), Vec::new(), ChannelConcurrencyPermits::default()),
+            }
+        };
+        let to_acquire: Vec<&ResolvedRateLimitLayer> = resolved
+            .iter()
+            .filter(|layer| match layer.limits.scope {
+                RateLimitScope::Channel => !channel_admitted,
+                RateLimitScope::PerCredential => true,
+            })
+            .collect();
+        let refs: Vec<(&str, &RateLimitRuleLimits)> = to_acquire
+            .iter()
+            .map(|layer| (layer.subject_key.as_str(), &layer.limits))
+            .collect();
+        let Some(new_permits) = self
+            .limiter
+            .try_acquire_concurrency_layers_immediate(&self.channel_id, &refs)
+        else {
+            self.restore_channel_lease(
+                preserved_subject_keys,
+                preserved_tpm_subject_keys,
+                preserved_permits,
+            );
+            lock_mutex(&self.state).admitted_credential = None;
+            return ImmediateAdmitResult::ConcurrencyBusy;
+        };
+        if let Err(rejection) = self
+            .limiter
+            .try_acquire_rate_layers(&self.channel_id, &refs)
+        {
+            drop(new_permits);
+            self.restore_channel_lease(
+                preserved_subject_keys,
+                preserved_tpm_subject_keys,
+                preserved_permits,
+            );
+            lock_mutex(&self.state).admitted_credential = None;
+            return ImmediateAdmitResult::Rejected(rejection);
+        }
+        self.install_lease(
+            &to_acquire,
+            new_permits,
+            preserved_subject_keys,
+            preserved_tpm_subject_keys,
+            preserved_permits,
+            has_channel_layers,
+            credential_subject_key,
+        );
+        ImmediateAdmitResult::Admitted
+    }
+}
+
+/// Outcome of a non-blocking admission attempt for one credential.
+#[derive(Debug)]
+pub(super) enum ImmediateAdmitResult {
+    /// The credential was admitted and its lease is installed.
+    Admitted,
+    /// A concurrency layer is saturated right now; nothing was consumed and
+    /// the caller may immediately try another credential.
+    ConcurrencyBusy,
+    /// A rate window rejected the credential.
+    Rejected(RateLimitRejection),
 }
 
 // ---- plugin provider admission ---------------------------------------------
@@ -658,6 +857,11 @@ impl PluginRateLimitSession {
         self.core.admit(&account_subject_key(account_key)).await
     }
 
+    pub(super) fn try_admit_account(&self, account_key: &str) -> ImmediateAdmitResult {
+        self.core
+            .try_admit_immediate(&account_subject_key(account_key))
+    }
+
     pub(super) fn evaluate_account(&self, account_key: &str) -> SubjectRateLimitEvaluation {
         self.core
             .evaluate_credential(&account_subject_key(account_key))
@@ -683,15 +887,53 @@ fn ordered_account_candidates(preferred_account: &str, candidate_accounts: &[Str
     ordered
 }
 
-/// Pick and admit the first non-exhausted account. For `AutoRotate` accounts
-/// that lose a concurrency/rate race are skipped in favor of the next account
-/// without marking them as upstream failures.
-pub(super) async fn select_and_admit_plugin_account(
+/// Read-only account preference for endpoint resolution: never admits,
+/// deducts or mutates any lease. When a per-credential limit applies and the
+/// strategy can rotate, the first non-exhausted account with the lowest
+/// utilization (preferring an idle concurrency slot) wins; otherwise the
+/// preferred account is returned unchanged.
+pub(super) fn prefer_plugin_account_readonly(
     session: &PluginRateLimitSession,
     strategy: PluginAccountStrategy,
     preferred_account: &str,
     candidate_accounts: &[String],
-) -> Result<String, RateLimitRejection> {
+) -> String {
+    if strategy != PluginAccountStrategy::AutoRotate || !session.effective_has_per_credential() {
+        return preferred_account.to_string();
+    }
+    let mut best: Option<(String, f64)> = None;
+    for account in ordered_account_candidates(preferred_account, candidate_accounts) {
+        let evaluation = session.evaluate_account(&account);
+        if evaluation.exhausted {
+            continue;
+        }
+        let better = match best.as_ref() {
+            Some((_, best_ratio)) => evaluation.max_ratio < *best_ratio,
+            None => true,
+        };
+        if better {
+            best = Some((account, evaluation.max_ratio));
+        }
+    }
+    best.map(|(account, _)| account)
+        .unwrap_or_else(|| preferred_account.to_string())
+}
+
+/// Pick and admit the first non-exhausted account with a two-round strategy:
+/// the first round takes an idle concurrency slot immediately and rotates past
+/// busy accounts without blocking; only when every candidate is concurrency
+/// busy does the second round fall back to queued admission.
+pub(super) async fn select_and_admit_plugin_account_with_filter<F, Fut>(
+    session: &PluginRateLimitSession,
+    strategy: PluginAccountStrategy,
+    preferred_account: &str,
+    candidate_accounts: &[String],
+    allow_candidate: &mut F,
+) -> Result<String, RateLimitRejection>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
     if !session.effective_has_per_credential() {
         session.admit_account(preferred_account).await?;
         return Ok(preferred_account.to_string());
@@ -701,7 +943,11 @@ pub(super) async fn select_and_admit_plugin_account(
         return Ok(preferred_account.to_string());
     }
     let mut best_rejection: Option<RateLimitRejection> = None;
+    let mut busy_candidates: Vec<String> = Vec::new();
     for account in ordered_account_candidates(preferred_account, candidate_accounts) {
+        if account != preferred_account && !allow_candidate(account.clone()).await {
+            continue;
+        }
         let evaluation = session.evaluate_account(&account);
         if evaluation.exhausted {
             if let Some(rejection) = evaluation.rejection {
@@ -709,12 +955,41 @@ pub(super) async fn select_and_admit_plugin_account(
             }
             continue;
         }
-        match session.admit_account(&account).await {
-            Ok(()) => return Ok(account),
+        match session.try_admit_account(&account) {
+            ImmediateAdmitResult::Admitted => return Ok(account),
+            ImmediateAdmitResult::ConcurrencyBusy => busy_candidates.push(account),
+            ImmediateAdmitResult::Rejected(rejection) => {
+                update_best_rejection(&mut best_rejection, &rejection)
+            }
+        }
+    }
+    for account in &busy_candidates {
+        match session.admit_account(account).await {
+            Ok(()) => return Ok(account.clone()),
             Err(rejection) => update_best_rejection(&mut best_rejection, &rejection),
         }
     }
     Err(best_rejection.unwrap_or_else(fallback_rate_limit_rejection))
+}
+
+/// Pick and admit the first non-exhausted account. For `AutoRotate` accounts
+/// that lose a concurrency/rate race are skipped in favor of the next account
+/// without marking them as upstream failures.
+pub(super) async fn select_and_admit_plugin_account(
+    session: &PluginRateLimitSession,
+    strategy: PluginAccountStrategy,
+    preferred_account: &str,
+    candidate_accounts: &[String],
+) -> Result<String, RateLimitRejection> {
+    let mut allow_all = |_account: String| std::future::ready(true);
+    select_and_admit_plugin_account_with_filter(
+        session,
+        strategy,
+        preferred_account,
+        candidate_accounts,
+        &mut allow_all,
+    )
+    .await
 }
 
 // ---- custom channel admission ----------------------------------------------
@@ -756,32 +1031,47 @@ impl CustomRateLimitSession {
         self.core.admit(&credential_subject_key(api_key)).await
     }
 
+    pub(super) fn try_admit_key(&self, api_key: &str) -> ImmediateAdmitResult {
+        self.core
+            .try_admit_immediate(&credential_subject_key(api_key))
+    }
+
     pub(super) fn evaluate_key(&self, api_key: &str) -> SubjectRateLimitEvaluation {
         self.core
             .evaluate_credential(&credential_subject_key(api_key))
     }
 }
 
+/// Order custom-channel API keys for admission: keys not currently cooling
+/// down come first (keeping the preferred key first among them), followed by
+/// cooling keys as a last-resort fallback.
 pub(super) fn ordered_custom_key_candidates(
+    provider_id: &str,
     preferred_key: &str,
     api_keys: &[String],
     excluded_keys: &HashSet<String>,
 ) -> Vec<String> {
-    let mut ordered = Vec::new();
+    let mut ready = Vec::new();
+    let mut cooling = Vec::new();
     let mut seen = HashSet::new();
     for key in std::iter::once(preferred_key).chain(api_keys.iter().map(String::as_str)) {
         let key = key.trim();
-        if excluded_keys.contains(key) || !seen.insert(key.to_string()) {
+        if key.is_empty() || excluded_keys.contains(key) || !seen.insert(key.to_string()) {
             continue;
         }
-        ordered.push(key.to_string());
+        if custom_channels::is_custom_channel_key_cooling(provider_id, key) {
+            cooling.push(key.to_string());
+        } else {
+            ready.push(key.to_string());
+        }
     }
-    ordered
+    ready.extend(cooling);
+    ready
 }
 
-/// Pick and admit the first available API key. Exhausted keys are skipped and
-/// losing a concurrency/rate race moves on to the next key without marking the
-/// rejected key as an upstream failure.
+/// Pick and admit the first available API key with the same two-round strategy
+/// as plugin accounts: idle concurrency slots are taken immediately and busy
+/// credentials are queued only when no candidate is immediately available.
 pub(super) async fn admit_custom_key(
     session: &CustomRateLimitSession,
     ordered_candidates: &[String],
@@ -792,6 +1082,7 @@ pub(super) async fn admit_custom_key(
         return Ok(preferred);
     }
     let mut best_rejection: Option<RateLimitRejection> = None;
+    let mut busy_candidates: Vec<String> = Vec::new();
     for key in ordered_candidates {
         let evaluation = session.evaluate_key(key);
         if evaluation.exhausted {
@@ -800,6 +1091,15 @@ pub(super) async fn admit_custom_key(
             }
             continue;
         }
+        match session.try_admit_key(key) {
+            ImmediateAdmitResult::Admitted => return Ok(key.clone()),
+            ImmediateAdmitResult::ConcurrencyBusy => busy_candidates.push(key.clone()),
+            ImmediateAdmitResult::Rejected(rejection) => {
+                update_best_rejection(&mut best_rejection, &rejection)
+            }
+        }
+    }
+    for key in &busy_candidates {
         match session.admit_key(key).await {
             Ok(()) => return Ok(key.clone()),
             Err(rejection) => update_best_rejection(&mut best_rejection, &rejection),

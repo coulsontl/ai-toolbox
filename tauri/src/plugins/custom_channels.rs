@@ -42,7 +42,9 @@ use crate::plugins::model_router;
 use crate::plugins::paths::PluginPaths;
 use crate::plugins::test_runs::{append_test_run, TestRunRecord, TestRunRequest, TestRunResponse};
 use crate::plugins::types::{normalize_channel_tags, normalize_channel_tags_lenient};
-use super::channel_rate_limit::{normalize_rate_limit_config, ChannelRateLimitConfig};
+use super::channel_rate_limit::{
+    bump_rate_limit_config_generation, normalize_rate_limit_config, ChannelRateLimitConfig,
+};
 use crate::plugins::PluginManagerState;
 use crate::settings::proxy_pool::{normalize_proxy_selection, ProxySelection};
 use super::channel_usage::types::{CustomChannelUsageQueryConfig, CustomChannelUsageQueryView};
@@ -662,6 +664,12 @@ pub fn select_custom_channel_key(
 /// Skip one API key after a 401 / 429 from the vendor.
 pub fn mark_custom_channel_key_cooldown(provider_id: &str, api_key: &str, duration: Duration) {
     custom_channel_key_router().mark_cooldown(provider_id, api_key, duration);
+}
+
+/// Whether `api_key` of `provider_id` is currently cooling down after an
+/// upstream 401 / 429.
+pub fn is_custom_channel_key_cooling(provider_id: &str, api_key: &str) -> bool {
+    custom_channel_key_router().is_cooling(provider_id, api_key.trim())
 }
 
 /// Record a successful custom-channel request so `round_robin_on_success`
@@ -2194,6 +2202,7 @@ pub fn set_custom_channel_rate_limit(
         .ok_or_else(|| format!("Custom channel '{id}' was not found"))?;
     record.rate_limit = normalized.clone();
     write_custom_channel(db, &record)?;
+    bump_rate_limit_config_generation();
     Ok(normalized)
 }
 
@@ -2505,6 +2514,7 @@ pub fn create_custom_channel(
 ) -> Result<CustomChannelView, String> {
     let record = build_create_record(db, input)?;
     write_custom_channel(db, &record)?;
+    bump_rate_limit_config_generation();
     let stored = get_custom_channel_record(db, &record.id)?
         .ok_or_else(|| format!("Custom channel '{}' disappeared after write", record.id))?;
     Ok(view_from_record(
@@ -2525,6 +2535,7 @@ pub fn update_custom_channel(
         .ok_or_else(|| format!("Custom channel '{id}' was not found"))?;
     let record = apply_update(db, existing, input)?;
     write_custom_channel(db, &record)?;
+    bump_rate_limit_config_generation();
     let stored = get_custom_channel_record(db, &id)?
         .ok_or_else(|| format!("Custom channel '{id}' disappeared after write"))?;
     Ok(view_from_record(
@@ -2642,6 +2653,7 @@ pub fn delete_custom_channel(
     if !deleted {
         return Err(format!("Custom channel '{id}' was not found"));
     }
+    bump_rate_limit_config_generation();
     Ok(DeleteCustomChannelResult {
         id,
         referenced_route_count,
@@ -3990,11 +4002,30 @@ pub fn plugins_update_custom_channel<R: crate::host::Runtime>(
     input: CustomChannelUpdateInput,
 ) -> Result<CustomChannelView, String> {
     let channel_id = input.id.trim().to_string();
+    // `input.rate_limit == None` keeps the stored config untouched, so only a
+    // save that carries a rate limit needs the previous value for diffing.
+    let input_had_rate_limit = input.rate_limit.is_some();
+    let previous_rate_limit = if input_had_rate_limit {
+        get_custom_channel_record(db.inner(), &channel_id)
+            .ok()
+            .flatten()
+            .and_then(|record| record.rate_limit)
+    } else {
+        None
+    };
     let view = update_custom_channel(db.inner(), input)?;
     if let Some(manager) = app.try_state::<PluginManagerState>() {
-        manager
-            .rate_limiter()
-            .sync_channel_config(&view.id, view.rate_limit.as_ref());
+        if input_had_rate_limit {
+            manager.rate_limiter().apply_saved_config(
+                &view.id,
+                previous_rate_limit.as_ref(),
+                view.rate_limit.as_ref(),
+            );
+        } else {
+            manager
+                .rate_limiter()
+                .sync_channel_config(&view.id, view.rate_limit.as_ref());
+        }
         if let Ok(Some(record)) = get_custom_channel_record(db.inner(), &channel_id) {
             let mut valid_keys = record.effective_api_keys();
             if let Some(extra_key) = record

@@ -476,6 +476,48 @@ fn account_quota_exhausted(
     })
 }
 
+/// Candidate accounts in rate-limit rotation order.
+///
+/// Reuses the existing quota snapshot filter and account cooldown table: an
+/// account that is both not cooling down and not quota-exhausted comes first;
+/// cooling or exhausted accounts stay at the end as a last-resort fallback so
+/// a stale snapshot never leaves rotation without a candidate.
+pub fn ordered_plugin_account_candidates(
+    manager: &PluginManagerState,
+    provider_id: &str,
+) -> Vec<String> {
+    let candidates = enabled_accounts(manager, provider_id).unwrap_or_default();
+    if candidates.len() <= 1 {
+        return candidates;
+    }
+    let now = chrono::Utc::now();
+    let metas = store::list_account_metas(manager.db()).unwrap_or_default();
+    let cooling: HashSet<String> = manager
+        .gateway()
+        .accounts
+        .cooling_down(provider_id)
+        .into_iter()
+        .collect();
+    let mut healthy = Vec::with_capacity(candidates.len());
+    let mut quota_exhausted_ready = Vec::new();
+    let mut cooling_ready = Vec::new();
+    let mut degraded = Vec::new();
+    for account in candidates {
+        let quota_exhausted = account_quota_exhausted(&metas, provider_id, &account, now);
+        let is_cooling = cooling.contains(&account);
+        match (quota_exhausted, is_cooling) {
+            (false, false) => healthy.push(account),
+            (true, false) => quota_exhausted_ready.push(account),
+            (false, true) => cooling_ready.push(account),
+            (true, true) => degraded.push(account),
+        }
+    }
+    healthy.extend(quota_exhausted_ready);
+    healthy.extend(cooling_ready);
+    healthy.extend(degraded);
+    healthy
+}
+
 /// Provider rows fetched from the host plus a short-lived cache.
 pub struct PluginGatewayState {
     pub accounts: PluginAccountRouter,

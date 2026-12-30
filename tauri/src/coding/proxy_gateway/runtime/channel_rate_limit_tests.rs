@@ -107,6 +107,17 @@ fn create_custom_channel_with_models(
     models: Vec<(&str, &str)>,
     rate_limit: Option<ChannelRateLimitConfig>,
 ) -> String {
+    create_custom_channel_configured(db, base_url, api_key, None, models, rate_limit)
+}
+
+fn create_custom_channel_configured(
+    db: &SqliteDbState,
+    base_url: &str,
+    api_key: &str,
+    key_strategy: Option<&str>,
+    models: Vec<(&str, &str)>,
+    rate_limit: Option<ChannelRateLimitConfig>,
+) -> String {
     custom_channels::create_custom_channel(
         db,
         CustomChannelCreateInput {
@@ -114,7 +125,7 @@ fn create_custom_channel_with_models(
             protocol: "openai-chat".to_string(),
             base_url: base_url.to_string(),
             api_key: api_key.to_string(),
-            key_strategy: None,
+            key_strategy: key_strategy.map(str::to_string),
             header_overrides: None,
             body_overrides: None,
             transform_options: None,
@@ -187,6 +198,81 @@ fn provider_row(id: &str) -> PluginProviderRow {
     }
 }
 
+fn provider_row_with_api(id: &str, api: &str) -> PluginProviderRow {
+    let mut row = provider_row(id);
+    row.api = api.to_string();
+    row
+}
+
+fn provider_row_with_vendor_model(
+    id: &str,
+    api: &str,
+    public_model_id: &str,
+    vendor_model_id: &str,
+) -> PluginProviderRow {
+    let mut row = provider_row(id);
+    row.api = api.to_string();
+    row.models = vec![PluginModelInfo {
+        id: public_model_id.to_string(),
+        name: public_model_id.to_string(),
+        npm: "@ai-sdk/openai-compatible".to_string(),
+        api_id: vendor_model_id.to_string(),
+        ..PluginModelInfo::default()
+    }];
+    row
+}
+
+/// Reserve a local ephemeral port as this runtime's own listener address so a
+/// plugin request fails fast at the self-loopback guard right after admission,
+/// without starting the plugin host.
+fn loopback_api_url() -> (std::net::SocketAddr, String) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("loopback address");
+    drop(listener);
+    (addr, format!("http://{addr}/v1"))
+}
+
+fn install_gateway_middleware(
+    db: &SqliteDbState,
+    manager: &crate::plugins::PluginManagerState,
+    root: &std::path::Path,
+    source: &str,
+) {
+    use crate::plugins::types::{InstalledPluginRecord, PluginKind};
+
+    let directory = root.join("gateway-middleware-demo");
+    std::fs::create_dir_all(&directory).expect("create middleware dir");
+    std::fs::write(
+        directory.join("package.json"),
+        json!({
+            "name": "gateway-middleware-demo",
+            "magpie": {"middleware": "index.middleware.js"},
+        })
+        .to_string(),
+    )
+    .expect("write middleware package.json");
+    std::fs::write(directory.join("index.middleware.js"), source)
+        .expect("write middleware entry");
+    store::upsert_installed_plugin(
+        db,
+        &InstalledPluginRecord {
+            id: "gateway-middleware-demo".to_string(),
+            spec: "gateway-middleware-demo".to_string(),
+            package_name: "gateway-middleware-demo".to_string(),
+            display_name: "Gateway Middleware".to_string(),
+            version: "1.0.0".to_string(),
+            kind: PluginKind::Middleware,
+            enabled: true,
+            source_type: "local".to_string(),
+            local_path: directory.to_string_lossy().to_string(),
+            middleware_entry: "index.middleware.js".to_string(),
+            ..InstalledPluginRecord::default()
+        },
+    )
+    .expect("install middleware record");
+    crate::host::async_runtime::block_on(manager.middleware().reload());
+}
+
 fn target_for_custom(
     id: &str,
     channel_id: &str,
@@ -196,6 +282,24 @@ fn target_for_custom(
         id: Some(id.to_string()),
         provider_id: channel_id.to_string(),
         target_model: "public-model".to_string(),
+        weight: Some(100),
+        priority: Some(priority),
+        ..ModelRouteTargetInput::default()
+    }
+}
+
+fn target_for_plugin_model(
+    id: &str,
+    provider_id: &str,
+    plugin_spec: &str,
+    model: &str,
+    priority: i32,
+) -> ModelRouteTargetInput {
+    ModelRouteTargetInput {
+        id: Some(id.to_string()),
+        plugin_spec: Some(plugin_spec.to_string()),
+        provider_id: provider_id.to_string(),
+        target_model: model.to_string(),
         weight: Some(100),
         priority: Some(priority),
         ..ModelRouteTargetInput::default()
@@ -290,6 +394,51 @@ fn channel_status(
     manager(context)
         .rate_limiter()
         .get_channel_status(channel_id, Some(config), &[])
+}
+
+fn subject_concurrency_counts(
+    context: &GatewayRuntimeContext,
+    channel_id: &str,
+    config: &ChannelRateLimitConfig,
+    subjects: &[(String, Option<String>)],
+    subject_key: &str,
+) -> (u32, u32) {
+    let status = manager(context).rate_limiter().get_channel_status(
+        channel_id,
+        Some(config),
+        subjects,
+    );
+    let subject = status
+        .subjects
+        .iter()
+        .find(|subject| subject.subject_key == subject_key)
+        .expect("subject status");
+    let concurrency = subject
+        .concurrency
+        .as_ref()
+        .expect("subject concurrency status");
+    (concurrency.in_flight, concurrency.waiting)
+}
+
+fn subject_rpm_current(
+    context: &GatewayRuntimeContext,
+    channel_id: &str,
+    config: &ChannelRateLimitConfig,
+    subjects: &[(String, Option<String>)],
+    subject_key: &str,
+) -> u64 {
+    let status = manager(context).rate_limiter().get_channel_status(
+        channel_id,
+        Some(config),
+        subjects,
+    );
+    status
+        .subjects
+        .iter()
+        .find(|subject| subject.subject_key == subject_key)
+        .and_then(|subject| subject.rpm.as_ref())
+        .map(|rpm| rpm.current)
+        .unwrap_or(0)
 }
 
 // ---- scripted HTTP upstream ------------------------------------------------
@@ -1905,4 +2054,928 @@ fn model_router_failover_is_per_model_for_multi_model_rule() {
     assert_eq!(second_b.provider_id.as_deref(), Some(backup_id.as_str()));
     assert_eq!(primary_captured.lock().unwrap().len(), 2);
     assert_eq!(backup_captured.lock().unwrap().len(), 2);
+}
+
+// ---- P0 / P1 regression coverage ------------------------------------------
+
+#[tokio::test]
+async fn per_credential_concurrency_rotates_immediately_and_only_queues_when_all_busy() {
+    let (_dir, db, context) = setup();
+    let config = channel_rate_limit_config(RateLimitScope::PerCredential, |config| {
+        config.rpm = Some(10);
+        config.max_concurrent = Some(1);
+        config.queue_size = Some(1);
+    });
+    let gate = Arc::new(ResponseGate::new());
+    let (base_url, captured) = spawn_gated_chat_upstream(gate.clone());
+    let channel_id = create_custom_channel_configured(
+        &db,
+        &base_url,
+        "sk-key-a\nsk-key-b",
+        Some("priority"),
+        vec![("public-model", "vendor-model")],
+        Some(config.clone()),
+    );
+    let path = format!("/plugin/{channel_id}/v1/chat/completions");
+    let subject_a = credential_subject_key("sk-key-a");
+    let subject_b = credential_subject_key("sk-key-b");
+    let subjects = vec![
+        (subject_a.clone(), Some("key-a".to_string())),
+        (subject_b.clone(), Some("key-b".to_string())),
+    ];
+
+    let request_one = chat_request(&path, "public-model", false);
+    let context_one = context.clone();
+    let task_one = tokio::spawn(async move { route_request(&request_one, &context_one).await });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while captured.lock().unwrap().len() < 1 {
+        assert!(
+            Instant::now() < deadline,
+            "first request never reached the upstream"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let request_two = chat_request(&path, "public-model", false);
+    let context_two = context.clone();
+    let task_two = tokio::spawn(async move { route_request(&request_two, &context_two).await });
+
+    // The second request must immediately take the other idle key instead of
+    // queueing behind the busy first key.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while captured.lock().unwrap().len() < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "second request did not rotate to the idle key while the first key was busy"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        !task_two.is_finished(),
+        "the second request is parked on the response gate, not rejected"
+    );
+    let requests = captured.lock().unwrap().clone();
+    let authorizations: Vec<String> = requests
+        .iter()
+        .map(|request| {
+            request
+                .lines()
+                .find(|line| line.to_ascii_lowercase().starts_with("authorization:"))
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+        })
+        .collect();
+    assert!(
+        authorizations.contains(&"authorization: bearer sk-key-a".to_string()),
+        "first request must use key A: {authorizations:?}"
+    );
+    assert!(
+        authorizations.contains(&"authorization: bearer sk-key-b".to_string()),
+        "second request must rotate to key B: {authorizations:?}"
+    );
+
+    let request_three = chat_request(&path, "public-model", false);
+    let context_three = context.clone();
+    let task_three = tokio::spawn(async move { route_request(&request_three, &context_three).await });
+
+    // With both credentials occupying their single slot, the third request
+    // enters the bounded queue of the ordered first credential.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if subject_concurrency_counts(
+            &context,
+            &channel_id,
+            &config,
+            &subjects,
+            &subject_a,
+        ) == (1, 1)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "third request never queued behind the busy credentials"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        subject_concurrency_counts(&context, &channel_id, &config, &subjects, &subject_b),
+        (1, 0)
+    );
+    assert!(!task_three.is_finished());
+    assert_eq!(captured.lock().unwrap().len(), 2);
+
+    gate.release();
+    let first = task_one.await.expect("first request task");
+    let second = task_two.await.expect("second request task");
+    assert_eq!(first.status_code, 200, "{:?}", first.body);
+    assert_eq!(second.status_code, 200, "{:?}", second.body);
+    assert!(
+        !task_three.is_finished(),
+        "dropping the busy response has not happened yet"
+    );
+
+    drop(first);
+    drop(second);
+    let third = task_three.await.expect("third request task");
+    assert_eq!(third.status_code, 200, "{:?}", third.body);
+    assert_eq!(captured.lock().unwrap().len(), 3);
+    drop(third);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while subject_concurrency_counts(&context, &channel_id, &config, &subjects, &subject_a)
+        != (0, 0)
+        || subject_concurrency_counts(&context, &channel_id, &config, &subjects, &subject_b)
+            != (0, 0)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "all concurrency permits should be released"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        subject_rpm_current(&context, &channel_id, &config, &subjects, &subject_a),
+        2
+    );
+    assert_eq!(
+        subject_rpm_current(&context, &channel_id, &config, &subjects, &subject_b),
+        1
+    );
+}
+
+#[test]
+fn plugin_chat_middleware_rotation_only_charges_the_account_that_passes() {
+    let (addr, api) = loopback_api_url();
+    let (dir, db, context) = setup_with_paths(vec![provider_row_with_api("demo", &api)], |_| {});
+    context.set_listen_addr(addr);
+    let plugin_manager = manager(&context);
+    install_gateway_middleware(
+        &db,
+        plugin_manager,
+        dir.path(),
+        r#"export function onAccount(account, ctx) {
+            ctx.state.calls = (ctx.state.calls || 0) + 1;
+            return { skip: ctx.state.calls === 1 };
+        }"#,
+    );
+    seed_plugin_auth(plugin_manager, &[("demo", "sk-a"), ("demo#2", "sk-b")]);
+    let config = channel_rate_limit_config(RateLimitScope::PerCredential, |config| {
+        config.rpm = Some(10);
+    });
+    store::set_provider_rate_limit(&db, "demo", Some(config.clone())).expect("store config");
+
+    let response = crate::host::async_runtime::block_on(route_request(
+        &chat_request("/plugin/demo/v1/chat/completions", "vendor-model", false),
+        &context,
+    ));
+    assert_ne!(response.status_code, 200, "self-loop must fail the send");
+    assert!(
+        response.rate_limit_rejection.is_none(),
+        "the middleware-selected account was admitted, not rate limited: {:?}",
+        response.body
+    );
+    let subjects = vec![
+        (account_subject_key("demo"), Some("demo".to_string())),
+        (account_subject_key("demo#2"), Some("demo#2".to_string())),
+    ];
+    assert_eq!(
+        subject_rpm_current(&context, "demo", &config, &subjects, &account_subject_key("demo")),
+        0,
+        "the account skipped by middleware must not consume quota"
+    );
+    assert_eq!(
+        subject_rpm_current(
+            &context,
+            "demo",
+            &config,
+            &subjects,
+            &account_subject_key("demo#2"),
+        ),
+        1,
+        "the account accepted after middleware rotation must be charged once"
+    );
+}
+
+#[test]
+fn plugin_chat_middleware_skip_all_charges_no_account() {
+    let (addr, api) = loopback_api_url();
+    let (_dir, db, context) =
+        setup_with_paths(vec![provider_row_with_api("demo", &api)], |_| {});
+    context.set_listen_addr(addr);
+    let plugin_manager = manager(&context);
+    install_gateway_middleware(
+        &db,
+        plugin_manager,
+        _dir.path(),
+        r#"export function onAccount() { return { skip: true }; }"#,
+    );
+    seed_plugin_auth(plugin_manager, &[("demo", "sk-a"), ("demo#2", "sk-b")]);
+    let config = channel_rate_limit_config(RateLimitScope::PerCredential, |config| {
+        config.rpm = Some(10);
+    });
+    store::set_provider_rate_limit(&db, "demo", Some(config.clone())).expect("store config");
+
+    let response = crate::host::async_runtime::block_on(route_request(
+        &chat_request("/plugin/demo/v1/chat/completions", "vendor-model", false),
+        &context,
+    ));
+    assert_ne!(response.status_code, 200, "all-skipped candidates must fail");
+    assert!(
+        response.rate_limit_rejection.is_none(),
+        "a middleware veto must fail before admission: {:?}",
+        response.body
+    );
+    let subjects = vec![
+        (account_subject_key("demo"), Some("demo".to_string())),
+        (account_subject_key("demo#2"), Some("demo#2".to_string())),
+    ];
+    for account in ["demo", "demo#2"] {
+        assert_eq!(
+            subject_rpm_current(
+                &context,
+                "demo",
+                &config,
+                &subjects,
+                &account_subject_key(account),
+            ),
+            0,
+            "account {account} must not consume quota when every candidate is skipped"
+        );
+    }
+}
+
+#[test]
+fn custom_channel_two_keys_all_401_preserves_real_upstream_response() {
+    let (_dir, db, context) = setup_with_paths(Vec::new(), |settings| {
+        settings.max_retry_count = 0;
+        settings.per_provider_retry_count = 0;
+        settings.rate_limit_retry_budget_secs = 0;
+    });
+    let config = channel_rate_limit_config(RateLimitScope::PerCredential, |config| {
+        config.rpm = Some(10);
+    });
+    let marker = "vendor-401-marker";
+    let unauthorized = format!(
+        r#"{{"error":{{"message":"{marker}","type":"authentication_error"}}}}"#
+    );
+    let (base_url, captured) = spawn_scripted_chat_upstream(vec![
+        mock_reply("401 Unauthorized", &unauthorized, &[]),
+        mock_reply("401 Unauthorized", &unauthorized, &[]),
+    ]);
+    let channel_id = create_custom_channel(&db, &base_url, "sk-key-a\nsk-key-b", Some(config));
+    let path = format!("/plugin/{channel_id}/v1/chat/completions");
+
+    let response = crate::host::async_runtime::block_on(route_request(
+        &chat_request(&path, "public-model", false),
+        &context,
+    ));
+    assert_eq!(response.status_code, 401, "{:?}", response.body);
+    assert!(
+        String::from_utf8_lossy(&response.body).contains(marker),
+        "real upstream 401 body must be preserved: {}",
+        String::from_utf8_lossy(&response.body)
+    );
+    assert_ne!(
+        response.error_category.as_deref(),
+        Some("channel_rpm_exhausted")
+    );
+    assert!(response.rate_limit_rejection.is_none());
+    assert_eq!(captured.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn custom_channel_two_keys_all_429_preserves_real_upstream_response() {
+    let (_dir, db, context) = setup_with_paths(Vec::new(), |settings| {
+        settings.max_retry_count = 0;
+        settings.per_provider_retry_count = 0;
+        settings.rate_limit_retry_budget_secs = 0;
+    });
+    let config = channel_rate_limit_config(RateLimitScope::PerCredential, |config| {
+        config.rpm = Some(10);
+    });
+    let marker = "vendor-429-marker";
+    let limited = format!(
+        r#"{{"error":{{"message":"{marker}","type":"rate_limit_error"}}}}"#
+    );
+    let (base_url, captured) = spawn_scripted_chat_upstream(vec![
+        mock_reply("429 Too Many Requests", &limited, &[("Retry-After", "1")]),
+        mock_reply("429 Too Many Requests", &limited, &[("Retry-After", "1")]),
+    ]);
+    let channel_id = create_custom_channel(&db, &base_url, "sk-key-a\nsk-key-b", Some(config));
+    let path = format!("/plugin/{channel_id}/v1/chat/completions");
+
+    let response = crate::host::async_runtime::block_on(route_request(
+        &chat_request(&path, "public-model", false),
+        &context,
+    ));
+    assert_eq!(response.status_code, 429, "{:?}", response.body);
+    assert!(
+        String::from_utf8_lossy(&response.body).contains(marker),
+        "real upstream 429 body must be preserved: {}",
+        String::from_utf8_lossy(&response.body)
+    );
+    assert_ne!(
+        response.error_category.as_deref(),
+        Some("channel_rpm_exhausted")
+    );
+    assert!(response.rate_limit_rejection.is_none());
+    assert_eq!(captured.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn custom_channel_locally_limited_remaining_key_preserves_real_upstream_401() {
+    let (_dir, db, context) = setup_with_paths(Vec::new(), |settings| {
+        settings.max_retry_count = 0;
+        settings.per_provider_retry_count = 0;
+        settings.rate_limit_retry_budget_secs = 0;
+    });
+    let config = channel_rate_limit_config(RateLimitScope::PerCredential, |config| {
+        config.rpm = Some(1);
+    });
+    let marker = "vendor-remaining-key-marker";
+    let unauthorized = format!(
+        r#"{{"error":{{"message":"{marker}","type":"authentication_error"}}}}"#
+    );
+    let (base_url, captured) = spawn_scripted_chat_upstream(vec![
+        mock_reply("401 Unauthorized", &unauthorized, &[]),
+        mock_reply("401 Unauthorized", &unauthorized, &[]),
+    ]);
+    let channel_id = create_custom_channel(
+        &db,
+        &base_url,
+        "sk-key-a\nsk-key-b",
+        Some(config.clone()),
+    );
+    manager(&context)
+        .rate_limiter()
+        .try_acquire_rate(
+            &channel_id,
+            &credential_subject_key("sk-key-b"),
+            &config,
+        )
+        .expect("pre-exhaust the remaining key");
+    let path = format!("/plugin/{channel_id}/v1/chat/completions");
+
+    let response = crate::host::async_runtime::block_on(route_request(
+        &chat_request(&path, "public-model", false),
+        &context,
+    ));
+    assert_eq!(response.status_code, 401, "{:?}", response.body);
+    assert!(
+        String::from_utf8_lossy(&response.body).contains(marker),
+        "real upstream 401 must win over a locally exhausted remaining key: {}",
+        String::from_utf8_lossy(&response.body)
+    );
+    assert_ne!(
+        response.error_category.as_deref(),
+        Some("channel_rpm_exhausted")
+    );
+    assert!(response.rate_limit_rejection.is_none());
+    assert_eq!(
+        captured.lock().unwrap().len(),
+        1,
+        "the locally exhausted remaining key must not be contacted"
+    );
+}
+
+#[test]
+fn plugin_chat_direct_admission_matches_vendor_api_id_rule() {
+    let (addr, api) = loopback_api_url();
+    let (_dir, _db, context) = setup_with_paths(
+        vec![provider_row_with_vendor_model(
+            "demo",
+            &api,
+            "public-model",
+            "vendor-model",
+        )],
+        |_| {},
+    );
+    context.set_listen_addr(addr);
+    let plugin_manager = manager(&context);
+    seed_plugin_auth(plugin_manager, &[("demo", "sk-a")]);
+    let config = channel_rate_limit_config(RateLimitScope::Channel, |config| {
+        config.model_rules = vec![model_rate_limit_rule(&["vendor-model"], |rule| {
+            rule.rpm = Some(1);
+        })];
+    });
+    store::set_provider_rate_limit(&_db, "demo", Some(config.clone())).expect("store config");
+
+    let first = crate::host::async_runtime::block_on(route_request(
+        &chat_request("/plugin/demo/v1/chat/completions", "public-model", false),
+        &context,
+    ));
+    assert_ne!(first.status_code, 429, "{:?}", first.body);
+    assert!(first.rate_limit_rejection.is_none());
+    let status = channel_status(&context, "demo", &config);
+    assert_eq!(status.models.len(), 1);
+    assert_eq!(status.models[0].model_id, "vendor-model");
+    assert!(status.models[0].exhausted);
+    assert_eq!(
+        status.models[0]
+            .overall
+            .as_ref()
+            .expect("model status")
+            .rpm
+            .as_ref()
+            .expect("model rpm")
+            .current,
+        1
+    );
+
+    let second = crate::host::async_runtime::block_on(route_request(
+        &chat_request("/plugin/demo/v1/chat/completions", "public-model", false),
+        &context,
+    ));
+    assert_local_rate_limit_response(&second, "channel_rpm_exhausted");
+}
+
+#[test]
+fn model_router_pre_evaluation_matches_plugin_vendor_api_id_rule_and_fails_over() {
+    let (addr, api) = loopback_api_url();
+    let (_dir, db, context) = setup_with_paths(
+        vec![provider_row_with_vendor_model(
+            "demo",
+            &api,
+            "public-model",
+            "vendor-model",
+        )],
+        |_| {},
+    );
+    context.set_listen_addr(addr);
+    let plugin_manager = manager(&context);
+    seed_plugin_auth(plugin_manager, &[("demo", "sk-a")]);
+    let config = channel_rate_limit_config(RateLimitScope::Channel, |config| {
+        config.model_rules = vec![model_rate_limit_rule(&["vendor-model"], |rule| {
+            rule.rpm = Some(1);
+        })];
+    });
+    store::set_provider_rate_limit(&db, "demo", Some(config.clone())).expect("store config");
+    let rule_limits = config.model_rules[0].limits();
+    plugin_manager
+        .rate_limiter()
+        .try_acquire_rate_layers("demo", &[("model:vendor-model", &rule_limits)])
+        .expect("exhaust plugin vendor model rule");
+
+    let evaluation = channel_rate_limit::evaluate_channel_rate_limit(
+        &context,
+        &db,
+        "demo",
+        &["public-model", "smart-model"],
+    )
+    .expect("plugin rate limit evaluation");
+    assert!(
+        evaluation.exhausted,
+        "pre-evaluation must map public-model to vendor-model and see the exhausted rule"
+    );
+
+    let (backup_url, backup_captured) = spawn_scripted_chat_upstream(scripted_ok_replies(1));
+    let backup_id = create_custom_channel(&db, &backup_url, "sk-backup", None);
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![
+            target_for_plugin_model(
+                "target-primary",
+                "demo",
+                "plugin-demo",
+                "public-model",
+                0,
+            ),
+            target_for_custom("target-backup", &backup_id, 1),
+        ],
+    );
+
+    let response = crate::host::async_runtime::block_on(route_request(
+        &model_router_request(false),
+        &context,
+    ));
+    assert_eq!(response.status_code, 200, "{:?}", response.body);
+    assert_eq!(response.provider_id.as_deref(), Some(backup_id.as_str()));
+    assert_eq!(response.provider_attempts.len(), 1);
+    assert!(response.provider_attempts[0].success);
+    assert_eq!(backup_captured.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn rate_limit_config_cache_refreshes_on_generation_bumps() {
+    let (_dir, db, context) = setup();
+    let limiter = Arc::clone(manager(&context).rate_limiter());
+    assert!(!limiter.has_any_active_config(&db));
+    assert!(limiter.get_cached_channel_config(&db, "demo").is_none());
+
+    let generation_before = crate::plugins::channel_rate_limit::rate_limit_config_generation();
+    let provider_config = channel_rate_limit_config(RateLimitScope::Channel, |config| {
+        config.rpm = Some(5);
+    });
+    store::set_provider_rate_limit(&db, "demo", Some(provider_config.clone()))
+        .expect("store provider config");
+    let generation_after_provider =
+        crate::plugins::channel_rate_limit::rate_limit_config_generation();
+    assert!(generation_after_provider > generation_before);
+    assert!(limiter.has_any_active_config(&db));
+    assert_eq!(
+        limiter.get_cached_channel_config(&db, "demo"),
+        Some(provider_config.clone())
+    );
+
+    let custom_config = channel_rate_limit_config(RateLimitScope::Channel, |config| {
+        config.rpm = Some(7);
+    });
+    let custom_id = create_custom_channel(
+        &db,
+        "https://custom.example/v1",
+        "sk-test",
+        Some(custom_config.clone()),
+    );
+    let generation_after_create =
+        crate::plugins::channel_rate_limit::rate_limit_config_generation();
+    assert!(generation_after_create > generation_after_provider);
+    assert_eq!(
+        limiter.get_cached_channel_config(&db, &custom_id),
+        Some(custom_config.clone())
+    );
+
+    let updated_config = channel_rate_limit_config(RateLimitScope::PerCredential, |config| {
+        config.rpm = Some(9);
+    });
+    let update: custom_channels::CustomChannelUpdateInput = serde_json::from_value(json!({
+        "id": custom_id,
+        "rateLimit": updated_config,
+    }))
+    .expect("update input");
+    custom_channels::update_custom_channel(&db, update).expect("update custom channel");
+    let generation_after_update =
+        crate::plugins::channel_rate_limit::rate_limit_config_generation();
+    assert!(generation_after_update > generation_after_create);
+    assert_eq!(
+        limiter.get_cached_channel_config(&db, &custom_id),
+        Some(updated_config.clone())
+    );
+
+    let set_config = channel_rate_limit_config(RateLimitScope::Channel, |config| {
+        config.rph = Some(2);
+    });
+    custom_channels::set_custom_channel_rate_limit(&db, &custom_id, Some(set_config.clone()))
+        .expect("set custom rate limit");
+    let generation_after_set =
+        crate::plugins::channel_rate_limit::rate_limit_config_generation();
+    assert!(generation_after_set > generation_after_update);
+    assert_eq!(
+        limiter.get_cached_channel_config(&db, &custom_id),
+        Some(set_config.clone())
+    );
+
+    store::set_provider_rate_limit(&db, "demo", None).expect("clear provider config");
+    let generation_after_provider_clear =
+        crate::plugins::channel_rate_limit::rate_limit_config_generation();
+    assert!(generation_after_provider_clear > generation_after_set);
+    assert!(limiter.has_any_active_config(&db));
+    assert!(limiter.get_cached_channel_config(&db, "demo").is_none());
+    assert_eq!(
+        limiter.get_cached_channel_config(&db, &custom_id),
+        Some(set_config.clone())
+    );
+
+    custom_channels::set_custom_channel_rate_limit(&db, &custom_id, None)
+        .expect("clear custom rate limit");
+    let generation_after_custom_clear =
+        crate::plugins::channel_rate_limit::rate_limit_config_generation();
+    assert!(generation_after_custom_clear > generation_after_provider_clear);
+    assert!(!limiter.has_any_active_config(&db));
+    assert!(limiter.get_cached_channel_config(&db, &custom_id).is_none());
+
+    let delete_id = create_custom_channel(
+        &db,
+        "https://delete.example/v1",
+        "sk-delete",
+        Some(set_config),
+    );
+    let generation_after_second_create =
+        crate::plugins::channel_rate_limit::rate_limit_config_generation();
+    assert!(generation_after_second_create > generation_after_custom_clear);
+    assert!(limiter.has_any_active_config(&db));
+    assert!(limiter
+        .get_cached_channel_config(&db, &delete_id)
+        .is_some());
+    custom_channels::delete_custom_channel(&db, &delete_id).expect("delete custom channel");
+    let generation_after_delete =
+        crate::plugins::channel_rate_limit::rate_limit_config_generation();
+    assert!(generation_after_delete > generation_after_second_create);
+    assert!(!limiter.has_any_active_config(&db));
+    assert!(limiter
+        .get_cached_channel_config(&db, &delete_id)
+        .is_none());
+}
+
+#[test]
+fn request_without_configured_tpm_records_no_tpm_events() {
+    let (_dir, db, context) = setup();
+    let config = channel_rate_limit_config(RateLimitScope::Channel, |config| {
+        config.rpm = Some(10);
+        config.model_rules = vec![model_rate_limit_rule(&["public-model"], |rule| {
+            rule.rpm = Some(10);
+        })];
+    });
+    let (base_url, captured) = spawn_scripted_chat_upstream(scripted_ok_replies(1));
+    let channel_id = create_custom_channel(&db, &base_url, "sk-test", Some(config));
+    let path = format!("/plugin/{channel_id}/v1/chat/completions");
+
+    let response = crate::host::async_runtime::block_on(route_request(
+        &chat_request(&path, "public-model", false),
+        &context,
+    ));
+    assert_eq!(response.status_code, 200, "{:?}", response.body);
+    assert_eq!(captured.lock().unwrap().len(), 1);
+    assert_eq!(
+        manager(&context)
+            .rate_limiter()
+            .total_tpm_event_count(&channel_id),
+        0,
+        "a config without any TPM limit must not allocate tpm_events"
+    );
+}
+
+// ---- model router concurrency-busy (plan A) regressions --------------------
+
+fn model_router_request_with_session(stream: bool, session: &str) -> DebugHttpRequest {
+    let mut request = model_router_request(stream);
+    request
+        .headers
+        .push(("x-magpie-session".to_string(), session.to_string()));
+    request
+}
+
+fn install_route_with_sticky(
+    db: &SqliteDbState,
+    model_id: &str,
+    strategy: &str,
+    sticky_mode: &str,
+    targets: Vec<ModelRouteTargetInput>,
+) {
+    let mut input = PluginModelRouteUpsertInput {
+        model_id: model_id.to_string(),
+        targets: Some(targets),
+        ..PluginModelRouteUpsertInput::default()
+    };
+    input.load_balancer_strategy = Some(strategy.to_string());
+    input.sticky_mode = Some(sticky_mode.to_string());
+    upsert_model_route(db, input).expect("install model route");
+}
+
+fn overall_concurrency_counts(
+    context: &GatewayRuntimeContext,
+    channel_id: &str,
+    config: &ChannelRateLimitConfig,
+) -> (u32, u32) {
+    let status = channel_status(context, channel_id, config);
+    let concurrency = status
+        .overall
+        .expect("channel overall status")
+        .concurrency
+        .expect("channel concurrency status");
+    (concurrency.in_flight, concurrency.waiting)
+}
+
+async fn wait_for_overall_concurrency(
+    context: &GatewayRuntimeContext,
+    channel_id: &str,
+    config: &ChannelRateLimitConfig,
+    expected: (u32, u32),
+    what: &str,
+) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let actual = overall_concurrency_counts(context, channel_id, config);
+        if actual == expected {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {what}: concurrency was {actual:?}, expected {expected:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn wait_for_captured(
+    captured: &Arc<Mutex<Vec<String>>>,
+    expected: usize,
+    what: &str,
+) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while captured.lock().unwrap().len() < expected {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn model_router_concurrency_busy_primary_overflows_to_ready_backup_and_queues_when_all_busy() {
+    let (_dir, db, context) = setup();
+    let primary_config = channel_rate_limit_config(RateLimitScope::Channel, |config| {
+        config.max_concurrent = Some(1);
+        config.queue_size = Some(2);
+    });
+    let backup_config = channel_rate_limit_config(RateLimitScope::Channel, |config| {
+        config.max_concurrent = Some(1);
+    });
+    let primary_gate = Arc::new(ResponseGate::new());
+    let (primary_url, primary_captured) = spawn_gated_chat_upstream(primary_gate.clone());
+    let (backup_url, backup_captured) = spawn_scripted_chat_upstream(scripted_ok_replies(1));
+    let primary_id =
+        create_custom_channel(&db, &primary_url, "sk-primary", Some(primary_config.clone()));
+    let backup_id =
+        create_custom_channel(&db, &backup_url, "sk-backup", Some(backup_config.clone()));
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![
+            target_for_custom("target-primary", &primary_id, 0),
+            target_for_custom("target-backup", &backup_id, 1),
+        ],
+    );
+
+    // Request 1 occupies the P0 primary's single concurrency slot and parks on
+    // its upstream gate.
+    let request_one = model_router_request(false);
+    let context_one = context.clone();
+    let task_one = tokio::spawn(async move { route_request(&request_one, &context_one).await });
+    wait_for_captured(&primary_captured, 1, "primary upstream request").await;
+    wait_for_overall_concurrency(
+        &context,
+        &primary_id,
+        &primary_config,
+        (1, 0),
+        "primary slot held by request 1",
+    )
+    .await;
+
+    // Request 2 must overflow to the ready P1 backup immediately instead of
+    // queueing behind the busy P0 primary.
+    let backup_response = tokio::time::timeout(
+        Duration::from_secs(5),
+        route_request(&model_router_request(false), &context),
+    )
+    .await
+    .expect("request 2 must not wait for the busy primary");
+    assert_eq!(
+        backup_response.status_code, 200,
+        "{:?}",
+        backup_response.body
+    );
+    assert_eq!(
+        backup_response.provider_id.as_deref(),
+        Some(backup_id.as_str()),
+        "the ready P1 backup must serve the overflow request"
+    );
+    assert_eq!(primary_captured.lock().unwrap().len(), 1);
+    assert_eq!(backup_captured.lock().unwrap().len(), 1);
+    // Keep `backup_response` alive: a non-streaming response holds its
+    // concurrency permit until it is dropped.
+    wait_for_overall_concurrency(
+        &context,
+        &backup_id,
+        &backup_config,
+        (1, 0),
+        "backup slot held by request 2 response",
+    )
+    .await;
+
+    // With every healthy channel busy, request 3 falls back to the P0 primary
+    // and queues there.
+    let request_three = model_router_request(false);
+    let context_three = context.clone();
+    let task_three = tokio::spawn(async move { route_request(&request_three, &context_three).await });
+    wait_for_overall_concurrency(
+        &context,
+        &primary_id,
+        &primary_config,
+        (1, 1),
+        "request 3 queued on the busy primary",
+    )
+    .await;
+    assert!(!task_three.is_finished());
+
+    // Releasing request 1 frees the primary slot only after its response is
+    // dropped; the queued request 3 then proceeds and succeeds.
+    primary_gate.release();
+    let first = task_one.await.expect("request 1 task");
+    assert_eq!(first.status_code, 200, "{:?}", first.body);
+    wait_for_overall_concurrency(
+        &context,
+        &primary_id,
+        &primary_config,
+        (1, 1),
+        "request 1 response holding the primary slot while request 3 waits",
+    )
+    .await;
+    drop(first);
+    let third = task_three.await.expect("request 3 task");
+    assert_eq!(third.status_code, 200, "{:?}", third.body);
+    assert_eq!(third.provider_id.as_deref(), Some(primary_id.as_str()));
+    assert_eq!(primary_captured.lock().unwrap().len(), 2);
+    drop(third);
+    drop(backup_response);
+}
+
+async fn assert_sticky_mode_does_not_pin_busy_channel(sticky_mode: &str) {
+    let (_dir, db, context) = setup();
+    let busy_config = channel_rate_limit_config(RateLimitScope::Channel, |config| {
+        config.max_concurrent = Some(1);
+        config.queue_size = Some(2);
+    });
+    let idle_config = channel_rate_limit_config(RateLimitScope::Channel, |config| {
+        config.max_concurrent = Some(1);
+    });
+    let busy_gate = Arc::new(ResponseGate::new());
+    let (busy_url, busy_captured) = spawn_gated_chat_upstream(busy_gate.clone());
+    let (idle_url, idle_captured) = spawn_scripted_chat_upstream(scripted_ok_replies(1));
+    let busy_id = create_custom_channel(&db, &busy_url, "sk-busy", Some(busy_config.clone()));
+    let idle_id = create_custom_channel(&db, &idle_url, "sk-idle", Some(idle_config.clone()));
+    install_route_with_sticky(
+        &db,
+        "smart-model",
+        "failover",
+        sticky_mode,
+        vec![
+            target_for_custom("target-busy", &busy_id, 0),
+            target_for_custom("target-idle", &idle_id, 0),
+        ],
+    );
+    let session = "sticky-session";
+    manager(&context).model_router().record_success(
+        Some(session),
+        "smart-model",
+        "target-busy",
+        Duration::from_secs(1800),
+    );
+
+    // A direct request occupies the sticky channel's single concurrency slot.
+    let direct_request = direct_chat_request(&busy_id, false);
+    let direct_context = context.clone();
+    let direct_task =
+        tokio::spawn(async move { route_request(&direct_request, &direct_context).await });
+    wait_for_captured(&busy_captured, 1, "busy channel direct request").await;
+    wait_for_overall_concurrency(
+        &context,
+        &busy_id,
+        &busy_config,
+        (1, 0),
+        "busy channel slot held by the direct request",
+    )
+    .await;
+
+    // A same-session model router request must switch to the ready same-priority
+    // channel instead of waiting on the sticky one.
+    let response = tokio::time::timeout(
+        Duration::from_secs(5),
+        route_request(
+            &model_router_request_with_session(false, session),
+            &context,
+        ),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!("{sticky_mode}: request must not wait for the busy sticky channel")
+    });
+    assert_eq!(response.status_code, 200, "{:?}", response.body);
+    assert_eq!(
+        response.provider_id.as_deref(),
+        Some(idle_id.as_str()),
+        "{sticky_mode}: the ready channel must serve instead of the busy sticky one"
+    );
+    assert_eq!(idle_captured.lock().unwrap().len(), 1);
+    assert_eq!(
+        busy_captured.lock().unwrap().len(),
+        1,
+        "{sticky_mode}: the busy sticky channel must not be contacted"
+    );
+    wait_for_overall_concurrency(
+        &context,
+        &busy_id,
+        &busy_config,
+        (1, 0),
+        "no request queued behind the busy sticky channel",
+    )
+    .await;
+
+    busy_gate.release();
+    let direct = direct_task.await.expect("direct request task");
+    assert_eq!(direct.status_code, 200);
+    drop(direct);
+    drop(response);
+}
+
+#[tokio::test]
+async fn sticky_prefer_previous_channel_does_not_pin_busy_channel_when_ready_exists() {
+    assert_sticky_mode_does_not_pin_busy_channel("prefer_previous_channel").await;
+}
+
+#[tokio::test]
+async fn sticky_prefer_previous_within_priority_does_not_pin_busy_channel_when_ready_exists() {
+    assert_sticky_mode_does_not_pin_busy_channel("prefer_previous_within_priority").await;
 }

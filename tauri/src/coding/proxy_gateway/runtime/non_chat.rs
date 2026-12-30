@@ -2618,42 +2618,52 @@ async fn send_non_chat_upstream_request(
                 cooldown,
             );
             tried_keys.insert(current_key.clone());
+            let scheduled = custom_channels::select_custom_channel_key(
+                &endpoint.provider_id,
+                &endpoint.key_strategy,
+                session_key.as_deref(),
+                keys,
+            )
+            .filter(|next| !tried_keys.contains(next));
+            let mut ordered = channel_rate_limit::ordered_custom_key_candidates(
+                &endpoint.provider_id,
+                scheduled.as_deref().unwrap_or_default(),
+                keys,
+                &tried_keys,
+            );
+            if ordered.iter().any(|key| {
+                !custom_channels::is_custom_channel_key_cooling(&endpoint.provider_id, key)
+            }) {
+                ordered.retain(|key| {
+                    !custom_channels::is_custom_channel_key_cooling(&endpoint.provider_id, key)
+                });
+            }
             let next = if let Some(session) = rate_limit_session
                 .filter(|session| session.effective_has_per_credential())
             {
                 session.clear_lease();
-                let scheduled = custom_channels::select_custom_channel_key(
-                    &endpoint.provider_id,
-                    &endpoint.key_strategy,
-                    session_key.as_deref(),
-                    keys,
-                )
-                .filter(|next| !tried_keys.contains(next));
-                let mut ordered = Vec::new();
-                if let Some(scheduled) = scheduled {
-                    ordered.push(scheduled);
-                }
-                for key in keys {
-                    if !tried_keys.contains(key) && !ordered.contains(key) {
-                        ordered.push(key.clone());
-                    }
-                }
-                match channel_rate_limit::admit_custom_key(session, &ordered).await {
-                    Ok(next) => Some(next),
-                    Err(rejection) => {
-                        drop(response);
-                        session.clear_lease();
-                        return Ok(Err(rejection));
+                if ordered.is_empty() {
+                    None
+                } else {
+                    match channel_rate_limit::admit_custom_key(session, &ordered).await {
+                        Ok(next) => Some(next),
+                        Err(rejection) => {
+                            // No other usable key is left; keep the real
+                            // upstream 401/429 response instead of replacing
+                            // it with a local rate limit error.
+                            log::debug!(
+                                "custom channel key switch failed ({}, {}); keeping upstream {} response",
+                                endpoint.provider_id,
+                                rejection.message,
+                                status
+                            );
+                            session.clear_lease();
+                            None
+                        }
                     }
                 }
             } else {
-                custom_channels::select_custom_channel_key(
-                    &endpoint.provider_id,
-                    &endpoint.key_strategy,
-                    session_key.as_deref(),
-                    keys,
-                )
-                .filter(|next| !tried_keys.contains(next))
+                ordered.first().cloned()
             };
             if let Some(next) = next {
                 key_switches_left -= 1;
@@ -3358,6 +3368,7 @@ async fn execute_non_chat_endpoint(
                         Arc::clone(&lease_slot),
                     );
                     let ordered = channel_rate_limit::ordered_custom_key_candidates(
+                        &custom_endpoint.provider_id,
                         &preferred_key,
                         &custom_endpoint.api_keys,
                         &HashSet::new(),
@@ -3409,6 +3420,7 @@ async fn execute_non_chat_endpoint(
                 None;
             if rate_limit_enabled {
                 if let Some(config) = channel_rate_limit::provider_rate_limit_config(
+                    manager.rate_limiter(),
                     db,
                     &plugin_endpoint.reference.provider_id,
                 ) {
@@ -3419,11 +3431,10 @@ async fn execute_non_chat_endpoint(
                         rate_limit_models.to_vec(),
                         Arc::clone(&lease_slot),
                     ));
-                    let candidate_accounts = gateway_bridge::enabled_accounts(
+                    let candidate_accounts = gateway_bridge::ordered_plugin_account_candidates(
                         manager,
                         &plugin_endpoint.reference.provider_id,
-                    )
-                    .unwrap_or_default();
+                    );
                     match channel_rate_limit::select_and_admit_plugin_account(
                         &session,
                         plugin_endpoint.reference.account_strategy,
@@ -3435,19 +3446,33 @@ async fn execute_non_chat_endpoint(
                         Ok(selected_account) => {
                             if selected_account != plugin_endpoint.initial_account {
                                 effective_endpoint.initial_account = selected_account.clone();
-                                if let Ok(resolved) =
-                                    gateway_bridge::resolve_plugin_provider_endpoint_for_account(
-                                        manager,
-                                        Some(&plugin_endpoint.reference.plugin_spec),
-                                        &plugin_endpoint.reference.provider_id,
-                                        upstream_model_id,
-                                        AiProtocol::OpenAiChat,
-                                        Some(&selected_account),
-                                    )
-                                    .await
+                                match gateway_bridge::resolve_plugin_provider_endpoint_for_account(
+                                    manager,
+                                    Some(&plugin_endpoint.reference.plugin_spec),
+                                    &plugin_endpoint.reference.provider_id,
+                                    upstream_model_id,
+                                    AiProtocol::OpenAiChat,
+                                    Some(&selected_account),
+                                )
+                                .await
                                 {
-                                    effective_endpoint.base_url = resolved.base_url;
-                                    effective_endpoint.npm = resolved.npm;
+                                    Ok(resolved) => {
+                                        effective_endpoint.base_url = resolved.base_url;
+                                        effective_endpoint.npm = resolved.npm;
+                                    }
+                                    Err(message) => {
+                                        let mut response = plugin_failure_response(
+                                            route,
+                                            502,
+                                            "plugin_provider_unavailable",
+                                            &message,
+                                        );
+                                        response.requested_model =
+                                            Some(inbound.requested_model.clone());
+                                        response.upstream_model_id =
+                                            Some(upstream_model_id.to_string());
+                                        return Ok(response);
+                                    }
                                 }
                             }
                             rate_limit_session = Some(session);
@@ -5008,15 +5033,29 @@ async fn forward_non_chat_model_router(
                 &request.body,
             )
         });
-    let any_enabled_matches_conditions = route_record.targets.iter().any(|target| {
-        target.enabled
-            && match condition_context.as_mut() {
-                Some(eval_context) => {
-                    model_router::matches_target_when(target.when.as_ref(), eval_context)
-                }
-                None => true,
+    // Single pass over the route's targets: compute the condition-only verdict
+    // (for the 403 vs 503 distinction) and the ids allowed by both conditions
+    // and the API key. Only allowed targets are rate-limit pre-evaluated.
+    let mut any_enabled_matches_conditions = false;
+    let mut matched_target_ids: HashSet<String> = HashSet::new();
+    for target in &route_record.targets {
+        if !target.enabled {
+            continue;
+        }
+        let conditions_match = match condition_context.as_mut() {
+            Some(eval_context) => {
+                model_router::matches_target_when(target.when.as_ref(), eval_context)
             }
-    });
+            None => true,
+        };
+        if !conditions_match {
+            continue;
+        }
+        any_enabled_matches_conditions = true;
+        if auth_key.map_or(true, |key| key.allows_channel(&target.provider_id)) {
+            matched_target_ids.insert(target.id.clone());
+        }
+    }
     let rate_limit_enabled = channel_rate_limit::gateway_request_rate_limit_enabled(
         request,
         options.provider_override_id.is_some(),
@@ -5027,7 +5066,7 @@ async fn forward_non_chat_model_router(
             route_record
                 .targets
                 .iter()
-                .filter(|target| target.enabled)
+                .filter(|target| matched_target_ids.contains(&target.id))
                 .filter_map(|target| {
                     channel_rate_limit::evaluate_channel_rate_limit(
                         context,
@@ -5047,21 +5086,18 @@ async fn forward_non_chat_model_router(
             &route_record,
             &policy,
             session_key.as_deref(),
-            |target| {
-                auth_key.map_or(true, |key| key.allows_channel(&target.provider_id))
-                    && match condition_context.as_mut() {
-                        Some(eval_context) => {
-                            model_router::matches_target_when(target.when.as_ref(), eval_context)
-                        }
-                        None => true,
-                    }
-            },
+            |target| matched_target_ids.contains(&target.id),
             |target| !is_model_available(context, &model_router_health_key(route, target)),
             |target| {
                 rate_limit_evaluations
                     .get(&target.id)
-                    .map(|evaluation| (evaluation.exhausted, evaluation.max_ratio))
-                    .unwrap_or((false, 0.0))
+                    .map(|evaluation| model_router::ModelRouteRateLimitHint {
+                        exhausted: evaluation.exhausted,
+                        concurrency_busy: evaluation.concurrency_busy,
+                        load_ratio: evaluation.max_ratio,
+                        concurrency_waiting: evaluation.concurrency_waiting,
+                    })
+                    .unwrap_or_default()
             },
         );
     if targets.is_empty() {
@@ -5413,6 +5449,7 @@ async fn forward_non_chat_model_router(
             target.target_model.as_str(),
         ]);
 
+        let attempt_count_before = total_attempt_count;
         total_attempt_count = total_attempt_count.saturating_add(1);
         let attempt_number = total_attempt_count;
         let health_key = model_router_health_key(route, &target);
@@ -5441,6 +5478,10 @@ async fn forward_non_chat_model_router(
                 response.provider_attempt_count = 1;
                 if let Some(rejection) = response.rate_limit_rejection.clone() {
                     response.error_category = Some(rejection.error_code().to_string());
+                    // A local admission rejection is not an upstream attempt:
+                    // roll the attempt counter back like the chat model router.
+                    manager.model_router().rollback_last_attempt(&target.id);
+                    total_attempt_count = attempt_count_before;
                     channel_rate_limit::update_best_rejection(
                         &mut best_rate_limit_rejection,
                         &rejection,

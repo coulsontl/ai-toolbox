@@ -709,6 +709,9 @@ pub async fn plugins_uninstall(
         &cached_provider_rows,
         &remaining_records,
     );
+    // Rate limit configs and counters of providers owned exclusively by the
+    // departing plugin must not outlive it.
+    clear_provider_rate_limits(&manager, &uninstalling_providers);
     // Delete the record first so a Bun host that starts or reloads while the
     // old process is shutting down never loads the departing plugin again.
     let uninstall = installer::prepare_plugin_uninstall(manager.db(), &id)?;
@@ -3086,6 +3089,38 @@ fn plugin_provider_rate_limit_status(
         .get_channel_status(provider_id, active_config.as_ref(), &subjects))
 }
 
+/// Remove persisted rate limit configs and live counters of plugin providers
+/// that no longer belong to any installed plugin.
+fn clear_provider_rate_limits(manager: &PluginManagerState, provider_ids: &HashSet<String>) {
+    for provider_id in provider_ids {
+        if let Err(error) = store::set_provider_rate_limit(manager.db(), provider_id, None) {
+            log::warn!(
+                "Failed to remove the rate limit config of uninstalled plugin provider '{provider_id}': {error}"
+            );
+        }
+        manager.rate_limiter().sync_channel_config(provider_id, None);
+        let _ = manager.rate_limiter().reset_channel(provider_id, None);
+    }
+}
+
+/// Sync runtime limiters and clean counters after a channel rate limit save.
+///
+/// Clearing a config wipes every counter of the channel so re-enabling it
+/// starts fresh; changing a config keeps the current counters (raising or
+/// lowering a limit must not lose usage), except for model rules removed by the
+/// edit whose own buckets are dropped. The channel default bucket and every
+/// surviving model bucket stay untouched.
+fn apply_saved_channel_rate_limit(
+    manager: &PluginManagerState,
+    channel_id: &str,
+    previous: Option<&ChannelRateLimitConfig>,
+    saved: Option<&ChannelRateLimitConfig>,
+) {
+    manager
+        .rate_limiter()
+        .apply_saved_config(channel_id, previous, saved);
+}
+
 /// Persist one channel's rate limit configuration (custom channel or plugin
 /// provider) and sync the runtime concurrency limiters.
 #[ai_toolbox_rpc_macros::command]
@@ -3098,14 +3133,22 @@ pub fn plugins_set_channel_rate_limit(
 ) -> Result<Option<ChannelRateLimitConfig>, String> {
     let channel_id = normalized_rate_limit_channel_id(&channel_id)?;
     let is_custom = super::custom_channels::is_custom_provider(&channel_id, None);
+    let previous = if is_custom {
+        super::custom_channels::get_custom_channel_record(db.inner(), &channel_id)
+            .ok()
+            .flatten()
+            .and_then(|record| record.rate_limit)
+    } else {
+        store::get_provider_rate_limit(db.inner(), &channel_id)
+            .ok()
+            .flatten()
+    };
     let saved = if is_custom {
         super::custom_channels::set_custom_channel_rate_limit(db.inner(), &channel_id, rate_limit)?
     } else {
         store::set_provider_rate_limit(db.inner(), &channel_id, rate_limit)?
     };
-    manager
-        .rate_limiter()
-        .sync_channel_config(&channel_id, saved.as_ref());
+    apply_saved_channel_rate_limit(manager.inner(), &channel_id, previous.as_ref(), saved.as_ref());
     if is_custom {
         let _ = app.emit("config-changed", "window");
         let _ = app.emit("config-changed", "custom-channels");
@@ -5327,5 +5370,224 @@ mod tests {
             "2026-12-24T12:00:00Z".to_string(),
         );
         assert_eq!(never_synced.last_synced_at, None);
+    }
+
+    fn channel_config(configure: impl FnOnce(&mut ChannelRateLimitConfig)) -> ChannelRateLimitConfig {
+        let mut config = ChannelRateLimitConfig {
+            scope: crate::plugins::channel_rate_limit::RateLimitScope::Channel,
+            ..Default::default()
+        };
+        configure(&mut config);
+        config
+    }
+
+    #[test]
+    fn clearing_saved_rate_limit_resets_counters_and_restarts_fresh() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let manager = PluginManager::new(db, root.path().join("app-data"));
+        let channel_id = "channel-clear";
+        let config = channel_config(|config| config.rpm = Some(1));
+        manager
+            .rate_limiter()
+            .sync_channel_config(channel_id, Some(&config));
+        manager
+            .rate_limiter()
+            .try_acquire_rate(channel_id, "", &config)
+            .expect("consume the only request");
+        assert!(
+            manager
+                .rate_limiter()
+                .get_channel_status(channel_id, Some(&config), &[])
+                .exhausted
+        );
+
+        apply_saved_channel_rate_limit(&manager, channel_id, Some(&config), None);
+
+        let status = manager
+            .rate_limiter()
+            .get_channel_status(channel_id, Some(&config), &[]);
+        assert_eq!(
+            status.overall.as_ref().unwrap().rpm.as_ref().unwrap().current,
+            0
+        );
+        assert!(!status.exhausted);
+        manager
+            .rate_limiter()
+            .try_acquire_rate(channel_id, "", &config)
+            .expect("a re-enabled limit starts with fresh counters");
+    }
+
+    #[test]
+    fn updating_saved_rate_limit_preserves_existing_counters() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let manager = PluginManager::new(db, root.path().join("app-data"));
+        let channel_id = "channel-adjust";
+        let previous = channel_config(|config| config.rpm = Some(2));
+        let next = channel_config(|config| config.rpm = Some(1));
+        manager
+            .rate_limiter()
+            .sync_channel_config(channel_id, Some(&previous));
+        manager
+            .rate_limiter()
+            .try_acquire_rate(channel_id, "", &previous)
+            .expect("first request under the old limit");
+
+        apply_saved_channel_rate_limit(&manager, channel_id, Some(&previous), Some(&next));
+
+        let status = manager
+            .rate_limiter()
+            .get_channel_status(channel_id, Some(&next), &[]);
+        assert_eq!(
+            status.overall.as_ref().unwrap().rpm.as_ref().unwrap().current,
+            1,
+            "changing the limit must not wipe already recorded requests"
+        );
+        assert!(status.exhausted);
+        assert!(manager
+            .rate_limiter()
+            .try_acquire_rate(channel_id, "", &next)
+            .is_err());
+    }
+
+    #[test]
+    fn removing_model_rule_clears_only_the_removed_models_bucket() {
+        use crate::plugins::channel_rate_limit::{
+            ChannelModelRateLimitRule, RateLimitRuleLimits,
+        };
+
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let manager = PluginManager::new(db, root.path().join("app-data"));
+        let channel_id = "channel-models";
+        let previous = channel_config(|config| {
+            config.rpm = Some(10);
+            config.model_rules = vec![
+                ChannelModelRateLimitRule {
+                    model_ids: vec!["model-a".to_string()],
+                    rpm: Some(1),
+                    ..Default::default()
+                },
+                ChannelModelRateLimitRule {
+                    model_ids: vec!["model-b".to_string()],
+                    rpm: Some(1),
+                    ..Default::default()
+                },
+            ];
+        });
+        let next = channel_config(|config| {
+            config.rpm = Some(10);
+            config.model_rules = vec![ChannelModelRateLimitRule {
+                model_ids: vec!["model-b".to_string()],
+                rpm: Some(1),
+                ..Default::default()
+            }];
+        });
+        for model in ["model-a", "model-b"] {
+            let layers = previous.resolve_layers(&[model], "");
+            let refs: Vec<(&str, &RateLimitRuleLimits)> = layers
+                .iter()
+                .map(|layer| (layer.subject_key.as_str(), &layer.limits))
+                .collect();
+            manager
+                .rate_limiter()
+                .try_acquire_rate_layers(channel_id, &refs)
+                .expect("record request");
+        }
+
+        apply_saved_channel_rate_limit(&manager, channel_id, Some(&previous), Some(&next));
+
+        let next_status = manager
+            .rate_limiter()
+            .get_channel_status(channel_id, Some(&next), &[]);
+        assert_eq!(
+            next_status
+                .overall
+                .as_ref()
+                .unwrap()
+                .rpm
+                .as_ref()
+                .unwrap()
+                .current,
+            2,
+            "the channel default bucket must keep its counters"
+        );
+        assert_eq!(next_status.models.len(), 1);
+        assert_eq!(next_status.models[0].model_id, "model-b");
+        assert_eq!(
+            next_status.models[0]
+                .overall
+                .as_ref()
+                .unwrap()
+                .rpm
+                .as_ref()
+                .unwrap()
+                .current,
+            1,
+            "the surviving model-b bucket must keep its counters"
+        );
+        let previous_status = manager
+            .rate_limiter()
+            .get_channel_status(channel_id, Some(&previous), &[]);
+        let removed_model = previous_status
+            .models
+            .iter()
+            .find(|model| model.model_id == "model-a")
+            .expect("model-a status");
+        assert_eq!(
+            removed_model
+                .overall
+                .as_ref()
+                .unwrap()
+                .rpm
+                .as_ref()
+                .unwrap()
+                .current,
+            0,
+            "the removed model-a bucket must be cleared"
+        );
+        assert!(!removed_model.exhausted);
+    }
+
+    #[test]
+    fn clear_provider_rate_limits_removes_config_counters_and_cache() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let manager = PluginManager::new(db.clone(), root.path().join("app-data"));
+        let provider_id = "provider-removed";
+        let config = channel_config(|config| config.rpm = Some(1));
+        store::set_provider_rate_limit(&db, provider_id, Some(config.clone()))
+            .expect("store provider rate limit");
+        manager
+            .rate_limiter()
+            .sync_channel_config(provider_id, Some(&config));
+        manager
+            .rate_limiter()
+            .try_acquire_rate(provider_id, "", &config)
+            .expect("consume provider quota");
+        assert!(manager
+            .rate_limiter()
+            .get_cached_channel_config(&db, provider_id)
+            .is_some());
+
+        let provider_ids = HashSet::from([provider_id.to_string()]);
+        clear_provider_rate_limits(&manager, &provider_ids);
+
+        assert_eq!(
+            store::get_provider_rate_limit(&db, provider_id).unwrap(),
+            None
+        );
+        let status = manager
+            .rate_limiter()
+            .get_channel_status(provider_id, Some(&config), &[]);
+        assert_eq!(
+            status.overall.as_ref().unwrap().rpm.as_ref().unwrap().current,
+            0
+        );
+        assert!(manager
+            .rate_limiter()
+            .get_cached_channel_config(&db, provider_id)
+            .is_none());
     }
 }

@@ -1159,8 +1159,9 @@ async fn write_streaming_body(
     let gemini_sse_error_code = usage_collector.gemini_sse_error_code();
     let dropped_oversized_event = usage_collector.dropped_oversized_event();
     if let Some(cli_key) = response.cli_key {
-        if is_binary_response {
-            // Binary streams bypass text parsing; keep any pre-set usage.
+        if is_binary_response || content_encoded {
+            // Binary and compressed streams bypass text parsing; keep any
+            // pre-set usage instead of overwriting it with an empty result.
         } else {
             // The collector is consumed by `finish`, so read the confirmed tier first.
             // Keep a pre-read tier (a buffered reply re-rendered as SSE, e.g. a
