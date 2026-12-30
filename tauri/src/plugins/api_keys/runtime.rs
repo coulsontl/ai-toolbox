@@ -524,10 +524,27 @@ impl ApiKeyRuntime {
         let Some(secret) = extract_api_key_from_request(headers, query) else {
             return Err(ApiKeyAuthError::InvalidOrMissing);
         };
+        self.authenticate_secret(&secret)
+    }
+
+    /// Authenticate a raw secret against the configured key table regardless
+    /// of the desktop `api_key_auth_enabled` switch.
+    ///
+    /// Gateway takeover routes store the configured secret in the provider
+    /// record and authenticate with it directly, so they share the same
+    /// lookup and enabled-key check as header-based requests.
+    pub fn authenticate_secret(
+        &self,
+        secret: &str,
+    ) -> Result<AuthenticatedApiKey, ApiKeyAuthError> {
+        let secret = secret.trim();
+        if secret.is_empty() {
+            return Err(ApiKeyAuthError::InvalidOrMissing);
+        }
         let Ok(guard) = self.keys_by_secret.read() else {
             return Err(ApiKeyAuthError::InvalidOrMissing);
         };
-        match guard.get(&secret) {
+        match guard.get(secret) {
             Some(key) if key.enabled => Ok(key.clone()),
             _ => Err(ApiKeyAuthError::InvalidOrMissing),
         }
@@ -854,6 +871,64 @@ mod tests {
         );
         assert_eq!(
             runtime.authenticate_configured_key(&headers(&[]), None),
+            Err(ApiKeyAuthError::InvalidOrMissing)
+        );
+    }
+
+    #[test]
+    fn authenticate_secret_trims_and_enforces_enabled_keys() {
+        let runtime = ApiKeyRuntime::new();
+        runtime.keys_by_secret.write().unwrap().insert(
+            "sk-atb-enabled".to_string(),
+            AuthenticatedApiKey {
+                id: "key-1".to_string(),
+                name: "Enabled".to_string(),
+                enabled: true,
+                channel_scope: ApiKeyAccessScope::All,
+                allowed_channel_ids: HashSet::new(),
+                tool_scope: ApiKeyAccessScope::All,
+                allowed_tool_names: HashSet::new(),
+                allowed_ips: IpAllowlist::default(),
+                rate_limit: None,
+                max_total_cost_usd: None,
+                max_total_requests: None,
+            },
+        );
+        runtime.keys_by_secret.write().unwrap().insert(
+            "sk-atb-disabled".to_string(),
+            AuthenticatedApiKey {
+                id: "key-2".to_string(),
+                name: "Disabled".to_string(),
+                enabled: false,
+                channel_scope: ApiKeyAccessScope::All,
+                allowed_channel_ids: HashSet::new(),
+                tool_scope: ApiKeyAccessScope::All,
+                allowed_tool_names: HashSet::new(),
+                allowed_ips: IpAllowlist::default(),
+                rate_limit: None,
+                max_total_cost_usd: None,
+                max_total_requests: None,
+            },
+        );
+
+        let key = runtime
+            .authenticate_secret("  sk-atb-enabled \n")
+            .expect("trimmed enabled key");
+        assert_eq!(key.id, "key-1");
+        assert_eq!(
+            runtime.authenticate_secret(""),
+            Err(ApiKeyAuthError::InvalidOrMissing)
+        );
+        assert_eq!(
+            runtime.authenticate_secret("   "),
+            Err(ApiKeyAuthError::InvalidOrMissing)
+        );
+        assert_eq!(
+            runtime.authenticate_secret("sk-atb-unknown"),
+            Err(ApiKeyAuthError::InvalidOrMissing)
+        );
+        assert_eq!(
+            runtime.authenticate_secret("sk-atb-disabled"),
             Err(ApiKeyAuthError::InvalidOrMissing)
         );
     }

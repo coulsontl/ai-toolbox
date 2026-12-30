@@ -1107,6 +1107,31 @@ pub fn upsert_plugin_provider_in_scope(
     base_url: &str,
     models: Vec<AgentModelRecord>,
 ) -> Result<AgentProviderRecord, String> {
+    upsert_plugin_provider_in_scope_with_api_key(
+        db,
+        scope,
+        plugin_provider_id,
+        name,
+        base_url,
+        models,
+        None,
+    )
+}
+
+/// Upsert a plugin-backed agent provider, optionally writing the real plugin
+/// API key into the record. `Some(key)` uses the trimmed key (falling back to
+/// the placeholder when blank); `None` preserves an existing record's key so
+/// model refreshes never wipe a real secret, and only new records start with
+/// the placeholder.
+pub fn upsert_plugin_provider_in_scope_with_api_key(
+    db: &SqliteDbState,
+    scope: &str,
+    plugin_provider_id: &str,
+    name: &str,
+    base_url: &str,
+    models: Vec<AgentModelRecord>,
+    api_key: Option<&str>,
+) -> Result<AgentProviderRecord, String> {
     let existing = list_agent_providers_in_scope(db, scope)?
         .into_iter()
         .find(|provider| provider.plugin_provider_id.as_deref() == Some(plugin_provider_id));
@@ -1116,11 +1141,26 @@ pub fn upsert_plugin_provider_in_scope(
     }
     let default_model = models.first().map(|model| model.id.clone()).unwrap_or_default();
     let now = chrono::Utc::now().to_rfc3339();
+    let resolved_api_key = match api_key {
+        Some(api_key) => {
+            let trimmed = api_key.trim();
+            if trimmed.is_empty() {
+                crate::plugins::cli_integration::PLUGIN_API_KEY.to_string()
+            } else {
+                trimmed.to_string()
+            }
+        }
+        None => existing
+            .as_ref()
+            .map(|row| row.api_key.trim().to_string())
+            .filter(|api_key| !api_key.is_empty())
+            .unwrap_or_else(|| crate::plugins::cli_integration::PLUGIN_API_KEY.to_string()),
+    };
     let record = AgentProviderRecord {
         id: existing.as_ref().map(|row| row.id.clone()).unwrap_or_default(),
         name: name.to_string(),
         base_url: base_url.to_string(),
-        api_key: crate::plugins::cli_integration::PLUGIN_API_KEY.to_string(),
+        api_key: resolved_api_key,
         api_format: existing
             .as_ref()
             .map(|row| row.api_format.clone())

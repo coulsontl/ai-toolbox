@@ -9185,7 +9185,7 @@
       "directAutoRotateHint": "直连型 CLI 会自动轮询已启用账号。",
       "apiKey": "写入的 API 密钥",
       "apiKeyPlaceholder": "使用默认占位符（不写入真实密钥）",
-      "apiKeyHint": "直连型 CLI 会写入所选密钥；选择占位符时不写入真实密钥。",
+      "apiKeyHint": "所选 CLI 配置会写入该密钥，并用于用量统计、渠道范围与限流；选择占位符时不写入真实密钥。",
       "apiKeyNone": "当前没有可用于该渠道的已启用密钥，将使用默认占位符。可在「API 密钥」页新增并启用。",
       "apiKeyOption": "{{name}}（{{preview}}）"
     },

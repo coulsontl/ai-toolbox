@@ -730,10 +730,69 @@ fn sort_candidate_providers(providers: &mut [UpstreamProvider]) {
     });
 }
 
+/// Extract the plugin API key stored in a plugin-backed provider record's
+/// `settings_config` for the given CLI.
+///
+/// Takeover records keep the configured secret in the same field the CLI
+/// adapter reads, so the gateway can authenticate the request against the
+/// plugin API key table. Returns `None` when the record carries no non-empty
+/// key so callers fall back to the historical placeholder.
+fn plugin_provider_record_api_key(cli_key: GatewayCliKey, record: &Value) -> Option<String> {
+    let settings_config = record
+        .get("settings_config")
+        .or_else(|| record.get("settingsConfig"))
+        .or_else(|| record.pointer("/data/settings_config"))
+        .or_else(|| record.pointer("/data/settingsConfig"))?;
+    let settings = match settings_config {
+        Value::String(text) => serde_json::from_str::<Value>(text).ok()?,
+        Value::Object(_) => settings_config.clone(),
+        _ => return None,
+    };
+    let non_empty = |value: Option<&Value>| -> Option<String> {
+        value
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    };
+    match cli_key {
+        GatewayCliKey::Claude | GatewayCliKey::ClaudeDesktop => {
+            non_empty(settings.pointer("/env/ANTHROPIC_AUTH_TOKEN"))
+                .or_else(|| non_empty(settings.pointer("/env/ANTHROPIC_API_KEY")))
+        }
+        GatewayCliKey::Codex => non_empty(settings.pointer("/auth/OPENAI_API_KEY")),
+        GatewayCliKey::Grok => non_empty(settings.pointer("/auth/API_KEY")),
+        GatewayCliKey::Kimi => non_empty(settings.pointer("/auth/API_KEY")).or_else(|| {
+            settings
+                .get("providerConfigs")
+                .and_then(Value::as_object)
+                .and_then(|configs| {
+                    configs
+                        .values()
+                        .find_map(|config| non_empty(config.get("api_key")))
+                })
+        }),
+        GatewayCliKey::Gemini => non_empty(settings.pointer("/env/GEMINI_API_KEY")),
+        GatewayCliKey::Workbuddy | GatewayCliKey::Codebuddy => {
+            let settings_config_text = match settings_config {
+                Value::String(text) => text.clone(),
+                _ => serde_json::to_string(&settings).ok()?,
+            };
+            crate::coding::workbuddy_family::gateway_provider::channel_from_settings_config(
+                &settings_config_text,
+            )
+            .map(|(_, api_key)| api_key.trim().to_string())
+            .filter(|api_key| !api_key.is_empty())
+        }
+        GatewayCliKey::Antigravity | GatewayCliKey::OpenCode => None,
+    }
+}
+
 /// Build the gateway view of a provider record whose transport lives in a
-/// plugin. The record carries no credential and no usable base URL: both are
-/// resolved per request from the plugin host (`plugins::gateway_bridge`), and
-/// the placeholder base URL only keeps URL construction total.
+/// plugin. The base URL is resolved per request from the plugin host
+/// (`plugins::gateway_bridge`), and the placeholder base URL only keeps URL
+/// construction total. The API key is the configured plugin secret when the
+/// record stores one, otherwise the historical `"plugin-managed"` placeholder.
 fn plugin_provider_from_record(
     cli_key: GatewayCliKey,
     record: &Value,
@@ -757,13 +816,15 @@ fn plugin_provider_from_record(
         .as_deref()
         .and_then(AiProtocol::from_api_format)
         .unwrap_or(AiProtocol::OpenAiChat);
+    let api_key = plugin_provider_record_api_key(cli_key, record)
+        .unwrap_or_else(|| "plugin-managed".to_string());
     Ok(Some(UpstreamProvider {
         supports_websockets: None,
         cli_key,
         id,
         name,
         base_url: "https://plugin.local".to_string(),
-        api_key: "plugin-managed".to_string(),
+        api_key,
         target_protocol,
         auth_strategy: ProviderAuthStrategy::Bearer,
         is_full_url: false,
@@ -4734,5 +4795,144 @@ base_url = "https://api.anthropic.com"
             "http://127.0.0.1:37123/plugin/model-router/v1"
         );
         assert!(local_full_marker_candidate.plugin_provider.is_some());
+    }
+
+    #[test]
+    fn plugin_provider_records_extract_the_cli_stored_api_key() {
+        let cases: Vec<(GatewayCliKey, serde_json::Value, &str)> = vec![
+            (
+                GatewayCliKey::Claude,
+                serde_json::json!({"env": {"ANTHROPIC_AUTH_TOKEN": "sk-atb-claude"}}),
+                "sk-atb-claude",
+            ),
+            (
+                GatewayCliKey::ClaudeDesktop,
+                serde_json::json!({"env": {"ANTHROPIC_API_KEY": "sk-atb-desktop"}}),
+                "sk-atb-desktop",
+            ),
+            (
+                GatewayCliKey::Codex,
+                serde_json::json!({"auth": {"OPENAI_API_KEY": "sk-atb-codex"}}),
+                "sk-atb-codex",
+            ),
+            (
+                GatewayCliKey::Grok,
+                serde_json::json!({"auth": {"API_KEY": "sk-atb-grok"}}),
+                "sk-atb-grok",
+            ),
+            (
+                GatewayCliKey::Kimi,
+                serde_json::json!({"auth": {"API_KEY": "sk-atb-kimi"}}),
+                "sk-atb-kimi",
+            ),
+            (
+                GatewayCliKey::Kimi,
+                serde_json::json!({
+                    "providerConfigs": {
+                        "first": {"api_key": "  "},
+                        "second": {"api_key": "sk-atb-kimi-config"}
+                    }
+                }),
+                "sk-atb-kimi-config",
+            ),
+            (
+                GatewayCliKey::Gemini,
+                serde_json::json!({"env": {"GEMINI_API_KEY": "sk-atb-gemini"}}),
+                "sk-atb-gemini",
+            ),
+            (
+                GatewayCliKey::Workbuddy,
+                serde_json::json!({
+                    "baseUrl": "http://127.0.0.1:37123/plugin/demo/v1",
+                    "apiKey": "sk-atb-workbuddy"
+                }),
+                "sk-atb-workbuddy",
+            ),
+            (
+                GatewayCliKey::Codebuddy,
+                serde_json::json!({
+                    "baseUrl": "http://127.0.0.1:37123/plugin/demo/v1",
+                    "apiKey": "sk-atb-codebuddy"
+                }),
+                "sk-atb-codebuddy",
+            ),
+        ];
+        for (cli_key, settings, expected) in cases {
+            let record = serde_json::json!({
+                "id": "plugin-demo",
+                "name": "Plugin",
+                "settings_config": serde_json::to_string(&settings).unwrap(),
+                "meta": {
+                    "pluginProvider": {
+                        "pluginSpec": "demo-plugin",
+                        "providerId": "demo",
+                        "accountStrategy": "auto_rotate"
+                    }
+                }
+            });
+            let provider = provider_from_record_for_test(cli_key, record)
+                .expect("parse")
+                .expect("enabled");
+            assert_eq!(provider.api_key, expected, "{cli_key:?}");
+        }
+    }
+
+    #[test]
+    fn plugin_provider_record_without_key_falls_back_to_placeholder() {
+        let record = serde_json::json!({
+            "id": "plugin-demo",
+            "name": "Plugin",
+            "settings_config": "{}",
+            "meta": {
+                "pluginProvider": {
+                    "pluginSpec": "demo-plugin",
+                    "providerId": "demo",
+                    "accountStrategy": "auto_rotate"
+                }
+            }
+        });
+        let provider = provider_from_record_for_test(GatewayCliKey::Claude, record)
+            .expect("parse")
+            .expect("enabled");
+        assert_eq!(provider.api_key, "plugin-managed");
+    }
+
+    #[test]
+    fn manual_custom_provider_pointing_at_local_plugin_keeps_its_api_key() {
+        let settings = ProxyGatewaySettings {
+            listen_host: "127.0.0.1".to_string(),
+            listen_port: 37123,
+            ..ProxyGatewaySettings::default()
+        };
+        let record = serde_json::json!({
+            "id": "custom-provider",
+            "name": "Manual router",
+            "category": "custom",
+            "is_disabled": false,
+            "settings_config": serde_json::to_string(&serde_json::json!({
+                "env": {
+                    "ANTHROPIC_AUTH_TOKEN": "sk-atb-manual",
+                    "ANTHROPIC_BASE_URL": "http://127.0.0.1:37123/plugin/model-router/v1"
+                }
+            }))
+            .unwrap(),
+            "meta": {"apiFormat": "anthropic_messages"}
+        });
+        let provider = provider_from_record_with_listen_addr(
+            GatewayCliKey::Claude,
+            record,
+            Some(&settings),
+            Some("127.0.0.1:37123".parse().unwrap()),
+        )
+        .expect("parse")
+        .expect("enabled");
+        assert_eq!(provider.api_key, "sk-atb-manual");
+        assert_eq!(
+            provider
+                .plugin_provider
+                .as_ref()
+                .map(|reference| reference.provider_id.as_str()),
+            Some("model-router")
+        );
     }
 }

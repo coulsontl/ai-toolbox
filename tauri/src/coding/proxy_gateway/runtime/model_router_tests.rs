@@ -794,6 +794,28 @@ fn insert_plugin_provider_record_with_meta(
     plugin_spec: &str,
     extra_meta: Value,
 ) {
+    insert_plugin_provider_record_with_settings(
+        db,
+        cli,
+        name,
+        sort_index,
+        plugin_provider_id,
+        plugin_spec,
+        extra_meta,
+        json!({}),
+    );
+}
+
+fn insert_plugin_provider_record_with_settings(
+    db: &SqliteDbState,
+    cli: Cli,
+    name: &str,
+    sort_index: i64,
+    plugin_provider_id: &str,
+    plugin_spec: &str,
+    extra_meta: Value,
+    settings: Value,
+) {
     let mut meta = json!({
         "pluginProvider": {
             "pluginSpec": plugin_spec,
@@ -813,7 +835,7 @@ fn insert_plugin_provider_record_with_meta(
             &json!({
                 "name": name,
                 "category": "custom",
-                "settings_config": "{}",
+                "settings_config": serde_json::to_string(&settings).expect("settings json"),
                 "extra_settings_config": "{}",
                 "is_applied": true,
                 "is_disabled": false,
@@ -5578,5 +5600,587 @@ fn model_router_non_stream_2xx_failure_envelope_fails_over_without_router_failur
             "channel-b".to_string()
         ],
         "a 2xx failure envelope must not record a model-router failure penalty"
+    );
+
+}
+
+// ---- gateway takeover plugin API key enforcement ---------------------------
+
+fn insert_claude_model_router_takeover_provider_with_key(db: &SqliteDbState, api_key: &str) {
+    insert_plugin_provider_record_with_settings(
+        db,
+        Cli::Claude,
+        "模型路由",
+        0,
+        "model-router",
+        "builtin:model-router",
+        json!({"apiFormat": "anthropic_messages"}),
+        json!({
+            "env": {
+                "ANTHROPIC_AUTH_TOKEN": api_key,
+                "ANTHROPIC_BASE_URL": "http://127.0.0.1:37123"
+            }
+        }),
+    );
+}
+
+fn insert_codex_model_router_takeover_provider_with_key(db: &SqliteDbState, api_key: &str) {
+    insert_plugin_provider_record_with_settings(
+        db,
+        Cli::Codex,
+        "模型路由",
+        0,
+        "model-router",
+        "builtin:model-router",
+        json!({"apiFormat": "openai_chat"}),
+        json!({
+            "config": "model_provider = \"custom\"\n",
+            "auth": {"OPENAI_API_KEY": api_key}
+        }),
+    );
+}
+
+fn insert_manual_claude_router_provider(db: &SqliteDbState, api_key: &str) {
+    let settings = json!({
+        "env": {
+            "ANTHROPIC_AUTH_TOKEN": api_key,
+            "ANTHROPIC_BASE_URL": "http://127.0.0.1:37123/plugin/model-router/v1"
+        }
+    });
+    db.with_conn(|conn| {
+        db_create(
+            conn,
+            DbTable::CliProvider(Cli::Claude),
+            &json!({
+                "name": "Manual router",
+                "category": "custom",
+                "settings_config": serde_json::to_string(&settings).expect("settings json"),
+                "extra_settings_config": "{}",
+                "is_applied": true,
+                "is_disabled": false,
+                "sort_index": 0,
+                "meta": {"apiFormat": "anthropic_messages"}
+            }),
+        )
+    })
+    .expect("insert manual router provider");
+}
+
+fn insert_plugin_channel_takeover_provider_with_key(
+    db: &SqliteDbState,
+    cli: Cli,
+    provider_id: &str,
+    plugin_spec: &str,
+    api_key: &str,
+) {
+    insert_plugin_provider_record_with_settings(
+        db,
+        cli,
+        "Plugin channel",
+        0,
+        provider_id,
+        plugin_spec,
+        json!({"apiFormat": "anthropic_messages"}),
+        json!({"env": {"ANTHROPIC_AUTH_TOKEN": api_key}}),
+    );
+}
+
+fn insert_custom_channel_takeover_provider_with_key(
+    db: &SqliteDbState,
+    cli: Cli,
+    name: &str,
+    sort_index: i64,
+    channel_id: &str,
+    api_key: &str,
+) {
+    insert_plugin_provider_record_with_settings(
+        db,
+        cli,
+        name,
+        sort_index,
+        channel_id,
+        custom_channels::CUSTOM_CHANNEL_PLUGIN_SPEC,
+        json!({"apiFormat": "anthropic_messages"}),
+        json!({"env": {"ANTHROPIC_AUTH_TOKEN": api_key}}),
+    );
+}
+
+fn clear_cli_providers(db: &SqliteDbState, context: &GatewayRuntimeContext, cli: Cli) {
+    let table = DbTable::CliProvider(cli).name();
+    db.with_conn(|conn| {
+        conn.execute(&format!("DELETE FROM {table}"), [])
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    })
+    .expect("clear cli providers");
+    context.clear_provider_cache().expect("clear provider cache");
+}
+
+fn codex_chat_request(model: &str) -> DebugHttpRequest {
+    debug_request(
+        "POST",
+        "/openai/v1/chat/completions",
+        &serde_json::to_vec(&json!({
+            "model": model,
+            "messages": [{"role": "user", "content": "hi"}],
+        }))
+        .expect("codex body"),
+    )
+}
+
+fn ok_response_with_usage(provider_id: &str, upstream_model_id: &str) -> DebugHttpResponse {
+    let mut response = json_response(
+        200,
+        "OK",
+        json!({
+            "id": "chatcmpl-test",
+            "object": "chat.completion",
+            "created": 1,
+            "model": upstream_model_id,
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "ok"},
+                "finish_reason": "stop"
+            }],
+            "usage": {"prompt_tokens": 60, "completion_tokens": 60, "total_tokens": 120},
+            "channel": provider_id
+        }),
+        "test",
+        None,
+        "model router usage test sender",
+    );
+    response.token_usage.input_tokens = Some(60);
+    response.token_usage.output_tokens = Some(60);
+    response
+}
+
+fn insert_model_pricing_for_test(
+    db: &SqliteDbState,
+    model_id: &str,
+    input_cost: &str,
+    output_cost: &str,
+) {
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO model_pricing (
+                model_id, display_name, input_cost_per_million, output_cost_per_million,
+                cache_read_cost_per_million, cache_creation_cost_per_million
+            ) VALUES (?1, ?1, ?2, ?3, '0', '0')
+            ON CONFLICT(model_id) DO UPDATE SET
+                input_cost_per_million = excluded.input_cost_per_million,
+                output_cost_per_million = excluded.output_cost_per_million,
+                cache_read_cost_per_million = excluded.cache_read_cost_per_million,
+                cache_creation_cost_per_million = excluded.cache_creation_cost_per_million,
+                context_tiers = '[]'",
+            rusqlite::params![model_id, input_cost, output_cost],
+        )
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+    })
+    .expect("insert model pricing");
+}
+
+#[test]
+fn takeover_model_router_provider_authenticates_stored_key_and_attributes_usage() {
+    let (_dir, db, context) = setup_with_paths(vec![provider_row("channel-a")], |settings| {
+        settings.request_log_enabled = true;
+        settings.listen_host = "127.0.0.1".to_string();
+        settings.listen_port = 37123;
+    });
+    let (key_id, secret) = create_test_plugin_key(&db, "takeover key", &[], true);
+    enable_plugin_api_key_auth(&db, &context);
+    insert_claude_model_router_takeover_provider_with_key(&db, &secret);
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![target("channel-a", 100, 0)],
+    );
+    insert_model_pricing_for_test(&db, "smart-model", "100", "100");
+    insert_model_pricing_for_test(&db, "vendor-model", "100", "100");
+    let _guard = install_test_sender(|provider_id, upstream_model_id, _protocol, _base_url| {
+        Box::pin(async move { Ok(ok_response_with_usage(&provider_id, &upstream_model_id)) })
+    });
+
+    let request = anthropic_takeover_request("smart-model");
+    let response = crate::host::async_runtime::block_on(route_request(&request, &context));
+    assert_eq!(
+        response.status_code,
+        200,
+        "{}",
+        String::from_utf8_lossy(&response.body)
+    );
+    assert_eq!(response.api_key_id.as_deref(), Some(key_id.as_str()));
+
+    record_observability(&context, &request, &response);
+    let summary = crate::plugins::api_keys::usage::api_key_usage_summary(&db, &key_id)
+        .expect("api key usage summary");
+    assert_eq!(summary.request_count, 1);
+    assert_eq!(summary.success_count, 1);
+    assert_eq!(summary.total_tokens, 120);
+    assert!(
+        summary
+            .total_cost_usd
+            .parse::<f64>()
+            .expect("numeric cost")
+            > 0.0,
+        "stored cost must be positive: {}",
+        summary.total_cost_usd
+    );
+}
+
+#[test]
+fn manual_custom_model_router_provider_authenticates_its_own_api_key() {
+    let (_dir, db, context) = setup_with_settings(vec![provider_row("channel-a")], |settings| {
+        settings.listen_host = "127.0.0.1".to_string();
+        settings.listen_port = 37123;
+    });
+    let (key_id, secret) = create_test_plugin_key(&db, "manual key", &[], true);
+    enable_plugin_api_key_auth(&db, &context);
+    insert_manual_claude_router_provider(&db, &secret);
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![target("channel-a", 100, 0)],
+    );
+    let _guard = install_test_sender(|provider_id, upstream_model_id, _protocol, _base_url| {
+        Box::pin(async move { Ok(ok_response(&provider_id, &upstream_model_id)) })
+    });
+
+    let response = crate::host::async_runtime::block_on(route_request(
+        &anthropic_takeover_request("smart-model"),
+        &context,
+    ));
+    assert_eq!(
+        response.status_code,
+        200,
+        "{}",
+        String::from_utf8_lossy(&response.body)
+    );
+    assert_eq!(response.api_key_id.as_deref(), Some(key_id.as_str()));
+}
+
+#[test]
+fn codex_takeover_model_router_provider_authenticates_its_stored_api_key() {
+    let (_dir, db, context) = setup(vec![provider_row("channel-a")]);
+    let (key_id, secret) = create_test_plugin_key(&db, "codex key", &[], true);
+    enable_plugin_api_key_auth(&db, &context);
+    insert_codex_model_router_takeover_provider_with_key(&db, &secret);
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![target("channel-a", 100, 0)],
+    );
+    let _guard = install_test_sender(|provider_id, upstream_model_id, _protocol, _base_url| {
+        Box::pin(async move { Ok(ok_response(&provider_id, &upstream_model_id)) })
+    });
+
+    let response = crate::host::async_runtime::block_on(route_request(
+        &codex_chat_request("smart-model"),
+        &context,
+    ));
+    assert_eq!(
+        response.status_code,
+        200,
+        "{}",
+        String::from_utf8_lossy(&response.body)
+    );
+    assert_eq!(response.api_key_id.as_deref(), Some(key_id.as_str()));
+}
+
+#[test]
+fn takeover_model_router_rejects_invalid_disabled_and_placeholder_keys() {
+    let (_dir, db, context) = setup(vec![provider_row("channel-a")]);
+    let (_, disabled_secret) = create_test_plugin_key(&db, "disabled", &[], false);
+    let (_valid_id, valid_secret) = create_test_plugin_key(&db, "valid", &[], true);
+    enable_plugin_api_key_auth(&db, &context);
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![target("channel-a", 100, 0)],
+    );
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let _guard = install_test_sender(move |provider_id, upstream_model_id, _protocol, _base_url| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move { Ok(ok_response(&provider_id, &upstream_model_id)) })
+    });
+
+    for (label, api_key) in [
+        ("unknown", "sk-atb-unknown-takeover-key"),
+        ("disabled", disabled_secret.as_str()),
+    ] {
+        clear_cli_providers(&db, &context, Cli::Claude);
+        insert_claude_model_router_takeover_provider_with_key(&db, api_key);
+        let response = crate::host::async_runtime::block_on(route_request(
+            &anthropic_takeover_request("smart-model"),
+            &context,
+        ));
+        assert_eq!(response.status_code, 401, "{label}");
+        assert_eq!(response.error_category.as_deref(), Some("invalid_api_key"));
+        assert_eq!(response.api_key_id, None, "{label}");
+        let body: Value = serde_json::from_slice(&response.body).expect("json body");
+        assert_eq!(body["error"], "invalid_api_key", "{label}");
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    // Placeholder keys keep the historical unauthenticated takeover behavior.
+    for (label, settings) in [
+        ("plugin placeholder", json!({"env": {"ANTHROPIC_AUTH_TOKEN": "ai-toolbox-plugin"}})),
+        ("managed placeholder", json!({})),
+    ] {
+        clear_cli_providers(&db, &context, Cli::Claude);
+        insert_plugin_provider_record_with_settings(
+            &db,
+            Cli::Claude,
+            "模型路由",
+            0,
+            "model-router",
+            "builtin:model-router",
+            json!({"apiFormat": "anthropic_messages"}),
+            settings,
+        );
+        let response = crate::host::async_runtime::block_on(route_request(
+            &anthropic_takeover_request("smart-model"),
+            &context,
+        ));
+        assert_eq!(
+            response.status_code,
+            200,
+            "{label}: {}",
+            String::from_utf8_lossy(&response.body)
+        );
+        assert_eq!(response.api_key_id, None, "{label}");
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    // With authentication switched off the stored key is not enforced.
+    crate::plugins::store::set_api_key_auth_enabled(&db, false).expect("disable auth");
+    context
+        .plugin_manager
+        .as_ref()
+        .expect("plugin manager")
+        .api_keys()
+        .refresh(&db)
+        .expect("refresh keys");
+    clear_cli_providers(&db, &context, Cli::Claude);
+    insert_claude_model_router_takeover_provider_with_key(&db, &valid_secret);
+    let response = crate::host::async_runtime::block_on(route_request(
+        &anthropic_takeover_request("smart-model"),
+        &context,
+    ));
+    assert_eq!(
+        response.status_code,
+        200,
+        "{}",
+        String::from_utf8_lossy(&response.body)
+    );
+    assert_eq!(response.api_key_id, None);
+}
+
+#[test]
+fn takeover_model_router_enforces_key_channel_scope() {
+    let (_dir, db, context) = setup(vec![provider_row("channel-a"), provider_row("channel-b")]);
+    let (_key_id, secret) = create_test_plugin_key(&db, "a-only", &["channel-a"], true);
+    let (_none_key_id, none_secret) = create_test_scoped_plugin_key(
+        &db,
+        "no channels",
+        Some(ApiKeyAccessScope::None),
+        &[],
+        None,
+        &[],
+    );
+    enable_plugin_api_key_auth(&db, &context);
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![target("channel-b", 100, 0)],
+    );
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let _guard = install_test_sender(move |provider_id, upstream_model_id, _protocol, _base_url| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move { Ok(ok_response(&provider_id, &upstream_model_id)) })
+    });
+
+    for (label, api_key) in [("wrong channel", secret.as_str()), ("no channel", none_secret.as_str())] {
+        clear_cli_providers(&db, &context, Cli::Claude);
+        insert_claude_model_router_takeover_provider_with_key(&db, api_key);
+        let response = crate::host::async_runtime::block_on(route_request(
+            &anthropic_takeover_request("smart-model"),
+            &context,
+        ));
+        assert_eq!(response.status_code, 403, "{label}");
+        assert_eq!(
+            response.error_category.as_deref(),
+            Some("api_key_channel_forbidden"),
+            "{label}"
+        );
+        assert_eq!(response.api_key_id, None, "{label}");
+        let body: Value = serde_json::from_slice(&response.body).expect("json body");
+        assert_eq!(body["error"], "api_key_channel_forbidden", "{label}");
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn takeover_single_channel_rejects_disallowed_key_before_forwarding() {
+    let (_dir, db, context) = setup(Vec::new());
+    let (_key_id, secret) = create_test_plugin_key(&db, "b-only", &["channel-b"], true);
+    enable_plugin_api_key_auth(&db, &context);
+    let channel_id = create_test_custom_channel(&db, "http://127.0.0.1:1");
+
+    clear_cli_providers(&db, &context, Cli::Claude);
+    insert_plugin_channel_takeover_provider_with_key(
+        &db,
+        Cli::Claude,
+        "channel-a",
+        "plugin-channel-a",
+        &secret,
+    );
+    let plugin_channel = crate::host::async_runtime::block_on(route_request(
+        &anthropic_takeover_request("public-model"),
+        &context,
+    ));
+    assert_eq!(plugin_channel.status_code, 403);
+    assert_eq!(
+        plugin_channel.error_category.as_deref(),
+        Some("api_key_channel_forbidden")
+    );
+    assert_eq!(plugin_channel.api_key_id, None);
+
+    clear_cli_providers(&db, &context, Cli::Claude);
+    insert_custom_channel_takeover_provider_with_key(
+        &db,
+        Cli::Claude,
+        "Custom channel",
+        0,
+        &channel_id,
+        &secret,
+    );
+    let custom_channel = crate::host::async_runtime::block_on(route_request(
+        &anthropic_takeover_request("public-model"),
+        &context,
+    ));
+    assert_eq!(custom_channel.status_code, 403);
+    assert_eq!(
+        custom_channel.error_category.as_deref(),
+        Some("api_key_channel_forbidden")
+    );
+    assert_eq!(custom_channel.api_key_id, None);
+}
+
+#[test]
+fn takeover_openai_models_filters_catalog_by_stored_key_scope() {
+    let (_dir, db, context) = setup(vec![provider_row("channel-a"), provider_row("channel-b")]);
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![target("channel-a", 100, 0)],
+    );
+    install_route(
+        &db,
+        "other-model",
+        "failover",
+        vec![target("channel-b", 100, 0)],
+    );
+    let (_key_id, secret) = create_test_plugin_key(&db, "a-only", &["channel-a"], true);
+    let (_none_key_id, none_secret) = create_test_scoped_plugin_key(
+        &db,
+        "no channels",
+        Some(ApiKeyAccessScope::None),
+        &[],
+        None,
+        &[],
+    );
+    enable_plugin_api_key_auth(&db, &context);
+
+    let catalog_ids = |api_key: &str| {
+        clear_cli_providers(&db, &context, Cli::Codex);
+        insert_codex_model_router_takeover_provider_with_key(&db, api_key);
+        let response = crate::host::async_runtime::block_on(route_request(
+            &debug_request("GET", "/openai/v1/models", b""),
+            &context,
+        ));
+        assert_eq!(
+            response.status_code,
+            200,
+            "{}",
+            String::from_utf8_lossy(&response.body)
+        );
+        let body: Value = serde_json::from_slice(&response.body).expect("json body");
+        let mut ids = body["data"]
+            .as_array()
+            .expect("data array")
+            .iter()
+            .map(|model| model["id"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>();
+        ids.sort();
+        ids
+    };
+
+    assert_eq!(catalog_ids(&secret), vec!["smart-model".to_string()]);
+    assert!(
+        catalog_ids(&none_secret).is_empty(),
+        "a key scoped to no channel sees an empty catalog instead of a 403"
+    );
+
+    clear_cli_providers(&db, &context, Cli::Codex);
+    insert_codex_model_router_takeover_provider_with_key(&db, "sk-atb-unknown-models-key");
+    let invalid = crate::host::async_runtime::block_on(route_request(
+        &debug_request("GET", "/openai/v1/models", b""),
+        &context,
+    ));
+    assert_eq!(invalid.status_code, 401);
+    assert_eq!(invalid.error_category.as_deref(), Some("invalid_api_key"));
+    let body: Value = serde_json::from_slice(&invalid.body).expect("json body");
+    assert_eq!(body["error"], "invalid_api_key");
+
+    // A non-router plugin channel applies the same key check to its catalog.
+    clear_cli_providers(&db, &context, Cli::Codex);
+    insert_plugin_provider_record_with_settings(
+        &db,
+        Cli::Codex,
+        "Plugin channel",
+        0,
+        "channel-b",
+        "plugin-channel-b",
+        json!({"apiFormat": "openai_chat"}),
+        json!({"auth": {"OPENAI_API_KEY": secret}}),
+    );
+    let disallowed = crate::host::async_runtime::block_on(route_request(
+        &debug_request("GET", "/openai/v1/models", b""),
+        &context,
+    ));
+    assert_eq!(disallowed.status_code, 403);
+    assert_eq!(
+        disallowed.error_category.as_deref(),
+        Some("api_key_channel_forbidden")
+    );
+
+    clear_cli_providers(&db, &context, Cli::Codex);
+    insert_plugin_provider_record_with_settings(
+        &db,
+        Cli::Codex,
+        "Plugin channel",
+        0,
+        "channel-a",
+        "plugin-channel-a",
+        json!({"apiFormat": "openai_chat"}),
+        json!({"auth": {"OPENAI_API_KEY": "sk-atb-unknown-models-key"}}),
+    );
+    let invalid_channel = crate::host::async_runtime::block_on(route_request(
+        &debug_request("GET", "/openai/v1/models", b""),
+        &context,
+    ));
+    assert_eq!(invalid_channel.status_code, 401);
+    assert_eq!(
+        invalid_channel.error_category.as_deref(),
+        Some("invalid_api_key")
     );
 }

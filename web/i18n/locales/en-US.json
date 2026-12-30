@@ -9188,7 +9188,7 @@
       "directAutoRotateHint": "Direct CLIs automatically rotate across enabled accounts.",
       "apiKey": "API key to write",
       "apiKeyPlaceholder": "Use the default placeholder (no real key)",
-      "apiKeyHint": "Direct CLIs receive the selected key; the placeholder writes no real key.",
+      "apiKeyHint": "Selected CLIs receive this key for usage attribution, channel scope, and limits; the placeholder writes no real key.",
       "apiKeyNone": "No enabled key can use this channel; the default placeholder will be used. Add and enable one on the API Keys page.",
       "apiKeyOption": "{{name}} ({{preview}})"
     },

@@ -385,7 +385,8 @@ pub struct AddPluginProviderToCliInput {
     /// Empty means "every model the plugin provider exposes".
     #[serde(default)]
     pub model_ids: Vec<String>,
-    /// Generated plugin API key to write into direct-route CLI configs.
+    /// Generated plugin API key to write into the CLI provider record for
+    /// every CLI type (direct-route, gateway-takeover and dynamic agent CLIs).
     /// `None` keeps the historical `PLUGIN_API_KEY` placeholder.
     #[serde(default)]
     pub api_key_id: Option<String>,
@@ -1436,12 +1437,13 @@ fn takeover_settings(
     endpoint: &str,
     profiles: &[ResolvedCliModelProfile],
     protocol: AiProtocol,
+    api_key: &str,
 ) -> Result<Value, String> {
     let first_model = profiles.first().map(|profile| profile.id.clone());
     match cli_key {
         "claudecode" | "claudedesktop" => {
             let mut env = Map::new();
-            env.insert("ANTHROPIC_AUTH_TOKEN".to_string(), json!(PLUGIN_API_KEY));
+            env.insert("ANTHROPIC_AUTH_TOKEN".to_string(), json!(api_key));
             env.insert("ANTHROPIC_BASE_URL".to_string(), json!(plugin_origin));
             if let Some(first) = &first_model {
                 env.insert("ANTHROPIC_MODEL".to_string(), json!(first));
@@ -1463,7 +1465,7 @@ fn takeover_settings(
             let catalog = profiles.iter().map(codex_catalog_entry).collect::<Vec<_>>();
             Ok(json!({
                 "config": config,
-                "auth": { "OPENAI_API_KEY": PLUGIN_API_KEY },
+                "auth": { "OPENAI_API_KEY": api_key },
                 "modelCatalog": { "models": catalog }
             }))
         }
@@ -1473,7 +1475,7 @@ fn takeover_settings(
                 .map(|profile| grok_catalog_entry(profile, Some(endpoint)))
                 .collect::<Vec<_>>();
             let mut value = json!({
-                "auth": { "API_KEY": PLUGIN_API_KEY },
+                "auth": { "API_KEY": api_key },
                 "modelCatalog": { "models": catalog },
                 "baseUrl": endpoint,
             });
@@ -1485,7 +1487,7 @@ fn takeover_settings(
         "kimi" => {
             let catalog = profiles.iter().map(kimi_catalog_entry).collect::<Vec<_>>();
             let mut value = json!({
-                "auth": { "API_KEY": PLUGIN_API_KEY },
+                "auth": { "API_KEY": api_key },
                 "modelCatalog": { "models": catalog },
                 "providerConfigs": {
                     "plugin": { "type": "openai_legacy", "base_url": endpoint }
@@ -1500,7 +1502,7 @@ fn takeover_settings(
         "geminicli" => {
             let gemini_base = format!("{}/v1beta", plugin_origin);
             let mut env = Map::new();
-            env.insert("GEMINI_API_KEY".to_string(), json!(PLUGIN_API_KEY));
+            env.insert("GEMINI_API_KEY".to_string(), json!(api_key));
             env.insert("GOOGLE_GEMINI_BASE_URL".to_string(), json!(gemini_base));
             if let Some(first) = &first_model {
                 env.insert("GEMINI_MODEL".to_string(), json!(first));
@@ -1950,8 +1952,8 @@ pub async fn plugins_add_provider_to_cli<R: crate::host::Runtime>(
         Some(agent) => agent.cli_key(),
         None => normalize_cli_key(&input.cli_key)?,
     };
-    // A direct-route CLI must present the real key whenever the user selected
-    // one; the placeholder only satisfies CLIs that require a non-empty value.
+    // Every CLI type writes the real key whenever the user selected one; the
+    // placeholder only satisfies CLIs that require a non-empty value.
     let direct_api_key = match input
         .api_key_id
         .as_deref()
@@ -1961,6 +1963,7 @@ pub async fn plugins_add_provider_to_cli<R: crate::host::Runtime>(
         Some(id) => Some(super::api_keys::store::get_enabled_api_key(&db, id)?.key),
         None => None,
     };
+    let resolved_api_key = direct_api_key.as_deref().unwrap_or(PLUGIN_API_KEY);
     // The built-in model router is not hosted by a Bun plugin, so it never
     // appears in the host's provider listing; its virtual row is derived from
     // the enabled routes instead.
@@ -2042,13 +2045,14 @@ pub async fn plugins_add_provider_to_cli<R: crate::host::Runtime>(
     };
 
     if let Some(agent) = &agent {
-        let record = agent_store::upsert_plugin_provider_in_scope(
+        let record = agent_store::upsert_plugin_provider_in_scope_with_api_key(
             &db,
             &agent.provider_scope(),
             &row.id,
             &display_name,
             &endpoint,
             agent_models_from_plugin(Some(db.inner()), &models, route_records.as_deref()),
+            Some(resolved_api_key),
         )?;
         let _ = app.emit("config-changed", "window");
         return Ok(AddPluginProviderToCliResult {
@@ -2070,8 +2074,14 @@ pub async fn plugins_add_provider_to_cli<R: crate::host::Runtime>(
             route_records.as_deref(),
             takeover_preset_npms(&cli_key),
         );
-        let settings_config =
-            takeover_settings(&cli_key, &plugin_origin, &endpoint, &profiles, protocol)?;
+        let settings_config = takeover_settings(
+            &cli_key,
+            &plugin_origin,
+            &endpoint,
+            &profiles,
+            protocol,
+            resolved_api_key,
+        )?;
         let record = takeover_record(&display_name, &plugin_provider, protocol, settings_config);
         upsert_plugin_provider_record(&db, cli, &format!("plugin-{}", row.id), &row.id, record)?;
         "gateway_takeover"
@@ -2092,7 +2102,7 @@ pub async fn plugins_add_provider_to_cli<R: crate::host::Runtime>(
             &display_name,
             &endpoint,
             &profiles,
-            direct_api_key.as_deref().unwrap_or(PLUGIN_API_KEY),
+            resolved_api_key,
         )
         .await?;
         emit_file_cli_sync_events(&app, cli);
@@ -3576,6 +3586,7 @@ mod tests {
                 "http://127.0.0.1:37123/plugin/demo/v1",
                 &profiles,
                 AiProtocol::OpenAiChat,
+                PLUGIN_API_KEY,
             )
             .expect("takeover settings");
             assert!(settings.is_object(), "{cli_key} settings must be an object");
@@ -3729,6 +3740,7 @@ mod tests {
                 "http://127.0.0.1:37123/plugin/demo/v1",
                 &profiles,
                 AiProtocol::OpenAiChat,
+                PLUGIN_API_KEY,
             )
             .expect("takeover settings");
             let mut record = takeover_record(
@@ -4839,5 +4851,154 @@ mod tests {
         assert_eq!(model.max_output_tokens, Some(128_000));
         assert!(model.supports_images);
         assert!(model.supports_thinking);
+    }
+
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn takeover_add_writes_selected_api_key_and_sync_preserves_it() {
+        use crate::host::Manager;
+        use crate::plugins::api_keys::store::create_api_key;
+        use crate::plugins::api_keys::types::CreatePluginApiKeyInput;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = SqliteDbState::in_memory_for_test().expect("in-memory database");
+        let manager = crate::plugins::PluginManager::new(db.clone(), dir.path().join("app-data"));
+        let app = tauri::test::mock_app();
+        app.manage(db.clone());
+        app.manage(manager);
+        app.manage(ProxyGatewayState::default());
+        install_model_router_route(&db, "Claude-Sonnet-5-5");
+
+        let (key, secret) = create_api_key(
+            &db,
+            CreatePluginApiKeyInput {
+                name: "CLI takeover key".to_string(),
+                ..CreatePluginApiKeyInput::default()
+            },
+        )
+        .expect("create api key");
+
+        let mut input = model_router_add_input("codex");
+        input.api_key_id = Some(key.id.clone());
+        crate::host::async_runtime::block_on(plugins_add_provider_to_cli(
+            app.handle().clone(),
+            app.state::<SqliteDbState>(),
+            app.state::<PluginManagerState>(),
+            app.state::<ProxyGatewayState>(),
+            input,
+        ))
+        .expect("add codex provider");
+
+        let codex_key = |db: &SqliteDbState| -> String {
+            let row = db
+                .with_conn(|conn| {
+                    db_get(conn, DbTable::CliProvider(Cli::Codex), "plugin-model-router")
+                })
+                .expect("read codex provider")
+                .expect("codex provider row");
+            let settings: Value =
+                serde_json::from_str(row["settings_config"].as_str().unwrap()).unwrap();
+            settings["auth"]["OPENAI_API_KEY"]
+                .as_str()
+                .expect("codex auth key")
+                .to_string()
+        };
+        assert_eq!(codex_key(&db), secret);
+
+        crate::host::async_runtime::block_on(plugins_sync_cli_provider_models(
+            app.handle().clone(),
+            app.state::<SqliteDbState>(),
+            app.state::<PluginManagerState>(),
+            app.state::<ProxyGatewayState>(),
+            "codex".to_string(),
+            "plugin-model-router".to_string(),
+            "model-router".to_string(),
+        ))
+        .expect("sync codex provider");
+        assert_eq!(codex_key(&db), secret, "sync must keep the real key");
+
+        // Without api_key_id the historical placeholder is written.
+        crate::host::async_runtime::block_on(plugins_add_provider_to_cli(
+            app.handle().clone(),
+            app.state::<SqliteDbState>(),
+            app.state::<PluginManagerState>(),
+            app.state::<ProxyGatewayState>(),
+            model_router_add_input("claudecode"),
+        ))
+        .expect("add claude provider without key");
+        let row = db
+            .with_conn(|conn| {
+                db_get(conn, DbTable::CliProvider(Cli::Claude), "plugin-model-router")
+            })
+            .expect("read claude provider")
+            .expect("claude provider row");
+        let settings: Value =
+            serde_json::from_str(row["settings_config"].as_str().unwrap()).unwrap();
+        assert_eq!(settings["env"]["ANTHROPIC_AUTH_TOKEN"], PLUGIN_API_KEY);
+    }
+
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn agent_cli_add_writes_selected_api_key_and_sync_preserves_it() {
+        use crate::host::Manager;
+        use crate::plugins::api_keys::store::create_api_key;
+        use crate::plugins::api_keys::types::CreatePluginApiKeyInput;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = SqliteDbState::in_memory_for_test().expect("in-memory database");
+        let manager = crate::plugins::PluginManager::new(db.clone(), dir.path().join("app-data"));
+        let app = tauri::test::mock_app();
+        app.manage(db.clone());
+        app.manage(manager);
+        app.manage(ProxyGatewayState::default());
+        agent_store::set_builtin_agent_installed(&db, "antigravity_app", true)
+            .expect("install built-in agent");
+        install_model_router_route(&db, "Claude-Sonnet-5-5");
+
+        let (key, secret) = create_api_key(
+            &db,
+            CreatePluginApiKeyInput {
+                name: "Agent CLI key".to_string(),
+                ..CreatePluginApiKeyInput::default()
+            },
+        )
+        .expect("create api key");
+
+        let mut input = model_router_add_input("agent:antigravity_app");
+        input.api_key_id = Some(key.id.clone());
+        let result = crate::host::async_runtime::block_on(plugins_add_provider_to_cli(
+            app.handle().clone(),
+            app.state::<SqliteDbState>(),
+            app.state::<PluginManagerState>(),
+            app.state::<ProxyGatewayState>(),
+            input,
+        ))
+        .expect("add agent provider");
+        assert_eq!(result.mode, "agent_cli");
+
+        let stored_key = |db: &SqliteDbState| -> String {
+            agent_store::list_agent_providers_in_scope(
+                db,
+                crate::plugins::agent_rt::store::ANTIGRAVITY_SHARED_PROVIDER_SCOPE,
+            )
+            .expect("list agent providers")
+            .into_iter()
+            .find(|provider| provider.plugin_provider_id.as_deref() == Some("model-router"))
+            .expect("agent router provider")
+            .api_key
+        };
+        assert_eq!(stored_key(&db), secret);
+
+        crate::host::async_runtime::block_on(plugins_sync_cli_provider_models(
+            app.handle().clone(),
+            app.state::<SqliteDbState>(),
+            app.state::<PluginManagerState>(),
+            app.state::<ProxyGatewayState>(),
+            "agent:antigravity_app".to_string(),
+            String::new(),
+            "model-router".to_string(),
+        ))
+        .expect("sync agent provider");
+        assert_eq!(stored_key(&db), secret, "sync must keep the real key");
     }
 }

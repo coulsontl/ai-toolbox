@@ -18,8 +18,8 @@ use super::upstream::{route_request, route_request_with_options, GatewayRequestO
 use super::GatewayRuntimeContext;
 use crate::coding::proxy_gateway::paths::ProxyGatewayPaths;
 use crate::coding::proxy_gateway::types::{GatewayStreamOutcome, ProxyGatewaySettings};
-use crate::db::helpers::db_put;
-use crate::db::schema::DbTable;
+use crate::db::helpers::{db_create, db_put};
+use crate::db::schema::{Cli, DbTable};
 use crate::db::SqliteDbState;
 use crate::plugins::api_keys::store::create_api_key;
 use crate::plugins::api_keys::types::{
@@ -4143,5 +4143,439 @@ fn api_key_dual_quota_stops_at_cost_limit_first_without_consuming_requests() {
         manager(&context).api_keys().cached_quota_request_count(&key_id),
         Some(1),
         "a cost-quota rejection must not consume a request reservation"
+    );
+}
+
+// ---- gateway takeover API key rate limits & quotas -------------------------
+
+fn insert_claude_takeover_provider_with_key(
+    db: &SqliteDbState,
+    context: &GatewayRuntimeContext,
+    plugin_provider_id: &str,
+    plugin_spec: &str,
+    api_key: &str,
+) {
+    db.with_conn(|conn| {
+        db_create(
+            conn,
+            DbTable::CliProvider(Cli::Claude),
+            &json!({
+                "name": "Takeover provider",
+                "category": "custom",
+                "settings_config": serde_json::to_string(&json!({
+                    "env": {
+                        "ANTHROPIC_AUTH_TOKEN": api_key,
+                        "ANTHROPIC_BASE_URL": "http://127.0.0.1:37123"
+                    }
+                }))
+                .expect("settings json"),
+                "extra_settings_config": "{}",
+                "is_applied": true,
+                "is_disabled": false,
+                "sort_index": 0,
+                "meta": {
+                    "apiFormat": "anthropic_messages",
+                    "pluginProvider": {
+                        "pluginSpec": plugin_spec,
+                        "providerId": plugin_provider_id,
+                        "accountStrategy": "auto_rotate"
+                    }
+                }
+            }),
+        )
+    })
+    .expect("insert takeover provider");
+    context.clear_provider_cache().expect("clear provider cache");
+}
+
+fn insert_claude_custom_channel_takeover_provider(
+    db: &SqliteDbState,
+    context: &GatewayRuntimeContext,
+    sort_index: i64,
+    channel_id: &str,
+    api_key: &str,
+) {
+    db.with_conn(|conn| {
+        db_create(
+            conn,
+            DbTable::CliProvider(Cli::Claude),
+            &json!({
+                "name": format!("Takeover custom {sort_index}"),
+                "category": "custom",
+                "settings_config": serde_json::to_string(&json!({
+                    "env": {
+                        "ANTHROPIC_AUTH_TOKEN": api_key,
+                        "ANTHROPIC_BASE_URL": "http://127.0.0.1:37123"
+                    }
+                }))
+                .expect("settings json"),
+                "extra_settings_config": "{}",
+                "is_applied": true,
+                "is_disabled": false,
+                "sort_index": sort_index,
+                "meta": {
+                    "apiFormat": "anthropic_messages",
+                    "pluginProvider": {
+                        "pluginSpec": custom_channels::CUSTOM_CHANNEL_PLUGIN_SPEC,
+                        "providerId": channel_id,
+                        "accountStrategy": "auto_rotate"
+                    }
+                }
+            }),
+        )
+    })
+    .expect("insert custom channel takeover provider");
+    context.clear_provider_cache().expect("clear provider cache");
+}
+
+fn anthropic_takeover_request(model: &str, stream: bool) -> DebugHttpRequest {
+    let body = serde_json::to_vec(&json!({
+        "model": model,
+        "max_tokens": 16,
+        "stream": stream,
+        "messages": [{"role": "user", "content": "hi"}],
+    }))
+    .expect("anthropic body");
+    debug_request("POST", "/anthropic/v1/messages", &body)
+}
+
+#[test]
+fn takeover_path_api_key_quota_blocks_after_success_and_records_usage() {
+    let (_dir, db, context) = setup_with_paths(Vec::new(), |settings| {
+        settings.request_log_enabled = true;
+    });
+    let (base_url, captured) = spawn_scripted_chat_upstream(vec![
+        mock_reply("200 OK", CHAT_COMPLETION_LARGE_USAGE_BODY, &[]),
+        mock_reply("200 OK", CHAT_COMPLETION_LARGE_USAGE_BODY, &[]),
+    ]);
+    let channel_id = create_custom_channel(&db, &base_url, "sk-upstream", None);
+    insert_model_pricing(&db, "public-model", "100", "100");
+    insert_model_pricing(&db, "vendor-model", "100", "100");
+    let (key_id, secret) = create_test_api_key(
+        &db,
+        "Takeover quota key",
+        ApiKeyAccessScope::All,
+        &[],
+        None,
+        Some(1),
+        None,
+    );
+    enable_api_key_auth(&db, &context);
+    insert_claude_custom_channel_takeover_provider(&db, &context, 0, &channel_id, &secret);
+
+    let request = anthropic_takeover_request("public-model", false);
+    let first = crate::host::async_runtime::block_on(route_request(&request, &context));
+    assert_eq!(
+        first.status_code,
+        200,
+        "{}",
+        String::from_utf8_lossy(&first.body)
+    );
+    assert_eq!(first.api_key_id.as_deref(), Some(key_id.as_str()));
+    let now = Utc::now();
+    super::observability::record_gateway_observability(&request, &first, &context, now, now);
+    assert!(stored_api_key_cost(&db, &key_id) > Decimal::ZERO);
+    let summary = crate::plugins::api_keys::usage::api_key_usage_summary(&db, &key_id)
+        .expect("api key usage summary");
+    assert_eq!(summary.request_count, 1);
+    assert_eq!(summary.total_tokens, 120);
+
+    let second = crate::host::async_runtime::block_on(route_request(
+        &anthropic_takeover_request("public-model", false),
+        &context,
+    ));
+    assert_api_key_quota_response(&second, "api_key_request_quota_exhausted");
+    assert_eq!(captured.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn takeover_path_api_key_rpm_rejects_second_request_without_attribution() {
+    let (_dir, db, context) = setup();
+    let (base_url, captured) = spawn_scripted_chat_upstream(scripted_ok_replies(3));
+    let channel_id = create_custom_channel(&db, &base_url, "sk-upstream", None);
+    let key_rate_limit = api_key_rate_limit_config(|config| config.rpm = Some(1));
+    let (key_id, secret) = create_test_api_key(
+        &db,
+        "Takeover rpm key",
+        ApiKeyAccessScope::All,
+        &[],
+        Some(key_rate_limit.clone()),
+        None,
+        None,
+    );
+    enable_api_key_auth(&db, &context);
+    insert_claude_custom_channel_takeover_provider(&db, &context, 0, &channel_id, &secret);
+
+    let first = crate::host::async_runtime::block_on(route_request(
+        &anthropic_takeover_request("public-model", false),
+        &context,
+    ));
+    assert_eq!(
+        first.status_code,
+        200,
+        "{}",
+        String::from_utf8_lossy(&first.body)
+    );
+    assert_eq!(first.api_key_id.as_deref(), Some(key_id.as_str()));
+    let key_config = key_rate_limit.to_channel_rate_limit_config();
+    assert_eq!(api_key_rpm_current(&context, &key_id, &key_config), 1);
+
+    let second = crate::host::async_runtime::block_on(route_request(
+        &anthropic_takeover_request("public-model", false),
+        &context,
+    ));
+    assert_api_key_rate_limit_response(&second, "api_key_rpm_exhausted");
+    assert_eq!(captured.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn takeover_path_api_key_concurrency_rejects_third_and_releases_stream_slot() {
+    let (_dir, db, context) = setup();
+    let (base_url, captured) = spawn_scripted_chat_upstream(vec![
+        mock_reply(
+            "200 OK",
+            CHAT_STREAM_LARGE_USAGE_BODY,
+            &[("Content-Type", "text/event-stream")],
+        ),
+        mock_reply("200 OK", CHAT_COMPLETION_LARGE_USAGE_BODY, &[]),
+    ]);
+    let channel_id = create_custom_channel(&db, &base_url, "sk-upstream", None);
+    let key_rate_limit = api_key_rate_limit_config(|config| {
+        config.max_concurrent = Some(1);
+        config.queue_size = Some(1);
+    });
+    let (key_id, secret) = create_test_api_key(
+        &db,
+        "Takeover concurrency key",
+        ApiKeyAccessScope::All,
+        &[],
+        Some(key_rate_limit.clone()),
+        None,
+        None,
+    );
+    enable_api_key_auth(&db, &context);
+    insert_claude_custom_channel_takeover_provider(&db, &context, 0, &channel_id, &secret);
+    let key_config = key_rate_limit.to_channel_rate_limit_config();
+
+    let mut first = route_request(&anthropic_takeover_request("public-model", true), &context).await;
+    assert_eq!(
+        first.status_code,
+        200,
+        "{}",
+        String::from_utf8_lossy(&first.body)
+    );
+    assert_eq!(first.api_key_id.as_deref(), Some(key_id.as_str()));
+    assert!(first.is_streaming);
+    assert_eq!(
+        api_key_concurrency_counts(&context, &key_id, &key_config),
+        (1, 0)
+    );
+
+    let queued_request = anthropic_takeover_request("public-model", false);
+    let queued_context = context.clone();
+    let queued_task = tokio::spawn(async move {
+        route_request(&queued_request, &queued_context).await
+    });
+    wait_for_api_key_concurrency(
+        &context,
+        &key_id,
+        &key_config,
+        (1, 1),
+        "second request queued on the takeover key slot",
+    )
+    .await;
+
+    let third = route_request(&anthropic_takeover_request("public-model", false), &context).await;
+    assert_api_key_rate_limit_response(&third, "api_key_concurrency_queue_full");
+    assert_eq!(captured.lock().unwrap().len(), 1);
+
+    let mut stream = first.body_stream.take().expect("stream body");
+    while let Some(chunk) = stream.next().await {
+        chunk.expect("stream chunk");
+    }
+    drop(first);
+    let second = queued_task.await.expect("queued request task");
+    assert_eq!(
+        second.status_code,
+        200,
+        "{}",
+        String::from_utf8_lossy(&second.body)
+    );
+    assert_eq!(second.api_key_id.as_deref(), Some(key_id.as_str()));
+    drop(second);
+    assert_eq!(
+        api_key_concurrency_counts(&context, &key_id, &key_config),
+        (0, 0),
+        "completed non-streaming response must release its concurrency slot"
+    );
+}
+
+#[test]
+fn takeover_path_api_key_tpm_write_back_rejects_next_request() {
+    let (_dir, db, context) = setup();
+    let (base_url, captured) = spawn_scripted_chat_upstream(vec![
+        mock_reply("200 OK", CHAT_COMPLETION_LARGE_USAGE_BODY, &[]),
+        mock_reply("200 OK", CHAT_COMPLETION_LARGE_USAGE_BODY, &[]),
+    ]);
+    let channel_id = create_custom_channel(&db, &base_url, "sk-upstream", None);
+    let key_rate_limit = api_key_rate_limit_config(|config| config.tpm = Some(120));
+    let (key_id, secret) = create_test_api_key(
+        &db,
+        "Takeover tpm key",
+        ApiKeyAccessScope::All,
+        &[],
+        Some(key_rate_limit.clone()),
+        None,
+        None,
+    );
+    enable_api_key_auth(&db, &context);
+    insert_claude_custom_channel_takeover_provider(&db, &context, 0, &channel_id, &secret);
+    let key_config = key_rate_limit.to_channel_rate_limit_config();
+
+    let first = crate::host::async_runtime::block_on(route_request(
+        &anthropic_takeover_request("public-model", false),
+        &context,
+    ));
+    assert_eq!(
+        first.status_code,
+        200,
+        "{}",
+        String::from_utf8_lossy(&first.body)
+    );
+    assert_eq!(first.api_key_id.as_deref(), Some(key_id.as_str()));
+    assert_eq!(api_key_tpm_current(&context, &key_id, &key_config), 120);
+
+    let second = crate::host::async_runtime::block_on(route_request(
+        &anthropic_takeover_request("public-model", false),
+        &context,
+    ));
+    assert_api_key_rate_limit_response(&second, "api_key_tpm_exhausted");
+    assert_eq!(captured.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn takeover_outer_failover_rolls_back_api_key_quota_and_concurrency() {
+    let (_dir, db, context) = setup();
+    let (base_url, captured) = spawn_scripted_chat_upstream(vec![
+        mock_reply(
+            "502 Bad Gateway",
+            r#"{"error":{"message":"upstream overloaded"}}"#,
+            &[],
+        ),
+        mock_reply("200 OK", CHAT_COMPLETION_LARGE_USAGE_BODY, &[]),
+    ]);
+    let channel_id = create_custom_channel(&db, &base_url, "sk-upstream", None);
+    install_route(
+        &db,
+        "public-model",
+        "failover",
+        vec![target_for_custom("target-a", &channel_id, 0)],
+    );
+    let key_rate_limit = api_key_rate_limit_config(|config| {
+        config.max_concurrent = Some(1);
+        config.queue_size = Some(1);
+        config.queue_timeout_ms = Some(200);
+    });
+    let (key_id, secret) = create_test_api_key(
+        &db,
+        "Takeover failover key",
+        ApiKeyAccessScope::All,
+        &[],
+        Some(key_rate_limit.clone()),
+        Some(1),
+        None,
+    );
+    enable_api_key_auth(&db, &context);
+    insert_claude_takeover_provider_with_key(
+        &db,
+        &context,
+        "model-router",
+        "builtin:model-router",
+        &secret,
+    );
+    insert_claude_custom_channel_takeover_provider(&db, &context, 1, &channel_id, &secret);
+    let key_config = key_rate_limit.to_channel_rate_limit_config();
+
+    let response = crate::host::async_runtime::block_on(route_request(
+        &anthropic_takeover_request("public-model", false),
+        &context,
+    ));
+    assert_eq!(
+        response.status_code,
+        200,
+        "{}",
+        String::from_utf8_lossy(&response.body)
+    );
+    assert_eq!(response.api_key_id.as_deref(), Some(key_id.as_str()));
+    assert!(response.failover);
+    assert_eq!(captured.lock().unwrap().len(), 2);
+    assert_eq!(
+        manager(&context).api_keys().cached_quota_request_count(&key_id),
+        Some(1),
+        "the failed router candidate must roll back its request reservation"
+    );
+    drop(response);
+    assert_eq!(
+        api_key_concurrency_counts(&context, &key_id, &key_config),
+        (0, 0),
+        "the failed router candidate must release its concurrency slot"
+    );
+}
+
+#[test]
+fn takeover_last_candidate_failure_attributes_api_key_and_keeps_quota() {
+    let (_dir, db, context) = setup();
+    let (base_url, captured) = spawn_scripted_chat_upstream(vec![mock_reply(
+        "502 Bad Gateway",
+        r#"{"error":{"message":"upstream overloaded"}}"#,
+        &[],
+    )]);
+    let channel_id = create_custom_channel(&db, &base_url, "sk-upstream", None);
+    let key_rate_limit = api_key_rate_limit_config(|config| {
+        config.max_concurrent = Some(1);
+        config.queue_size = Some(1);
+        config.queue_timeout_ms = Some(200);
+    });
+    let (key_id, secret) = create_test_api_key(
+        &db,
+        "Takeover last candidate key",
+        ApiKeyAccessScope::All,
+        &[],
+        Some(key_rate_limit.clone()),
+        Some(1),
+        None,
+    );
+    enable_api_key_auth(&db, &context);
+    insert_claude_custom_channel_takeover_provider(&db, &context, 0, &channel_id, &secret);
+    let key_config = key_rate_limit.to_channel_rate_limit_config();
+
+    let response = crate::host::async_runtime::block_on(route_request(
+        &anthropic_takeover_request("public-model", false),
+        &context,
+    ));
+    assert_eq!(
+        response.status_code,
+        502,
+        "{}",
+        String::from_utf8_lossy(&response.body)
+    );
+    assert_eq!(captured.lock().unwrap().len(), 1);
+    assert_eq!(
+        response.api_key_id.as_deref(),
+        Some(key_id.as_str()),
+        "the returned last-candidate failure must be attributed to the key"
+    );
+    assert_eq!(
+        manager(&context)
+            .api_keys()
+            .cached_quota_request_count(&key_id),
+        Some(1),
+        "the returned last-candidate failure must consume its request reservation"
+    );
+    drop(response);
+    assert_eq!(
+        api_key_concurrency_counts(&context, &key_id, &key_config),
+        (0, 0),
+        "the returned last-candidate failure must release its concurrency slot"
     );
 }

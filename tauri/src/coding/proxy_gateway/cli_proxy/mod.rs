@@ -35,7 +35,7 @@ use std::path::{Path, PathBuf};
 use toml_edit::{value, DocumentMut, Item};
 
 const GATEWAY_PROVIDER_ID: &str = "ai-toolbox-gateway";
-const GATEWAY_API_KEY: &str = "ai-toolbox-gateway";
+pub(super) const GATEWAY_API_KEY: &str = "ai-toolbox-gateway";
 const CLAUDE_STANDARD_MODEL: &str = "claude-sonnet-5";
 const CLAUDE_STANDARD_HAIKU_MODEL: &str = "claude-haiku-4-5";
 const CLAUDE_STANDARD_SONNET_MODEL: &str = "claude-sonnet-5";

@@ -284,7 +284,7 @@ aitoolbox plugin rate-limit reset <channel-id> [--subject <subject-key>]
 - 内置模型路由：`providerId` 为 `model-router`、`pluginSpec` 为 `builtin:model-router`。添加前先在 `aitoolbox route` 里至少启用一个带 target 的路由，且该路由至少有一个当前可用的 target（自定义渠道仍存在且已启用；插件渠道未被显式停用；若该 Provider 有已登录账号，则不能全部停用），否则会报错。
 - 自定义渠道：`providerId` 为渠道 id（`custom-...`）、`pluginSpec` 为 `builtin:custom-channel`。渠道必须已启用且至少配置一个模型，否则会报错；不需要安装任何插件包。
 - `modelIds` 为空表示插件 Provider 暴露的全部模型；`accountStrategy` 可选 `single` / `auto_rotate`，需要固定账号时再给 `accountKey`。
-- `apiKeyId` 可选：选择一条已启用的插件网关 API 密钥后，直连型 CLI 配置会写入该密钥的真实值；省略时沿用 `PLUGIN_API_KEY` 占位符。网关接管型与动态 `agent:<id>` CLI 不会把该密钥写入配置，但只要显式传入 `apiKeyId`，后端都会先校验密钥存在且已启用。验证开启时桌面弹窗只列出允许该渠道的密钥（模型路由虚拟渠道例外），直接用 `--json-body` 传 `apiKeyId` 时后端只校验密钥已启用、不校验渠道覆盖，因此不覆盖该渠道的密钥会在实际调用时 403 `api_key_channel_forbidden`。
+- `apiKeyId` 可选：选择一条已启用的插件网关 API 密钥后，所有 CLI 类型（直连型、网关接管型与动态 `agent:<id>`）都会把该密钥的真实值写入对应供应商记录/配置；省略时沿用 `PLUGIN_API_KEY` 占位符。网关接管路径在验证开启（或服务端 fail-closed 的非本机访问）时会按记录中的密钥执行鉴权、渠道范围校验、限流/总额度与用量归因，占位符保持历史免密钥行为；刷新模型不会覆盖已写入的真实密钥。验证开启时桌面弹窗只列出允许该渠道的密钥（模型路由虚拟渠道例外），直接用 `--json-body` 传 `apiKeyId` 时后端只校验密钥已启用、不校验渠道覆盖，因此不覆盖该渠道的密钥会在实际调用时 403 `api_key_channel_forbidden`。
 - 不确定 Provider 元数据时先 `aitoolbox plugin providers --json` 查看 `models`、`defaultModel`，不要猜 id。
 
 ### 2.3 供应商（渠道）

@@ -1720,14 +1720,39 @@ async fn route_local_openai_models(
     // sit anywhere in the failover chain, and its chain can serve the request,
     // so it owns the catalog regardless of its position.
     let gateway_addrs = gateway_addrs_for_context(context);
-    if candidates
+    if let Some(router_provider) = candidates
         .providers
         .iter()
-        .any(|provider| is_model_router_upstream_provider(provider, &gateway_addrs))
+        .find(|provider| is_model_router_upstream_provider(provider, &gateway_addrs))
     {
-        let mut response = match model_router::list_enabled_model_infos_with_manager(
+        let auth_key = match authenticate_takeover_plugin_provider_api_key(
+            context,
+            route,
+            router_provider,
+            true,
+            TakeoverPluginKeyPurpose::ModelCatalog,
+            options,
+        ) {
+            Ok(key) => key,
+            Err(mut response) => {
+                if request.method == "HEAD" {
+                    response.body.clear();
+                    response.response_body_bytes = 0;
+                }
+                return Some(response);
+            }
+        };
+        let allowed_channel = auth_key.as_ref().map(|key| {
+            let key = key.clone();
+            move |provider_id: &str| key.allows_channel(provider_id)
+        });
+        let allowed_channel_fn = allowed_channel
+            .as_ref()
+            .map(|filter| filter as &dyn Fn(&str) -> bool);
+        let mut response = match model_router::list_enabled_model_infos_filtered(
             db,
             context.plugin_manager.as_ref(),
+            allowed_channel_fn,
         ) {
             Ok(models) => model_router_models_response(route, &models, false),
             Err(error) => plugin_failure_response(route, 502, "model_router_unavailable", &error),
@@ -1745,7 +1770,22 @@ async fn route_local_openai_models(
     }
     // A normal primary keeps the upstream `/v1/models` answer exactly as
     // before; only a plugin-backed primary needs the local catalog.
-    candidates.providers.first()?.plugin_provider.as_ref()?;
+    let first_provider = candidates.providers.first()?;
+    first_provider.plugin_provider.as_ref()?;
+    if let Err(mut response) = authenticate_takeover_plugin_provider_api_key(
+        context,
+        route,
+        first_provider,
+        false,
+        TakeoverPluginKeyPurpose::ModelCatalog,
+        options,
+    ) {
+        if request.method == "HEAD" {
+            response.body.clear();
+            response.response_body_bytes = 0;
+        }
+        return Some(response);
+    }
     let response = if candidates
         .selection
         .as_ref()
@@ -3047,6 +3087,171 @@ fn finalize_plugin_api_key_limits(
         response,
         api_key_rate_limit_lease.take().map(|lease| *lease),
     );
+}
+
+/// Whether a provider record's stored API key is a placeholder rather than a
+/// real plugin API key configured by the user. Placeholder values keep the
+/// historical unauthenticated takeover behavior.
+fn is_placeholder_plugin_api_key(api_key: &str) -> bool {
+    let trimmed = api_key.trim();
+    trimmed.is_empty()
+        || trimmed == crate::plugins::cli_integration::PLUGIN_API_KEY
+        || trimmed == "plugin-managed"
+        || trimmed == super::super::cli_proxy::GATEWAY_API_KEY
+}
+
+/// Why a takeover provider's plugin API key is being authenticated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TakeoverPluginKeyPurpose {
+    /// Inference traffic: a key scoped to no channel may not run it.
+    Inference,
+    /// Local `/openai/v1/models`: a key scoped to no channel sees an empty
+    /// catalog instead of a 403, matching the direct plugin model list.
+    ModelCatalog,
+}
+
+fn takeover_plugin_channel_forbidden_response(
+    route: &GatewayRoute,
+    provider: &UpstreamProvider,
+) -> DebugHttpResponse {
+    let mut response = plugin_failure_response(
+        route,
+        403,
+        "api_key_channel_forbidden",
+        "This API key is not allowed to use this channel.",
+    );
+    response.provider_id = Some(provider.id.clone());
+    response.provider_name = Some(provider.name.clone());
+    response
+}
+
+/// Authenticate a gateway-takeover provider whose record stores an explicit
+/// plugin API key. Returns `Ok(None)` for placeholder keys, a missing plugin
+/// runtime, or when API key authentication is not required; otherwise the
+/// configured key must exist, be enabled, and allow this provider's channel.
+fn authenticate_takeover_plugin_provider_api_key(
+    context: &GatewayRuntimeContext,
+    route: &GatewayRoute,
+    provider: &UpstreamProvider,
+    is_model_router: bool,
+    purpose: TakeoverPluginKeyPurpose,
+    options: &GatewayRequestOptions,
+) -> Result<Option<AuthenticatedApiKey>, DebugHttpResponse> {
+    if is_placeholder_plugin_api_key(&provider.api_key) {
+        return Ok(None);
+    }
+    let Some(manager) = context.plugin_manager.as_ref() else {
+        return Ok(None);
+    };
+    let api_keys = manager.api_keys();
+    let require_configured_key =
+        api_keys.auth_enabled() || (!options.is_loopback_peer && super::server_fail_closed());
+    if !require_configured_key {
+        return Ok(None);
+    }
+    let key = match api_keys.authenticate_secret(&provider.api_key) {
+        Ok(key) => key,
+        Err(_) => {
+            let mut response = plugin_failure_response(
+                route,
+                401,
+                "invalid_api_key",
+                "The plugin API key configured for this provider is invalid or disabled.",
+            );
+            response.provider_id = Some(provider.id.clone());
+            response.provider_name = Some(provider.name.clone());
+            return Err(response);
+        }
+    };
+    if purpose == TakeoverPluginKeyPurpose::Inference
+        && key.channel_scope == ApiKeyAccessScope::None
+    {
+        return Err(takeover_plugin_channel_forbidden_response(route, provider));
+    }
+    if !is_model_router {
+        let channel_allowed = provider
+            .plugin_provider
+            .as_ref()
+            .is_some_and(|reference| key.allows_channel(&reference.provider_id));
+        if !channel_allowed {
+            return Err(takeover_plugin_channel_forbidden_response(route, provider));
+        }
+    }
+    Ok(Some(key))
+}
+
+/// Tracks API key quota reservation and rate-limit lease for one gateway
+/// takeover candidate. Every exit that does not finalize the response rolls
+/// back the reserved request and releases the concurrency slot.
+struct TakeoverPluginApiKeyGuard<'a> {
+    context: &'a GatewayRuntimeContext,
+    // Boxed so the guard stays pointer-sized in `forward_to_upstream`'s
+    // future state and does not enlarge its poll frame.
+    auth_key: Option<Box<AuthenticatedApiKey>>,
+    quota_reserved: bool,
+    lease: Option<Box<channel_rate_limit::ChannelRateLimitLease>>,
+    finalized: bool,
+}
+
+impl<'a> TakeoverPluginApiKeyGuard<'a> {
+    fn new(context: &'a GatewayRuntimeContext, auth_key: Option<AuthenticatedApiKey>) -> Self {
+        Self {
+            context,
+            auth_key: auth_key.map(Box::new),
+            quota_reserved: false,
+            lease: None,
+            finalized: false,
+        }
+    }
+
+    fn auth_key(&self) -> Option<&AuthenticatedApiKey> {
+        self.auth_key.as_deref()
+    }
+
+    fn set_admission(&mut self, admission: PluginApiKeyLimitAdmission) {
+        self.quota_reserved = admission.quota_reserved;
+        self.lease = admission.lease;
+    }
+
+    fn finalize(&mut self, response: &mut DebugHttpResponse) {
+        finalize_plugin_api_key_limits(
+            response,
+            self.auth_key.as_deref(),
+            self.context,
+            self.quota_reserved,
+            &mut self.lease,
+        );
+        self.finalized = true;
+    }
+
+    /// Finalize the stored fallback failure when this candidate is the last
+    /// one in the chain. That response is what the caller receives, so it must
+    /// carry the key attribution and keep its quota reservation exactly like a
+    /// direct `/plugin/*` failure or the model-router's last candidate. A
+    /// non-last candidate leaves the guard to drop (rollback + lease release).
+    fn finalize_last_candidate_failure(&mut self, retry_state: &mut RequestRetryState) {
+        if let Some(response) = retry_state.last_failure_response.as_mut() {
+            self.finalize(response);
+        }
+    }
+}
+
+impl Drop for TakeoverPluginApiKeyGuard<'_> {
+    fn drop(&mut self) {
+        if self.finalized {
+            return;
+        }
+        if self.quota_reserved {
+            if let (Some(manager), Some(key)) = (
+                self.context.plugin_manager.as_ref(),
+                self.auth_key.as_deref(),
+            ) {
+                manager.api_keys().rollback_request_reservation(&key.id);
+            }
+        }
+        // Dropping the lease releases the per-key concurrency slot.
+        self.lease = None;
+    }
 }
 
 /// Answer a direct plugin route: local probe, model list, or a forwarded
@@ -9122,6 +9327,40 @@ pub(super) async fn forward_to_upstream(
         // budget as every other candidate, and a router-level failure that is
         // retryable may still degrade to the next outer CLI candidate.
         if is_model_router_upstream_provider(&provider, &gateway_addrs) {
+            let auth_key = match authenticate_takeover_plugin_provider_api_key(
+                context,
+                route,
+                &provider,
+                true,
+                TakeoverPluginKeyPurpose::Inference,
+                options,
+            ) {
+                Ok(key) => key,
+                Err(mut response) => {
+                    response.requested_model = Some(requested_model.clone());
+                    return response;
+                }
+            };
+            let mut api_key_guard = TakeoverPluginApiKeyGuard::new(context, auth_key);
+            if rate_limit_enabled {
+                let admission = match api_key_guard.auth_key() {
+                    Some(key) => {
+                        Some(boxed_admit_plugin_api_key_limits(route, context, key).await)
+                    }
+                    None => None,
+                };
+                match admission {
+                    Some(Ok(admission)) => api_key_guard.set_admission(admission),
+                    Some(Err(mut response)) => {
+                        response.cli_key = Some(route.cli_key);
+                        response.provider_id = Some(provider.id.clone());
+                        response.provider_name = Some(provider.name.clone());
+                        response.requested_model = Some(requested_model.clone());
+                        return *response;
+                    }
+                    None => {}
+                }
+            }
             if retry_state.attempt_count > 0
                 && retry_state.retry_count >= app_config.max_retry_count
             {
@@ -9135,7 +9374,7 @@ pub(super) async fn forward_to_upstream(
                 privacy,
                 middleware_state,
                 Some(&provider.meta),
-                None,
+                api_key_guard.auth_key(),
                 live,
                 &mut retry_state,
                 !current_is_last_candidate,
@@ -9144,12 +9383,13 @@ pub(super) async fn forward_to_upstream(
             )
             .await;
             match outcome {
-                ModelRouterOutcome::Served(response)
-                | ModelRouterOutcome::TerminalFailure(response) => {
+                ModelRouterOutcome::Served(mut response)
+                | ModelRouterOutcome::TerminalFailure(mut response) => {
+                    api_key_guard.finalize(&mut response);
                     save_health_registry_if_needed(context, retry_state.health_changed);
                     return response;
                 }
-                ModelRouterOutcome::ContinueFailover(response) => {
+                ModelRouterOutcome::ContinueFailover(mut response) => {
                     if !current_is_last_candidate {
                         // Keep the router's failure as the fallback response in
                         // case every later candidate is skipped, and count the
@@ -9167,8 +9407,11 @@ pub(super) async fn forward_to_upstream(
                         if let Some(live) = live {
                             live.note_retrying();
                         }
+                        // Dropping the guard rolls back the reserved request
+                        // and releases the concurrency slot before failover.
                         continue 'providers;
                     }
+                    api_key_guard.finalize(&mut response);
                     save_health_registry_if_needed(context, retry_state.health_changed);
                     return response;
                 }
@@ -9288,6 +9531,50 @@ pub(super) async fn forward_to_upstream(
             skipped_by_declaration.push(provider.name.clone());
             continue;
         }
+
+        // A non-router plugin-backed candidate carries the plugin API key the
+        // user configured for it. Authenticate and admit its limits once per
+        // candidate, before the same-provider retry loop, so every exit path
+        // finalizes or rolls back through the guard.
+        let mut api_key_guard = if provider.plugin_provider.is_some() {
+            let auth_key = match authenticate_takeover_plugin_provider_api_key(
+                context,
+                route,
+                &provider,
+                false,
+                TakeoverPluginKeyPurpose::Inference,
+                options,
+            ) {
+                Ok(key) => key,
+                Err(mut response) => {
+                    response.requested_model = Some(requested_model.clone());
+                    return response;
+                }
+            };
+            let mut guard = TakeoverPluginApiKeyGuard::new(context, auth_key);
+            if rate_limit_enabled {
+                let admission = match guard.auth_key() {
+                    Some(key) => {
+                        Some(boxed_admit_plugin_api_key_limits(route, context, key).await)
+                    }
+                    None => None,
+                };
+                match admission {
+                    Some(Ok(admission)) => guard.set_admission(admission),
+                    Some(Err(mut response)) => {
+                        response.cli_key = Some(route.cli_key);
+                        response.provider_id = Some(provider.id.clone());
+                        response.provider_name = Some(provider.name.clone());
+                        response.requested_model = Some(requested_model.clone());
+                        return *response;
+                    }
+                    None => {}
+                }
+            }
+            Some(guard)
+        } else {
+            None
+        };
 
         retry_state.attempted_provider_count =
             retry_state.attempted_provider_count.saturating_add(1);
@@ -9418,6 +9705,11 @@ pub(super) async fn forward_to_upstream(
                         retry_state.last_failure_response = Some(response);
                         retry_state.last_failure_provider =
                             Some((provider.id.clone(), Some(provider.name.clone())));
+                        if current_is_last_candidate {
+                            if let Some(guard) = api_key_guard.as_mut() {
+                                guard.finalize_last_candidate_failure(&mut retry_state);
+                            }
+                        }
                         if let Some(live) = live {
                             live.note_retrying();
                         }
@@ -9495,6 +9787,9 @@ pub(super) async fn forward_to_upstream(
                                     ));
                                     let mut terminal = terminal;
                                     terminal.provider_attempts = retry_state.provider_attempts;
+                                    if let Some(guard) = api_key_guard.as_mut() {
+                                        guard.finalize(&mut terminal);
+                                    }
                                     return terminal;
                                 }
                                 if !options.disable_health_mutation && !is_2xx_sse_protocol_error {
@@ -9540,6 +9835,11 @@ pub(super) async fn forward_to_upstream(
                                         wait_before_retry(app_config.retry_interval_secs).await;
                                     continue;
                                 }
+                                if current_is_last_candidate {
+                                    if let Some(guard) = api_key_guard.as_mut() {
+                                        guard.finalize_last_candidate_failure(&mut retry_state);
+                                    }
+                                }
                                 if let Some(live) = live {
                                     live.note_retrying();
                                 }
@@ -9565,6 +9865,9 @@ pub(super) async fn forward_to_upstream(
                             context,
                         ));
                         response.provider_attempts = retry_state.provider_attempts;
+                        if let Some(guard) = api_key_guard.as_mut() {
+                            guard.finalize(&mut response);
+                        }
                         return response;
                     }
 
@@ -9724,6 +10027,11 @@ pub(super) async fn forward_to_upstream(
                                     continue;
                                 }
                             }
+                            if current_is_last_candidate {
+                                if let Some(guard) = api_key_guard.as_mut() {
+                                    guard.finalize_last_candidate_failure(&mut retry_state);
+                                }
+                            }
                             if let Some(live) = live {
                                 live.note_retrying();
                             }
@@ -9753,6 +10061,9 @@ pub(super) async fn forward_to_upstream(
                         context,
                     ));
                     response.provider_attempts = retry_state.provider_attempts;
+                    if let Some(guard) = api_key_guard.as_mut() {
+                        guard.finalize(&mut response);
+                    }
                     return response;
                 }
                 Err(error) => {
@@ -9775,6 +10086,9 @@ pub(super) async fn forward_to_upstream(
                         response.upstream_model_name = upstream_model_name.clone();
                         response.privacy_skip = privacy_skip.clone();
                         response.provider_attempts = retry_state.provider_attempts;
+                        if let Some(guard) = api_key_guard.as_mut() {
+                            guard.finalize(&mut response);
+                        }
                         return response;
                     }
                     let category = model_health::classify_failure(error.kind).category;
@@ -9843,6 +10157,11 @@ pub(super) async fn forward_to_upstream(
                         next_attempt_retry_wait =
                             wait_before_retry(app_config.retry_interval_secs).await;
                         continue;
+                    }
+                    if current_is_last_candidate {
+                        if let Some(guard) = api_key_guard.as_mut() {
+                            guard.finalize_last_candidate_failure(&mut retry_state);
+                        }
                     }
                     if let Some(live) = live {
                         live.note_retrying();

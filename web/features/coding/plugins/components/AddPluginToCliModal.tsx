@@ -25,6 +25,11 @@ import {
   type PluginProviderRow,
 } from '@/services';
 import { isCustomChannelProvider } from '../utils/customChannelHelpers';
+import {
+  filterAvailableApiKeysForProvider,
+  resolveAddToCliApiKeyId,
+  shouldShowApiKeySelector,
+} from '../utils/addPluginToCliHelpers';
 import { formatPluginError } from '../utils/pluginFormatters';
 import { getPluginCliPath } from '../utils/pluginCliRoutes';
 import styles from './PluginModals.module.less';
@@ -192,21 +197,16 @@ const AddPluginToCliModal: React.FC<AddPluginToCliModalProps> = ({
       : 'single';
   const showAccountStrategy = hasGatewayTarget && accounts.length > 1;
 
-  // Only enabled keys that may use this channel can be written into a
-  // direct-route CLI config; the backend rejects anything else. The model
-  // router checks restrictions against each upstream target instead, so any
-  // enabled key is eligible when the virtual router row is being added.
+  // Only enabled keys that may use this channel can be written into any CLI
+  // config (gateway takeover, direct route and agent CLIs); the backend
+  // rejects anything else. Keys with `channelScope === 'none'` never qualify.
   const availableApiKeys = React.useMemo(
-    () => (authEnabled && provider
-      ? apiKeys.filter((key) => key.enabled && (
-        provider.id === MODEL_ROUTER_PROVIDER_ID
-        || key.allowedChannelIds.length === 0
-        || key.allowedChannelIds.includes(provider.id)
-      ))
+    () => (provider
+      ? filterAvailableApiKeysForProvider(apiKeys, provider.id, authEnabled)
       : []),
     [apiKeys, authEnabled, provider],
   );
-  const showApiKeySelector = hasDirectTarget && authEnabled;
+  const showApiKeySelector = shouldShowApiKeySelector(selectedTargets, authEnabled);
 
   React.useEffect(() => {
     if (!open || !showApiKeySelector) {
@@ -295,9 +295,7 @@ const AddPluginToCliModal: React.FC<AddPluginToCliModalProps> = ({
         accountStrategy: strategy,
         accountKey: strategy === 'single' ? accountKey : null,
         modelIds: provider.models.length > 0 ? selectedModelIds : undefined,
-        apiKeyId: target.mode === 'direct_plugin_route' && authEnabled
-          ? apiKeyId || null
-          : null,
+        apiKeyId: resolveAddToCliApiKeyId(authEnabled, apiKeyId),
       });
     }));
 
