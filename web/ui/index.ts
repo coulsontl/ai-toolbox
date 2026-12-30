@@ -62,11 +62,13 @@ export {
 export { Tooltip } from './Tooltip';
 export type { TooltipProps } from './Tooltip';
 
+export { DEFAULT_DRAWER_Z_INDEX, Drawer } from './Drawer';
+export type { DrawerProps } from './Drawer';
+
 export {
   Button,
   Card,
   Collapse,
-  Drawer,
   Dropdown,
   Input,
   InputNumber,
@@ -116,7 +118,6 @@ export type {
   ButtonProps,
   CardProps,
   CollapseProps,
-  DrawerProps,
   DropdownProps,
   FormInstance,
   FormListFieldData,

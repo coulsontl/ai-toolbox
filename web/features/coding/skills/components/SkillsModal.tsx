@@ -145,75 +145,75 @@ export const SkillsModal: React.FC<SkillsModalProps> = ({ open, onClose }) => {
             onDragEnd={handleDragEnd}
           />
         </div>
+
+        {isAddModalOpen && (
+          <AddSkillModal
+            open={isAddModalOpen}
+            onClose={() => setAddModalOpen(false)}
+            allTools={allTools}
+            onSuccess={async () => {
+              setAddModalOpen(false);
+              await refresh();
+              await refreshTrayMenu();
+            }}
+          />
+        )}
+
+        {isImportModalOpen && (
+          <ImportModal
+            open={isImportModalOpen}
+            onClose={() => setImportModalOpen(false)}
+            onSuccess={async () => {
+              setImportModalOpen(false);
+              await refresh();
+              await refreshTrayMenu();
+            }}
+          />
+        )}
+
+        {isSettingsModalOpen && (
+          <SkillsSettingsModal
+            open={isSettingsModalOpen}
+            onClose={() => setSettingsModalOpen(false)}
+          />
+        )}
+
+        <DeleteConfirmModal
+          open={!!deleteSkillId}
+          skillName={skillToDelete?.name || ''}
+          onClose={() => setDeleteSkillId(null)}
+          onConfirm={confirmDelete}
+          loading={actionLoading}
+        />
+
+        <NewToolsModal
+          open={isNewToolsModalOpen}
+        />
+
+        <SkillMetadataModal
+          open={!!metadataSkill}
+          skill={metadataSkill}
+          groupOptions={groupOptions}
+          onClose={() => setMetadataSkill(null)}
+          onSuccess={() => {
+            setMetadataSkill(null);
+            refresh();
+          }}
+        />
+
+        <SkillGroupsModal
+          open={groupsModalOpen}
+          groups={groups}
+          onClose={() => setGroupsModalOpen(false)}
+          onSuccess={refresh}
+        />
+
+        <SkillInventoryModal
+          open={inventoryModalOpen}
+          onClose={() => setInventoryModalOpen(false)}
+          onSuccess={refresh}
+        />
       </Modal>
-
-      {isAddModalOpen && (
-        <AddSkillModal
-          open={isAddModalOpen}
-          onClose={() => setAddModalOpen(false)}
-          allTools={allTools}
-          onSuccess={async () => {
-            setAddModalOpen(false);
-            await refresh();
-            await refreshTrayMenu();
-          }}
-        />
-      )}
-
-      {isImportModalOpen && (
-        <ImportModal
-          open={isImportModalOpen}
-          onClose={() => setImportModalOpen(false)}
-          onSuccess={async () => {
-            setImportModalOpen(false);
-            await refresh();
-            await refreshTrayMenu();
-          }}
-        />
-      )}
-
-      {isSettingsModalOpen && (
-        <SkillsSettingsModal
-          open={isSettingsModalOpen}
-          onClose={() => setSettingsModalOpen(false)}
-        />
-      )}
-
-      <DeleteConfirmModal
-        open={!!deleteSkillId}
-        skillName={skillToDelete?.name || ''}
-        onClose={() => setDeleteSkillId(null)}
-        onConfirm={confirmDelete}
-        loading={actionLoading}
-      />
-
-      <NewToolsModal
-        open={isNewToolsModalOpen}
-      />
-
-      <SkillMetadataModal
-        open={!!metadataSkill}
-        skill={metadataSkill}
-        groupOptions={groupOptions}
-        onClose={() => setMetadataSkill(null)}
-        onSuccess={() => {
-          setMetadataSkill(null);
-          refresh();
-        }}
-      />
-
-      <SkillGroupsModal
-        open={groupsModalOpen}
-        groups={groups}
-        onClose={() => setGroupsModalOpen(false)}
-        onSuccess={refresh}
-      />
-
-      <SkillInventoryModal
-        open={inventoryModalOpen}
-        onClose={() => setInventoryModalOpen(false)}
-        onSuccess={refresh}
-      />
     </>
   );
 };

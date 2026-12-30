@@ -1064,28 +1064,28 @@ export const SSHSyncModal: React.FC<SSHSyncModalProps> = ({ open, onClose }) => 
             )}
           </div>
         </Spin>
+
+        {/* Connection Modal */}
+        <SSHConnectionModal
+          open={connectionModalOpen}
+          onClose={() => {
+            setConnectionModalOpen(false);
+            setEditingConnection(null);
+          }}
+          onSave={handleSaveConnection}
+          connection={editingConnection}
+        />
+
+        {/* File Mapping Modal */}
+        <SSHFileMappingModal
+          open={mappingModalOpen}
+          onClose={() => {
+            setMappingModalOpen(false);
+            setEditingMapping(null);
+          }}
+          mapping={editingMapping}
+        />
       </Modal>
-
-      {/* Connection Modal */}
-      <SSHConnectionModal
-        open={connectionModalOpen}
-        onClose={() => {
-          setConnectionModalOpen(false);
-          setEditingConnection(null);
-        }}
-        onSave={handleSaveConnection}
-        connection={editingConnection}
-      />
-
-      {/* File Mapping Modal */}
-      <SSHFileMappingModal
-        open={mappingModalOpen}
-        onClose={() => {
-          setMappingModalOpen(false);
-          setEditingMapping(null);
-        }}
-        mapping={editingMapping}
-      />
     </>
   );
 };

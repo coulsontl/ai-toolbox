@@ -1074,209 +1074,210 @@ const BackupSettingsModal: React.FC<BackupSettingsModalProps> = ({
         </div>
         <ScrollFadeHint scrollContainer={scrollContainer} />
       </Form>
-    </Modal>
-    <Modal
-      title={editingCustomEntry
-        ? t('settings.backupSettings.customEntries.edit')
-        : t('settings.backupSettings.customEntries.add')}
-      open={customEntryModalOpen}
-      onOk={handleSaveCustomEntry}
-      onCancel={() => setCustomEntryModalOpen(false)}
-      okText={t('common.save')}
-      cancelText={t('common.cancel')}
-      width={640}
-      destroyOnHidden
-    >
-      <Form
-        form={customEntryForm}
-        layout="horizontal"
-        size="small"
-        labelCol={{ flex: '108px' }}
-        wrapperCol={{ flex: '1' }}
-        labelAlign="left"
-        className={styles.nestedForm}
-      >
-        <Form.Item
-          label={t('settings.backupSettings.customEntries.name')}
-          name="name"
-          rules={[{ required: true, message: t('settings.backupSettings.customEntries.nameRequired') }]}
-        >
-          <Input placeholder={t('settings.backupSettings.customEntries.namePlaceholder')} />
-        </Form.Item>
 
-        <Form.Item
-          label={t('settings.backupSettings.customEntries.type')}
-          name="entryType"
-          rules={[{ required: true }]}
+      <Modal
+        title={editingCustomEntry
+          ? t('settings.backupSettings.customEntries.edit')
+          : t('settings.backupSettings.customEntries.add')}
+        open={customEntryModalOpen}
+        onOk={handleSaveCustomEntry}
+        onCancel={() => setCustomEntryModalOpen(false)}
+        okText={t('common.save')}
+        cancelText={t('common.cancel')}
+        width={640}
+        destroyOnHidden
+      >
+        <Form
+          form={customEntryForm}
+          layout="horizontal"
+          size="small"
+          labelCol={{ flex: '108px' }}
+          wrapperCol={{ flex: '1' }}
+          labelAlign="left"
+          className={styles.nestedForm}
         >
-          <Select
-            onChange={(value: BackupCustomEntryType) => setCustomEntryType(value)}
-            options={[
+          <Form.Item
+            label={t('settings.backupSettings.customEntries.name')}
+            name="name"
+            rules={[{ required: true, message: t('settings.backupSettings.customEntries.nameRequired') }]}
+          >
+            <Input placeholder={t('settings.backupSettings.customEntries.namePlaceholder')} />
+          </Form.Item>
+
+          <Form.Item
+            label={t('settings.backupSettings.customEntries.type')}
+            name="entryType"
+            rules={[{ required: true }]}
+          >
+            <Select
+              onChange={(value: BackupCustomEntryType) => setCustomEntryType(value)}
+              options={[
+                {
+                  value: 'file',
+                  label: t('settings.backupSettings.customEntries.file'),
+                },
+                {
+                  value: 'directory',
+                  label: t('settings.backupSettings.customEntries.directory'),
+                },
+              ]}
+            />
+          </Form.Item>
+
+          <Form.Item
+            label={t('settings.backupSettings.customEntries.sourcePath')}
+            name="sourcePath"
+            rules={[{ required: true, message: t('settings.backupSettings.customEntries.sourcePathRequired') }]}
+            extra={t('settings.backupSettings.customEntries.pathHint')}
+          >
+            <Input
+              placeholder={t('settings.backupSettings.customEntries.sourcePathPlaceholder')}
+              addonAfter={
+                <Tooltip title={t('common.browse')}>
+                  <Button
+                    type="text"
+                    size="small"
+                    icon={<FolderOpenOutlined />}
+                    onClick={handleSelectCustomEntrySource}
+                    style={{ margin: -7 }}
+                  />
+                </Tooltip>
+              }
+            />
+          </Form.Item>
+
+          <Form.Item
+            label={t('settings.backupSettings.customEntries.restorePath')}
+            name="restorePath"
+            extra={t('settings.backupSettings.customEntries.restorePathHint')}
+          >
+            <Input placeholder={t('settings.backupSettings.customEntries.restorePathPlaceholder')} />
+          </Form.Item>
+
+          {customEntryType === 'directory' && (
+            <Form.Item
+              label={t('settings.backupSettings.customEntries.excludePatterns')}
+              extra={t('settings.backupSettings.customEntries.excludePatternsHint')}
+            >
+              <Form.List name="excludePatterns">
+                {(fields, { add, remove }) => (
+                  <div className={styles.excludePatternsList}>
+                    {fields.map((field) => (
+                      <div key={field.key} className={styles.excludePatternsRow}>
+                        <Form.Item
+                          {...field}
+                          rules={[
+                            {
+                              validator: (_, value: string) => {
+                                const pattern = (value ?? '').trim();
+                                if (!pattern) {
+                                  return Promise.resolve();
+                                }
+                                // Exclude patterns are compiled by the backend's
+                                // Rust regex engine, not by `new RegExp`: the JS
+                                // check used to accept look-around/backreferences
+                                // (save then failed for the whole form) and to
+                                // reject possessive quantifiers Rust supports.
+                                const issue = findRustRegexIncompatibility(pattern);
+                                if (issue) {
+                                  return Promise.reject(new Error(
+                                    t(EXCLUDE_PATTERN_ISSUE_MESSAGE_KEYS[issue]),
+                                  ));
+                                }
+                                return Promise.resolve();
+                              },
+                            },
+                          ]}
+                        >
+                          <Input
+                            placeholder={t('settings.backupSettings.customEntries.excludePatternPlaceholder')}
+                          />
+                        </Form.Item>
+                        <Button
+                          type="text"
+                          danger
+                          size="small"
+                          icon={<DeleteOutlined />}
+                          onClick={() => remove(field.name)}
+                          aria-label={t('settings.backupSettings.customEntries.deleteExcludePattern')}
+                        />
+                      </div>
+                    ))}
+                    <Button
+                      type="dashed"
+                      size="small"
+                      block
+                      icon={<PlusOutlined />}
+                      onClick={() => add('')}
+                    >
+                      {t('settings.backupSettings.customEntries.addExcludePattern')}
+                    </Button>
+                  </div>
+                )}
+              </Form.List>
+            </Form.Item>
+          )}
+        </Form>
+      </Modal>
+      <Modal
+        title={t('settings.backupSettings.fileFilterRules.addTitle')}
+        open={filterRuleModalOpen}
+        onOk={handleSaveFilterRule}
+        onCancel={() => setFilterRuleModalOpen(false)}
+        okText={t('common.save')}
+        cancelText={t('common.cancel')}
+        width={480}
+        destroyOnHidden
+      >
+        <Form
+          form={filterRuleForm}
+          layout="horizontal"
+          size="small"
+          labelCol={{ flex: '108px' }}
+          wrapperCol={{ flex: '1' }}
+          labelAlign="left"
+          className={styles.nestedForm}
+        >
+          <Form.Item
+            label={t('settings.backupSettings.fileFilterRules.tool')}
+            name="tool"
+            rules={[
+              { required: true, message: t('settings.backupSettings.fileFilterRules.toolRequired') },
+            ]}
+          >
+            <Select
+              loading={filterPathOptionsLoading}
+              onChange={() => filterRuleForm.setFieldValue('filePath', undefined)}
+              options={filterToolOptions}
+            />
+          </Form.Item>
+          <Form.Item
+            label={t('settings.backupSettings.fileFilterRules.filePath')}
+            name="filePath"
+            rules={[
               {
-                value: 'file',
-                label: t('settings.backupSettings.customEntries.file'),
-              },
-              {
-                value: 'directory',
-                label: t('settings.backupSettings.customEntries.directory'),
+                required: true,
+                message: t('settings.backupSettings.fileFilterRules.filePathRequired'),
               },
             ]}
-          />
-        </Form.Item>
-
-        <Form.Item
-          label={t('settings.backupSettings.customEntries.sourcePath')}
-          name="sourcePath"
-          rules={[{ required: true, message: t('settings.backupSettings.customEntries.sourcePathRequired') }]}
-          extra={t('settings.backupSettings.customEntries.pathHint')}
-        >
-          <Input
-            placeholder={t('settings.backupSettings.customEntries.sourcePathPlaceholder')}
-            addonAfter={
-              <Tooltip title={t('common.browse')}>
-                <Button
-                  type="text"
-                  size="small"
-                  icon={<FolderOpenOutlined />}
-                  onClick={handleSelectCustomEntrySource}
-                  style={{ margin: -7 }}
-                />
-              </Tooltip>
-            }
-          />
-        </Form.Item>
-
-        <Form.Item
-          label={t('settings.backupSettings.customEntries.restorePath')}
-          name="restorePath"
-          extra={t('settings.backupSettings.customEntries.restorePathHint')}
-        >
-          <Input placeholder={t('settings.backupSettings.customEntries.restorePathPlaceholder')} />
-        </Form.Item>
-
-        {customEntryType === 'directory' && (
-          <Form.Item
-            label={t('settings.backupSettings.customEntries.excludePatterns')}
-            extra={t('settings.backupSettings.customEntries.excludePatternsHint')}
           >
-            <Form.List name="excludePatterns">
-              {(fields, { add, remove }) => (
-                <div className={styles.excludePatternsList}>
-                  {fields.map((field) => (
-                    <div key={field.key} className={styles.excludePatternsRow}>
-                      <Form.Item
-                        {...field}
-                        rules={[
-                          {
-                            validator: (_, value: string) => {
-                              const pattern = (value ?? '').trim();
-                              if (!pattern) {
-                                return Promise.resolve();
-                              }
-                              // Exclude patterns are compiled by the backend's
-                              // Rust regex engine, not by `new RegExp`: the JS
-                              // check used to accept look-around/backreferences
-                              // (save then failed for the whole form) and to
-                              // reject possessive quantifiers Rust supports.
-                              const issue = findRustRegexIncompatibility(pattern);
-                              if (issue) {
-                                return Promise.reject(new Error(
-                                  t(EXCLUDE_PATTERN_ISSUE_MESSAGE_KEYS[issue]),
-                                ));
-                              }
-                              return Promise.resolve();
-                            },
-                          },
-                        ]}
-                      >
-                        <Input
-                          placeholder={t('settings.backupSettings.customEntries.excludePatternPlaceholder')}
-                        />
-                      </Form.Item>
-                      <Button
-                        type="text"
-                        danger
-                        size="small"
-                        icon={<DeleteOutlined />}
-                        onClick={() => remove(field.name)}
-                        aria-label={t('settings.backupSettings.customEntries.deleteExcludePattern')}
-                      />
-                    </div>
-                  ))}
-                  <Button
-                    type="dashed"
-                    size="small"
-                    block
-                    icon={<PlusOutlined />}
-                    onClick={() => add('')}
-                  >
-                    {t('settings.backupSettings.customEntries.addExcludePattern')}
-                  </Button>
-                </div>
-              )}
-            </Form.List>
+            <Select
+              disabled={!selectedFilterRuleTool || filterPathOptionsLoading}
+              loading={filterPathOptionsLoading}
+              placeholder={
+                selectedFilterRuleTool
+                  ? t('settings.backupSettings.fileFilterRules.filePathPlaceholder')
+                  : t('settings.backupSettings.fileFilterRules.selectToolFirst')
+              }
+              options={selectedFilterPathOptions.map((option) => ({
+                value: option.file_path,
+                label: option.file_path,
+                disabled: selectedToolExistingFilterPaths.has(option.file_path),
+              }))}
+            />
           </Form.Item>
-        )}
-      </Form>
-    </Modal>
-    <Modal
-      title={t('settings.backupSettings.fileFilterRules.addTitle')}
-      open={filterRuleModalOpen}
-      onOk={handleSaveFilterRule}
-      onCancel={() => setFilterRuleModalOpen(false)}
-      okText={t('common.save')}
-      cancelText={t('common.cancel')}
-      width={480}
-      destroyOnHidden
-    >
-      <Form
-        form={filterRuleForm}
-        layout="horizontal"
-        size="small"
-        labelCol={{ flex: '108px' }}
-        wrapperCol={{ flex: '1' }}
-        labelAlign="left"
-        className={styles.nestedForm}
-      >
-        <Form.Item
-          label={t('settings.backupSettings.fileFilterRules.tool')}
-          name="tool"
-          rules={[
-            { required: true, message: t('settings.backupSettings.fileFilterRules.toolRequired') },
-          ]}
-        >
-          <Select
-            loading={filterPathOptionsLoading}
-            onChange={() => filterRuleForm.setFieldValue('filePath', undefined)}
-            options={filterToolOptions}
-          />
-        </Form.Item>
-        <Form.Item
-          label={t('settings.backupSettings.fileFilterRules.filePath')}
-          name="filePath"
-          rules={[
-            {
-              required: true,
-              message: t('settings.backupSettings.fileFilterRules.filePathRequired'),
-            },
-          ]}
-        >
-          <Select
-            disabled={!selectedFilterRuleTool || filterPathOptionsLoading}
-            loading={filterPathOptionsLoading}
-            placeholder={
-              selectedFilterRuleTool
-                ? t('settings.backupSettings.fileFilterRules.filePathPlaceholder')
-                : t('settings.backupSettings.fileFilterRules.selectToolFirst')
-            }
-            options={selectedFilterPathOptions.map((option) => ({
-              value: option.file_path,
-              label: option.file_path,
-              disabled: selectedToolExistingFilterPaths.has(option.file_path),
-            }))}
-          />
-        </Form.Item>
-      </Form>
+        </Form>
+      </Modal>
     </Modal>
     </>
   );

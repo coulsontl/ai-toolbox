@@ -901,13 +901,13 @@ export const WSLSyncModal: React.FC<WSLSyncModalProps> = ({ open, onClose }) => 
             </div>
           </Form>
         </Spin>
-      </Modal>
 
-      <FileMappingModal
-        open={mappingModalOpen}
-        onClose={handleMappingModalClose}
-        mapping={editingMapping}
-      />
+        <FileMappingModal
+          open={mappingModalOpen}
+          onClose={handleMappingModalClose}
+          mapping={editingMapping}
+        />
+      </Modal>
     </>
   );
 };

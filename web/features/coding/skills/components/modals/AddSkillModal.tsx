@@ -724,27 +724,27 @@ export const AddSkillModal: React.FC<AddSkillModalProps> = ({
             </Button>
           </div>
         </Spin>
+
+        {showGitPick && (
+          <GitPickModal
+            open={showGitPick}
+            candidates={gitCandidates}
+            existingNames={existingNames}
+            onClose={() => setShowGitPick(false)}
+            onConfirm={handleGitPickConfirm}
+          />
+        )}
+
+        {showLocalPick && (
+          <GitPickModal
+            open={showLocalPick}
+            candidates={localCandidates}
+            existingNames={existingNames}
+            onClose={() => setShowLocalPick(false)}
+            onConfirm={handleLocalPickConfirm}
+          />
+        )}
       </Modal>
-
-      {showGitPick && (
-        <GitPickModal
-          open={showGitPick}
-          candidates={gitCandidates}
-          existingNames={existingNames}
-          onClose={() => setShowGitPick(false)}
-          onConfirm={handleGitPickConfirm}
-        />
-      )}
-
-      {showLocalPick && (
-        <GitPickModal
-          open={showLocalPick}
-          candidates={localCandidates}
-          existingNames={existingNames}
-          onClose={() => setShowLocalPick(false)}
-          onConfirm={handleLocalPickConfirm}
-        />
-      )}
 
       {conflictModal}
     </>
