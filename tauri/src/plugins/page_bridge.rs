@@ -6,11 +6,12 @@
 //! `magpie.permissions` is readable. No read here ever returns a key, token,
 //! header or account credential.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{Cursor, Write};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -352,21 +353,23 @@ pub async fn open_page(
     if record.pages.is_empty() {
         return Err(format!("Plugin '{plugin_id}' has no custom pages"));
     }
-    let (page_id, entry_file, service_port, keep_alive) = {
+    let (page_id, entry_file, service_port, keep_alive, runtime_options) = {
         let page = select_page(&record, page_id.as_deref())?;
         // Defence in depth: a package without a host part must never hand its
         // sandboxed page a way to some other program's local port (Magpie's
         // `page.go` applies the same rule at parse time).
         let service_port = if record.has_provider_entry {
-            resolve_service_port(page, &record.options)
+            resolve_effective_service_port(manager.db(), plugin_id, page, &record.options)
         } else {
             None
         };
+        let runtime_options = effective_runtime_options_for_plugin(manager.db(), &record);
         (
             page.id.clone(),
             page.entry_file.clone(),
             service_port,
             page.keep_alive,
+            runtime_options,
         )
     };
 
@@ -412,7 +415,7 @@ pub async fn open_page(
         page_id,
         url,
         service_url,
-        options: record.options,
+        options: runtime_options,
         permissions: record.permissions,
         keep_alive,
         allow_same_origin: policy.allow_same_origin,
@@ -567,6 +570,219 @@ fn parse_port_value(value: &Value) -> Option<u16> {
     u16::try_from(port).ok().filter(|port| *port > 0)
 }
 
+/// Process-wide table of the free ports assigned to page services that had to
+/// move off a conflicting declared port, keyed by `(plugin_id, page_id)`.
+///
+/// Mirrors Magpie's `movedPorts`: a moved service keeps the same port for the
+/// lifetime of the process so its Bun host and its page agree on it.
+fn moved_service_ports() -> &'static Mutex<HashMap<(String, String), u16>> {
+    static MOVED_SERVICE_PORTS: OnceLock<Mutex<HashMap<(String, String), u16>>> = OnceLock::new();
+    MOVED_SERVICE_PORTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(test)]
+pub fn clear_moved_service_ports_for_tests() {
+    let mut table = moved_service_ports()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    table.clear();
+}
+
+fn allocate_moved_service_port(taken: &HashSet<u16>, conflicting_port: u16) -> Option<u16> {
+    for _ in 0..8 {
+        let listener = TcpListener::bind("127.0.0.1:0").ok()?;
+        let port = listener.local_addr().ok()?.port();
+        drop(listener);
+        if port > 0 && port != conflicting_port && !taken.contains(&port) {
+            return Some(port);
+        }
+    }
+    None
+}
+
+/// Resolve the moved-port table for every enabled plugin that declares a local
+/// page service (`service_port` with `has_provider_entry`).
+///
+/// Mirrors Magpie's `page.MovedServices`: a page that cannot move (no
+/// `service_option`) or whose port the user chose explicitly (a valid option
+/// value different from the declared port) keeps its port and claims it first;
+/// the remaining pages keep their declared port in enabled-plugin order while
+/// it is free, and a later page on an already-claimed port moves to a free
+/// port whose assignment stays cached for this process run.
+fn compute_moved_service_ports(
+    db: &SqliteDbState,
+    target_plugin_id: Option<&str>,
+    target_page: Option<&PluginPageManifest>,
+    target_options: Option<&Value>,
+) -> HashMap<(String, String), u16> {
+    let Ok(records) = store::list_installed_plugins(db) else {
+        return HashMap::new();
+    };
+    let mut fixed_ports: Vec<u16> = Vec::new();
+    let mut movable: Vec<(String, String, u16)> = Vec::new();
+    for record in &records {
+        if !record.enabled || !record.has_provider_entry {
+            continue;
+        }
+        let option_overridden = target_plugin_id == Some(record.id.as_str());
+        let options = if option_overridden {
+            target_options.unwrap_or(&record.options)
+        } else {
+            &record.options
+        };
+        for page in &record.pages {
+            let page = match target_page {
+                Some(target) if option_overridden && target.id == page.id => target,
+                _ => page,
+            };
+            let Some(declared) = page.service_port else {
+                continue;
+            };
+            let Some(option) = page.service_option.as_deref() else {
+                // No option names its port: the service cannot move.
+                fixed_ports.push(declared);
+                continue;
+            };
+            match options.get(option).and_then(parse_port_value) {
+                // A valid option value other than the declared port is the
+                // user's own choice: it stays put and claims that port.
+                Some(port) if port != declared => fixed_ports.push(port),
+                _ => movable.push((record.id.clone(), page.id.clone(), declared)),
+            }
+        }
+    }
+    if movable.is_empty() {
+        // Only drop cached ports of plugins installed in this scan that no
+        // longer need one; other in-process scans keep their assignments.
+        let installed: HashSet<&str> = records.iter().map(|record| record.id.as_str()).collect();
+        let mut table = moved_service_ports()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        table.retain(|(plugin_id, _), _| !installed.contains(plugin_id.as_str()));
+        return HashMap::new();
+    }
+    let mut taken: HashSet<u16> = fixed_ports.into_iter().collect();
+    let mut table = moved_service_ports()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut moved: HashMap<(String, String), u16> = HashMap::new();
+    for (plugin_id, page_id, declared) in movable {
+        if !taken.contains(&declared) {
+            taken.insert(declared);
+            continue;
+        }
+        let key = (plugin_id, page_id);
+        let cached = table
+            .get(&key)
+            .copied()
+            .filter(|port| *port > 0 && *port != declared && !taken.contains(port));
+        let Some(port) = cached.or_else(|| allocate_moved_service_port(&taken, declared)) else {
+            // No free port could be bound: leave the service on its port.
+            continue;
+        };
+        taken.insert(port);
+        table.insert(key.clone(), port);
+        moved.insert(key, port);
+    }
+    // Drop cached ports for plugins/pages that are disabled, uninstalled or no
+    // longer conflict.
+    table.retain(|key, _| moved.contains_key(key));
+    moved
+}
+
+/// Effective port for one page's local service: the declared or user-chosen
+/// port, unless another enabled plugin already owns it and this page can move
+/// through its `service_option`, in which case a free port is assigned.
+pub fn resolve_effective_service_port(
+    db: &SqliteDbState,
+    plugin_id: &str,
+    page: &PluginPageManifest,
+    options: &Value,
+) -> Option<u16> {
+    let moved = compute_moved_service_ports(db, Some(plugin_id), Some(page), Some(options));
+    if let Some(port) = moved.get(&(plugin_id.to_string(), page.id.clone())) {
+        return Some(*port);
+    }
+    resolve_service_port(page, options)
+}
+
+/// The options a plugin's Bun host and its page run with: the stored options,
+/// with the `service_option` of every moved page service overridden by the
+/// free port assigned to it (mirrors Magpie's `RunOptions`).
+pub fn effective_runtime_options_for_plugin(
+    db: &SqliteDbState,
+    record: &InstalledPluginRecord,
+) -> Value {
+    if !record.enabled || !record.has_provider_entry {
+        return record.options.clone();
+    }
+    let moved = compute_moved_service_ports(db, None, None, None);
+    if moved.is_empty() {
+        return record.options.clone();
+    }
+    let mut options = record.options.clone();
+    let Some(object) = options.as_object_mut() else {
+        return options;
+    };
+    for page in &record.pages {
+        let Some(option) = page.service_option.as_deref() else {
+            continue;
+        };
+        let Some(port) = moved.get(&(record.id.clone(), page.id.clone())) else {
+            continue;
+        };
+        object.insert(option.to_string(), json!(port));
+    }
+    options
+}
+
+/// A moved page is told its temporary port through its `service_option`, and
+/// its own options write may echo that value back. Never persist the temporary
+/// port: restore what the stored record had for that option (remove the key
+/// when it was never explicitly set), matching Magpie's options handler.
+fn restore_moved_service_port_options(
+    db: &SqliteDbState,
+    record: &InstalledPluginRecord,
+    options: &Value,
+) -> Value {
+    if !record.has_provider_entry {
+        return options.clone();
+    }
+    let moved = compute_moved_service_ports(db, None, None, None);
+    if moved.is_empty() {
+        return options.clone();
+    }
+    let stored = record.options.as_object();
+    let mut adjusted = options.clone();
+    let Some(adjusted_object) = adjusted.as_object_mut() else {
+        return options.clone();
+    };
+    for page in &record.pages {
+        let Some(option) = page.service_option.as_deref() else {
+            continue;
+        };
+        let Some(moved_port) = moved.get(&(record.id.clone(), page.id.clone())) else {
+            continue;
+        };
+        let echoes_moved_port = adjusted_object
+            .get(option)
+            .and_then(parse_port_value)
+            .is_some_and(|port| port == *moved_port);
+        if !echoes_moved_port {
+            continue;
+        }
+        match stored.and_then(|map| map.get(option)) {
+            Some(previous) => {
+                adjusted_object.insert(option.to_string(), previous.clone());
+            }
+            None => {
+                adjusted_object.remove(option);
+            }
+        }
+    }
+    adjusted
+}
+
 /// An enabled plugin that contributes a Magpie page, a custom tab or a gateway
 /// dashboard widget.
 ///
@@ -666,7 +882,7 @@ pub fn set_page_options(
     plugin_id: &str,
     options: &Value,
 ) -> Result<Value, String> {
-    load_enabled_page_or_tab_plugin(db, plugin_id)?;
+    let record = load_enabled_page_or_tab_plugin(db, plugin_id)?;
     if !options.is_object() {
         return Err("Plugin options must be a JSON object".to_string());
     }
@@ -678,7 +894,8 @@ pub fn set_page_options(
             "{OPTIONS_TOO_LARGE_CODE}: Plugin options are {size} bytes of compact JSON; at most 1 MiB is allowed"
         ));
     }
-    let saved = store::set_plugin_options(db, plugin_id, options)?;
+    let normalized = restore_moved_service_port_options(db, &record, options);
+    let saved = store::set_plugin_options(db, plugin_id, &normalized)?;
     Ok(saved.options)
 }
 
@@ -2014,6 +2231,396 @@ mod tests {
         );
     }
 
+    static SERVICE_PORT_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn lock_service_port_tests() -> std::sync::MutexGuard<'static, ()> {
+        let guard = SERVICE_PORT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        clear_moved_service_ports_for_tests();
+        guard
+    }
+
+    fn insert_service_plugin(
+        db: &SqliteDbState,
+        id: &str,
+        enabled: bool,
+        sort_order: Option<i64>,
+        service_port: u16,
+        service_option: Option<&str>,
+        options: Value,
+    ) -> InstalledPluginRecord {
+        let mut record = InstalledPluginRecord {
+            id: id.to_string(),
+            package_name: id.to_string(),
+            display_name: id.to_string(),
+            version: "1.0.0".to_string(),
+            kind: PluginKind::Page,
+            enabled,
+            source_type: "local".to_string(),
+            has_provider_entry: true,
+            pages: vec![PluginPageManifest {
+                id: "default".to_string(),
+                title: "Service".to_string(),
+                entry_file: "index.html".to_string(),
+                service_port: Some(service_port),
+                service_option: service_option.map(str::to_string),
+                ..PluginPageManifest::default()
+            }],
+            options,
+            ..InstalledPluginRecord::default()
+        };
+        record.sort_order = sort_order;
+        store::upsert_installed_plugin(db, &record).unwrap()
+    }
+
+    #[test]
+    fn conflicting_page_service_ports_move_apart_and_stay_cached() {
+        let _guard = lock_service_port_tests();
+        let (manager, _root) = test_manager();
+        let db = manager.db();
+        let pulse = insert_service_plugin(
+            db,
+            "svc-pulse",
+            true,
+            Some(0),
+            3498,
+            Some("port"),
+            json!({}),
+        );
+        let wall = insert_service_plugin(
+            db,
+            "svc-wall",
+            true,
+            Some(1),
+            3498,
+            Some("port"),
+            json!({"siteUrl": "x"}),
+        );
+
+        assert_eq!(
+            resolve_effective_service_port(db, "svc-pulse", &pulse.pages[0], &pulse.options),
+            Some(3498)
+        );
+        let moved = resolve_effective_service_port(db, "svc-wall", &wall.pages[0], &wall.options)
+            .expect("the second plugin on the same port must move");
+        assert_ne!(moved, 3498);
+        assert!(moved > 0);
+        // Asked again, the moved service keeps the same port.
+        assert_eq!(
+            resolve_effective_service_port(db, "svc-wall", &wall.pages[0], &wall.options),
+            Some(moved)
+        );
+        // Runtime options carry the moved port; stored options stay clean.
+        let effective = effective_runtime_options_for_plugin(db, &wall);
+        assert_eq!(effective["port"], json!(moved));
+        assert_eq!(effective["siteUrl"], json!("x"));
+        assert!(wall.options.get("port").is_none());
+        assert_eq!(effective_runtime_options_for_plugin(db, &pulse), json!({}));
+
+        // Writing the package's own port as an option is not a user choice.
+        for options in [json!({"port": 3498}), json!({"port": "3498"})] {
+            let mut record = wall.clone();
+            record.options = options;
+            store::upsert_installed_plugin(db, &record).unwrap();
+            assert_eq!(
+                resolve_effective_service_port(db, "svc-wall", &record.pages[0], &record.options),
+                Some(moved)
+            );
+        }
+    }
+
+    #[test]
+    fn user_chosen_or_unmovable_ports_are_not_moved() {
+        let _guard = lock_service_port_tests();
+        let (manager, _root) = test_manager();
+        let db = manager.db();
+        // The user-chosen port stays; the later default on another port keeps it.
+        let chosen_first = insert_service_plugin(
+            db,
+            "svc-first",
+            true,
+            Some(0),
+            3498,
+            Some("port"),
+            json!({"port": 4000}),
+        );
+        let later_default = insert_service_plugin(
+            db,
+            "svc-later",
+            true,
+            Some(1),
+            3498,
+            Some("port"),
+            json!({}),
+        );
+        assert_eq!(
+            resolve_effective_service_port(
+                db,
+                "svc-first",
+                &chosen_first.pages[0],
+                &chosen_first.options,
+            ),
+            Some(4000)
+        );
+        assert_eq!(
+            resolve_effective_service_port(
+                db,
+                "svc-later",
+                &later_default.pages[0],
+                &later_default.options,
+            ),
+            Some(3498)
+        );
+
+        // Two plugins the user put on one port stay there; a third default on
+        // that port moves off it.
+        let kept = insert_service_plugin(
+            db,
+            "svc-kept",
+            true,
+            Some(2),
+            4500,
+            Some("port"),
+            json!({}),
+        );
+        let user_same = insert_service_plugin(
+            db,
+            "svc-user-same",
+            true,
+            Some(3),
+            4500,
+            Some("port"),
+            json!({"port": 4600}),
+        );
+        let late = insert_service_plugin(
+            db,
+            "svc-late",
+            true,
+            Some(4),
+            4500,
+            Some("port"),
+            json!({}),
+        );
+        assert_eq!(
+            resolve_effective_service_port(db, "svc-kept", &kept.pages[0], &kept.options),
+            Some(4500)
+        );
+        assert_eq!(
+            resolve_effective_service_port(
+                db,
+                "svc-user-same",
+                &user_same.pages[0],
+                &user_same.options,
+            ),
+            Some(4600)
+        );
+        let moved = resolve_effective_service_port(db, "svc-late", &late.pages[0], &late.options)
+            .unwrap();
+        assert_ne!(moved, 4500);
+        assert_ne!(moved, 4600);
+
+        // A page without a service_option cannot move and claims its port
+        // before an earlier movable plugin on the same port.
+        let movable_early = insert_service_plugin(
+            db,
+            "svc-movable-early",
+            true,
+            Some(5),
+            4700,
+            Some("port"),
+            json!({}),
+        );
+        let fixed_late = insert_service_plugin(
+            db,
+            "svc-fixed-late",
+            true,
+            Some(6),
+            4700,
+            None,
+            json!({}),
+        );
+        assert_eq!(
+            resolve_effective_service_port(
+                db,
+                "svc-fixed-late",
+                &fixed_late.pages[0],
+                &fixed_late.options,
+            ),
+            Some(4700)
+        );
+        let moved_early = resolve_effective_service_port(
+            db,
+            "svc-movable-early",
+            &movable_early.pages[0],
+            &movable_early.options,
+        )
+        .unwrap();
+        assert_ne!(moved_early, 4700);
+    }
+
+    #[test]
+    fn disabling_the_first_plugin_releases_the_moved_service_port() {
+        let _guard = lock_service_port_tests();
+        let (manager, _root) = test_manager();
+        let db = manager.db();
+        let pulse = insert_service_plugin(
+            db,
+            "svc-pulse",
+            true,
+            Some(0),
+            3498,
+            Some("port"),
+            json!({}),
+        );
+        let wall = insert_service_plugin(
+            db,
+            "svc-wall",
+            true,
+            Some(1),
+            3498,
+            Some("port"),
+            json!({}),
+        );
+        let moved =
+            resolve_effective_service_port(db, "svc-wall", &wall.pages[0], &wall.options).unwrap();
+        assert_ne!(moved, 3498);
+
+        store::set_plugin_enabled(db, "svc-pulse", false).unwrap();
+        assert_eq!(
+            resolve_effective_service_port(db, "svc-wall", &wall.pages[0], &wall.options),
+            Some(3498)
+        );
+        let effective = effective_runtime_options_for_plugin(db, &wall);
+        assert!(effective.get("port").is_none());
+
+        // Re-enabling the first plugin moves the second one off the port again.
+        store::set_plugin_enabled(db, "svc-pulse", true).unwrap();
+        assert_eq!(
+            resolve_effective_service_port(db, "svc-pulse", &pulse.pages[0], &pulse.options),
+            Some(3498)
+        );
+        let moved_again =
+            resolve_effective_service_port(db, "svc-wall", &wall.pages[0], &wall.options).unwrap();
+        assert_ne!(moved_again, 3498);
+    }
+
+    #[test]
+    fn set_page_options_does_not_persist_the_temporary_moved_port() {
+        let _guard = lock_service_port_tests();
+        let (manager, _root) = test_manager();
+        let db = manager.db();
+        let _pulse = insert_service_plugin(
+            db,
+            "svc-pulse",
+            true,
+            Some(0),
+            3498,
+            Some("port"),
+            json!({}),
+        );
+        let wall = insert_service_plugin(
+            db,
+            "svc-wall",
+            true,
+            Some(1),
+            3498,
+            Some("port"),
+            json!({"siteUrl": "a"}),
+        );
+        let moved =
+            resolve_effective_service_port(db, "svc-wall", &wall.pages[0], &wall.options).unwrap();
+        assert_ne!(moved, 3498);
+
+        // The page echoes the temporary port together with a real option change.
+        let saved =
+            set_page_options(db, "svc-wall", &json!({"siteUrl": "b", "port": moved})).unwrap();
+        assert_eq!(saved, json!({"siteUrl": "b"}));
+        let stored = store::get_installed_plugin(db, "svc-wall")
+            .unwrap()
+            .unwrap();
+        assert!(stored.options.get("port").is_none());
+        assert_eq!(stored.options["siteUrl"], json!("b"));
+        assert_eq!(
+            resolve_effective_service_port(db, "svc-wall", &stored.pages[0], &stored.options),
+            Some(moved)
+        );
+
+        // A stored value written explicitly (here the declared default) is
+        // restored instead of being dropped.
+        set_page_options(db, "svc-wall", &json!({"port": 3498, "siteUrl": "b"})).unwrap();
+        let saved =
+            set_page_options(db, "svc-wall", &json!({"port": moved, "siteUrl": "c"})).unwrap();
+        assert_eq!(saved, json!({"port": 3498, "siteUrl": "c"}));
+
+        // A port the user changes to explicitly is persisted.
+        let saved = set_page_options(db, "svc-wall", &json!({"port": 4200})).unwrap();
+        assert_eq!(saved["port"], json!(4200));
+        let stored = store::get_installed_plugin(db, "svc-wall")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            resolve_effective_service_port(db, "svc-wall", &stored.pages[0], &stored.options),
+            Some(4200)
+        );
+    }
+
+    #[tokio::test]
+    async fn open_page_uses_the_moved_service_port_and_effective_options() {
+        let _guard = lock_service_port_tests();
+        let (manager, root) = test_manager();
+        let db = manager.db();
+        for id in ["svc-page-pulse", "svc-page-wall"] {
+            let dir = root.path().join(id);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("index.html"), "<html></html>").unwrap();
+        }
+        let mut pulse = insert_service_plugin(
+            db,
+            "svc-page-pulse",
+            true,
+            Some(0),
+            3498,
+            Some("port"),
+            json!({}),
+        );
+        pulse.local_path = root.path().join("svc-page-pulse").to_string_lossy().to_string();
+        store::upsert_installed_plugin(db, &pulse).unwrap();
+        let mut wall = insert_service_plugin(
+            db,
+            "svc-page-wall",
+            true,
+            Some(1),
+            3498,
+            Some("port"),
+            json!({"siteUrl": "x"}),
+        );
+        wall.local_path = root.path().join("svc-page-wall").to_string_lossy().to_string();
+        store::upsert_installed_plugin(db, &wall).unwrap();
+
+        let expected =
+            resolve_effective_service_port(db, "svc-page-wall", &wall.pages[0], &wall.options)
+                .unwrap();
+        assert_ne!(expected, 3498);
+        let session = open_page(&manager, "svc-page-wall", None).await.unwrap();
+        #[cfg(feature = "desktop")]
+        assert_eq!(
+            session.service_url.as_deref(),
+            Some(format!("http://127.0.0.1:{expected}").as_str())
+        );
+        #[cfg(not(feature = "desktop"))]
+        assert_eq!(
+            session.service_url.as_deref(),
+            Some(crate::plugins::page_server::PAGE_SERVICE_PATH)
+        );
+        assert_eq!(session.options["port"], json!(expected));
+        assert_eq!(session.options["siteUrl"], json!("x"));
+        let stored = store::get_installed_plugin(db, "svc-page-wall")
+            .unwrap()
+            .unwrap();
+        assert!(stored.options.get("port").is_none());
+    }
+
     #[test]
     fn oversized_images_are_refused_before_decoding() {
         let image = image::RgbaImage::new(MAX_IMAGE_DIMENSION + 1, 1);
@@ -2336,6 +2943,18 @@ mod tests {
         let script = include_str!("page_bridge.js");
         assert!(script.contains("extension.notify.send"));
         assert!(script.contains("notify:"));
+    }
+
+    #[test]
+    fn page_bridge_script_exposes_url_open_and_panel_surface() {
+        let script = include_str!("page_bridge.js");
+        assert!(script.contains("url.open"));
+        assert!(script.contains("open: (url) => call(\"url.open\", { url })"));
+        assert!(script.contains("data-magpie-panel"));
+        assert!(script.contains(":where(html[data-magpie-panel]) { background: transparent; }"));
+        assert!(script.contains("var(--magpie-pane, var(--magpie-card, ButtonFace))"));
+        assert!(script.contains("var(--magpie-pane, var(--magpie-card, Field))"));
+        assert!(script.contains("var(--magpie-pane, var(--magpie-card, Canvas))"));
     }
 
     #[tokio::test]

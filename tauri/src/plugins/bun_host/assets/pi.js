@@ -185,7 +185,7 @@ export async function contextOf(body, model) {
         messages.push({
           role: "toolResult",
           toolCallId: b.tool_use_id,
-          toolName: names.get(b.tool_use_id) ?? "",
+          toolName: names.get(b.tool_use_id) || "tool",
           content: await contentOf(b.content),
           isError: !!b.is_error,
           timestamp: now,

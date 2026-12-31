@@ -33,6 +33,7 @@ use super::types::{
     PluginLocalizedText, PluginPageCspManifest, PluginPageManifest, PluginPanelManifest,
     PluginPrivacyModelsLauncher, PluginPrivacyRuleCategory, PluginPrivacyRulesManifest,
     PluginReaderManifest, PluginReaderSupport, PluginTabManifest, PluginTaskManifest,
+    ProviderRiskManifest,
     PluginTrayManifest, PluginTrayMenuItem, DEFAULT_GATEWAY_WIDGET_HEIGHT,
     DEFAULT_GATEWAY_WIDGET_SPAN, MAX_PAGE_CSP_SOURCES_PER_DIRECTIVE,
 };
@@ -856,6 +857,8 @@ pub struct PackageInspection {
     pub middleware_entry: String,
     pub has_provider_entry: bool,
     pub providers: Vec<String>,
+    pub provider_risks: BTreeMap<String, ProviderRiskManifest>,
+    pub local_folder_providers: Vec<String>,
     pub pages: Vec<PluginPageManifest>,
     pub actions: Vec<PluginActionManifest>,
     pub panels: Vec<PluginPanelManifest>,
@@ -980,6 +983,7 @@ pub fn inspect_installed_package(path: &Path) -> Result<PackageInspection, Strin
     })?;
 
     let magpie = package.magpie;
+    let declared_providers = parse_declared_providers(&magpie);
     let middleware_marker = magpie_entry(&magpie, "middleware");
     let gateway_marker = magpie_entry(&magpie, "gateway");
     let middleware_file = find_middleware_file(path);
@@ -1181,7 +1185,9 @@ pub fn inspect_installed_package(path: &Path) -> Result<PackageInspection, Strin
         kind,
         middleware_entry,
         has_provider_entry,
-        providers: magpie_string_array(&magpie, "providers"),
+        providers: declared_providers.providers,
+        provider_risks: declared_providers.risks,
+        local_folder_providers: declared_providers.local_folders,
         pages,
         actions,
         panels,
@@ -1614,6 +1620,127 @@ fn dedupe_strings(values: Vec<String>) -> Vec<String> {
         .into_iter()
         .filter(|value| seen.insert(value.clone()))
         .collect()
+}
+
+/// `magpie.providers`, in either of the two shapes Magpie accepts: a plain
+/// string array of provider ids, or an object keyed by provider id whose
+/// values may also declare `risk` and `localFolder`.
+#[derive(Default)]
+struct DeclaredProviders {
+    providers: Vec<String>,
+    risks: BTreeMap<String, ProviderRiskManifest>,
+    local_folders: Vec<String>,
+}
+
+fn parse_declared_providers(magpie: &Value) -> DeclaredProviders {
+    match magpie.get("providers") {
+        Some(Value::Array(entries)) => DeclaredProviders {
+            providers: entries
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+                .collect(),
+            ..DeclaredProviders::default()
+        },
+        Some(Value::Object(entries)) => {
+            let mut providers = Vec::new();
+            let mut risks = BTreeMap::new();
+            let mut local_folders = Vec::new();
+            for (raw_id, raw_manifest) in entries {
+                let id = raw_id.trim();
+                if id.is_empty() {
+                    continue;
+                }
+                providers.push(id.to_string());
+                if let Some(risk) = raw_manifest
+                    .get("risk")
+                    .and_then(provider_risk_manifest)
+                {
+                    risks.insert(id.to_string(), risk);
+                }
+                if raw_manifest.get("localFolder") == Some(&Value::Bool(true))
+                    && !local_folders.iter().any(|existing| existing == id)
+                {
+                    local_folders.push(id.to_string());
+                }
+            }
+            DeclaredProviders {
+                providers: dedupe_strings(providers),
+                risks,
+                local_folders,
+            }
+        }
+        _ => DeclaredProviders::default(),
+    }
+}
+
+/// Longest note a `magpie.providers.<id>.risk` string may carry, matching
+/// Magpie's `RiskNoteMax`.
+const PROVIDER_RISK_NOTE_MAX: usize = 300;
+
+/// `magpie.providers.<id>.risk`, as Magpie's `risk.go` reads it: `true` says
+/// the vendor may suspend or ban accounts in the tool's own words
+/// (`note: None`); a non-empty string is the author's one-line note, its
+/// whitespace runs collapsed and its characters capped at 300 with an
+/// ellipsis. A note with control or format characters (a bidi override would
+/// make it read as other text) still warns, without the note. `false`, empty
+/// strings and other types declare nothing.
+fn provider_risk_manifest(risk: &Value) -> Option<ProviderRiskManifest> {
+    match risk {
+        Value::Bool(true) => Some(ProviderRiskManifest { note: None }),
+        Value::String(text) => {
+            let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            if collapsed.is_empty() {
+                return None;
+            }
+            if collapsed
+                .chars()
+                .any(|character| character.is_control() || is_unicode_format_char(character))
+            {
+                return Some(ProviderRiskManifest { note: None });
+            }
+            let chars: Vec<char> = collapsed.chars().collect();
+            let note = if chars.len() > PROVIDER_RISK_NOTE_MAX {
+                let cut: String = chars[..PROVIDER_RISK_NOTE_MAX - 1].iter().collect();
+                format!("{}…", cut.trim_end())
+            } else {
+                collapsed
+            };
+            Some(ProviderRiskManifest { note: Some(note) })
+        }
+        _ => None,
+    }
+}
+
+/// Unicode general category `Cf` (format characters), matching Magpie's
+/// `unicode.Is(unicode.Cf, r)` check.
+fn is_unicode_format_char(character: char) -> bool {
+    matches!(
+        character as u32,
+        0x00AD
+            | 0x0600..=0x0605
+            | 0x061C
+            | 0x06DD
+            | 0x070F
+            | 0x0890..=0x0891
+            | 0x08E2
+            | 0x180E
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x2064
+            | 0x2066..=0x206F
+            | 0xFEFF
+            | 0xFFF9..=0xFFFB
+            | 0x110BD
+            | 0x110CD
+            | 0x13430..=0x13455
+            | 0x1BCA0..=0x1BCA3
+            | 0x1D173..=0x1D17A
+            | 0xE0001
+            | 0xE0020..=0xE007F
+    )
 }
 
 fn magpie_summary(magpie: &Value) -> BTreeMap<String, String> {
@@ -3874,6 +4001,8 @@ fn record_from_inspection(
         middleware_entry: inspection.middleware_entry,
         has_provider_entry: inspection.has_provider_entry,
         providers: inspection.providers,
+        provider_risks: inspection.provider_risks,
+        local_folder_providers: inspection.local_folder_providers,
         pages: inspection.pages,
         actions: inspection.actions,
         panels: inspection.panels,
@@ -4652,6 +4781,8 @@ pub fn refresh_installed_plugins(
                     middleware_entry: inspection.middleware_entry,
                     has_provider_entry: inspection.has_provider_entry,
                     providers: inspection.providers,
+                    provider_risks: inspection.provider_risks,
+                    local_folder_providers: inspection.local_folder_providers,
                     pages: inspection.pages,
                     actions: inspection.actions,
                     panels: inspection.panels,
@@ -8820,5 +8951,129 @@ mod tests {
             "refresh without new sources keeps approval"
         );
         assert!(refreshed.page_policy.allow_same_origin);
+    }
+
+    #[test]
+    fn magpie_providers_accept_both_array_and_object_forms() {
+        let root = tempfile::tempdir().unwrap();
+
+        let array_plugin = root.path().join("array-providers");
+        write_package(
+            &array_plugin,
+            r#"{"name":"array-providers","main":"index.js","magpie":{"providers":["demo"," other ",""]}}"#,
+        );
+        fs::write(array_plugin.join("index.js"), "export default {}").unwrap();
+        let inspection = inspect_installed_package(&array_plugin).unwrap();
+        assert_eq!(inspection.providers, vec!["demo", "other"]);
+        assert!(inspection.provider_risks.is_empty());
+        assert!(inspection.local_folder_providers.is_empty());
+
+        let object_plugin = root.path().join("object-providers");
+        write_package(
+            &object_plugin,
+            r#"{
+                "name": "object-providers",
+                "main": "index.js",
+                "magpie": {
+                    "providers": {
+                        "alpha": { "risk": true, "localFolder": true },
+                        "beta": { "risk": "Use at your own risk", "localFolder": "true" },
+                        "gamma": { "risk": false, "localFolder": false },
+                        "delta": { "risk": "", "localFolder": 1 },
+                        "epsilon": { "risk": "  first\n\nsecond   line  " }
+                    }
+                }
+            }"#,
+        );
+        fs::write(object_plugin.join("index.js"), "export default {}").unwrap();
+        let inspection = inspect_installed_package(&object_plugin).unwrap();
+        assert_eq!(
+            inspection.providers,
+            vec!["alpha", "beta", "gamma", "delta", "epsilon"]
+        );
+        assert_eq!(
+            inspection.provider_risks.get("alpha"),
+            Some(&ProviderRiskManifest { note: None })
+        );
+        assert_eq!(
+            inspection.provider_risks.get("beta"),
+            Some(&ProviderRiskManifest {
+                note: Some("Use at your own risk".to_string()),
+            })
+        );
+        assert!(!inspection.provider_risks.contains_key("gamma"));
+        assert!(!inspection.provider_risks.contains_key("delta"));
+        assert_eq!(
+            inspection.provider_risks.get("epsilon"),
+            Some(&ProviderRiskManifest {
+                note: Some("first second line".to_string()),
+            })
+        );
+        assert_eq!(inspection.local_folder_providers, vec!["alpha"]);
+
+        let record = record_from_inspection(
+            "object-id".to_string(),
+            "object-providers".to_string(),
+            "local",
+            None,
+            object_plugin.to_string_lossy().to_string(),
+            inspection.clone(),
+        );
+        assert_eq!(record.provider_risks, inspection.provider_risks);
+        assert_eq!(record.local_folder_providers, vec!["alpha"]);
+    }
+
+    #[test]
+    fn provider_risk_notes_degrade_on_control_chars_and_truncate_at_300() {
+        assert_eq!(
+            provider_risk_manifest(&Value::Bool(true)),
+            Some(ProviderRiskManifest { note: None })
+        );
+        assert_eq!(provider_risk_manifest(&Value::Bool(false)), None);
+        assert_eq!(provider_risk_manifest(&Value::String(String::new())), None);
+        assert_eq!(
+            provider_risk_manifest(&Value::String("   \n\t ".to_string())),
+            None
+        );
+        assert_eq!(provider_risk_manifest(&Value::Number(1.into())), None);
+
+        // Control and format characters (bidi overrides, zero-width) keep the
+        // warning but drop the plugin's note.
+        assert_eq!(
+            provider_risk_manifest(&Value::String("bad\u{0007}bell".to_string())),
+            Some(ProviderRiskManifest { note: None })
+        );
+        assert_eq!(
+            provider_risk_manifest(&Value::String("rtl \u{202E}override".to_string())),
+            Some(ProviderRiskManifest { note: None })
+        );
+        assert_eq!(
+            provider_risk_manifest(&Value::String("zero\u{200B}width".to_string())),
+            Some(ProviderRiskManifest { note: None })
+        );
+
+        let short = provider_risk_manifest(&Value::String("  safe note  ".to_string()));
+        assert_eq!(
+            short,
+            Some(ProviderRiskManifest {
+                note: Some("safe note".to_string()),
+            })
+        );
+
+        let long = "标".repeat(400);
+        let Some(ProviderRiskManifest { note: Some(note) }) =
+            provider_risk_manifest(&Value::String(long))
+        else {
+            panic!("a long note keeps a truncated note");
+        };
+        assert_eq!(note.chars().count(), PROVIDER_RISK_NOTE_MAX);
+        assert!(note.ends_with('…'));
+
+        // Exactly at the limit is kept as is.
+        let exact = "a".repeat(PROVIDER_RISK_NOTE_MAX);
+        assert_eq!(
+            provider_risk_manifest(&Value::String(exact.clone())),
+            Some(ProviderRiskManifest { note: Some(exact) })
+        );
     }
 }

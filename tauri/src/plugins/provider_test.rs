@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use futures_util::StreamExt;
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use crate::host::State;
 
 use crate::coding::open_code::models_api::{
@@ -24,7 +24,8 @@ use crate::coding::open_code::models_api::{
 };
 use crate::coding::proxy_gateway::transformer::AiProtocol;
 use crate::plugins::gateway_bridge::{
-    self, model_supports_chat, PluginAccountStrategy, PluginProviderRef,
+    self, model_supports_chat, model_supports_embedding, model_supports_rerank,
+    PluginAccountStrategy, PluginModelInfo, PluginProviderRef,
 };
 use crate::plugins::test_runs::{append_test_run, TestRunRecord, TestRunRequest, TestRunResponse};
 use crate::plugins::PluginManagerState;
@@ -62,6 +63,34 @@ pub struct PluginProviderModelTestResult {
     pub error: Option<String>,
 }
 
+/// Which wire probe fits one plugin model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProbeCapability {
+    Chat,
+    Embedding,
+    Rerank,
+}
+
+/// Pick the probe shape for one model. An explicit `serves` declaration wins;
+/// otherwise chat models keep their historical probe and pure retrieval models
+/// fall back to their embedding / rerank capability.
+fn probe_capability(model: &PluginModelInfo) -> Option<ProbeCapability> {
+    match model.serves.trim().to_ascii_lowercase().as_str() {
+        "embedding" => return Some(ProbeCapability::Embedding),
+        "rerank" => return Some(ProbeCapability::Rerank),
+        _ => {}
+    }
+    if model_supports_chat(model) {
+        Some(ProbeCapability::Chat)
+    } else if model_supports_rerank(model) {
+        Some(ProbeCapability::Rerank)
+    } else if model_supports_embedding(model) {
+        Some(ProbeCapability::Embedding)
+    } else {
+        None
+    }
+}
+
 /// Test one model of a plugin provider through its Bun host transport.
 ///
 /// Invalid input (unknown provider/model, non-chat model) returns `Err`; a
@@ -94,9 +123,9 @@ pub async fn test_plugin_provider_model(
         .ok_or_else(|| {
             format!("Plugin provider '{provider_id}' does not offer model '{model_id}'")
         })?;
-    if !model_supports_chat(model) {
-        return Err(format!("Model '{model_id}' does not declare text output"));
-    }
+    let capability = probe_capability(model).ok_or_else(|| {
+        format!("Model '{model_id}' does not declare chat, embedding or rerank capability")
+    })?;
 
     let reference = PluginProviderRef {
         plugin_spec: row.spec.clone(),
@@ -148,7 +177,12 @@ pub async fn test_plugin_provider_model(
         config_value_mode: None,
         vision_probe: false,
     };
-    let (url, mut body) = build_probe_request(&request, &upstream_model_id)?;
+    let (url, mut body) = build_probe_request_for_capability(
+        capability,
+        &request,
+        &endpoint.base_url,
+        &upstream_model_id,
+    )?;
     let overlays = match crate::plugins::store::get_provider_request_overlays(
         manager.db(),
         &provider_id,
@@ -286,6 +320,77 @@ fn build_probe_request(
     let url = build_connectivity_url(&request.npm, &request.base_url, model_id, None, false, None);
     let body = build_default_body(request, model_id, None);
     Ok((url, body))
+}
+
+/// Build the minimal probe request for the model's capability.
+fn build_probe_request_for_capability(
+    capability: ProbeCapability,
+    request: &ConnectivityTestRequest,
+    base_url: &str,
+    model_id: &str,
+) -> Result<(String, Value), String> {
+    match capability {
+        ProbeCapability::Chat => build_probe_request(request, model_id),
+        ProbeCapability::Embedding => {
+            let url = build_plugin_serves_url(base_url, "/v1/embeddings")?;
+            let body = json!({
+                "model": model_id,
+                "input": "ping",
+            });
+            Ok((url, body))
+        }
+        ProbeCapability::Rerank => {
+            let url = build_plugin_serves_url(base_url, "/v1/rerank")?;
+            let body = json!({
+                "model": model_id,
+                "query": "ping",
+                "documents": ["ping"],
+            });
+            Ok((url, body))
+        }
+    }
+}
+
+/// A plugin provider's base URL is its final API root (for example `.../v1`),
+/// so a default non-chat path's leading `/v1` version segment is dropped
+/// before joining it, matching the gateway's `build_plugin_non_chat_url`.
+fn plugin_relative_non_chat_path(path: &str) -> &str {
+    if path == "/v1" {
+        return "";
+    }
+    match path.strip_prefix("/v1") {
+        Some(rest) if rest.starts_with('/') => rest,
+        _ => path,
+    }
+}
+
+fn build_plugin_serves_url(base_url: &str, default_path: &str) -> Result<String, String> {
+    let trimmed = base_url.trim();
+    if trimmed.is_empty() {
+        return Err("Plugin provider base URL is empty".to_string());
+    }
+    let mut url = reqwest::Url::parse(trimmed)
+        .map_err(|error| format!("Invalid plugin upstream base URL '{trimmed}': {error}"))?;
+    let base_path = url.path().trim_end_matches('/').to_string();
+    let relative_path = plugin_relative_non_chat_path(default_path);
+    let already_ends_with_relative = relative_path.len() > 1
+        && relative_path.starts_with('/')
+        && base_path
+            .to_ascii_lowercase()
+            .ends_with(&relative_path.to_ascii_lowercase());
+    if !already_ends_with_relative {
+        let mut combined_path = String::with_capacity(base_path.len() + relative_path.len());
+        combined_path.push_str(&base_path);
+        combined_path.push_str(relative_path);
+        if combined_path.is_empty() {
+            combined_path.push('/');
+        }
+        if !combined_path.starts_with('/') {
+            combined_path.insert(0, '/');
+        }
+        url.set_path(&combined_path);
+    }
+    Ok(url.to_string())
 }
 
 /// Minimal headers the plugin fetch needs. Credentials are added by the host;
@@ -597,5 +702,130 @@ mod tests {
         let message = probe_error_message(502, b"<html>Bad Gateway</html>");
         assert!(message.starts_with("API error: 502: "));
         assert!(message.contains("Bad Gateway"));
+    }
+
+    fn plugin_model_with(
+        id: &str,
+        serves: &str,
+        outputs_said: bool,
+        outputs: &[&str],
+    ) -> PluginModelInfo {
+        PluginModelInfo {
+            id: id.to_string(),
+            name: id.to_string(),
+            serves: serves.to_string(),
+            outputs: outputs.iter().map(|output| output.to_string()).collect(),
+            outputs_said,
+            ..PluginModelInfo::default()
+        }
+    }
+
+    #[test]
+    fn probe_capability_uses_serves_then_falls_back_to_model_capabilities() {
+        assert_eq!(
+            probe_capability(&plugin_model_with("chat", "", false, &[])),
+            Some(ProbeCapability::Chat)
+        );
+        assert_eq!(
+            probe_capability(&plugin_model_with("embed", "embedding", false, &[])),
+            Some(ProbeCapability::Embedding)
+        );
+        assert_eq!(
+            probe_capability(&plugin_model_with("rank", "rerank", false, &[])),
+            Some(ProbeCapability::Rerank)
+        );
+        // A pure retrieval model that declared no text output probes embeddings.
+        assert_eq!(
+            probe_capability(&plugin_model_with("retrieval-1", "", true, &[])),
+            Some(ProbeCapability::Embedding)
+        );
+        // An image-only model has no supported probe shape.
+        assert_eq!(
+            probe_capability(&plugin_model_with("image-1", "", true, &["image"])),
+            None
+        );
+    }
+
+    #[test]
+    fn builds_embedding_probe_url_and_body_with_version_dedupe() {
+        let request = probe_request("@ai-sdk/openai-compatible");
+        let (url, body) = build_probe_request_for_capability(
+            ProbeCapability::Embedding,
+            &request,
+            "https://example.test/v1",
+            "vendor-embed",
+        )
+        .expect("embedding probe");
+        // The plugin base URL is the final API root: an existing `/v1` is kept
+        // once, never appended a second time.
+        assert_eq!(url, "https://example.test/v1/embeddings");
+        assert_eq!(
+            body,
+            json!({ "model": "vendor-embed", "input": "ping" })
+        );
+
+        let (url, _) = build_probe_request_for_capability(
+            ProbeCapability::Embedding,
+            &request,
+            "https://example.test/api/v2/",
+            "vendor-embed",
+        )
+        .expect("embedding probe");
+        assert_eq!(url, "https://example.test/api/v2/embeddings");
+
+        // The plugin base URL is the final API root even without a version.
+        let (url, _) = build_probe_request_for_capability(
+            ProbeCapability::Embedding,
+            &request,
+            "https://example.test",
+            "vendor-embed",
+        )
+        .expect("embedding probe");
+        assert_eq!(url, "https://example.test/embeddings");
+
+        // A base URL that is already the endpoint is not appended twice.
+        let (url, _) = build_probe_request_for_capability(
+            ProbeCapability::Embedding,
+            &request,
+            "https://example.test/v1/embeddings",
+            "vendor-embed",
+        )
+        .expect("embedding probe");
+        assert_eq!(url, "https://example.test/v1/embeddings");
+    }
+
+    #[test]
+    fn builds_rerank_probe_url_and_body_with_version_dedupe() {
+        let request = probe_request("@ai-sdk/openai-compatible");
+        let (url, body) = build_probe_request_for_capability(
+            ProbeCapability::Rerank,
+            &request,
+            "https://example.test/v1",
+            "vendor-rerank",
+        )
+        .expect("rerank probe");
+        assert_eq!(url, "https://example.test/v1/rerank");
+        assert_eq!(
+            body,
+            json!({
+                "model": "vendor-rerank",
+                "query": "ping",
+                "documents": ["ping"]
+            })
+        );
+    }
+
+    #[test]
+    fn embedding_probe_does_not_require_an_npm_package() {
+        let request = probe_request("");
+        let (url, body) = build_probe_request_for_capability(
+            ProbeCapability::Embedding,
+            &request,
+            "https://example.test/v2",
+            "vendor-embed",
+        )
+        .expect("embedding probe");
+        assert_eq!(url, "https://example.test/v2/embeddings");
+        assert_eq!(body["model"], "vendor-embed");
     }
 }

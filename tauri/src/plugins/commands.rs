@@ -107,6 +107,7 @@ fn attach_provider_option_values(db: &SqliteDbState, listing: Value) -> Result<V
 /// so they must be merged in here for every provider list response.
 fn attach_provider_settings(db: &SqliteDbState, listing: Value) -> Result<Value, String> {
     let switches = store::resolve_provider_auto_checkin(db)?;
+    let installed_records = store::list_installed_plugins(db)?;
     let settings = store::get_plugin_settings(db)?;
     let strategies = settings.provider_account_strategy;
     let provider_tags = settings.provider_tags;
@@ -176,6 +177,27 @@ fn attach_provider_settings(db: &SqliteDbState, listing: Value) -> Result<Value,
                     "transformOptions".to_string(),
                     serde_json::to_value(&transform_options)
                         .unwrap_or_else(|_| empty_json_object()),
+                );
+                let row_spec = object
+                    .get("spec")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let metadata = gateway_bridge::provider_installed_metadata(
+                    &installed_records,
+                    &provider_id,
+                    row_spec.as_deref(),
+                );
+                object.insert("risk".to_string(), Value::Bool(metadata.risk));
+                object.insert(
+                    "riskNote".to_string(),
+                    metadata
+                        .risk_note
+                        .map(Value::String)
+                        .unwrap_or(Value::Null),
+                );
+                object.insert(
+                    "localFolder".to_string(),
+                    Value::Bool(metadata.local_folder),
                 );
             }
             row
@@ -1583,12 +1605,13 @@ async fn open_panel_session(
         .and_then(|name| name.to_str())
         .ok_or_else(|| format!("'{}' has no usable file name", entry.display()))?;
     let url = page_bridge::page_session_url(manager.page_server(), &token, entry_name).await?;
+    let runtime_options = page_bridge::effective_runtime_options_for_plugin(manager.db(), &record);
     Ok(PluginPageSession {
         plugin_id: record.id,
         page_id: panel.id.clone(),
         url,
         service_url: None,
-        options: record.options,
+        options: runtime_options,
         permissions: record.permissions,
         keep_alive: false,
         allow_same_origin: policy.allow_same_origin,
@@ -4108,6 +4131,66 @@ mod tests {
         assert_eq!(rows[0]["accountStrategy"], "priority");
         assert_eq!(rows[1]["accountStrategy"], "round_robin");
         assert_eq!(rows[2]["accountStrategy"], "round_robin");
+    }
+
+    #[test]
+    fn provider_listing_carries_risk_note_and_local_folder_metadata() {
+        use crate::plugins::types::ProviderRiskManifest;
+
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        store::upsert_installed_plugin(
+            &db,
+            &InstalledPluginRecord {
+                id: "plugin-a".to_string(),
+                spec: "magpie-plugin-a".to_string(),
+                enabled: true,
+                providers: vec![
+                    "risky".to_string(),
+                    "quiet".to_string(),
+                    "local-cli".to_string(),
+                ],
+                provider_risks: std::collections::BTreeMap::from([
+                    (
+                        "risky".to_string(),
+                        ProviderRiskManifest {
+                            note: Some("Account may be suspended".to_string()),
+                        },
+                    ),
+                    (
+                        "quiet".to_string(),
+                        ProviderRiskManifest { note: None },
+                    ),
+                ]),
+                local_folder_providers: vec!["local-cli".to_string()],
+                ..InstalledPluginRecord::default()
+            },
+        )
+        .unwrap();
+
+        let merged = attach_provider_settings(
+            &db,
+            json!([
+                { "id": "risky", "spec": "magpie-plugin-a" },
+                { "id": "quiet", "spec": "magpie-plugin-a" },
+                { "id": "local-cli", "spec": "magpie-plugin-a" },
+                { "id": "unknown", "spec": "other-plugin" },
+                "not-an-object",
+            ]),
+        )
+        .unwrap();
+        let rows = merged.as_array().unwrap();
+        assert_eq!(rows[0]["risk"], true);
+        assert_eq!(rows[0]["riskNote"], "Account may be suspended");
+        assert_eq!(rows[0]["localFolder"], false);
+        assert_eq!(rows[1]["risk"], true);
+        assert_eq!(rows[1]["riskNote"], Value::Null);
+        assert_eq!(rows[2]["risk"], false);
+        assert_eq!(rows[2]["riskNote"], Value::Null);
+        assert_eq!(rows[2]["localFolder"], true);
+        assert_eq!(rows[3]["risk"], false);
+        assert_eq!(rows[3]["riskNote"], Value::Null);
+        assert_eq!(rows[3]["localFolder"], false);
+        assert_eq!(rows[4], json!("not-an-object"));
     }
 
     #[test]

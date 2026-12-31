@@ -7,7 +7,11 @@ import {
   type PluginProviderModel,
   type PluginProviderRow,
 } from '@/services';
-import { formatPluginError, pluginModelSupportsChat } from '../utils/pluginFormatters';
+import {
+  formatPluginError,
+  pluginModelKindForTest,
+  pluginModelSupportsTest,
+} from '../utils/pluginFormatters';
 import styles from './CustomChannelModals.module.less';
 
 interface PluginProviderTestModalProps {
@@ -22,7 +26,7 @@ interface ModelTestState {
   error?: string;
 }
 
-/** Batch connectivity tests for the chat-capable models of one plugin channel. */
+/** Batch connectivity tests for the chat, embedding and rerank models of one plugin channel. */
 const PluginProviderTestModal: React.FC<PluginProviderTestModalProps> = ({
   open,
   provider,
@@ -50,7 +54,7 @@ const PluginProviderTestModal: React.FC<PluginProviderTestModalProps> = ({
   }, [open, provider]);
 
   const models = React.useMemo<PluginProviderModel[]>(
-    () => (provider?.models ?? []).filter(pluginModelSupportsChat),
+    () => (provider?.models ?? []).filter(pluginModelSupportsTest),
     [provider?.models],
   );
 
@@ -261,6 +265,7 @@ const PluginProviderTestModal: React.FC<PluginProviderTestModalProps> = ({
               const state = testStates[model.id];
               const displayName = model.name || model.id;
               const showId = Boolean(model.name) && model.name !== model.id;
+              const modelKind = pluginModelKindForTest(model);
               return (
                 <div key={model.id} className={styles.modelTestRow}>
                   <span className={styles.modelTestModelCell}>
@@ -278,6 +283,13 @@ const PluginProviderTestModal: React.FC<PluginProviderTestModalProps> = ({
                       {showId ? (
                         <span className={styles.modelTestIdInline} title={model.id}>
                           ({model.id})
+                        </span>
+                      ) : null}
+                      {modelKind === 'embedding' || modelKind === 'rerank' ? (
+                        <span className={styles.modelTestKindTag}>
+                          {modelKind === 'embedding'
+                            ? t('plugins.routes.modelType.embedding')
+                            : t('plugins.routes.modelType.rerank')}
                         </span>
                       ) : null}
                     </span>

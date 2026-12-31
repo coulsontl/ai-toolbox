@@ -71,6 +71,27 @@ export const sourceCanSearch = (source: Pick<PluginSearchSourceView, 'searches'>
 export const sourceCanFetch = (source: Pick<PluginSearchSourceView, 'reads'>): boolean =>
   source.reads;
 
+/**
+ * Whether a source truly takes no API key (`noKey`). The UI hides key and
+ * URL inputs for these sources and shows a compact keyless badge instead.
+ */
+export const sourceIsKeyless = (
+  source: Pick<PluginSearchSourceView, 'noKey'>,
+): boolean => source.noKey === true;
+
+/**
+ * Whether a source is ready without any API key: `noKey` shares
+ * `keyOptional`'s ready-without-a-key semantics in the backend.
+ */
+export const sourceReadyWithoutKey = (
+  source: Pick<PluginSearchSourceView, 'keyOptional' | 'noKey'>,
+): boolean => source.noKey === true || source.keyOptional === true;
+
+/** Whether the UI should ask the user for an API key for this source. */
+export const sourceNeedsKey = (
+  source: Pick<PluginSearchSourceView, 'keyOptional' | 'noKey'>,
+): boolean => !sourceReadyWithoutKey(source);
+
 /** Capability badges shown for one source row, in display order. */
 export const getSourceCapabilities = (
   source: Pick<PluginSearchSourceView, 'searches' | 'reads' | 'readPriority'>,

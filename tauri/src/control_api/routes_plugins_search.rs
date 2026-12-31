@@ -1610,6 +1610,7 @@ mod tests {
                 searches: true,
                 read_priority: false,
                 key_optional: false,
+                no_key: false,
                 need_url: false,
                 keys_url: String::new(),
                 provider_id: String::new(),

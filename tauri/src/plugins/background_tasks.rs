@@ -178,6 +178,64 @@ async fn maybe_auto_update_plugins(manager: &PluginManagerState, app: Option<&Ap
     }
 }
 
+/// What a background renewal result means for the `signed-out` hook notice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeepSignedInAction {
+    None,
+    Notified,
+    Cleared,
+}
+
+/// Whether a renewal error text says the account must sign in again (expired,
+/// revoked or rejected token) rather than a transient failure.
+fn sign_in_error_means_expired(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    [
+        "expired",
+        "revoked",
+        "invalid_grant",
+        "invalid_token",
+        "unauthorized",
+        "sign in again",
+        "signed out",
+        "not signed in",
+        "login required",
+        "re-authenticate",
+        "reauthenticate",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// Map one `keepSignedIn` reply onto the hook notice action.
+fn keep_signed_in_action(result: &Result<Value, String>) -> KeepSignedInAction {
+    match result {
+        Ok(value) => {
+            let renewed = value
+                .get("renewed")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if renewed {
+                return KeepSignedInAction::Cleared;
+            }
+            let gone = value.get("gone").and_then(Value::as_bool).unwrap_or(false);
+            let error = value.get("error").and_then(Value::as_str).unwrap_or("");
+            if gone || sign_in_error_means_expired(error) {
+                KeepSignedInAction::Notified
+            } else {
+                KeepSignedInAction::None
+            }
+        }
+        Err(error) => {
+            if sign_in_error_means_expired(error) {
+                KeepSignedInAction::Notified
+            } else {
+                KeepSignedInAction::None
+            }
+        }
+    }
+}
+
 /// Whether a failed background market refresh is still inside its backoff
 /// window.
 fn market_refresh_backoff_active(
@@ -529,7 +587,21 @@ async fn refresh_due_accounts(
         });
         // The host honours `auth.keepAlive !== false` and does nothing when the
         // token is not actually due for the plugin's own lead window.
-        match manager.host().keep_signed_in(params).await {
+        let renewal = manager.host().keep_signed_in(params).await;
+        match keep_signed_in_action(&renewal) {
+            KeepSignedInAction::Cleared => gateway_bridge::clear_sign_in_notified_for_account(
+                manager,
+                &account.provider,
+                &account.account,
+            ),
+            KeepSignedInAction::Notified => gateway_bridge::notify_sign_in_expired_for_account(
+                manager,
+                &account.provider,
+                &account.account,
+            ),
+            KeepSignedInAction::None => {}
+        }
+        match renewal {
             Ok(value) => log::debug!(
                 "plugin background pass renewed {}: {}",
                 account.account,
@@ -923,6 +995,108 @@ mod tests {
 
         account.expires_at = Some(now_ms + 60 * 60 * 1000);
         assert!(!refresh_due(&account, now_ms, 30 * 60 * 1000));
+    }
+
+    #[test]
+    fn background_renewal_outcomes_map_to_sign_in_notices() {
+        assert_eq!(
+            keep_signed_in_action(&Ok(json!({ "due": false, "renewed": false }))),
+            KeepSignedInAction::None
+        );
+        assert_eq!(
+            keep_signed_in_action(&Ok(json!({ "due": true, "renewed": true }))),
+            KeepSignedInAction::Cleared
+        );
+        assert_eq!(
+            keep_signed_in_action(&Ok(json!({
+                "due": true,
+                "renewed": false,
+                "gone": true,
+                "error": "the vendor refused the refresh"
+            }))),
+            KeepSignedInAction::Notified
+        );
+        assert_eq!(
+            keep_signed_in_action(&Ok(json!({
+                "due": true,
+                "renewed": false,
+                "gone": false,
+                "error": "refresh token revoked"
+            }))),
+            KeepSignedInAction::Notified
+        );
+        assert_eq!(
+            keep_signed_in_action(&Ok(json!({
+                "due": true,
+                "renewed": false,
+                "gone": false,
+                "error": "request timed out"
+            }))),
+            KeepSignedInAction::None
+        );
+        assert_eq!(
+            keep_signed_in_action(&Err("invalid_grant: token expired".to_string())),
+            KeepSignedInAction::Notified
+        );
+        assert_eq!(
+            keep_signed_in_action(&Err("connection refused".to_string())),
+            KeepSignedInAction::None
+        );
+        assert_eq!(
+            keep_signed_in_action(&Err("not signed in".to_string())),
+            KeepSignedInAction::Notified
+        );
+        assert!(sign_in_error_means_expired(
+            "Token has EXPIRED, sign in again"
+        ));
+        assert!(!sign_in_error_means_expired("dns lookup failed"));
+    }
+
+    #[test]
+    fn background_renewal_notice_is_deduplicated_and_cleared_on_success() {
+        use crate::plugins::gateway_bridge;
+        use crate::plugins::types::{InstalledPluginRecord, PluginContributions};
+
+        let root = tempfile::tempdir().unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        store::upsert_installed_plugin(
+            &db,
+            &InstalledPluginRecord {
+                id: "hooks-plugin".to_string(),
+                spec: "hooks-plugin".to_string(),
+                enabled: true,
+                contributions: PluginContributions {
+                    has_hooks: true,
+                    hooks_entry: "index.hooks.js".to_string(),
+                    ..Default::default()
+                },
+                ..InstalledPluginRecord::default()
+            },
+        )
+        .unwrap();
+        let manager = PluginManager::new(db, root.path().to_path_buf());
+
+        // A failed pass whose vendor rejected the sign-in asks for a notice.
+        let action = keep_signed_in_action(&Ok(json!({
+            "due": true,
+            "renewed": false,
+            "gone": true,
+            "error": "expired"
+        })));
+        assert_eq!(action, KeepSignedInAction::Notified);
+        let first = gateway_bridge::take_sign_in_expired_notice(&manager, "demo", "demo#2")
+            .expect("first notice");
+        assert_eq!(first["provider"], "demo");
+        assert_eq!(first["account"], "demo#2");
+        assert_eq!(first["state"], "signed-out");
+        // A second failed pass for the same account is deduplicated.
+        assert!(gateway_bridge::take_sign_in_expired_notice(&manager, "demo", "demo#2").is_none());
+
+        // A successful renewal clears the marker so a later expiry notifies again.
+        let action = keep_signed_in_action(&Ok(json!({ "due": true, "renewed": true })));
+        assert_eq!(action, KeepSignedInAction::Cleared);
+        gateway_bridge::clear_sign_in_notified_for_account(&manager, "demo", "demo#2");
+        assert!(gateway_bridge::take_sign_in_expired_notice(&manager, "demo", "demo#2").is_some());
     }
 
     #[test]

@@ -19,7 +19,7 @@ pub mod url_guard;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use super::bun_host::{PluginReadReply, PluginSearchReply};
+use super::bun_host::{PluginReadReply, PluginSearchReply, PluginSearchSet};
 use super::gateway_bridge;
 use super::store;
 use super::types::InstalledPluginRecord;
@@ -100,12 +100,24 @@ pub(crate) fn default_source_modes(declared: &[String]) -> Vec<String> {
 /// plugin's `readPriority` / `searches` flags. Their `order` is appended after
 /// the highest saved order so a newly installed plugin never jumps ahead of an
 /// existing arrangement.
+///
+/// A source with `noKey: true` (`key: false` in the hook) shares
+/// `keyOptional`'s ready-without-a-Key semantics; `no_key` stays separate so
+/// the UI can hide its Key / URL inputs.
 pub async fn discover_sources(
     manager: &PluginManagerState,
     config: &PluginSearchConfig,
 ) -> Result<Vec<SearchSource>, String> {
     let sets = manager.host().list_searches().await?;
     let records = store::list_installed_plugins(manager.db())?;
+    Ok(discover_sources_from(&sets, &records, config))
+}
+
+fn discover_sources_from(
+    sets: &[PluginSearchSet],
+    records: &[InstalledPluginRecord],
+    config: &PluginSearchConfig,
+) -> Vec<SearchSource> {
     let by_spec: HashMap<&str, &InstalledPluginRecord> = records
         .iter()
         .map(|record| (record.spec.as_str(), record))
@@ -125,7 +137,7 @@ pub async fn discover_sources(
     let mut seen_keys: HashSet<String> = HashSet::new();
     let mut sources = Vec::new();
 
-    for set in &sets {
+    for set in sets {
         let record = by_spec.get(set.spec.as_str()).copied();
         let plugin_id = record
             .map(|record| record.id.clone())
@@ -169,7 +181,8 @@ pub async fn discover_sources(
                 reads: search.reads,
                 searches: search.searches,
                 read_priority: search.read_priority,
-                key_optional: search.key_optional,
+                key_optional: search.key_optional || search.no_key,
+                no_key: search.no_key,
                 need_url: search.need_url,
                 keys_url: search.keys_url.clone(),
                 provider_id: search.auth.clone(),
@@ -186,7 +199,7 @@ pub async fn discover_sources(
     // Display / routing order: ascending `order`, ties keep discovery order
     // (stable sort).
     sources.sort_by_key(|source| source.order);
-    Ok(sources)
+    sources
 }
 
 fn format_refused(status: u16, error: &str) -> String {
@@ -304,7 +317,8 @@ impl SearchBackend for HostSearchBackend {
 
 #[cfg(test)]
 mod tests {
-    use super::default_source_modes;
+    use super::*;
+    use crate::plugins::bun_host::{PluginSearchDef, PluginSearchSet};
 
     #[test]
     fn default_source_modes_filter_declared_modes_and_fallback_to_all() {
@@ -320,5 +334,63 @@ mod tests {
             default_source_modes(&["turbo".to_string(), "".to_string()]),
             vec!["fast".to_string(), "balanced".to_string(), "full".to_string()]
         );
+    }
+
+    fn search_def(id: &str, key_optional: bool, no_key: bool) -> PluginSearchDef {
+        PluginSearchDef {
+            id: id.to_string(),
+            name: id.to_string(),
+            keys_url: String::new(),
+            key_optional,
+            no_key,
+            need_url: false,
+            auth: String::new(),
+            searches: true,
+            reads: false,
+            default_fallback_only: false,
+            default_modes: Vec::new(),
+            read_priority: false,
+        }
+    }
+
+    #[test]
+    fn discover_sources_treats_no_key_as_keyless_and_keeps_the_flag() {
+        let sets = vec![PluginSearchSet {
+            spec: "demo".to_string(),
+            searches: vec![
+                search_def("keyless", false, true),
+                search_def("optional", true, false),
+                search_def("keyed", false, false),
+            ],
+        }];
+        let config = PluginSearchConfig::default();
+        let sources = discover_sources_from(&sets, &[], &config);
+        let by_id = |id: &str| {
+            sources
+                .iter()
+                .find(|source| source.search_id == id)
+                .unwrap_or_else(|| panic!("missing source {id}"))
+        };
+
+        let keyless = by_id("keyless");
+        assert!(keyless.no_key, "no_key is preserved for the UI");
+        assert!(
+            keyless.key_optional,
+            "no_key shares key_optional's ready-without-a-key semantics"
+        );
+        let view = PluginSearchSourceView::from(keyless);
+        assert!(view.no_key);
+        assert!(view.key_optional);
+        let value = serde_json::to_value(&view).unwrap();
+        assert_eq!(value["noKey"], true);
+        assert_eq!(value["keyOptional"], true);
+
+        let optional = by_id("optional");
+        assert!(!optional.no_key);
+        assert!(optional.key_optional);
+
+        let keyed = by_id("keyed");
+        assert!(!keyed.no_key);
+        assert!(!keyed.key_optional);
     }
 }

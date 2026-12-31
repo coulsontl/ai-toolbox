@@ -20,6 +20,9 @@ const accountsViewSource = readSource(
 const drawerSource = readSource(
   '../../../../../features/coding/plugins/components/PluginProviderDetailDrawer.tsx',
 );
+const externalLinkConfirmSource = readSource(
+  '../../../../../features/coding/plugins/utils/externalLinkConfirm.ts',
+);
 const checkinPlanEditorSource = readSource(
   '../../../../../features/coding/plugins/components/CheckinPlanEditorModal.tsx',
 );
@@ -84,6 +87,41 @@ test('plugin provider test modal stays above the provider detail drawer', () => 
   const drawerIndex = accountsViewSource.indexOf('<PluginProviderDetailDrawer');
   const modalIndex = accountsViewSource.indexOf('<PluginProviderTestModal');
   assert.ok(drawerIndex >= 0 && modalIndex > drawerIndex);
+});
+
+test('plugin provider test modal includes embedding and rerank models with compact kind tags', () => {
+  assert.match(testModalSource, /\.filter\(pluginModelSupportsTest\)/);
+  assert.match(testModalSource, /const modelKind = pluginModelKindForTest\(model\);/);
+  assert.match(testModalSource, /modelKind === 'embedding' \|\| modelKind === 'rerank'/);
+  assert.match(testModalSource, /t\('plugins\.routes\.modelType\.embedding'\)/);
+  assert.match(testModalSource, /t\('plugins\.routes\.modelType\.rerank'\)/);
+  assert.match(testModalSource, /styles\.modelTestKindTag/);
+  assert.doesNotMatch(testModalSource, /pluginModelSupportsChat/);
+  // The detail drawer's test entry uses the same testable-model gate.
+  assert.match(drawerSource, /some\(pluginModelSupportsTest\)/);
+  assert.doesNotMatch(drawerSource, /pluginModelSupportsChat/);
+});
+
+test('external links show the destination host before opening the external browser', () => {
+  assert.match(externalLinkConfirmSource, /Modal\.confirm\(/);
+  assert.match(externalLinkConfirmSource, /t\('plugins\.externalLink\.leaveNotice'\)/);
+  assert.match(externalLinkConfirmSource, /link\.hostname/);
+  assert.match(externalLinkConfirmSource, /link\.href/);
+  assert.match(externalLinkConfirmSource, /onOk: \(\) => openExternalUrl\(link\.href\)/);
+  assert.doesNotMatch(externalLinkConfirmSource, /dangerouslySetInnerHTML/);
+});
+
+test('provider detail drawer surfaces risk, website and local-folder metadata', () => {
+  assert.match(drawerSource, /const websiteLink = resolveProviderWebsiteUrl\(provider\?\.website\);/);
+  assert.match(drawerSource, /const riskNoticeText = provider\?\.risk === true/);
+  assert.match(
+    drawerSource,
+    /provider\.risk === true \? \(\s*<InlineNotice\s+type="warning"\s+title=\{t\('plugins\.accounts\.risk\.title'\)\}\s+description=\{riskNoticeText\}/,
+  );
+  assert.match(drawerSource, /confirmOpenExternalLink\(websiteLink, t\)/);
+  assert.match(drawerSource, /provider\.localFolder === true/);
+  assert.match(drawerSource, /t\('plugins\.accounts\.localFolderHint'\)/);
+  assert.doesNotMatch(drawerSource, /dangerouslySetInnerHTML/);
 });
 
 test('sibling modals opened from the provider detail drawer also sit above it', () => {

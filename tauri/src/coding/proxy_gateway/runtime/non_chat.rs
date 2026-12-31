@@ -4359,6 +4359,7 @@ async fn route_video_task_request(
     inbound_format: ChannelEndpointFormat,
     task_id: &str,
     auth_key: Option<&AuthenticatedApiKey>,
+    options: &GatewayRequestOptions,
 ) -> DebugHttpResponse {
     let task = match video_tasks::get_video_task(db, task_id) {
         Ok(Some(task)) => task,
@@ -4557,6 +4558,16 @@ async fn route_video_task_request(
             return plugin_failure_response(route, 502, "plugin_provider_unavailable", &message)
         }
     };
+    if !gateway_bridge::is_direct_local_caller(options.peer_ip, &request.headers)
+        && gateway_bridge::is_local_folder_provider(db, &row.id, Some(&row.spec))
+    {
+        return plugin_failure_response(
+            route,
+            403,
+            "local_folder_only",
+            "This plugin channel runs a local folder on this computer and only allows direct local requests.",
+        );
+    }
     let lookup_model = if task.upstream_model.trim().is_empty() {
         task.requested_model.as_str()
     } else {
@@ -4741,6 +4752,7 @@ pub(super) async fn route_plugin_non_chat_request(
                 inbound_format,
                 task_id,
                 auth_key,
+                options,
             )
             .await;
         }
@@ -4825,6 +4837,16 @@ pub(super) async fn route_plugin_non_chat_request(
                 return plugin_failure_response(route, 404, "plugin_provider_not_found", &message)
             }
         };
+        if !gateway_bridge::is_direct_local_caller(options.peer_ip, &request.headers)
+            && gateway_bridge::is_local_folder_provider(db, &row.id, Some(&row.spec))
+        {
+            return plugin_failure_response(
+                route,
+                403,
+                "local_folder_only",
+                "This plugin channel runs a local folder on this computer and only allows direct local requests.",
+            );
+        }
         let target = match gateway_bridge::resolve_plugin_non_chat_target(
             row,
             &inbound.requested_model,
@@ -5045,6 +5067,8 @@ async fn forward_non_chat_model_router(
     options: &GatewayRequestOptions,
 ) -> DebugHttpResponse {
     let requested_model = inbound.requested_model.clone();
+    let direct_local_caller =
+        gateway_bridge::is_direct_local_caller(options.peer_ip, &request.headers);
     let route_record = match model_router::get_model_route_by_model_id(db, &requested_model) {
         Ok(Some(record)) if record.enabled => record,
         // An exact route that exists but is disabled stays authoritative: the
@@ -5187,6 +5211,7 @@ async fn forward_non_chat_model_router(
         return model_router_not_found_response(route, &requested_model);
     }
     let mut skipped_by_health: Vec<String> = Vec::new();
+    let mut skipped_by_local_folder: Vec<String> = Vec::new();
     let mut skipped_by_rate_limit: Vec<String> = Vec::new();
     let mut best_rate_limit_rejection: Option<RateLimitRejection> = None;
     let mut targets = targets;
@@ -5483,6 +5508,20 @@ async fn forward_non_chat_model_router(
                 }
             }
         };
+        if let NonChatEndpoint::Plugin(plugin_endpoint) = &endpoint {
+            if !direct_local_caller
+                && gateway_bridge::is_local_folder_provider(
+                    db,
+                    &plugin_endpoint.target.provider_id,
+                    Some(&plugin_endpoint.target.plugin_spec),
+                )
+            {
+                if !skipped_by_local_folder.contains(&target.provider_id) {
+                    skipped_by_local_folder.push(target.provider_id.clone());
+                }
+                continue;
+            }
+        }
 
         let upstream_model_id = endpoint.upstream_model_id(&target.target_model);
         let prepared = match prepare_non_chat_upstream(
@@ -5689,6 +5728,25 @@ async fn forward_non_chat_model_router(
         && unsupported_endpoint.is_none()
         && local_bad_request.is_none()
         && provider_attempts.is_empty()
+        && !skipped_by_local_folder.is_empty()
+    {
+        let mut response = plugin_failure_response(
+            route,
+            403,
+            "local_folder_only",
+            "This model route only offers local-folder channels, which only allow direct local requests.",
+        );
+        response.requested_model = Some(requested_model);
+        response.attempt_count = total_attempt_count;
+        response.provider_attempt_count = 1;
+        response.failover = false;
+        response.provider_attempts = provider_attempts;
+        return response;
+    }
+    if last_failure_response.is_none()
+        && unsupported_endpoint.is_none()
+        && local_bad_request.is_none()
+        && provider_attempts.is_empty()
         && !skipped_by_rate_limit.is_empty()
     {
         if let Some(rejection) = best_rate_limit_rejection.as_ref() {
@@ -5888,6 +5946,7 @@ async fn route_magpie_video_task_request(
         inbound_format,
         task_id,
         auth_key.as_ref(),
+        options,
     )
     .await;
     // Attribute the request to the key that authenticated it, matching the
@@ -6036,4 +6095,337 @@ pub(super) async fn route_magpie_non_chat_request(
         );
     }
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::upstream::{route_request_with_options, GatewayRequestOptions};
+    use super::*;
+    use crate::coding::proxy_gateway::types::ProxyGatewaySettings;
+    use crate::plugins::custom_channels::{CustomChannelCreateInput, CustomChannelModel};
+    use crate::plugins::gateway_bridge::{PluginModelInfo, PluginProviderRow};
+    use crate::plugins::model_router::{
+        upsert_model_route, ModelRouteTargetInput, PluginModelRouteUpsertInput,
+    };
+    use crate::plugins::types::InstalledPluginRecord;
+
+    fn setup(
+        rows: Vec<PluginProviderRow>,
+    ) -> (tempfile::TempDir, SqliteDbState, GatewayRuntimeContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        db.with_conn(|conn| {
+            crate::db::helpers::db_put(
+                conn,
+                crate::db::schema::DbTable::Settings,
+                "app",
+                &json!({"proxy_mode": "direct"}),
+            )
+        })
+        .unwrap();
+        let manager = crate::plugins::PluginManager::new(db.clone(), dir.path().join("app-data"));
+        manager.gateway().seed_provider_rows_for_test(rows);
+        let settings = ProxyGatewaySettings {
+            request_log_enabled: false,
+            metrics_enabled: false,
+            ..ProxyGatewaySettings::default()
+        };
+        let paths = crate::coding::proxy_gateway::paths::ProxyGatewayPaths::new(dir.path());
+        let context = GatewayRuntimeContext::new(settings, Some(db.clone()), Some(paths))
+            .with_plugin_manager(manager);
+        (dir, db, context)
+    }
+
+    fn local_folder_embedding_row(id: &str, spec: &str) -> PluginProviderRow {
+        PluginProviderRow {
+            id: id.to_string(),
+            spec: spec.to_string(),
+            name: format!("Channel {id}"),
+            api: format!("https://{id}.example/v1"),
+            npm: "@ai-sdk/openai-compatible".to_string(),
+            models: vec![PluginModelInfo {
+                id: "embed-1".to_string(),
+                name: "Embed 1".to_string(),
+                npm: "@ai-sdk/openai-compatible".to_string(),
+                serves: "embedding".to_string(),
+                ..PluginModelInfo::default()
+            }],
+            ..PluginProviderRow::default()
+        }
+    }
+
+    fn insert_local_folder_plugin(db: &SqliteDbState, spec: &str, provider_id: &str) {
+        crate::plugins::store::upsert_installed_plugin(
+            db,
+            &InstalledPluginRecord {
+                id: spec.to_string(),
+                spec: spec.to_string(),
+                package_name: spec.to_string(),
+                display_name: spec.to_string(),
+                version: "1.0.0".to_string(),
+                kind: crate::plugins::types::PluginKind::Provider,
+                enabled: true,
+                source_type: "local".to_string(),
+                has_provider_entry: true,
+                providers: vec![provider_id.to_string()],
+                local_folder_providers: vec![provider_id.to_string()],
+                ..InstalledPluginRecord::default()
+            },
+        )
+        .unwrap();
+    }
+
+    fn remote_request(path: &str, body: &Value) -> DebugHttpRequest {
+        let body = serde_json::to_vec(body).unwrap();
+        DebugHttpRequest {
+            id: 1,
+            method: "POST".to_string(),
+            path: path.to_string(),
+            headers: vec![
+                ("Content-Type".to_string(), "application/json".to_string()),
+                ("Content-Length".to_string(), body.len().to_string()),
+                ("X-Forwarded-For".to_string(), "203.0.113.9".to_string()),
+            ],
+            body,
+        }
+    }
+
+    fn spawn_embedding_upstream() -> String {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut raw = Vec::new();
+            let mut buffer = [0u8; 4096];
+            let mut expected_total: Option<usize> = None;
+            loop {
+                let Ok(read) = stream.read(&mut buffer) else {
+                    break;
+                };
+                if read == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buffer[..read]);
+                if expected_total.is_none() {
+                    if let Some(end) = raw.windows(4).position(|window| window == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&raw[..end]).to_ascii_lowercase();
+                        let length = head
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                (name.trim() == "content-length")
+                                    .then(|| value.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        expected_total = Some(end + 4 + length);
+                    }
+                }
+                if expected_total.is_some_and(|total| raw.len() >= total) {
+                    break;
+                }
+            }
+            let body = r#"{"object":"list","data":[{"object":"embedding","embedding":[0.5],"index":0}],"model":"vendor-embed","usage":{"prompt_tokens":1,"total_tokens":1}}"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(reply.as_bytes());
+            let _ = stream.flush();
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn local_folder_plugin_rejects_forwarded_remote_embeddings_request() {
+        let (_dir, db, context) = setup(vec![local_folder_embedding_row(
+            "local-cli",
+            "local-folder-plugin",
+        )]);
+        insert_local_folder_plugin(&db, "local-folder-plugin", "local-cli");
+
+        let response = route_request_with_options(
+            &remote_request(
+                "/plugin/local-cli/v1/embeddings",
+                &json!({"model": "embed-1", "input": "hello"}),
+            ),
+            &context,
+            &GatewayRequestOptions::default(),
+        )
+        .await;
+        assert_eq!(
+            response.status_code,
+            403,
+            "{}",
+            String::from_utf8_lossy(&response.body)
+        );
+        assert_eq!(
+            response.error_category.as_deref(),
+            Some("local_folder_only")
+        );
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(body["error"], "local_folder_only");
+    }
+
+    #[tokio::test]
+    async fn non_chat_model_router_skips_local_folder_target_and_surfaces_custom_channel() {
+        let upstream_base_url = spawn_embedding_upstream();
+        let (_dir, db, context) = setup(vec![local_folder_embedding_row(
+            "local-cli",
+            "local-folder-plugin",
+        )]);
+        insert_local_folder_plugin(&db, "local-folder-plugin", "local-cli");
+        let custom_channel_id = custom_channels::create_custom_channel(
+            &db,
+            CustomChannelCreateInput {
+                name: "Embeddings".to_string(),
+                protocol: "openai-embeddings".to_string(),
+                base_url: upstream_base_url.clone(),
+                api_key: "sk-embed".to_string(),
+                key_strategy: None,
+                header_overrides: None,
+                body_overrides: None,
+                transform_options: None,
+                endpoints: None,
+                model_protocols: None,
+                tags: None,
+                models: vec![CustomChannelModel {
+                    id: "vendor-embed".to_string(),
+                    name: String::new(),
+                    api_id: "vendor-embed".to_string(),
+                }],
+                auto_sync_models: None,
+                auto_sync_model_pattern: None,
+                usage_query: None,
+                enabled: Some(true),
+                remark: None,
+                proxy: None,
+                rate_limit: None,
+            },
+        )
+        .unwrap()
+        .id;
+        upsert_model_route(
+            &db,
+            PluginModelRouteUpsertInput {
+                model_id: "mixed-embed-route".to_string(),
+                model_type: Some("embedding".to_string()),
+                load_balancer_strategy: Some("failover".to_string()),
+                targets: Some(vec![
+                    ModelRouteTargetInput {
+                        id: Some("target-local".to_string()),
+                        plugin_spec: Some("local-folder-plugin".to_string()),
+                        provider_id: "local-cli".to_string(),
+                        target_model: "embed-1".to_string(),
+                        priority: Some(0),
+                        weight: Some(100),
+                        ..ModelRouteTargetInput::default()
+                    },
+                    ModelRouteTargetInput {
+                        id: Some("target-custom".to_string()),
+                        provider_id: custom_channel_id.clone(),
+                        target_model: "vendor-embed".to_string(),
+                        priority: Some(1),
+                        weight: Some(100),
+                        ..ModelRouteTargetInput::default()
+                    },
+                ]),
+                ..PluginModelRouteUpsertInput::default()
+            },
+        )
+        .unwrap();
+
+        let response = route_request_with_options(
+            &remote_request(
+                "/plugin/model-router/v1/embeddings",
+                &json!({"model": "mixed-embed-route", "input": "hello"}),
+            ),
+            &context,
+            &GatewayRequestOptions::default(),
+        )
+        .await;
+        assert_eq!(
+            response.status_code,
+            200,
+            "{}",
+            String::from_utf8_lossy(&response.body)
+        );
+        assert_eq!(response.provider_id.as_deref(), Some(custom_channel_id.as_str()));
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(body["data"][0]["embedding"], json!([0.5]));
+        let registry = context
+            .health_registry
+            .as_ref()
+            .expect("paths install the health registry");
+        let items = registry.lock().unwrap().health_items();
+        assert!(
+            !items.iter().any(|item| item.provider_id == "local-cli"),
+            "the skipped local-folder target must not be scored: {items:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn non_chat_model_router_all_local_folder_answers_403_local_folder_only() {
+        let (_dir, db, context) = setup(vec![local_folder_embedding_row(
+            "local-cli",
+            "local-folder-plugin",
+        )]);
+        insert_local_folder_plugin(&db, "local-folder-plugin", "local-cli");
+        upsert_model_route(
+            &db,
+            PluginModelRouteUpsertInput {
+                model_id: "local-embed-route".to_string(),
+                model_type: Some("embedding".to_string()),
+                load_balancer_strategy: Some("failover".to_string()),
+                targets: Some(vec![ModelRouteTargetInput {
+                    id: Some("target-local".to_string()),
+                    plugin_spec: Some("local-folder-plugin".to_string()),
+                    provider_id: "local-cli".to_string(),
+                    target_model: "embed-1".to_string(),
+                    priority: Some(0),
+                    weight: Some(100),
+                    ..ModelRouteTargetInput::default()
+                }]),
+                ..PluginModelRouteUpsertInput::default()
+            },
+        )
+        .unwrap();
+
+        let response = route_request_with_options(
+            &remote_request(
+                "/plugin/model-router/v1/embeddings",
+                &json!({"model": "local-embed-route", "input": "hello"}),
+            ),
+            &context,
+            &GatewayRequestOptions::default(),
+        )
+        .await;
+        assert_eq!(
+            response.status_code,
+            403,
+            "{}",
+            String::from_utf8_lossy(&response.body)
+        );
+        assert_eq!(
+            response.error_category.as_deref(),
+            Some("local_folder_only")
+        );
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(body["error"], "local_folder_only");
+        let registry = context
+            .health_registry
+            .as_ref()
+            .expect("paths install the health registry");
+        let items = registry.lock().unwrap().health_items();
+        assert!(
+            !items.iter().any(|item| item.provider_id == "local-cli"),
+            "a skipped local-folder target must not be scored: {items:?}"
+        );
+    }
 }

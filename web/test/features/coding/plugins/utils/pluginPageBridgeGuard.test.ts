@@ -8,6 +8,7 @@ import {
   isEarlyServiceHelloMessage,
   isPluginPageExtensionTaskBridgeAllowed,
   isProxiedPluginServiceUrl,
+  MAX_PLUGIN_BRIDGE_EXTERNAL_URL_LENGTH,
   MAX_PLUGIN_PAGE_COPY_BYTES,
   readPluginPageBusySignal,
   resolvePluginPageFrameOriginPolicy,
@@ -16,6 +17,7 @@ import {
   resolveTrustedServiceOrigin,
   shouldAcceptPluginPageBridgeMessage,
   shouldKeepHandshakeOnServiceLoad,
+  validatePluginBridgeExternalUrl,
   validatePluginPageCopyText,
 } from '../../../../../features/coding/plugins/utils/pluginPageBridgeGuard.ts';
 
@@ -552,8 +554,72 @@ test('busy signals are read from event/data and method/params shapes', () => {
     readPluginPageBusySignal({ method: 'busy', params: { busy: 0 } }),
     false,
   );
+  const upstreamBusyMessage = { magpie: 1, method: 'busy', params: { busy: true } };
+  assert.equal(readPluginPageBusySignal(upstreamBusyMessage), true);
+  const bridgeBusyMessage = { magpie: 1, event: 'busy', data: { busy: true } };
+  assert.equal(readPluginPageBusySignal(bridgeBusyMessage), true);
+  assert.equal(readPluginPageBusySignal({ method: 'busy', params: null }), false);
+  assert.equal(readPluginPageBusySignal({ event: 'busy', data: null }), false);
   assert.equal(readPluginPageBusySignal({ event: 'theme', data: { wall: true } }), null);
   assert.equal(readPluginPageBusySignal({ method: 'hello', params: {} }), null);
+  assert.equal(
+    readPluginPageBusySignal({ method: 'url.open', params: { url: 'https://example.com' } }),
+    null,
+  );
+});
+
+test('external url validation: http(s) urls outside the host origin normalize to href', () => {
+  assert.equal(
+    validatePluginBridgeExternalUrl(' https://example.com/a/../docs?x=1#top ', HOST_ORIGIN),
+    'https://example.com/docs?x=1#top',
+  );
+  assert.equal(
+    validatePluginBridgeExternalUrl('http://example.com:8080/path', HOST_ORIGIN),
+    'http://example.com:8080/path',
+  );
+  // Same hostname on another port is still a distinct origin.
+  assert.equal(
+    validatePluginBridgeExternalUrl('http://tauri.localhost:8080/x', 'http://tauri.localhost'),
+    'http://tauri.localhost:8080/x',
+  );
+  // A loopback service page may open its own service origin externally.
+  assert.equal(
+    validatePluginBridgeExternalUrl('http://127.0.0.1:3498/page', HOST_ORIGIN),
+    'http://127.0.0.1:3498/page',
+  );
+  const prefix = 'https://example.com/';
+  const exact = `${prefix}${'a'.repeat(MAX_PLUGIN_BRIDGE_EXTERNAL_URL_LENGTH - prefix.length)}`;
+  assert.equal(exact.length, MAX_PLUGIN_BRIDGE_EXTERNAL_URL_LENGTH);
+  assert.equal(validatePluginBridgeExternalUrl(exact, HOST_ORIGIN), exact);
+});
+
+test('external url validation: rejects non-strings, oversized, non-http, credentialed and host-origin urls', () => {
+  for (const invalid of [
+    undefined,
+    null,
+    42,
+    {},
+    '',
+    '   ',
+    'example.com/path',
+    '/relative/path',
+    'https://',
+    'ftp://example.com/file',
+    'file:///etc/passwd',
+    'javascript:alert(1)',
+    'data:text/html,hi',
+    'tauri://localhost',
+    'https://user:pass@example.com/',
+    'https://user@example.com/',
+    `${HOST_ORIGIN}/plugins/page/demo`,
+    `https://example.com/${'a'.repeat(MAX_PLUGIN_BRIDGE_EXTERNAL_URL_LENGTH)}`,
+  ]) {
+    assert.equal(
+      validatePluginBridgeExternalUrl(invalid, HOST_ORIGIN),
+      null,
+      `${String(invalid)} must be rejected`,
+    );
+  }
 });
 
 const PANEL_ORIGIN = 'http://203.0.113.3:37123';

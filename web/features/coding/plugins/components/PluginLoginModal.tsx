@@ -1,5 +1,5 @@
 import React from 'react';
-import { App, Input, Modal, Select, Spin } from '@/ui';
+import { App, AppButton, Input, InlineNotice, Modal, Select, Spin } from '@/ui';
 import {
   ChevronRight,
   ExternalLink,
@@ -32,7 +32,8 @@ import {
 } from '@/services';
 import { useProxyProfiles } from '@/features/settings/hooks/useProxyProfiles';
 import { encodeLoginProxyOverride } from '@/features/settings/utils/proxyPoolHelpers';
-import { formatPluginError, pickLocalizedText } from '../utils/pluginFormatters';
+import { formatPluginError, pickLocalizedText, resolveProviderKeysUrl } from '../utils/pluginFormatters';
+import { confirmOpenExternalLink } from '../utils/externalLinkConfirm';
 import { hasAuthorizationUrl, isSelectPromptMissing } from '../utils/pluginLoginHelpers';
 import OAuthCallbackPasteHelper from '@/features/auth/OAuthCallbackPasteHelper';
 import ChannelProxySelect from './ChannelProxySelect';
@@ -122,6 +123,10 @@ const PluginLoginModal: React.FC<PluginLoginModalProps> = ({
     : provider?.methods[methodIndex];
   const providerDisplayName = provider?.name?.trim() || provider?.id || '';
   const proxyOverride = encodeLoginProxyOverride(proxySelection);
+  const riskNoticeText = provider?.risk === true
+    ? (provider.riskNote?.trim() || t('plugins.accounts.risk.defaultNote'))
+    : '';
+  const keysUrlLink = resolveProviderKeysUrl(provider?.keysUrl);
 
   const resetToMethods = () => {
     setMode('methods');
@@ -463,6 +468,13 @@ const PluginLoginModal: React.FC<PluginLoginModalProps> = ({
       mask={{ closable: !submitting && !waitingForCallback }}
     >
       <div className={styles.content}>
+        {provider?.risk === true ? (
+          <InlineNotice
+            type="warning"
+            title={t('plugins.accounts.risk.title')}
+            description={riskNoticeText}
+          />
+        ) : null}
         {mode === 'methods' ? (
           <div className={styles.sectionCard}>
             <h3 className={styles.sectionTitle}>
@@ -746,6 +758,18 @@ const PluginLoginModal: React.FC<PluginLoginModalProps> = ({
               }
               onPressEnter={() => void handleApiKeySubmit()}
             />
+            {keysUrlLink ? (
+              <div className={styles.keysUrlRow}>
+                <AppButton
+                  size="sm"
+                  variant="subtle"
+                  icon={<ExternalLink size={13} aria-hidden="true" />}
+                  onClick={() => confirmOpenExternalLink(keysUrlLink, t)}
+                >
+                  {t('plugins.loginModal.getKey')}
+                </AppButton>
+              </div>
+            ) : null}
             {error ? <div className={styles.formError}>{error}</div> : null}
             <div className={styles.footerActions}>
               <button type="button" className={styles.actionButton} onClick={handleClose}>

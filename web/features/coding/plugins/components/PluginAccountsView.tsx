@@ -130,7 +130,7 @@ import {
 import {
   formatPluginError,
   getPluginPageTitle,
-  pluginModelSupportsChat,
+  pluginModelSupportsTest,
 } from '../utils/pluginFormatters';
 import {
   resolvePlanProviderWindow,
@@ -2372,8 +2372,8 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
         key: 'test-models',
         icon: <Play size={14} aria-hidden="true" />,
         label: t('plugins.accounts.modelTest.action'),
-        disabled: !(provider.models ?? []).some(pluginModelSupportsChat),
-        title: !(provider.models ?? []).some(pluginModelSupportsChat)
+        disabled: !(provider.models ?? []).some(pluginModelSupportsTest),
+        title: !(provider.models ?? []).some(pluginModelSupportsTest)
           ? t('plugins.accounts.modelTest.noChatModels')
           : undefined,
       },
@@ -3841,21 +3841,6 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
           ]);
         }}
         onOpenModelTest={(provider) => setTestProvider(provider)}
-        rateLimitStatus={selectedPluginProvider
-          ? rateLimitStatuses[selectedPluginProvider.id] ?? null
-          : null}
-        onOpenRateLimit={(provider) => openRateLimitModal({
-          channelId: provider.id,
-          channelName: provider.name || provider.id,
-          credentialLabel: 'account',
-          kind: 'plugin',
-          config: provider.rateLimit ?? null,
-          availableModels: (provider.models ?? []).map((model) => ({
-            id: model.id,
-            name: model.name,
-            apiId: model.apiId,
-          })),
-        })}
         onClose={() => setDetailProvider(null)}
         usageRefreshNonce={usageRefreshNonce}
       />

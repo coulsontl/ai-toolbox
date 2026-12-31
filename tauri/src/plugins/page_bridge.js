@@ -18,6 +18,12 @@
 //   await magpie.copy(text)       puts text on the clipboard (text.copy) and
 //                                 answers { ok: true }
 //   magpie.text.copy(text)        the same call on the text helper
+//   await magpie.open(url)        opens an external http(s) address in the
+//                                 browser (the frame's sandbox has no popups),
+//                                 and answers { ok: true }. Only while the page
+//                                 is seen, on the reader's click or key in it,
+//                                 one at a time; plain clicks on external
+//                                 <a target="_blank"> links call it for the page
 //   await magpie.image.copy(png)  puts a picture on the clipboard
 //   await magpie.image.save(png, name)
 //                                 saves it in Downloads and answers { path }
@@ -80,7 +86,9 @@
 // What the page leaves unstyled takes the host's look: the bridge adds a
 // stylesheet of no weight (:where()) for the font, colours, headings,
 // buttons, fields and tables, and the theme's colours are the page's
-// --magpie-<token> variables.
+// --magpie-<token> variables. A panel is marked with `data-magpie-panel` so
+// its root is transparent over the card behind it, and the bridge's own
+// buttons, fields and pre use the in-flow --magpie-pane surface.
 (() => {
   const connected = window.parent !== window;
   // Extract the per-frame nonce passed via URL fragment so an external page
@@ -470,6 +478,7 @@
     },
     read: (name, params) => call("read", { name, params }),
     openPlugin: (name) => call("plugin.open", { name }),
+    open: (url) => call("url.open", { url }),
     copy: (text) => call("text.copy", { text }),
     text: {
       copy: (text) => call("text.copy", { text }),
@@ -855,8 +864,9 @@
   api.ready = !connected
     ? Promise.resolve(api.theme)
     : call("hello", undefined, 10000)
-        .then(({ context, service, visible, ...theme }) => {
+        .then(({ context, service, visible, panel, ...theme }) => {
           api.theme = theme;
+          document.documentElement.toggleAttribute("data-magpie-panel", !!panel);
           if (visible === false) api.visible = false;
           api.context = context || {};
           api.service = "";
@@ -890,6 +900,28 @@
   if (document.readyState === "loading") addEventListener("DOMContentLoaded", watch);
   else watch();
 
+  // An external <a target="_blank"> in a sandboxed frame is dropped by the
+  // browser (sandbox="allow-scripts" has no allow-popups); hand plain
+  // left-clicks on http(s) links to the host's url.open bridge.
+  document.addEventListener("click", (event) => {
+    if (
+      event.defaultPrevented ||
+      event.button !== 0 ||
+      event.metaKey ||
+      event.ctrlKey ||
+      event.shiftKey ||
+      event.altKey
+    ) {
+      return;
+    }
+    const anchor = event.target?.closest?.("a[href]");
+    if (!anchor || String(anchor.target || "").toLowerCase() !== "_blank") return;
+    const raw = (anchor.getAttribute("href") || "").trim();
+    if (!/^https?:\/\//i.test(raw)) return;
+    event.preventDefault();
+    api.open(anchor.href).catch(() => {});
+  });
+
   // The host's look for what the page leaves unstyled: its font, colours,
   // headings, buttons, fields and tables. Every rule is :where(), of no
   // weight, so any rule of the page's wins.
@@ -897,6 +929,7 @@
   base.dataset.magpie = "base";
   base.textContent = `
 :where(html) { background: var(--magpie-bg, Canvas); color: var(--magpie-fg, CanvasText); font: 13px/1.45 var(--magpie-font, -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif); -webkit-font-smoothing: antialiased; }
+:where(html[data-magpie-panel]) { background: transparent; }
 :where(body) { margin: 0; padding: 20px 24px; }
 :where(h1, h2, h3, h4) { font-weight: 600; margin: 0 0 8px; letter-spacing: -.01em; }
 :where(h1) { font-size: 20px; } :where(h2) { font-size: 15px; } :where(h3, h4) { font-size: 13px; }
@@ -905,17 +938,17 @@
 :where(a) { color: var(--magpie-accent, LinkText); text-decoration: none; }
 :where(a:hover) { text-decoration: underline; }
 :where(button, input, textarea, select) { font: inherit; color: inherit; }
-:where(button) { background: var(--magpie-card, ButtonFace); border: 1px solid var(--magpie-line, ButtonBorder); border-radius: 6px; padding: 3px 10px; }
+:where(button) { background: var(--magpie-pane, var(--magpie-card, ButtonFace)); border: 1px solid var(--magpie-line, ButtonBorder); border-radius: 6px; padding: 3px 10px; }
 :where(button:hover:not(:disabled)) { border-color: var(--magpie-muted, ButtonBorder); }
 :where(button[aria-pressed="true"], button[aria-selected="true"]) { background: var(--magpie-accent-soft, Highlight); border-color: transparent; color: var(--magpie-accent, HighlightText); }
 :where(button:disabled) { opacity: .5; }
-:where(input, textarea, select) { background: var(--magpie-card, Field); border: 1px solid var(--magpie-line, ButtonBorder); border-radius: 6px; padding: 4px 8px; }
+:where(input, textarea, select) { background: var(--magpie-pane, var(--magpie-card, Field)); border: 1px solid var(--magpie-line, ButtonBorder); border-radius: 6px; padding: 4px 8px; }
 :where(:focus-visible) { outline: 2px solid var(--magpie-accent, Highlight); outline-offset: 1px; }
 :where(table) { border-collapse: collapse; width: 100%; }
 :where(th) { text-align: left; font-weight: 500; font-size: 12px; color: var(--magpie-muted, GrayText); }
 :where(th, td) { padding: 6px 8px; border-bottom: 1px solid var(--magpie-line, ButtonBorder); }
 :where(code, kbd, pre) { font-family: var(--magpie-code, ui-monospace, Menlo, monospace); font-size: 12px; }
-:where(pre) { background: var(--magpie-card, Canvas); border: 1px solid var(--magpie-line, ButtonBorder); border-radius: 8px; padding: 8px 10px; overflow: auto; }
+:where(pre) { background: var(--magpie-pane, var(--magpie-card, Canvas)); border: 1px solid var(--magpie-line, ButtonBorder); border-radius: 8px; padding: 8px 10px; overflow: auto; }
 :where(hr) { border: 0; border-top: 1px solid var(--magpie-line, ButtonBorder); margin: 12px 0; }
 :where(::selection) { background: var(--magpie-accent-soft, Highlight); }
 html[data-magpie-wall], html[data-magpie-wall] > body { background: transparent; }

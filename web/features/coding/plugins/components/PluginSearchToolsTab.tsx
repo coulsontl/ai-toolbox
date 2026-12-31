@@ -69,6 +69,7 @@ import {
   resolveSourceConfigTarget,
   shouldShowSearchXGuide,
   sourceCanSearch,
+  sourceIsKeyless,
   type SearchRoutingSearchSource,
 } from '../utils/searchToolsHelpers';
 import commonStyles from './PluginToolsCenterView.module.less';
@@ -1091,16 +1092,25 @@ const PluginSearchToolsTab: React.FC<PluginSearchToolsTabProps> = ({
                               {row.view.description}
                             </span>
                           ) : null}
-                          <span
-                            className={`${commonStyles.cellSub} ${styles.pluginMeta}`}
-                            title={`${row.view.pluginName} · ${row.view.sourceKey}`}
-                          >
-                            {t('plugins.tools.search.sourcePlugin', {
-                              plugin: row.view.pluginName,
-                            })}
-                            {' · '}
-                            <code>{row.view.sourceKey}</code>
-                          </span>
+                          <div className={styles.sourceMetaRow}>
+                            <span
+                              className={`${commonStyles.cellSub} ${styles.pluginMeta}`}
+                              title={`${row.view.pluginName} · ${row.view.sourceKey}`}
+                            >
+                              {t('plugins.tools.search.sourcePlugin', {
+                                plugin: row.view.pluginName,
+                              })}
+                              {' · '}
+                              <code>{row.view.sourceKey}</code>
+                            </span>
+                            {sourceIsKeyless(row.view) ? (
+                              <Tooltip title={t('plugins.tools.search.noKeyHint')}>
+                                <span className={styles.keylessBadge}>
+                                  {t('plugins.tools.search.noKeyBadge')}
+                                </span>
+                              </Tooltip>
+                            ) : null}
+                          </div>
                         </div>
                         <div className={styles.capabilityList}>
                           {capabilities.includes('search') ? (

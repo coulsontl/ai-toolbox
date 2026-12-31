@@ -24,6 +24,9 @@ import {
   shouldShowSearchXGuide,
   sourceCanFetch,
   sourceCanSearch,
+  sourceIsKeyless,
+  sourceNeedsKey,
+  sourceReadyWithoutKey,
 } from '../../../../../features/coding/plugins/utils/searchToolsHelpers.ts';
 
 const installedPlugin = (
@@ -178,6 +181,29 @@ test('source capability flags distinguish pure readers and priority readers', ()
     readPriority: false,
   });
   assert.deepEqual(getSourceCapabilities(readOnlyNoPriority), ['read']);
+});
+
+test('noKey sources are keyless and ready without an API key', () => {
+  const keyless = makeSource({ noKey: true, keyOptional: true });
+  assert.equal(sourceIsKeyless(keyless), true);
+  assert.equal(sourceReadyWithoutKey(keyless), true);
+  assert.equal(sourceNeedsKey(keyless), false);
+
+  // Older payloads omit noKey; treat them as keyed unless keyOptional says otherwise.
+  const optional = makeSource({ noKey: undefined, keyOptional: true });
+  assert.equal(sourceIsKeyless(optional), false);
+  assert.equal(sourceReadyWithoutKey(optional), true);
+  assert.equal(sourceNeedsKey(optional), false);
+
+  // noKey alone is enough even if a caller forgot to mirror keyOptional.
+  const noKeyOnly = makeSource({ noKey: true, keyOptional: false });
+  assert.equal(sourceIsKeyless(noKeyOnly), true);
+  assert.equal(sourceReadyWithoutKey(noKeyOnly), true);
+
+  const required = makeSource({ noKey: false, keyOptional: false });
+  assert.equal(sourceIsKeyless(required), false);
+  assert.equal(sourceReadyWithoutKey(required), false);
+  assert.equal(sourceNeedsKey(required), true);
 });
 
 test('hasSearchableSource and shouldShowSearchXGuide follow searchable sources', () => {

@@ -2731,6 +2731,7 @@ pub fn provider_row_for_cli(
             outputs: vec!["text".to_string()],
             outputs_said: true,
             decides: false,
+            serves: String::new(),
         })
         .collect::<Vec<_>>();
     Ok(PluginProviderRow {
@@ -3123,6 +3124,7 @@ pub fn plugin_endpoint_from_custom(endpoint: &CustomChannelEndpoint) -> PluginPr
                 outputs: vec!["text".to_string()],
                 outputs_said: true,
                 decides: false,
+                serves: String::new(),
             })
             .collect(),
     }

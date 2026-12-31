@@ -894,6 +894,11 @@ export interface PluginProviderModel {
   maxContext?: number;
   /** Older model ids this id replaced. */
   former?: string[];
+  /**
+   * Non-chat API the model serves instead of a conversation (`embedding` or
+   * `rerank`), for models whose id does not reveal it; empty when none.
+   */
+  serves?: 'embedding' | 'rerank' | '';
   /** Whether the model has a search tool. */
   searchTool?: boolean;
   /** The tag the listing or `magpie.tag` gives the model; empty for none. */
@@ -1030,6 +1035,16 @@ export interface PluginProviderRow {
   tags?: string[];
   npm: string;
   api: string;
+  /** Vendor homepage the plugin declared; empty when none. */
+  website?: string;
+  /** Page where the plugin says the vendor's API keys are made; empty when none. */
+  keysUrl?: string;
+  /** Whether the vendor may suspend or ban accounts used through the tool. */
+  risk?: boolean;
+  /** Plugin author's own risk note, cleaned and capped by the host. */
+  riskNote?: string | null;
+  /** Whether the vendor's tool runs only in a folder on this computer. */
+  localFolder?: boolean;
   methods: PluginProviderMethod[];
   single: boolean;
   importable?: boolean;
@@ -1184,6 +1199,8 @@ export interface PluginUsageWindow {
   /** Percent used (0–100), `null` when the plugin did not say. */
   used: number | null;
   resetsAt: string;
+  /** Start of the current window, ISO timestamp or empty when unknown. */
+  startsAt?: string;
   resetSecs: number;
   display: string;
   amount: number;
@@ -1221,6 +1238,8 @@ export interface PluginUsageResetList {
 export interface PluginUsage {
   /** The host could not read usage for this account (not an error). */
   notRead?: boolean;
+  /** What the usage figures represent; missing when the plugin did not say. */
+  kind?: 'subscription' | 'plan' | 'balance';
   plan: string;
   until: string;
   /** `auto` | `off` | empty. */
@@ -4754,6 +4773,12 @@ export interface PluginSearchSourceView {
   /** Whether this reader runs before ordinary readers for page fetches. */
   readPriority?: boolean;
   keyOptional: boolean;
+  /**
+   * Whether the API takes no key at all (`key: false`). Shares
+   * `keyOptional`'s ready-without-a-key semantics; kept separately so the UI
+   * can hide key and URL inputs and show a keyless badge.
+   */
+  noKey?: boolean;
   needUrl: boolean;
   keysUrl?: string | null;
   providerId?: string | null;

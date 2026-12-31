@@ -202,6 +202,10 @@ pub struct PluginSearchSourceView {
     #[serde(default)]
     pub read_priority: bool,
     pub key_optional: bool,
+    /// `key: false` in the hook: the API takes no key at all, so the UI hides
+    /// the key (and URL) fields. It is treated as keyless like `keyOptional`.
+    #[serde(default)]
+    pub no_key: bool,
     pub need_url: bool,
     pub keys_url: String,
     pub provider_id: String,
@@ -352,6 +356,10 @@ pub struct SearchSource {
     /// Whether this reader runs before ordinary readers for page fetches.
     pub read_priority: bool,
     pub key_optional: bool,
+    /// Whether the API takes no key at all (`key: false`); it shares
+    /// `key_optional`'s ready-without-a-key semantics and is kept separately
+    /// so the UI can hide the key and URL fields.
+    pub no_key: bool,
     pub need_url: bool,
     pub keys_url: String,
     pub provider_id: String,
@@ -386,6 +394,7 @@ impl From<&SearchSource> for PluginSearchSourceView {
             searches: source.searches,
             read_priority: source.read_priority,
             key_optional: source.key_optional,
+            no_key: source.no_key,
             need_url: source.need_url,
             keys_url: source.keys_url.clone(),
             provider_id: source.provider_id.clone(),
@@ -575,6 +584,7 @@ mod tests {
             searches: false,
             read_priority: true,
             key_optional: false,
+            no_key: true,
             need_url: true,
             keys_url: String::new(),
             provider_id: String::new(),
@@ -591,6 +601,7 @@ mod tests {
         assert_eq!(value["searchId"], "web");
         assert_eq!(value["keysUrl"], "");
         assert_eq!(value["providerId"], "");
+        assert_eq!(value["noKey"], true);
         assert_eq!(value["needUrl"], true);
         assert_eq!(value["reads"], true);
         assert_eq!(value["searches"], false);
@@ -623,6 +634,7 @@ mod tests {
         .unwrap();
         assert!(view.searches, "older payloads default searches to true");
         assert!(!view.read_priority);
+        assert!(!view.no_key, "older payloads default noKey to false");
 
         let read_only: PluginSearchSourceView = serde_json::from_value(serde_json::json!({
             "sourceKey": "builtin:search-x:github",

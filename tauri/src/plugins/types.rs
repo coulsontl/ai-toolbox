@@ -1170,6 +1170,19 @@ pub struct PluginContributions {
     pub unsupported_features: Vec<String>,
 }
 
+/// What a package's `magpie.providers.<id>.risk` says about one vendor
+/// (Magpie's `risk.go`): `true` in the manifest means "the vendor may
+/// suspend or ban an account used through the tool", and a string adds the
+/// plugin author's own note (at most 300 characters, single line).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderRiskManifest {
+    /// The plugin's own note, cleaned and capped; `None` when it declared
+    /// only `true`, or when its note had control/format characters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
 /// One installed plugin package.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1193,6 +1206,15 @@ pub struct InstalledPluginRecord {
     pub has_provider_entry: bool,
     #[serde(default)]
     pub providers: Vec<String>,
+    /// `magpie.providers.<id>.risk` declarations, by provider id (Magpie's
+    /// `risk.go`). Empty for old records and packages without one.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub provider_risks: BTreeMap<String, ProviderRiskManifest>,
+    /// Provider ids whose `magpie.providers.<id>.localFolder` is strictly
+    /// `true`: their vendor CLI runs in a folder on this computer (Magpie's
+    /// `local_folder.go`). Empty for old records.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_folder_providers: Vec<String>,
     /// Custom pages the package declares (`magpie.page` / `magpie.pages`).
     #[serde(default)]
     pub pages: Vec<PluginPageManifest>,
@@ -2368,6 +2390,8 @@ mod tests {
             middleware_entry: String::new(),
             has_provider_entry: true,
             providers: vec!["demo".to_string()],
+            provider_risks: BTreeMap::new(),
+            local_folder_providers: Vec::new(),
             pages: Vec::new(),
             actions: Vec::new(),
             panels: Vec::new(),
@@ -2759,5 +2783,55 @@ mod tests {
         assert_eq!(localized.pick("ja"), "English");
         assert_eq!(PluginLocalizedText::from_text("Only").pick("zh"), "Only");
         assert!(PluginLocalizedText::default().pick("en").is_empty());
+    }
+
+    #[test]
+    fn provider_risks_and_local_folders_round_trip_without_touching_old_records() {
+        let legacy: InstalledPluginRecord = serde_json::from_value(json!({
+            "id": "old",
+            "spec": "old",
+            "packageName": "old",
+            "displayName": "Old",
+            "version": "1.0.0",
+            "kind": "provider",
+            "enabled": true,
+            "sourceType": "npm"
+        }))
+        .unwrap();
+        assert!(legacy.provider_risks.is_empty());
+        assert!(legacy.local_folder_providers.is_empty());
+
+        let record = InstalledPluginRecord {
+            provider_risks: BTreeMap::from([
+                (
+                    "flagged".to_string(),
+                    ProviderRiskManifest { note: None },
+                ),
+                (
+                    "noted".to_string(),
+                    ProviderRiskManifest {
+                        note: Some("The vendor may ban accounts.".to_string()),
+                    },
+                ),
+            ]),
+            local_folder_providers: vec!["local".to_string()],
+            ..InstalledPluginRecord::default()
+        };
+        let value = serde_json::to_value(&record).unwrap();
+        assert_eq!(value["providerRisks"]["flagged"], json!({}));
+        assert!(
+            value["providerRisks"]["flagged"].get("note").is_none(),
+            "a note-less manifest omits note"
+        );
+        assert_eq!(
+            value["providerRisks"]["noted"]["note"],
+            "The vendor may ban accounts."
+        );
+        assert_eq!(value["localFolderProviders"], json!(["local"]));
+        assert!(value.get("provider_risks").is_none());
+
+        let empty = serde_json::to_value(InstalledPluginRecord::default()).unwrap();
+        assert!(empty.get("providerRisks").is_none());
+        assert!(empty.get("localFolderProviders").is_none());
     }
 }

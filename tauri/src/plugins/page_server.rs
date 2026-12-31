@@ -443,7 +443,12 @@ impl PluginPageServer {
                     .map(|name| name.to_string_lossy().to_string())
                     .unwrap_or_else(|| page.entry_file.clone());
                 let service_port = if record.has_provider_entry {
-                    crate::plugins::page_bridge::resolve_service_port(page, &record.options)
+                    crate::plugins::page_bridge::resolve_effective_service_port(
+                        db,
+                        &record.id,
+                        page,
+                        &record.options,
+                    )
                 } else {
                     None
                 };

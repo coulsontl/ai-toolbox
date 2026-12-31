@@ -7,6 +7,7 @@ import {
   copyPluginPageImage,
   invokePluginPageFiles,
   invokePluginPageKv,
+  openExternalUrl,
   openPluginPanel,
   readPluginPageBridge,
   savePluginPageImage,
@@ -24,7 +25,10 @@ import {
 import { handleExtensionChannelsBridgeRequest } from '../utils/extensionChannelsBridge';
 import { handleExtensionGatewayBridgeRequest } from '../utils/extensionGatewayBridge';
 import { handleExtensionNotifyBridgeRequest } from '../utils/extensionNotifyBridge';
-import { resolvePluginPageFrameOriginPolicy } from '../utils/pluginPageBridgeGuard';
+import {
+  resolvePluginPageFrameOriginPolicy,
+  validatePluginBridgeExternalUrl,
+} from '../utils/pluginPageBridgeGuard';
 import { formatPluginError, getPluginPageTitle } from '../utils/pluginFormatters';
 import type { PluginBridgeTheme } from '../utils/pluginPageTheme';
 import styles from './PluginPanelSlot.module.less';
@@ -33,6 +37,7 @@ const DEFAULT_PANEL_HEIGHT = 220;
 const MIN_PANEL_HEIGHT = 80;
 const MAX_PANEL_HEIGHT = 720;
 const HELLO_TIMEOUT_MS = 10_000;
+const URL_OPEN_COOLDOWN_MS = 500;
 
 interface PanelBridgeError {
   kind: 'timeout' | 'page' | 'navigation';
@@ -87,6 +92,9 @@ const PluginPanelFrame: React.FC<PluginPanelFrameProps> = ({
   // change means the panel navigated itself away from the trusted entry point.
   const loadCountRef = React.useRef(0);
   const optionsRef = React.useRef<Record<string, unknown> | null>(null);
+  // Timestamp of the last accepted `url.open`; one panel opens one link per
+  // cooldown window.
+  const lastUrlOpenAtRef = React.useRef(0);
   const [frameKey, setFrameKey] = React.useState(0);
   const [session, setSession] = React.useState<PluginPageSession | null>(null);
   const [loading, setLoading] = React.useState(true);
@@ -151,6 +159,28 @@ const PluginPanelFrame: React.FC<PluginPanelFrameProps> = ({
 
   const sessionUrl = session?.url ?? null;
 
+  const handleUrlOpen = React.useCallback(async (
+    rawUrl: unknown,
+  ): Promise<PluginBridgeResponse> => {
+    if (!handshakeRef.current) {
+      return { ok: false, error: 'hello required before bridge requests' };
+    }
+    if (!liveRef.current.active || document.hidden) {
+      return { ok: false, error: 'url.open is only allowed while the panel is visible' };
+    }
+    const validUrl = validatePluginBridgeExternalUrl(rawUrl, window.location.origin);
+    if (!validUrl) {
+      return { ok: false, error: 'url.open requires an external http(s) URL' };
+    }
+    const now = Date.now();
+    if (now - lastUrlOpenAtRef.current < URL_OPEN_COOLDOWN_MS) {
+      return { ok: false, error: 'url.open is limited to one link at a time' };
+    }
+    lastUrlOpenAtRef.current = now;
+    await openExternalUrl(validUrl);
+    return { ok: true, result: { ok: true } };
+  }, []);
+
   // Static panels may opt into an isolated `allow-same-origin` origin. The
   // guard also rejects same-origin `session.url`, so the frame never gains
   // panel-origin access.
@@ -184,6 +214,7 @@ const PluginPanelFrame: React.FC<PluginPanelFrameProps> = ({
   React.useLayoutEffect(() => {
     handshakeRef.current = false;
     loadCountRef.current = 0;
+    lastUrlOpenAtRef.current = 0;
     setHandshakeDone(false);
     setBridgeError(null);
   }, [frameKey, sessionUrl]);
@@ -301,12 +332,20 @@ const PluginPanelFrame: React.FC<PluginPanelFrameProps> = ({
         return;
       }
 
+      const method = message.method;
+      if (!method) {
+        return;
+      }
       const requestId = message.id;
-      if (requestId === undefined || requestId === null || !message.method) {
+      const hasRequestId = requestId !== undefined && requestId !== null;
+      if (!hasRequestId && method !== 'url.open') {
         return;
       }
 
       const respond = (payload: PluginBridgeResponse) => {
+        if (!hasRequestId) {
+          return;
+        }
         iframe.contentWindow?.postMessage(
           { magpie: 1, id: requestId, ...payload },
           frameOriginPolicy.targetOrigin,
@@ -315,10 +354,10 @@ const PluginPanelFrame: React.FC<PluginPanelFrameProps> = ({
 
       const handleRequest = async (): Promise<PluginBridgeResponse> => {
         const params = message.params ?? {};
-        if (message.method !== 'hello' && !handshakeRef.current) {
+        if (method !== 'hello' && !handshakeRef.current) {
           return { ok: false, error: 'hello required before bridge requests' };
         }
-        switch (message.method) {
+        switch (method) {
           case 'hello': {
             if (helloTimerRef.current !== null) {
               window.clearTimeout(helloTimerRef.current);
@@ -342,6 +381,7 @@ const PluginPanelFrame: React.FC<PluginPanelFrameProps> = ({
                 },
                 service: session.serviceUrl ?? null,
                 visible: current.active,
+                panel: true,
               },
             };
           }
@@ -551,10 +591,12 @@ const PluginPanelFrame: React.FC<PluginPanelFrameProps> = ({
             liveRef.current.onOpenInstall?.(packageName);
             return { ok: true, result: true };
           }
+          case 'url.open':
+            return handleUrlOpen(params.url);
           default: {
             const channelsResponse = await handleExtensionChannelsBridgeRequest(
               panel.pluginId,
-              message.method ?? '',
+              method,
               params,
             );
             if (channelsResponse) {
@@ -562,7 +604,7 @@ const PluginPanelFrame: React.FC<PluginPanelFrameProps> = ({
             }
             const gatewayResponse = await handleExtensionGatewayBridgeRequest(
               panel.pluginId,
-              message.method ?? '',
+              method,
               params,
             );
             if (gatewayResponse) {
@@ -570,13 +612,13 @@ const PluginPanelFrame: React.FC<PluginPanelFrameProps> = ({
             }
             const notifyResponse = await handleExtensionNotifyBridgeRequest(
               panel.pluginId,
-              message.method ?? '',
+              method,
               params,
             );
             if (notifyResponse) {
               return notifyResponse;
             }
-            return { ok: false, error: `unknown bridge method: ${message.method}` };
+            return { ok: false, error: `unknown bridge method: ${method}` };
           }
         }
       };
@@ -588,7 +630,7 @@ const PluginPanelFrame: React.FC<PluginPanelFrameProps> = ({
 
     window.addEventListener('message', handleMessage);
     return () => window.removeEventListener('message', handleMessage);
-  }, [bridgeNonce, contextExtra, frameOriginPolicy, panel.panelId, panel.pluginId, panel.slot, session, t]);
+  }, [bridgeNonce, contextExtra, frameOriginPolicy, handleUrlOpen, panel.panelId, panel.pluginId, panel.slot, session, t]);
 
   const panelTitle = getPluginPageTitle(
     { title: panel.title || pluginName, titles: panel.titles ?? {} },
@@ -597,6 +639,7 @@ const PluginPanelFrame: React.FC<PluginPanelFrameProps> = ({
   const handleReload = () => {
     handshakeRef.current = false;
     loadCountRef.current = 0;
+    lastUrlOpenAtRef.current = 0;
     setBridgeError(null);
     setHandshakeDone(false);
     setFrameKey((current) => current + 1);

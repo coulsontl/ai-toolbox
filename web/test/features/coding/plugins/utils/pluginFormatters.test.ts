@@ -18,8 +18,12 @@ import {
   isExtensionPluginKind,
   isMeaningfulExpiryDate,
   isProviderPluginKind,
+  pluginModelKindForTest,
   pluginModelSupportsChat,
+  pluginModelSupportsTest,
   redactPluginLog,
+  resolveProviderKeysUrl,
+  resolveProviderWebsiteUrl,
 } from '../../../../../features/coding/plugins/utils/pluginFormatters.ts';
 import type {
   PluginUsage,
@@ -239,6 +243,122 @@ test('pluginModelSupportsChat keeps undeclared outputs chat-capable', () => {
   assert.equal(pluginModelSupportsChat({ outputs: ['text'], outputsSaid: true }), true);
   assert.equal(pluginModelSupportsChat({ outputs: ['image'], outputsSaid: true }), false);
   assert.equal(pluginModelSupportsChat({ outputs: ['TEXT', 'image'], outputsSaid: true }), true);
+  assert.equal(
+    pluginModelSupportsChat({ outputs: ['text'], outputsSaid: true, serves: 'embedding' }),
+    false,
+  );
+  assert.equal(
+    pluginModelSupportsChat({ outputs: [], outputsSaid: false, serves: 'rerank' }),
+    false,
+  );
+  assert.equal(
+    pluginModelSupportsChat({ outputs: ['text'], outputsSaid: true, serves: '' }),
+    true,
+  );
+});
+
+const modelForTest = (
+  patch: Partial<{
+    id: string;
+    name: string;
+    apiId: string;
+    outputs: string[];
+    outputsSaid: boolean;
+    serves: 'embedding' | 'rerank' | '';
+  }> = {},
+) => ({
+  id: 'gpt-4o',
+  name: 'GPT-4o',
+  apiId: 'gpt-4o',
+  outputs: ['text'],
+  outputsSaid: true,
+  serves: '' as '' | 'embedding' | 'rerank',
+  ...patch,
+});
+
+test('pluginModelKindForTest resolves serves first, then chat, then id inference', () => {
+  assert.equal(pluginModelKindForTest(modelForTest()), 'chat');
+  assert.equal(
+    pluginModelKindForTest(modelForTest({ outputs: [], outputsSaid: false })),
+    'chat',
+  );
+  assert.equal(pluginModelKindForTest(modelForTest({ serves: 'embedding' })), 'embedding');
+  assert.equal(
+    pluginModelKindForTest(modelForTest({ serves: 'rerank', outputs: ['image'], outputsSaid: true })),
+    'rerank',
+  );
+  assert.equal(
+    pluginModelKindForTest(modelForTest({
+      id: 'text-embedding-3-small',
+      name: 'Text Embedding 3 Small',
+      outputs: ['image'],
+      outputsSaid: true,
+    })),
+    'embedding',
+  );
+  assert.equal(
+    pluginModelKindForTest(modelForTest({
+      id: 'jina-reranker-v2',
+      name: 'Reranker',
+      apiId: 'jina-reranker-v2',
+      outputs: ['image'],
+      outputsSaid: true,
+    })),
+    'rerank',
+  );
+  assert.equal(
+    pluginModelKindForTest(modelForTest({
+      id: 'gpt-image-1',
+      name: 'GPT Image',
+      apiId: 'gpt-image-1',
+      outputs: ['image'],
+      outputsSaid: true,
+    })),
+    null,
+  );
+});
+
+test('pluginModelSupportsTest accepts chat, embedding and rerank but not media models', () => {
+  assert.equal(pluginModelSupportsTest(modelForTest()), true);
+  assert.equal(pluginModelSupportsTest(modelForTest({ serves: 'embedding' })), true);
+  assert.equal(pluginModelSupportsTest(modelForTest({ serves: 'rerank' })), true);
+  assert.equal(
+    pluginModelSupportsTest(modelForTest({ id: 'gpt-image-1', outputs: ['image'], outputsSaid: true })),
+    false,
+  );
+});
+
+test('resolveProviderWebsiteUrl accepts only https URLs with a host and no userinfo', () => {
+  const website = resolveProviderWebsiteUrl('https://vendor.example.com/home?ref=app');
+  assert.deepEqual(website, {
+    href: 'https://vendor.example.com/home?ref=app',
+    hostname: 'vendor.example.com',
+  });
+  assert.equal(resolveProviderWebsiteUrl('http://vendor.example.com'), null);
+  assert.equal(resolveProviderWebsiteUrl('https://vendor.example.com@elsewhere.net'), null);
+  assert.equal(resolveProviderWebsiteUrl('https://user:pass@vendor.example.com'), null);
+  assert.equal(resolveProviderWebsiteUrl('javascript:alert(1)'), null);
+  assert.equal(resolveProviderWebsiteUrl(''), null);
+  assert.equal(resolveProviderWebsiteUrl(null), null);
+  assert.equal(resolveProviderWebsiteUrl(undefined), null);
+});
+
+test('resolveProviderKeysUrl accepts http(s) URLs without userinfo and reports punycode hosts', () => {
+  assert.deepEqual(resolveProviderKeysUrl('http://localhost:8080/keys'), {
+    href: 'http://localhost:8080/keys',
+    hostname: 'localhost',
+  });
+  const idn = resolveProviderKeysUrl('https://例子.测试/keys?q=1');
+  assert.deepEqual(idn, {
+    href: 'https://xn--fsqu00a.xn--0zwm56d/keys?q=1',
+    hostname: 'xn--fsqu00a.xn--0zwm56d',
+  });
+  assert.equal(resolveProviderKeysUrl('https://vendor.com@elsewhere.net'), null);
+  assert.equal(resolveProviderKeysUrl('https://user:pass@vendor.com'), null);
+  assert.equal(resolveProviderKeysUrl('ftp://vendor.com/keys'), null);
+  assert.equal(resolveProviderKeysUrl('javascript:alert(1)'), null);
+  assert.equal(resolveProviderKeysUrl('not a url'), null);
+  assert.equal(resolveProviderKeysUrl(`https://vendor.com/${'a'.repeat(2048)}`), null);
 });
 
 test('getPluginKindCategory treats an empty market kind as provider', () => {

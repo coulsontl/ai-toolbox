@@ -6,6 +6,7 @@ import {
   copyPluginPageImage,
   invokePluginPageFiles,
   invokePluginPageKv,
+  openExternalUrl,
   readPluginPageBridge,
   savePluginPageImage,
   setPluginPageBridgeOptions,
@@ -37,6 +38,7 @@ import {
   resolvePluginPageServiceTarget,
   shouldAcceptPluginPageBridgeMessage,
   shouldKeepHandshakeOnServiceLoad,
+  validatePluginBridgeExternalUrl,
   validatePluginPageCopyText,
 } from '../utils/pluginPageBridgeGuard';
 import { formatPluginError, getPluginPageTitle } from '../utils/pluginFormatters';
@@ -45,6 +47,7 @@ import PluginPageGlyph from './PluginPageGlyph';
 import styles from './PluginPageFrame.module.less';
 
 const HELLO_TIMEOUT_MS = 10_000;
+const URL_OPEN_COOLDOWN_MS = 500;
 
 type PluginPageBridgeResponse =
   | { ok: true; result?: unknown }
@@ -136,6 +139,9 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
   // not be dispatched twice when the prop object changes identity.
   const deliveredActionSeqRef = React.useRef(0);
   const deliveredTaskSeqRef = React.useRef(0);
+  // Timestamp of the last accepted `url.open`; one frame opens one link per
+  // cooldown window.
+  const lastUrlOpenAtRef = React.useRef(0);
   const [frameKey, setFrameKey] = React.useState(0);
   // Bumped when a service page reloads so the handshake fuse starts again even
   // though `frameKey` / `sessionUrl` did not change.
@@ -190,6 +196,28 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
     (error: unknown) => formatPluginError(error),
     [],
   );
+
+  const handleUrlOpen = React.useCallback(async (
+    rawUrl: unknown,
+  ): Promise<PluginPageBridgeResponse> => {
+    if (!handshakeRef.current) {
+      return { ok: false, error: 'hello required before bridge requests' };
+    }
+    if (!liveRef.current.visible || document.hidden) {
+      return { ok: false, error: 'url.open is only allowed while the page is visible' };
+    }
+    const validUrl = validatePluginBridgeExternalUrl(rawUrl, window.location.origin);
+    if (!validUrl) {
+      return { ok: false, error: 'url.open requires an external http(s) URL' };
+    }
+    const now = Date.now();
+    if (now - lastUrlOpenAtRef.current < URL_OPEN_COOLDOWN_MS) {
+      return { ok: false, error: 'url.open is limited to one link at a time' };
+    }
+    lastUrlOpenAtRef.current = now;
+    await openExternalUrl(validUrl);
+    return { ok: true, result: { ok: true } };
+  }, []);
 
   const sessionUrl = session?.url ?? null;
 
@@ -250,6 +278,7 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
     serviceHelloBeforeLoadRef.current = false;
     loadCountRef.current = 0;
     deliveredActionSeqRef.current = 0;
+    lastUrlOpenAtRef.current = 0;
     setHandshakeDone(false);
     setBridgeError(null);
     resetPageBusy();
@@ -538,12 +567,22 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
         return;
       }
 
+      const method = message.method;
+      if (!method) {
+        return;
+      }
       const requestId = message.id;
-      if (requestId === undefined || requestId === null || !message.method) {
+      const hasRequestId = requestId !== undefined && requestId !== null;
+      // Upstream service UIs may send `url.open` without a request id, so
+      // accept it both with and without one.
+      if (!hasRequestId && method !== 'url.open') {
         return;
       }
 
       const respond = (payload: PluginPageBridgeResponse) => {
+        if (!hasRequestId) {
+          return;
+        }
         iframe.contentWindow?.postMessage(
           { magpie: 1, id: requestId, ...payload },
           getBridgeTargetOrigin(),
@@ -552,10 +591,10 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
 
       const handleRequest = async (): Promise<PluginPageBridgeResponse> => {
         const params = message.params ?? {};
-        if (message.method !== 'hello' && !handshakeRef.current) {
+        if (method !== 'hello' && !handshakeRef.current) {
           return { ok: false, error: 'hello required before bridge requests' };
         }
-        switch (message.method) {
+        switch (method) {
           case 'hello': {
             if (helloTimerRef.current !== null) {
               window.clearTimeout(helloTimerRef.current);
@@ -820,13 +859,15 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
             liveRef.current.onOpenInstall(packageName);
             return { ok: true, result: true };
           }
+          case 'url.open':
+            return handleUrlOpen(params.url);
           default: {
             if (!isPluginPageExtensionTaskBridgeAllowed(inServiceModeRef.current)) {
-              return { ok: false, error: `unknown bridge method: ${message.method}` };
+              return { ok: false, error: `unknown bridge method: ${method}` };
             }
             const taskResponse = await handleExtensionTaskBridgeRequest(
               page.pluginId,
-              message.method ?? '',
+              method,
               params,
               { tabId: page.pageId },
             );
@@ -835,7 +876,7 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
             }
             const channelsResponse = await handleExtensionChannelsBridgeRequest(
               page.pluginId,
-              message.method ?? '',
+              method,
               params,
             );
             if (channelsResponse) {
@@ -843,7 +884,7 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
             }
             const gatewayResponse = await handleExtensionGatewayBridgeRequest(
               page.pluginId,
-              message.method ?? '',
+              method,
               params,
             );
             if (gatewayResponse) {
@@ -851,13 +892,13 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
             }
             const notifyResponse = await handleExtensionNotifyBridgeRequest(
               page.pluginId,
-              message.method ?? '',
+              method,
               params,
             );
             if (notifyResponse) {
               return notifyResponse;
             }
-            return { ok: false, error: `unknown bridge method: ${message.method}` };
+            return { ok: false, error: `unknown bridge method: ${method}` };
           }
         }
       };
@@ -873,6 +914,7 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
     bridgeNonce,
     describeError,
     frameOriginPolicy,
+    handleUrlOpen,
     serviceTarget,
     page.pageId,
     page.pluginId,

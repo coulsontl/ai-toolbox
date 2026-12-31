@@ -8244,10 +8244,10 @@
         "statusIdle": "Not tested",
         "testOk": "OK",
         "testOkMs": "{{ms}} ms",
-        "empty": "This channel has no chat-capable models",
-        "emptyHint": "Models that only declare non-text outputs are skipped.",
+        "empty": "This channel has no testable models",
+        "emptyHint": "Only models with non-text outputs that are not recognized as embedding or rerank are skipped.",
         "filteredEmpty": "No models match the search",
-        "noChatModels": "This channel has no chat-capable models"
+        "noChatModels": "This channel has no testable models"
       },
       "quota": {
         "configure": "Configure",
@@ -8438,7 +8438,14 @@
         "severityNormal": "Normal",
         "severityWarning": "Near limit",
         "severityExhausted": "Exhausted"
-      }
+      },
+      "risk": {
+        "title": "Risk notice",
+        "defaultNote": "This channel may carry account suspension or terms-of-service risk. Use it at your own discretion."
+      },
+      "website": "Website",
+      "localFolderBadge": "Local only",
+      "localFolderHint": "Direct local connection only: remote or proxied requests are skipped or rejected automatically."
     },
     "routes": {
       "title": "Model Routing",
@@ -9035,7 +9042,8 @@
       "importToastSummaryNoProvider": "Import finished: {{added}} added, {{updated}} updated, {{failed}} failed",
       "done": "Done",
       "proxyLabel": "Login proxy",
-      "proxyHint": "Applies to this login attempt only; defaults to the channel or global proxy."
+      "proxyHint": "Applies to this login attempt only; defaults to the channel or global proxy.",
+      "getKey": "Get API key"
     },
     "runtime": {
       "bunTitle": "Bun runtime",
@@ -11055,7 +11063,9 @@
           "readPriorityTag": "Priority",
           "readPriorityTooltip": "Priority readers only match specialized links (such as GitHub issues, PRs and releases); ordinary pages are skipped automatically and the next channel is tried",
           "channelTimeout": "{{name}} ({{secs}}s)"
-        }
+        },
+        "noKeyBadge": "No key needed",
+        "noKeyHint": "This source needs no API key and works as soon as it is enabled."
       },
       "mcp": {
         "gatewayRunning": "Gateway running",
@@ -11289,6 +11299,11 @@
         "noEnabledTargets": "No enabled notification channel is available",
         "goConfigure": "Configure"
       }
+    },
+    "externalLink": {
+      "title": "Open external website",
+      "leaveNotice": "You're about to leave AI Toolbox to open a third-party website. Confirm the destination domain and address:",
+      "open": "Open website"
     }
   },
   "agentCli": {

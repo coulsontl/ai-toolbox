@@ -6352,6 +6352,7 @@ pub(super) async fn forward_plugin_inference(
             false,
             options.disable_health_mutation,
             options.provider_override_id.is_some(),
+            options,
         )
         .await;
         save_health_registry_if_needed(context, retry_state.health_changed);
@@ -6513,6 +6514,26 @@ pub(super) async fn forward_plugin_inference(
             );
         }
     };
+    if !gateway_bridge::is_direct_local_caller(options.peer_ip, &request.headers)
+        && gateway_bridge::is_local_folder_provider(
+            db,
+            &endpoint.provider_id,
+            Some(&endpoint.plugin_spec),
+        )
+    {
+        let mut response = plugin_failure_response(
+            route,
+            403,
+            "local_folder_only",
+            "This plugin channel runs a local folder on this computer and only allows direct local requests.",
+        );
+        response.privacy = privacy;
+        return finalize_middleware_response(
+            response,
+            middleware_request.as_ref(),
+            &middleware_state,
+        );
+    }
 
     // Anthropic `count_tokens` must never be silently converted into a billable
     // non-Anthropic generation call; only Anthropic-protocol plugin endpoints
@@ -6929,7 +6950,10 @@ async fn forward_model_router_targets(
     has_outer_candidates: bool,
     disable_health_mutation: bool,
     is_connectivity_test: bool,
+    options: &GatewayRequestOptions,
 ) -> ModelRouterOutcome {
+    let direct_local_caller =
+        gateway_bridge::is_direct_local_caller(options.peer_ip, &request.headers);
     let settings = context.settings_snapshot();
     let app_config = effective_app_config_for_route(&settings, route);
     let retryable_status_codes =
@@ -7147,6 +7171,7 @@ async fn forward_model_router_targets(
     // an all-cooling route can answer 503 `cooling_down` without any upstream
     // attempt.
     let mut skipped_by_health: Vec<String> = Vec::new();
+    let mut skipped_by_local_folder: Vec<String> = Vec::new();
     let mut skipped_by_rate_limit: Vec<String> = Vec::new();
     let mut best_rate_limit_rejection: Option<RateLimitRejection> = None;
     let mut targets = targets;
@@ -7277,6 +7302,23 @@ async fn forward_model_router_targets(
                 continue;
             }
         };
+        // A local-folder provider runs a vendor CLI in a folder on this
+        // computer and may only serve direct local callers. Remote callers
+        // skip the candidate without cooling it or recording a health failure.
+        if let ChannelEndpoint::PluginHost(plugin_endpoint) = &endpoint {
+            if !direct_local_caller
+                && gateway_bridge::is_local_folder_provider(
+                    db,
+                    &plugin_endpoint.provider_id,
+                    Some(&plugin_endpoint.plugin_spec),
+                )
+            {
+                if !skipped_by_local_folder.contains(&plugin_endpoint.provider_id) {
+                    skipped_by_local_folder.push(plugin_endpoint.provider_id.clone());
+                }
+                continue;
+            }
+        }
         // Real-time model-level availability (AxonHub style): a channel whose
         // current declared model list no longer contains the target model is
         // skipped without contacting the upstream. Saved route records are
@@ -7945,6 +7987,24 @@ async fn forward_model_router_targets(
     if last_failure_response.is_none()
         && unsupported_count_tokens.is_none()
         && retry_state.provider_attempts.len() == attempts_before_targets
+        && !skipped_by_local_folder.is_empty()
+    {
+        let mut response = plugin_failure_response(
+            route,
+            403,
+            "local_folder_only",
+            "This model route only offers local-folder channels, which only allow direct local requests.",
+        );
+        response.cli_key = Some(route.cli_key);
+        response.requested_model = Some(requested_model.clone());
+        apply_billing_meta(&mut response);
+        let response = attach_prior_retry_state(response, retry_state);
+        return ModelRouterOutcome::TerminalFailure(response);
+    }
+
+    if last_failure_response.is_none()
+        && unsupported_count_tokens.is_none()
+        && retry_state.provider_attempts.len() == attempts_before_targets
         && !skipped_by_rate_limit.is_empty()
     {
         if let Some(rejection) = best_rate_limit_rejection.as_ref() {
@@ -8205,11 +8265,14 @@ fn middleware_caller(request: &DebugHttpRequest, route: &GatewayRoute) -> Value 
 // ---- asynchronous gateway hooks (`magpie.hooks`) ---------------------------
 
 /// How long the gateway waits for the hook chain before it keeps the client's
-/// original request. `host.js` caps one hook's `gatewayTimeoutMs` at 30000 ms
-/// and lets a chain's budget reach that cap, so 30 s covers the host's own
-/// maximum. Starting the host (including a cold Bun download) happens outside
-/// this budget; see `BunHost::gateway_request_begin`.
-const GATEWAY_HOOKS_BEGIN_TIMEOUT: Duration = Duration::from_secs(30);
+/// original request. `BunHost::gateway_hooks_begin_timeout` follows each
+/// package's effective `gatewayTimeoutMs` and the same chain budget `host.js`
+/// uses, so the gateway waits long enough for a slow hook without paying a
+/// fixed timeout when none is configured. Starting the host (including a cold
+/// Bun download) happens outside this budget; see `BunHost::gateway_request_begin`.
+fn gateway_hooks_begin_timeout_for(manager: &crate::plugins::PluginManagerState) -> Duration {
+    manager.host().gateway_hooks_begin_timeout()
+}
 /// The label a hook rewrite carries in the request detail.
 const GATEWAY_HOOK_REWRITE_LABEL: &str = "magpie.hooks";
 
@@ -8664,7 +8727,7 @@ async fn begin_gateway_hooks(
     });
     let reply = match manager
         .host()
-        .gateway_request_begin(params, GATEWAY_HOOKS_BEGIN_TIMEOUT)
+        .gateway_request_begin(params, gateway_hooks_begin_timeout_for(manager))
         .await
     {
         Ok(Some(reply)) => reply,
@@ -10270,6 +10333,7 @@ pub(super) async fn forward_to_upstream(
                 !current_is_last_candidate,
                 options.disable_health_mutation,
                 options.provider_override_id.is_some(),
+                options,
             )
             .await;
             match outcome {
@@ -44464,6 +44528,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
             outputs: outputs.iter().map(|value| value.to_string()).collect(),
             outputs_said,
             decides: false,
+            serves: String::new(),
         }
     }
 
@@ -50400,6 +50465,318 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
             assert_eq!(body["error"], "invalid_request_error");
             assert_eq!(body["message"], expected_message);
         }
+    }
+
+    fn insert_local_folder_plugin(db: &SqliteDbState, spec: &str, provider_id: &str) {
+        use crate::plugins::types::InstalledPluginRecord;
+        crate::plugins::store::upsert_installed_plugin(
+            db,
+            &InstalledPluginRecord {
+                id: spec.to_string(),
+                spec: spec.to_string(),
+                package_name: spec.to_string(),
+                display_name: spec.to_string(),
+                version: "1.0.0".to_string(),
+                kind: crate::plugins::types::PluginKind::Provider,
+                enabled: true,
+                source_type: "local".to_string(),
+                has_provider_entry: true,
+                providers: vec![provider_id.to_string()],
+                local_folder_providers: vec![provider_id.to_string()],
+                ..InstalledPluginRecord::default()
+            },
+        )
+        .unwrap();
+    }
+
+    fn local_folder_test_row(
+        id: &str,
+        spec: &str,
+        model_id: &str,
+        serves: &str,
+    ) -> crate::plugins::gateway_bridge::PluginProviderRow {
+        crate::plugins::gateway_bridge::PluginProviderRow {
+            id: id.to_string(),
+            spec: spec.to_string(),
+            name: format!("Channel {id}"),
+            api: format!("https://{id}.example/v1"),
+            npm: "@ai-sdk/openai-compatible".to_string(),
+            models: vec![PluginModelInfo {
+                id: model_id.to_string(),
+                name: model_id.to_string(),
+                npm: "@ai-sdk/openai-compatible".to_string(),
+                serves: serves.to_string(),
+                ..PluginModelInfo::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn gateway_hooks_begin_timeout_follows_installed_hook_options() {
+        use crate::plugins::types::{InstalledPluginRecord, PluginContributions};
+
+        let root = tempfile::tempdir().unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let manager = crate::plugins::PluginManager::new(db.clone(), root.path().join("app-data"));
+        assert_eq!(
+            gateway_hooks_begin_timeout_for(&manager),
+            Duration::from_secs(11),
+            "no hook plugin still waits the gateway start minimum"
+        );
+
+        let record = InstalledPluginRecord {
+            id: "slow-hooks".to_string(),
+            spec: "slow-hooks".to_string(),
+            package_name: "slow-hooks".to_string(),
+            enabled: true,
+            source_type: "local".to_string(),
+            local_path: root.path().join("slow-hooks").to_string_lossy().to_string(),
+            contributions: PluginContributions {
+                has_hooks: true,
+                hooks_entry: "index.hooks.js".to_string(),
+                ..PluginContributions::default()
+            },
+            options: json!({ "gatewayTimeoutMs": 600_000 }),
+            ..InstalledPluginRecord::default()
+        };
+        crate::plugins::store::upsert_installed_plugin(&db, &record).unwrap();
+        assert_eq!(
+            gateway_hooks_begin_timeout_for(&manager),
+            Duration::from_secs(301),
+            "the user-saved hook timeout caps at 5 minutes plus the 1s reply allowance"
+        );
+
+        let mut disabled = record;
+        disabled.enabled = false;
+        crate::plugins::store::upsert_installed_plugin(&db, &disabled).unwrap();
+        assert_eq!(
+            gateway_hooks_begin_timeout_for(&manager),
+            Duration::from_secs(11),
+            "a disabled hook plugin contributes no timeout"
+        );
+    }
+
+    #[tokio::test]
+    async fn local_folder_plugin_direct_route_rejects_forwarded_remote_caller() {
+        let root = tempfile::tempdir().unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let manager = crate::plugins::PluginManager::new(db.clone(), root.path().join("app-data"));
+        manager
+            .gateway()
+            .seed_provider_rows_for_test(vec![local_folder_test_row(
+                "local-cli",
+                "local-folder-plugin",
+                "model-a",
+                "",
+            )]);
+        insert_local_folder_plugin(&db, "local-folder-plugin", "local-cli");
+        let context = GatewayRuntimeContext::new(gateway_test_settings(), Some(db.clone()), None)
+            .with_plugin_manager(manager);
+
+        let mut request = debug_request_with_path(
+            "POST",
+            "/plugin/local-cli/v1/chat/completions",
+            br#"{"model":"model-a","messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        request
+            .headers
+            .push(("X-Forwarded-For".to_string(), "203.0.113.9".to_string()));
+        let response =
+            route_request_with_options(&request, &context, &GatewayRequestOptions::default())
+                .await;
+        assert_eq!(
+            response.status_code,
+            403,
+            "{}",
+            String::from_utf8_lossy(&response.body)
+        );
+        assert_eq!(
+            response.error_category.as_deref(),
+            Some("local_folder_only")
+        );
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(body["error"], "local_folder_only");
+    }
+
+    #[tokio::test]
+    async fn model_router_skips_local_folder_target_without_health_penalty() {
+        use crate::coding::proxy_gateway::paths::ProxyGatewayPaths;
+        use crate::plugins::model_router::{
+            upsert_model_route, ModelRouteTargetInput, PluginModelRouteUpsertInput,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let manager = crate::plugins::PluginManager::new(db.clone(), root.path().join("app-data"));
+        manager
+            .gateway()
+            .seed_provider_rows_for_test(vec![
+                local_folder_test_row("local-cli", "local-folder-plugin", "vendor-model", ""),
+                local_folder_test_row("normal-cli", "normal-plugin", "vendor-model", ""),
+            ]);
+        insert_local_folder_plugin(&db, "local-folder-plugin", "local-cli");
+        upsert_model_route(
+            &db,
+            PluginModelRouteUpsertInput {
+                model_id: "smart-model".to_string(),
+                load_balancer_strategy: Some("failover".to_string()),
+                targets: Some(vec![
+                    ModelRouteTargetInput {
+                        id: Some("target-local".to_string()),
+                        plugin_spec: Some("local-folder-plugin".to_string()),
+                        provider_id: "local-cli".to_string(),
+                        target_model: "vendor-model".to_string(),
+                        priority: Some(0),
+                        weight: Some(100),
+                        ..ModelRouteTargetInput::default()
+                    },
+                    ModelRouteTargetInput {
+                        id: Some("target-normal".to_string()),
+                        plugin_spec: Some("normal-plugin".to_string()),
+                        provider_id: "normal-cli".to_string(),
+                        target_model: "vendor-model".to_string(),
+                        priority: Some(1),
+                        weight: Some(100),
+                        ..ModelRouteTargetInput::default()
+                    },
+                ]),
+                ..PluginModelRouteUpsertInput::default()
+            },
+        )
+        .unwrap();
+        let paths = ProxyGatewayPaths::new(root.path());
+        let context =
+            GatewayRuntimeContext::new(gateway_test_settings(), Some(db.clone()), Some(paths))
+                .with_plugin_manager(manager);
+
+        let seen = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let log = seen.clone();
+        set_model_router_test_sender(Some(Arc::new(
+            move |provider_id, upstream_model_id, _protocol, _base_url| {
+                log.lock()
+                    .unwrap()
+                    .push((provider_id.clone(), upstream_model_id.clone()));
+                Box::pin(async move {
+                    Ok(json_response(
+                        200,
+                        "OK",
+                        json!({"ok": true}),
+                        "test",
+                        None,
+                        "model router test sender",
+                    ))
+                })
+            },
+        )));
+        let mut request = debug_request_with_path(
+            "POST",
+            "/plugin/model-router/v1/chat/completions",
+            br#"{"model":"smart-model","messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        request
+            .headers
+            .push(("X-Forwarded-For".to_string(), "203.0.113.9".to_string()));
+        let response =
+            route_request_with_options(&request, &context, &GatewayRequestOptions::default())
+                .await;
+        set_model_router_test_sender(None);
+
+        assert_eq!(
+            response.status_code,
+            200,
+            "{}",
+            String::from_utf8_lossy(&response.body)
+        );
+        assert_eq!(response.provider_id.as_deref(), Some("normal-cli"));
+        assert_eq!(
+            seen.lock().unwrap().clone(),
+            vec![("normal-cli".to_string(), "vendor-model".to_string())],
+            "the local-folder target must be skipped before any send"
+        );
+        let registry = context
+            .health_registry
+            .as_ref()
+            .expect("paths install the health registry");
+        let items = registry.lock().unwrap().health_items();
+        assert!(
+            !items.iter().any(|item| item.provider_id == "local-cli"),
+            "skipping a local-folder target must not score or cool it: {items:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn model_router_all_local_folder_route_answers_403_local_folder_only() {
+        use crate::coding::proxy_gateway::paths::ProxyGatewayPaths;
+        use crate::plugins::model_router::{
+            upsert_model_route, ModelRouteTargetInput, PluginModelRouteUpsertInput,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let manager = crate::plugins::PluginManager::new(db.clone(), root.path().join("app-data"));
+        manager
+            .gateway()
+            .seed_provider_rows_for_test(vec![local_folder_test_row(
+                "local-cli",
+                "local-folder-plugin",
+                "vendor-model",
+                "",
+            )]);
+        insert_local_folder_plugin(&db, "local-folder-plugin", "local-cli");
+        upsert_model_route(
+            &db,
+            PluginModelRouteUpsertInput {
+                model_id: "local-only-model".to_string(),
+                load_balancer_strategy: Some("failover".to_string()),
+                targets: Some(vec![ModelRouteTargetInput {
+                    id: Some("target-local".to_string()),
+                    plugin_spec: Some("local-folder-plugin".to_string()),
+                    provider_id: "local-cli".to_string(),
+                    target_model: "vendor-model".to_string(),
+                    priority: Some(0),
+                    weight: Some(100),
+                    ..ModelRouteTargetInput::default()
+                }]),
+                ..PluginModelRouteUpsertInput::default()
+            },
+        )
+        .unwrap();
+        let paths = ProxyGatewayPaths::new(root.path());
+        let context =
+            GatewayRuntimeContext::new(gateway_test_settings(), Some(db.clone()), Some(paths))
+                .with_plugin_manager(manager);
+
+        let mut request = debug_request_with_path(
+            "POST",
+            "/plugin/model-router/v1/chat/completions",
+            br#"{"model":"local-only-model","messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        request
+            .headers
+            .push(("X-Forwarded-For".to_string(), "203.0.113.9".to_string()));
+        let response =
+            route_request_with_options(&request, &context, &GatewayRequestOptions::default())
+                .await;
+        assert_eq!(
+            response.status_code,
+            403,
+            "{}",
+            String::from_utf8_lossy(&response.body)
+        );
+        assert_eq!(
+            response.error_category.as_deref(),
+            Some("local_folder_only")
+        );
+        let registry = context
+            .health_registry
+            .as_ref()
+            .expect("paths install the health registry");
+        let items = registry.lock().unwrap().health_items();
+        assert!(
+            !items.iter().any(|item| item.provider_id == "local-cli"),
+            "a skipped local-folder target must not be scored: {items:?}"
+        );
     }
 }
 

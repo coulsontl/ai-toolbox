@@ -8241,10 +8241,10 @@
         "statusIdle": "未测试",
         "testOk": "通过",
         "testOkMs": "{{ms}} ms",
-        "empty": "该渠道没有可测试的对话模型",
-        "emptyHint": "仅声明非文本输出的模型会被跳过。",
+        "empty": "该渠道没有可测试的模型",
+        "emptyHint": "仅声明非文本输出且无法识别为嵌入或重排的模型会被跳过。",
         "filteredEmpty": "没有匹配搜索条件的模型",
-        "noChatModels": "该渠道没有可测试的对话模型"
+        "noChatModels": "该渠道没有可测试的模型"
       },
       "quota": {
         "configure": "配置",
@@ -8435,7 +8435,14 @@
         "severityNormal": "正常",
         "severityWarning": "接近上限",
         "severityExhausted": "已触顶"
-      }
+      },
+      "risk": {
+        "title": "风险提示",
+        "defaultNote": "该渠道可能存在账号封禁或使用条款风险，请自行评估后使用。"
+      },
+      "website": "官网",
+      "localFolderBadge": "仅限本机直连",
+      "localFolderHint": "仅限本机直连：远程或经代理转发的请求将自动跳过或拒绝。"
     },
     "routes": {
       "title": "模型路由",
@@ -9032,7 +9039,8 @@
       "importToastSummaryNoProvider": "导入完成：新增 {{added}}，更新 {{updated}}，失败 {{failed}}",
       "done": "完成",
       "proxyLabel": "登录代理",
-      "proxyHint": "仅对本次登录尝试生效；默认跟随渠道或全局代理设置。"
+      "proxyHint": "仅对本次登录尝试生效；默认跟随渠道或全局代理设置。",
+      "getKey": "获取密钥"
     },
     "runtime": {
       "bunTitle": "Bun 运行时",
@@ -11052,7 +11060,9 @@
           "readPriorityTag": "优先",
           "readPriorityTooltip": "优先抓取源仅匹配专项链接（如 GitHub issue / PR / release），遇到普通页面会自动跳过并继续尝试下一个渠道",
           "channelTimeout": "{{name}} ({{secs}}s)"
-        }
+        },
+        "noKeyBadge": "无需密钥",
+        "noKeyHint": "该搜索源无需 API Key，启用后即可直接使用。"
       },
       "mcp": {
         "gatewayRunning": "本机网关运行中",
@@ -11286,6 +11296,11 @@
         "noEnabledTargets": "当前没有可用的已启用通知渠道",
         "goConfigure": "去配置"
       }
+    },
+    "externalLink": {
+      "title": "打开外部网页",
+      "leaveNotice": "即将离开 AI Toolbox 打开第三方网页，请确认目标域名与地址：",
+      "open": "打开网页"
     }
   },
   "agentCli": {

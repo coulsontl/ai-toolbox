@@ -106,6 +106,28 @@ test('import results report a summary toast and closing after success still refr
   );
 });
 
+test('provider risk notice renders plain text with the plugin note or localized default', () => {
+  assert.match(
+    modalSource,
+    /const riskNoticeText = provider\?\.risk === true\s*\?\s*\(provider\.riskNote\?\.trim\(\) \|\| t\('plugins\.accounts\.risk\.defaultNote'\)\)\s*:\s*'';/,
+  );
+  assert.match(
+    modalSource,
+    /provider\?\.risk === true \? \(\s*<InlineNotice\s+type="warning"\s+title=\{t\('plugins\.accounts\.risk\.title'\)\}\s+description=\{riskNoticeText\}\s*\/>\s*\) : null\}/,
+  );
+  assert.match(modalSource, /InlineNotice/);
+  assert.doesNotMatch(modalSource, /dangerouslySetInnerHTML/);
+});
+
+test('api key form links to the provider keys page through the domain confirmation', () => {
+  assert.match(modalSource, /const keysUrlLink = resolveProviderKeysUrl\(provider\?\.keysUrl\);/);
+  assert.match(
+    modalSource,
+    /onClick=\{\(\) => confirmOpenExternalLink\(keysUrlLink, t\)\}/,
+  );
+  assert.match(modalSource, /t\('plugins\.loginModal\.getKey'\)/);
+});
+
 test('login attempts pass the encoded proxy override to authorize, api-key and import commands', () => {
   assert.match(
     modalSource,

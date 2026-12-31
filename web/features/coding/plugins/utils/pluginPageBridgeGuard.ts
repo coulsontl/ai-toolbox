@@ -437,6 +437,45 @@ export const validatePluginPageCopyText = (value: unknown): PluginPageCopyTextRe
   return { ok: true, text: value };
 };
 
+export const MAX_PLUGIN_BRIDGE_EXTERNAL_URL_LENGTH = 2048;
+
+/**
+ * Validate a page's `url.open` target: an absolute `http:`/`https:` URL with a
+ * hostname, no embedded credentials, of at most 2048 characters, and not on
+ * the host window's own origin. Returns the normalized href, or `null`.
+ */
+export const validatePluginBridgeExternalUrl = (
+  rawUrl: unknown,
+  hostOrigin: string,
+): string | null => {
+  if (typeof rawUrl !== 'string') {
+    return null;
+  }
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.length > MAX_PLUGIN_BRIDGE_EXTERNAL_URL_LENGTH) {
+    return null;
+  }
+  let url: URL;
+  try {
+    url = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    return null;
+  }
+  if (!url.hostname) {
+    return null;
+  }
+  if (url.username || url.password) {
+    return null;
+  }
+  if (url.origin === hostOrigin) {
+    return null;
+  }
+  return url.href;
+};
+
 export interface PluginPageBusySignalInput {
   event?: unknown;
   method?: unknown;

@@ -38,7 +38,7 @@ use super::bun_host::protocol::CapturedWireRequest;
 use super::credential_schedule::{ChannelScheduleStrategy, CredentialSlotRouter};
 use super::custom_channels::{ChannelEndpointFormat, GatewayRequestType};
 use super::store;
-use super::types::PluginAccountMetaRecord;
+use super::types::{InstalledPluginRecord, PluginAccountMetaRecord};
 use super::PluginManagerState;
 
 /// The body of a plugin fetch reply, in the shape the gateway forwards.
@@ -112,12 +112,34 @@ pub struct PluginModelInfo {
     /// Whether the plugin marks this model as a decision model
     /// (`decides: true`).
     pub decides: bool,
+    /// The API the model serves in place of a conversation: `"embedding"`,
+    /// `"rerank"`, or empty when the plugin did not say (Magpie's `serves`).
+    pub serves: String,
+}
+
+/// Normalize the `serves` field from a host listing: only `embedding` or
+/// `rerank` are kept, trimmed and lowercased.
+fn parse_model_serves(value: Option<&Value>) -> String {
+    match value
+        .and_then(Value::as_str)
+        .map(|text| text.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("embedding") => "embedding".to_string(),
+        Some("rerank") => "rerank".to_string(),
+        _ => String::new(),
+    }
 }
 
 /// Whether a model can serve a chat CLI. Models that never declared their
 /// output kinds keep the old behaviour; a model that declared them must list
-/// `text` somewhere.
+/// `text` somewhere. A model whose plugin explicitly declares `serves:
+/// "embedding" | "rerank"` is never a chat model.
 pub fn model_supports_chat(model: &PluginModelInfo) -> bool {
+    match model.serves.trim().to_ascii_lowercase().as_str() {
+        "embedding" | "rerank" => return false,
+        _ => {}
+    }
     !model.outputs_said
         || model
             .outputs
@@ -739,6 +761,17 @@ pub struct PluginProviderRow {
     /// Tags pushed at runtime by `magpie.tag`, keyed by lowercase model id.
     /// A null pushed by the plugin removes its entry, leaving the listed tag.
     pub dynamic_model_tags: HashMap<String, String>,
+    /// The provider's website the plugin named (Magpie's `website`).
+    pub website: String,
+    /// The page where the provider's API keys are created (`keysUrl`).
+    pub keys_url: String,
+    /// Whether the owning plugin declared `magpie.providers.<id>.risk`.
+    pub risk: bool,
+    /// The plugin author's note for the risk flag, when one was declared.
+    pub risk_note: Option<String>,
+    /// Whether the owning plugin declared
+    /// `magpie.providers.<id>.localFolder: true`.
+    pub local_folder: bool,
 }
 
 impl PluginProviderRow {
@@ -821,6 +854,130 @@ pub fn apply_dynamic_model_tags(
     }
 }
 
+/// Provider metadata that lives on the installed plugin record instead of the
+/// host's provider listing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProviderInstalledMetadata {
+    pub risk: bool,
+    pub risk_note: Option<String>,
+    pub local_folder: bool,
+}
+
+/// Find the installed plugin record that owns one provider.
+///
+/// A non-empty `plugin_spec` is authoritative (it is the row's `spec` from the
+/// host listing). Without one, the first record that declares the provider is
+/// used.
+pub fn installed_plugin_record_for_provider<'a>(
+    records: &'a [InstalledPluginRecord],
+    provider_id: &str,
+    plugin_spec: Option<&str>,
+) -> Option<&'a InstalledPluginRecord> {
+    if let Some(plugin_spec) = plugin_spec.map(str::trim).filter(|spec| !spec.is_empty()) {
+        return records
+            .iter()
+            .find(|record| record.spec.trim() == plugin_spec);
+    }
+    records.iter().find(|record| {
+        record
+            .providers
+            .iter()
+            .any(|provider| provider.trim() == provider_id)
+            || record.provider_risks.contains_key(provider_id)
+            || record
+                .local_folder_providers
+                .iter()
+                .any(|provider| provider.trim() == provider_id)
+    })
+}
+
+/// Read `risk` / `riskNote` / `localFolder` for one provider from the
+/// installed plugin records (Magpie's `risk.go` and `local_folder.go`).
+pub fn provider_installed_metadata(
+    records: &[InstalledPluginRecord],
+    provider_id: &str,
+    plugin_spec: Option<&str>,
+) -> ProviderInstalledMetadata {
+    let Some(record) = installed_plugin_record_for_provider(records, provider_id, plugin_spec)
+    else {
+        return ProviderInstalledMetadata::default();
+    };
+    let risk_manifest = record.provider_risks.get(provider_id);
+    ProviderInstalledMetadata {
+        risk: risk_manifest.is_some(),
+        risk_note: risk_manifest
+            .and_then(|risk| risk.note.as_deref())
+            .map(str::trim)
+            .filter(|note| !note.is_empty())
+            .map(str::to_string),
+        local_folder: record
+            .local_folder_providers
+            .iter()
+            .any(|provider| provider.trim() == provider_id),
+    }
+}
+
+/// Merge installed-record provider metadata onto parsed provider rows.
+pub fn apply_installed_provider_metadata(
+    rows: &mut [PluginProviderRow],
+    records: &[InstalledPluginRecord],
+) {
+    for row in rows {
+        let metadata = provider_installed_metadata(records, &row.id, Some(&row.spec));
+        row.risk = metadata.risk;
+        row.risk_note = metadata.risk_note;
+        row.local_folder = metadata.local_folder;
+    }
+}
+
+/// Whether one provider belongs to a plugin that declared
+/// `magpie.providers.<id>.localFolder: true`.
+pub fn is_local_folder_provider(
+    db: &SqliteDbState,
+    provider_id: &str,
+    plugin_spec: Option<&str>,
+) -> bool {
+    let Ok(records) = store::list_installed_plugins(db) else {
+        return false;
+    };
+    provider_installed_metadata(&records, provider_id, plugin_spec).local_folder
+}
+
+/// Whether the caller is a direct local caller for `localFolder` providers:
+/// the peer address is absent or loopback (including the IPv4-mapped IPv6
+/// form), and no proxy forwarding header is present with a non-empty value.
+pub fn is_direct_local_caller(
+    peer_ip: Option<std::net::IpAddr>,
+    headers: &[(String, String)],
+) -> bool {
+    let peer_is_local = match peer_ip {
+        None => true,
+        Some(std::net::IpAddr::V4(ip)) => ip.is_loopback(),
+        Some(std::net::IpAddr::V6(ip)) => {
+            ip.is_loopback()
+                || ip
+                    .to_ipv4_mapped()
+                    .is_some_and(|mapped| mapped.is_loopback())
+        }
+    };
+    if !peer_is_local {
+        return false;
+    }
+    const FORWARDING_HEADERS: [&str; 5] = [
+        "x-forwarded-for",
+        "x-real-ip",
+        "forwarded",
+        "cf-connecting-ip",
+        "true-client-ip",
+    ];
+    !headers.iter().any(|(name, value)| {
+        !value.trim().is_empty()
+            && FORWARDING_HEADERS
+                .iter()
+                .any(|forwarding| name.trim().eq_ignore_ascii_case(forwarding))
+    })
+}
+
 /// List every provider the installed plugins expose, cached briefly.
 pub async fn list_plugin_provider_rows(
     manager: &PluginManagerState,
@@ -837,6 +994,9 @@ pub async fn list_plugin_provider_rows(
     let mut rows = parse_provider_rows(&listing);
     let dynamic_tags = manager.host().model_tags().await;
     apply_dynamic_model_tags(&mut rows, &dynamic_tags);
+    if let Ok(records) = store::list_installed_plugins(manager.db()) {
+        apply_installed_provider_metadata(&mut rows, &records);
+    }
     state.store_rows("providers".to_string(), rows.clone());
     Ok(rows)
 }
@@ -1095,6 +1255,7 @@ fn parse_provider_rows(listing: &Value) -> Vec<PluginProviderRow> {
                                     .get("decides")
                                     .and_then(Value::as_bool)
                                     .unwrap_or(false),
+                                serves: parse_model_serves(model.get("serves")),
                             })
                         })
                         .collect::<Vec<_>>()
@@ -1177,6 +1338,11 @@ fn parse_provider_rows(listing: &Value) -> Vec<PluginProviderRow> {
                 account_plans,
                 model_metadata,
                 dynamic_model_tags: HashMap::new(),
+                website: json_text(entry.get("website")).unwrap_or_default(),
+                keys_url: json_text(entry.get("keysUrl")).unwrap_or_default(),
+                risk: false,
+                risk_note: None,
+                local_folder: false,
             })
         })
         .collect()
@@ -1733,7 +1899,12 @@ fn model_supports_transcription(model: &PluginModelInfo) -> bool {
     })
 }
 
-fn model_supports_embedding(model: &PluginModelInfo) -> bool {
+pub fn model_supports_embedding(model: &PluginModelInfo) -> bool {
+    match model.serves.trim().to_ascii_lowercase().as_str() {
+        "embedding" => return true,
+        "rerank" => return false,
+        _ => {}
+    }
     if model_name_is_rerank(model) {
         return false;
     }
@@ -1752,7 +1923,12 @@ fn model_supports_embedding(model: &PluginModelInfo) -> bool {
     })
 }
 
-fn model_supports_rerank(model: &PluginModelInfo) -> bool {
+pub fn model_supports_rerank(model: &PluginModelInfo) -> bool {
+    match model.serves.trim().to_ascii_lowercase().as_str() {
+        "rerank" => return true,
+        "embedding" => return false,
+        _ => {}
+    }
     if model_outputs_only(model, &["image", "video", "audio"]) {
         return false;
     }
@@ -1976,6 +2152,42 @@ pub fn select_plugin_account_with_session(
     )
 }
 
+/// Whether a Bun host fetch error means the request never reached a vendor:
+/// the plugin serving the provider is not loaded (`host.js` `NO_SERVER`) or
+/// the chosen account was signed out before sending.
+pub fn plugin_host_unavailable_error(message: &str) -> bool {
+    let message = message.trim();
+    message.contains("magpie: plugin not loaded for ")
+        || message.contains("is signed out, so its request was not sent")
+        || message.contains("not signed in to ")
+        || message == "not signed in"
+}
+
+/// A 503 reply for a request the host could not route at all. Returning it as
+/// a normal non-2xx reply keeps the retry/failover path active without marking
+/// the account as cooled down.
+fn plugin_host_unavailable_reply(message: &str, account: &str) -> PluginFetchReply {
+    let body = json!({
+        "error": "plugin_unavailable",
+        "message": message,
+    });
+    let bytes = serde_json::to_vec(&body).unwrap_or_else(|_| b"{}".to_vec());
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        HeaderName::from_static("content-type"),
+        HeaderValue::from_static("application/json"),
+    );
+    PluginFetchReply {
+        status: 503,
+        headers,
+        body: Box::pin(futures_util::stream::iter(vec![Ok::<Vec<u8>, String>(
+            bytes,
+        )])),
+        account: account.to_string(),
+        wire_request: None,
+    }
+}
+
 /// Send one upstream request through the plugin host.
 ///
 /// Credentials never leave the host: the gateway passes no auth header, the
@@ -2117,7 +2329,21 @@ where
                 object.insert("session".to_string(), Value::String(session.to_string()));
             }
         }
-        let response = manager.host().fetch(params).await?;
+        let response = match manager.host().fetch(params).await {
+            Ok(response) => response,
+            // The host could not route the request at all (plugin not loaded
+            // or the account was signed out). Answer 503 without cooling the
+            // account so the gateway can fail over to another candidate.
+            Err(message) if plugin_host_unavailable_error(&message) => {
+                log::warn!(
+                    "Plugin host could not serve provider '{}' for account '{}': {message}",
+                    reference.provider_id,
+                    account
+                );
+                return Ok(plugin_host_unavailable_reply(&message, &account));
+            }
+            Err(message) => return Err(message),
+        };
 
         if response.status == 401 {
             let sign_in = header_value(&response.headers, "x-magpie-sign-in");
@@ -2200,9 +2426,7 @@ where
             // 429 instead of paying for another request.
         }
 
-        manager
-            .gateway()
-            .clear_sign_in_notified(&reference.provider_id, &account);
+        clear_sign_in_notified_for_account(manager, &reference.provider_id, &account);
         if response.status < 400 {
             manager.gateway().accounts.record_success(
                 &reference.provider_id,
@@ -2280,31 +2504,65 @@ fn notify_sign_in_expired(
     reference: &PluginProviderRef,
     account: &str,
 ) {
-    if !manager.host().has_enabled_gateway_hooks() {
+    notify_sign_in_expired_for_account(manager, &reference.provider_id, account);
+}
+
+/// Announce `state: "signed-out"` for one `(provider, account)` pair through
+/// enabled gateway hooks, deduplicated until [`clear_sign_in_notified_for_account`].
+pub(crate) fn notify_sign_in_expired_for_account(
+    manager: &PluginManagerState,
+    provider_id: &str,
+    account: &str,
+) {
+    let Some(event) = take_sign_in_expired_notice(manager, provider_id, account) else {
         return;
+    };
+    let host = manager.host().clone();
+    tokio::spawn(async move { host.gateway_request_sign_in(event).await });
+}
+
+/// Build the hook event for an expired sign-in once per `(provider, account)`
+/// pair. Exposed to tests so the dedup state can be checked without spawning.
+pub(crate) fn take_sign_in_expired_notice(
+    manager: &PluginManagerState,
+    provider_id: &str,
+    account: &str,
+) -> Option<Value> {
+    if !manager.host().has_enabled_gateway_hooks() {
+        return None;
     }
     if !manager
         .gateway()
-        .mark_sign_in_notified(&reference.provider_id, account)
+        .mark_sign_in_notified(provider_id, account)
     {
-        return;
+        return None;
     }
     let provider_name = manager
         .gateway()
         .cached_provider_rows()
         .iter()
-        .find(|row| row.id == reference.provider_id)
+        .find(|row| row.id == provider_id)
         .map(|row| row.name.trim().to_string())
         .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| reference.provider_id.clone());
-    let event = json!({
-        "provider": reference.provider_id,
+        .unwrap_or_else(|| provider_id.to_string());
+    Some(json!({
+        "provider": provider_id,
         "providerName": provider_name,
         "account": account,
         "state": "signed-out",
-    });
-    let host = manager.host().clone();
-    tokio::spawn(async move { host.gateway_request_sign_in(event).await });
+    }))
+}
+
+/// Clear the dedup marker so a later expiry of the same account notifies again
+/// (called after a successful renewal).
+pub(crate) fn clear_sign_in_notified_for_account(
+    manager: &PluginManagerState,
+    provider_id: &str,
+    account: &str,
+) {
+    manager
+        .gateway()
+        .clear_sign_in_notified(provider_id, account);
 }
 
 /// The `Retry-After` of a plugin reply, as a cooldown. Accepts decimal
@@ -4976,5 +5234,240 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(error, PluginNonChatResolveError::NotCapable { .. }));
+    }
+
+    #[test]
+    fn model_serves_overrides_capability_inference() {
+        let rows = parse_provider_rows(&json!([{
+            "id": "serves-demo",
+            "spec": "serves-plugin",
+            "website": "https://vendor.example",
+            "keysUrl": "https://vendor.example/keys",
+            "models": [
+                { "id": "embed-1", "serves": " Embedding " },
+                { "id": "rerank-1", "serves": "RERANK" },
+                { "id": "chat-1", "serves": "chat" },
+                { "id": "plain-1" }
+            ]
+        }]));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].website, "https://vendor.example");
+        assert_eq!(rows[0].keys_url, "https://vendor.example/keys");
+        let model = |id: &str| {
+            rows[0]
+                .models
+                .iter()
+                .find(|model| model.id == id)
+                .unwrap_or_else(|| panic!("missing model {id}"))
+        };
+        assert_eq!(model("embed-1").serves, "embedding");
+        assert_eq!(model("rerank-1").serves, "rerank");
+        assert_eq!(model("chat-1").serves, "");
+        assert_eq!(model("plain-1").serves, "");
+
+        let embedding = model("embed-1");
+        assert!(model_supports_embedding(embedding));
+        assert!(!model_supports_rerank(embedding));
+        assert!(!model_supports_chat(embedding));
+
+        let rerank = model("rerank-1");
+        assert!(model_supports_rerank(rerank));
+        assert!(!model_supports_embedding(rerank));
+        assert!(!model_supports_chat(rerank));
+
+        // An unsupported serves word falls back to the old outputs / id rules.
+        let chat = model("chat-1");
+        assert!(model_supports_chat(chat));
+        assert!(!model_supports_embedding(chat));
+        assert!(!model_supports_rerank(chat));
+    }
+
+    #[test]
+    fn installed_provider_metadata_merges_risk_and_local_folder_by_spec() {
+        use crate::plugins::types::{InstalledPluginRecord, ProviderRiskManifest};
+
+        let records = vec![InstalledPluginRecord {
+            id: "plugin-a".to_string(),
+            spec: "magpie-plugin-a".to_string(),
+            providers: vec!["demo".to_string(), "local".to_string()],
+            provider_risks: std::collections::BTreeMap::from([
+                (
+                    "demo".to_string(),
+                    ProviderRiskManifest {
+                        note: Some("  use care  ".to_string()),
+                    },
+                ),
+                (
+                    "quiet".to_string(),
+                    ProviderRiskManifest { note: None },
+                ),
+            ]),
+            local_folder_providers: vec!["local".to_string()],
+            ..InstalledPluginRecord::default()
+        }];
+
+        let demo = provider_installed_metadata(&records, "demo", Some("magpie-plugin-a"));
+        assert!(demo.risk);
+        assert_eq!(demo.risk_note.as_deref(), Some("use care"));
+        assert!(!demo.local_folder);
+
+        let quiet = provider_installed_metadata(&records, "quiet", Some("magpie-plugin-a"));
+        assert!(quiet.risk);
+        assert!(quiet.risk_note.is_none());
+
+        let local = provider_installed_metadata(&records, "local", Some("magpie-plugin-a"));
+        assert!(!local.risk);
+        assert!(local.risk_note.is_none());
+        assert!(local.local_folder);
+
+        let other_spec = provider_installed_metadata(&records, "local", Some("other-plugin"));
+        assert!(!other_spec.local_folder);
+
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        store::upsert_installed_plugin(&db, &records[0]).unwrap();
+        assert!(is_local_folder_provider(
+            &db,
+            "local",
+            Some("magpie-plugin-a")
+        ));
+        assert!(is_local_folder_provider(&db, "local", None));
+        assert!(!is_local_folder_provider(
+            &db,
+            "demo",
+            Some("magpie-plugin-a")
+        ));
+        assert!(!is_local_folder_provider(
+            &db,
+            "local",
+            Some("other-plugin")
+        ));
+    }
+
+    #[test]
+    fn direct_local_caller_requires_loopback_without_forwarding_headers() {
+        let headers = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect::<Vec<_>>()
+        };
+        assert!(is_direct_local_caller(None, &[]));
+        assert!(is_direct_local_caller(
+            Some("127.0.0.1".parse().unwrap()),
+            &[]
+        ));
+        assert!(is_direct_local_caller(Some("::1".parse().unwrap()), &[]));
+        assert!(is_direct_local_caller(
+            Some("::ffff:127.0.0.1".parse().unwrap()),
+            &[]
+        ));
+        assert!(!is_direct_local_caller(
+            Some("192.168.1.9".parse().unwrap()),
+            &[]
+        ));
+        assert!(!is_direct_local_caller(
+            Some("::ffff:192.168.1.9".parse().unwrap()),
+            &[]
+        ));
+        assert!(!is_direct_local_caller(
+            Some("127.0.0.1".parse().unwrap()),
+            &headers(&[("X-Forwarded-For", "203.0.113.9")])
+        ));
+        for name in [
+            "x-real-ip",
+            "Forwarded",
+            "CF-Connecting-IP",
+            "true-client-ip",
+        ] {
+            assert!(
+                !is_direct_local_caller(
+                    Some("127.0.0.1".parse().unwrap()),
+                    &headers(&[(name, "value")])
+                ),
+                "{name} must block the direct-local designation"
+            );
+        }
+        // Empty forwarding headers do not block a direct local caller.
+        assert!(is_direct_local_caller(
+            Some("127.0.0.1".parse().unwrap()),
+            &headers(&[("x-forwarded-for", "  ")])
+        ));
+        assert!(is_direct_local_caller(
+            None,
+            &headers(&[("x-forwarded-for", "")])
+        ));
+    }
+
+    #[tokio::test]
+    async fn plugin_host_unavailable_errors_answer_503_for_failover() {
+        assert!(plugin_host_unavailable_error(
+            "magpie: plugin not loaded for demo"
+        ));
+        assert!(plugin_host_unavailable_error(
+            "demo: this account is signed out, so its request was not sent"
+        ));
+        assert!(plugin_host_unavailable_error("not signed in to demo"));
+        assert!(!plugin_host_unavailable_error(
+            "the plugin host stopped before the fetch was sent"
+        ));
+
+        let mut reply =
+            plugin_host_unavailable_reply("magpie: plugin not loaded for demo", "demo#2");
+        assert_eq!(reply.status, 503);
+        assert_eq!(reply.account, "demo#2");
+        let chunk = reply.body.next().await.expect("body chunk").unwrap();
+        let body: Value = serde_json::from_slice(&chunk).unwrap();
+        assert_eq!(body["error"], "plugin_unavailable");
+        assert!(body["message"]
+            .as_str()
+            .unwrap()
+            .contains("plugin not loaded"));
+    }
+
+    #[test]
+    fn sign_in_expired_notices_are_deduplicated_per_account_and_cleared() {
+        use crate::plugins::types::{InstalledPluginRecord, PluginContributions};
+
+        let root = tempfile::tempdir().unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        store::upsert_installed_plugin(
+            &db,
+            &InstalledPluginRecord {
+                id: "hooks-plugin".to_string(),
+                spec: "hooks-plugin".to_string(),
+                enabled: true,
+                contributions: PluginContributions {
+                    has_hooks: true,
+                    hooks_entry: "index.hooks.js".to_string(),
+                    ..Default::default()
+                },
+                ..InstalledPluginRecord::default()
+            },
+        )
+        .unwrap();
+        let manager = crate::plugins::PluginManager::new(db, root.path().to_path_buf());
+
+        let first = take_sign_in_expired_notice(&manager, "demo", "demo#2").expect("first notice");
+        assert_eq!(first["provider"], "demo");
+        assert_eq!(first["account"], "demo#2");
+        assert_eq!(first["state"], "signed-out");
+        assert!(first.get("access").is_none());
+        assert!(first.get("refresh").is_none());
+        assert!(first.get("key").is_none());
+
+        // The same pair is deduplicated until cleared; another account still notifies.
+        assert!(take_sign_in_expired_notice(&manager, "demo", "demo#2").is_none());
+        assert!(take_sign_in_expired_notice(&manager, "demo", "demo").is_some());
+        clear_sign_in_notified_for_account(&manager, "demo", "demo#2");
+        assert!(take_sign_in_expired_notice(&manager, "demo", "demo#2").is_some());
+
+        // Without enabled gateway hooks nothing is emitted or marked.
+        let quiet_db = SqliteDbState::in_memory_for_test().unwrap();
+        let quiet_manager =
+            crate::plugins::PluginManager::new(quiet_db, root.path().to_path_buf());
+        assert!(take_sign_in_expired_notice(&quiet_manager, "demo", "demo#2").is_none());
+        assert!(quiet_manager
+            .gateway()
+            .mark_sign_in_notified("demo", "demo#2"));
     }
 }

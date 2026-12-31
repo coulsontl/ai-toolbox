@@ -1,5 +1,5 @@
 import React from 'react';
-import { App, AppButton, Drawer, Dropdown, Input, Popover, Select, Spin, Switch, Tooltip } from '@/ui';
+import { App, Drawer, Dropdown, InlineNotice, Input, Popover, Select, Spin, Switch, Tooltip } from '@/ui';
 import {
   Brain,
   CalendarCheck,
@@ -9,11 +9,13 @@ import {
   CircleAlert,
   Clock,
   Eye,
+  ExternalLink,
   Gauge,
   GripVertical,
   Loader2,
   LogIn,
   LogOut,
+  Monitor,
   Network,
   Play,
   PlugZap,
@@ -58,7 +60,6 @@ import {
   setPluginProviderProxy,
   setPluginProviderTags,
   signOutPluginAccount,
-  type ChannelRateLimitStatus,
   type ChannelScheduleStrategy,
   type CheckinAccountSlotView,
   type InstalledPluginRecord,
@@ -88,9 +89,6 @@ import {
   refreshPluginProvidersShared,
 } from '../utils/providerCache';
 import {
-  formatRateLimitSummaryChips,
-} from '../utils/rateLimitHelpers';
-import {
   buildPluginQuotaRows,
   formatContextWindow,
   formatDateTime,
@@ -100,9 +98,11 @@ import {
   getProtocolLabel,
   isMeaningfulExpiryDate,
   pickLocalizedText,
-  pluginModelSupportsChat,
+  pluginModelSupportsTest,
+  resolveProviderWebsiteUrl,
   type PluginQuotaRow,
 } from '../utils/pluginFormatters';
+import { confirmOpenExternalLink } from '../utils/externalLinkConfirm';
 import { usePluginBridgeTheme } from '../utils/pluginPageTheme';
 import AddPluginToCliModal from './AddPluginToCliModal';
 import ChannelProxySelect from './ChannelProxySelect';
@@ -152,10 +152,6 @@ interface PluginProviderDetailDrawerProps {
   onOpenInstall?: (packageName: string) => void;
   /** Open the batch model-test dialog for this channel. */
   onOpenModelTest?: (provider: PluginProviderRow) => void;
-  /** Live rate limit status snapshot for this channel, when configured. */
-  rateLimitStatus?: ChannelRateLimitStatus | null;
-  /** Open the channel rate limit modal. */
-  onOpenRateLimit?: (provider: PluginProviderRow) => void;
   onDataChanged: () => Promise<void>;
   /** Re-read accounts after a sign-out or an enable toggle. */
   onAccountsChanged: () => void | Promise<void>;
@@ -265,8 +261,6 @@ const PluginProviderDetailDrawer: React.FC<PluginProviderDetailDrawerProps> = ({
   onPanelOptionsChanged,
   onOpenInstall,
   onOpenModelTest,
-  rateLimitStatus = null,
-  onOpenRateLimit,
   onDataChanged,
   onAccountsChanged,
   onAccountSignedIn,
@@ -342,15 +336,6 @@ const PluginProviderDetailDrawer: React.FC<PluginProviderDetailDrawerProps> = ({
     () => normalizeChannelTags(provider?.tags),
     [provider?.tags],
   );
-
-  const providerRateLimitChips = React.useMemo(() => formatRateLimitSummaryChips(
-    provider?.rateLimit ?? null,
-    rateLimitStatus,
-    {
-      concurrency: t('plugins.accounts.rateLimit.dimension.concurrency'),
-      modelRules: t('plugins.accounts.rateLimit.modelRulesChip'),
-    },
-  ), [provider?.rateLimit, rateLimitStatus, t]);
 
   const singleAccountLocked = Boolean(provider?.single) && providerAccounts.length > 0;
   const canReorderAccounts = providerAccounts.length > 1;
@@ -1094,6 +1079,10 @@ const PluginProviderDetailDrawer: React.FC<PluginProviderDetailDrawerProps> = ({
 
   const providerName = provider?.name || provider?.id || '';
   const providerSpec = provider?.spec || provider?.npm || '';
+  const websiteLink = resolveProviderWebsiteUrl(provider?.website);
+  const riskNoticeText = provider?.risk === true
+    ? (provider.riskNote?.trim() || t('plugins.accounts.risk.defaultNote'))
+    : '';
 
   const autoCheckinScheduleText = React.useMemo(() => {
     if (!provider?.checkin || !provider.autoCheckin) {
@@ -1151,6 +1140,31 @@ const PluginProviderDetailDrawer: React.FC<PluginProviderDetailDrawerProps> = ({
                   <span>
                     {t('plugins.accounts.signedInCount', { count: providerAccounts.length })}
                   </span>
+                  {websiteLink ? (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <button
+                        type="button"
+                        className={styles.detailMetaLink}
+                        title={websiteLink.href}
+                        onClick={() => confirmOpenExternalLink(websiteLink, t)}
+                      >
+                        <ExternalLink size={12} aria-hidden="true" />
+                        <span>{t('plugins.accounts.website')}</span>
+                      </button>
+                    </>
+                  ) : null}
+                  {provider.localFolder === true ? (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <Tooltip title={t('plugins.accounts.localFolderHint')}>
+                        <span className={styles.detailBadge} tabIndex={0}>
+                          <Monitor size={12} aria-hidden="true" />
+                          <span>{t('plugins.accounts.localFolderBadge')}</span>
+                        </span>
+                      </Tooltip>
+                    </>
+                  ) : null}
                 </div>
               </div>
               {/* Disabled native buttons swallow pointer events, so the tooltip
@@ -1190,9 +1204,9 @@ const PluginProviderDetailDrawer: React.FC<PluginProviderDetailDrawerProps> = ({
                 <button
                   type="button"
                   className={styles.actionButton}
-                  disabled={!(provider.models ?? []).some(pluginModelSupportsChat)}
+                  disabled={!(provider.models ?? []).some(pluginModelSupportsTest)}
                   title={
-                    !(provider.models ?? []).some(pluginModelSupportsChat)
+                    !(provider.models ?? []).some(pluginModelSupportsTest)
                       ? t('plugins.accounts.modelTest.noChatModels')
                       : undefined
                   }
@@ -1317,6 +1331,14 @@ const PluginProviderDetailDrawer: React.FC<PluginProviderDetailDrawerProps> = ({
             ) : null}
           </div>
 
+          {provider.risk === true ? (
+            <InlineNotice
+              type="warning"
+              title={t('plugins.accounts.risk.title')}
+              description={riskNoticeText}
+            />
+          ) : null}
+
           <div className={styles.providerTagsRow}>
             <span className={styles.providerTagsLabel}>
               <TagIcon size={13} aria-hidden="true" />
@@ -1349,47 +1371,6 @@ const PluginProviderDetailDrawer: React.FC<PluginProviderDetailDrawerProps> = ({
                 profilesLoading={proxyProfilesLoading}
                 profilesLoadFailed={proxyProfilesLoadFailed}
               />
-            </div>
-          </div>
-
-          <div className={styles.providerTagsRow}>
-            <span className={styles.providerTagsLabel}>
-              <Gauge size={13} aria-hidden="true" />
-              <span>{t('plugins.accounts.rateLimit.label')}</span>
-            </span>
-            <div className={styles.rateLimitRowBody}>
-              {providerRateLimitChips.length > 0 ? (
-                <div className={styles.rateLimitChipRow}>
-                  {providerRateLimitChips.map((chip) => (
-                    <span
-                      key={chip.key}
-                      className={`${styles.rateLimitChip} ${
-                        chip.exhausted
-                          ? styles.rateLimitChipExhausted
-                          : chip.warning
-                            ? styles.rateLimitChipWarning
-                            : ''
-                      }`}
-                    >
-                      {chip.text}
-                    </span>
-                  ))}
-                </div>
-              ) : (
-                <span className={styles.rateLimitUnconfigured}>
-                  {t('plugins.accounts.rateLimit.unconfigured')}
-                </span>
-              )}
-              {onOpenRateLimit ? (
-                <AppButton
-                  size="sm"
-                  variant="subtle"
-                  icon={<Gauge size={13} aria-hidden="true" />}
-                  onClick={() => onOpenRateLimit(provider)}
-                >
-                  {t('plugins.accounts.rateLimit.configure')}
-                </AppButton>
-              ) : null}
             </div>
           </div>
 

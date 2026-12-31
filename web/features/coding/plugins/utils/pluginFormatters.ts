@@ -332,12 +332,112 @@ export const getProviderHealth = (provider: PluginProviderRow): PluginHealth => 
 
 /**
  * Chat-capable models can be sent a minimal text request. A model that never
- * declared outputs is treated as chat-capable for backward compatibility.
+ * declared outputs is treated as chat-capable for backward compatibility, but
+ * a model that explicitly serves an embedding or rerank API is never chat.
  */
 export const pluginModelSupportsChat = (
-  model: Pick<PluginProviderModel, 'outputs' | 'outputsSaid'>,
-): boolean => !model.outputsSaid
-  || (model.outputs ?? []).some((output) => output.toLowerCase() === 'text');
+  model: Pick<PluginProviderModel, 'outputs' | 'outputsSaid' | 'serves'>,
+): boolean => {
+  if (model.serves === 'embedding' || model.serves === 'rerank') {
+    return false;
+  }
+  return !model.outputsSaid
+    || (model.outputs ?? []).some((output) => output.toLowerCase() === 'text');
+};
+
+export type PluginModelTestKind = 'chat' | 'embedding' | 'rerank';
+
+const inferNonChatModelKind = (
+  model: Pick<PluginProviderModel, 'id' | 'name' | 'apiId'>,
+): 'embedding' | 'rerank' | null => {
+  const haystack = `${model.id} ${model.name ?? ''} ${model.apiId ?? ''}`.toLowerCase();
+  if (haystack.includes('rerank') || haystack.includes('colbert')) {
+    return 'rerank';
+  }
+  if (
+    haystack.includes('embed')
+    || haystack.includes('bge-')
+    || haystack.includes('voyage-')
+    || haystack.includes('jina-clip')
+  ) {
+    return 'embedding';
+  }
+  return null;
+};
+
+/**
+ * Kind of request the connectivity test can send. An explicit `serves`
+ * declaration wins, then the existing chat check, then id-based
+ * embedding/rerank inference for models whose declared outputs are non-text.
+ * `null` means the model cannot be probed by the test.
+ */
+export const pluginModelKindForTest = (
+  model: Pick<
+    PluginProviderModel,
+    'id' | 'name' | 'apiId' | 'outputs' | 'outputsSaid' | 'serves'
+  >,
+): PluginModelTestKind | null => {
+  if (model.serves === 'embedding' || model.serves === 'rerank') {
+    return model.serves;
+  }
+  if (pluginModelSupportsChat(model)) {
+    return 'chat';
+  }
+  return inferNonChatModelKind(model);
+};
+
+/** Whether the connectivity test can probe the model (chat, embedding, rerank). */
+export const pluginModelSupportsTest = (
+  model: Pick<
+    PluginProviderModel,
+    'id' | 'name' | 'apiId' | 'outputs' | 'outputsSaid' | 'serves'
+  >,
+): boolean => pluginModelKindForTest(model) !== null;
+
+const MAX_PROVIDER_EXTERNAL_URL_LENGTH = 2048;
+
+/** A validated external link target shown before leaving the app. */
+export interface ProviderExternalLink {
+  /** Normalized absolute URL passed to the external browser. */
+  href: string;
+  /** ASCII hostname (IDN domains are already punycode) shown for confirmation. */
+  hostname: string;
+}
+
+const resolveProviderExternalUrl = (
+  raw: string | null | undefined,
+  protocols: readonly string[],
+): ProviderExternalLink | null => {
+  const value = (raw ?? '').trim();
+  if (!value || value.length > MAX_PROVIDER_EXTERNAL_URL_LENGTH) {
+    return null;
+  }
+  try {
+    const url = new URL(value);
+    if (!protocols.includes(url.protocol) || !url.hostname) {
+      return null;
+    }
+    if (url.username || url.password) {
+      return null;
+    }
+    return { href: url.href, hostname: url.hostname };
+  } catch {
+    return null;
+  }
+};
+
+/** Vendor homepage: only an absolute `https:` URL with a host and no userinfo. */
+export const resolveProviderWebsiteUrl = (
+  raw: string | null | undefined,
+): ProviderExternalLink | null => resolveProviderExternalUrl(raw, ['https:']);
+
+/**
+ * Page where a provider's API keys are made: an absolute `http(s)` URL with a
+ * host and no userinfo (mirrors host.js `keysUrlOf`).
+ */
+export const resolveProviderKeysUrl = (
+  raw: string | null | undefined,
+): ProviderExternalLink | null => resolveProviderExternalUrl(raw, ['https:', 'http:']);
 
 /** Empty market `kind` means Provider, mirroring the Rust mapping. */
 export const getPluginKindCategory = (kind: string | null | undefined): PluginKind => {

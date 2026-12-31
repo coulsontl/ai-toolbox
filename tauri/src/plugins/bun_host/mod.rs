@@ -51,9 +51,16 @@ const INIT_TIMEOUT: Duration = Duration::from_secs(120);
 const FETCH_HEAD_TIMEOUT: Duration = Duration::from_secs(120);
 /// A close notification is best-effort and must never hold a request.
 const GATEWAY_NOTIFY_TIMEOUT: Duration = Duration::from_secs(5);
-/// `finish` runs the full `onResponse` hook chain, whose own per-hook budget
-/// is 30 s inside `host.js`; leave room for the reply.
-const GATEWAY_FINISH_TIMEOUT: Duration = Duration::from_secs(35);
+/// Minimum time a gateway hook RPC waits for the host, as Magpie's
+/// `gatewayStart`: the dynamic chain budget below can only add to it.
+const GATEWAY_START_TIMEOUT: Duration = Duration::from_secs(11);
+/// `gatewayTimeoutMs` bounds, mirroring `host.js::gatewayTimeout` and
+/// Magpie's `gateway.go`: a user-saved option clamps to 100 ms–5 min, a
+/// package's declared `magpie.options.gatewayTimeoutMs` to 100 ms–30 s.
+const GATEWAY_HOOK_LEAST_MS: f64 = 100.0;
+const GATEWAY_HOOK_MOST_MS: f64 = 300_000.0;
+const GATEWAY_HOOK_DECLARED_MOST_MS: f64 = 30_000.0;
+const GATEWAY_HOOK_DEFAULT_MS: u64 = 1_000;
 /// Diagnostics answer from an already running host; this only bounds a wedged
 /// one, the call never starts Bun.
 const GATEWAY_STATES_TIMEOUT: Duration = Duration::from_secs(2);
@@ -117,13 +124,16 @@ pub struct PluginToolSet {
 
 /// One search API a plugin's `search` hook exports, as `host.js::searchList`
 /// reported it in the `init` reply:
-/// `{search: {<id>: {name, keysURL?, keyOptional?, url?, auth?, execute?, read?}}}`.
+/// `{search: {<id>: {name, keysURL?, keyOptional?, key?, url?, auth?, execute?, read?}}}`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PluginSearchDef {
     pub id: String,
     pub name: String,
     pub keys_url: String,
     pub key_optional: bool,
+    /// `key: false` in the hook: the API takes no key at all (its keys are
+    /// typed on the plugin's own page), so the user is never asked for one.
+    pub no_key: bool,
     /// `url: true` in the hook: the user supplies the API's base address.
     pub need_url: bool,
     /// Provider id the API signs in as, empty when it takes a key instead.
@@ -522,7 +532,7 @@ fn write_models_dev_snapshot(path: &Path, payload: &Value) -> Result<(), String>
 /// records: one entry per plugin, `off` only while disabled, `options` only
 /// when non-empty. A local plugin's spec is its absolute path so plugins that
 /// compare `path.resolve(spec)` against their own folder match it.
-fn magpie_compat_plugins_document(records: &[InstalledPluginRecord]) -> Value {
+fn magpie_compat_plugins_document(db: &SqliteDbState, records: &[InstalledPluginRecord]) -> Value {
     let plugins: Vec<Value> = records
         .iter()
         .filter_map(|record| {
@@ -539,9 +549,10 @@ fn magpie_compat_plugins_document(records: &[InstalledPluginRecord]) -> Value {
             if !record.enabled {
                 entry.insert("off".to_string(), Value::Bool(true));
             }
-            if let Value::Object(options) = &record.options {
+            let options = super::page_bridge::effective_runtime_options_for_plugin(db, record);
+            if let Value::Object(options) = &options {
                 if !options.is_empty() {
-                    entry.insert("options".to_string(), record.options.clone());
+                    entry.insert("options".to_string(), Value::Object(options.clone()));
                 }
             }
             if !record.installed_at.trim().is_empty() {
@@ -655,6 +666,35 @@ impl BunHost {
             .store(installed_gateway_hooks(&self.db), Ordering::Relaxed);
     }
 
+    /// How long a gateway hook RPC may wait for the host to answer:
+    /// `max(11 s, gatewayBudget + 1 s)`, mirroring Magpie's `gatewayWait`.
+    ///
+    /// The budget is computed from the enabled `magpie.hooks` packages'
+    /// effective per-hook timeouts, using the same rule as `host.js`'s
+    /// `gatewayTimeout` and `gatewayBudget`: the user's saved
+    /// `options.gatewayTimeoutMs` (clamped to 100 ms–5 min), else the
+    /// package's `magpie.options.gatewayTimeoutMs` (clamped to 100 ms–30 s),
+    /// else 1 s; the hooks' timeouts summed within 2–10 s, or the longest
+    /// one when that is longer.
+    pub fn gateway_hooks_begin_timeout(&self) -> Duration {
+        let timeouts_ms: Vec<u64> = store::list_installed_plugins(&self.db)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|record| {
+                record.enabled
+                    && record.contributions.has_hooks
+                    && !record.contributions.hooks_entry.trim().is_empty()
+            })
+            .map(|record| {
+                let declared =
+                    declared_gateway_options(&installer::plugin_target_path(&self.paths, &record));
+                gateway_hook_timeout_ms(Some(&record.options), declared.as_ref())
+            })
+            .collect();
+        let budget = gateway_budget_ms(&timeouts_ms);
+        Duration::from_millis(budget.saturating_add(1_000)).max(GATEWAY_START_TIMEOUT)
+    }
+
     async fn is_process_running(&self) -> bool {
         let mut inner = self.inner.lock().await;
         match inner.process.as_mut() {
@@ -694,7 +734,7 @@ impl BunHost {
     /// `library.json` is created only when missing so plugin edits survive.
     fn materialize_magpie_compat_dir(&self) -> Result<(), String> {
         let records = store::list_installed_plugins(&self.db)?;
-        let document = magpie_compat_plugins_document(&records);
+        let document = magpie_compat_plugins_document(&self.db, &records);
         let mut content = serde_json::to_string_pretty(&document)
             .map_err(|error| format!("Failed to serialize plugins.json: {error}"))?;
         content.push('\n');
@@ -819,7 +859,7 @@ impl BunHost {
             }
         }
         if let Err(error) = self
-            .send_call("gatewayRequest", params, GATEWAY_FINISH_TIMEOUT)
+            .send_call("gatewayRequest", params, self.gateway_hooks_begin_timeout())
             .await
         {
             log::debug!("gateway response hook did not run: {error}");
@@ -843,7 +883,7 @@ impl BunHost {
         }
         let params = json!({ "operation": "signIn", "event": event });
         if let Err(error) = self
-            .send_call("gatewayRequest", params, GATEWAY_FINISH_TIMEOUT)
+            .send_call("gatewayRequest", params, self.gateway_hooks_begin_timeout())
             .await
         {
             log::debug!("gateway sign-in hook did not run: {error}");
@@ -1096,27 +1136,18 @@ impl BunHost {
 
         match self.send_call("init", init_params, INIT_TIMEOUT).await {
             Ok(result) => {
-                let mut tool_sets = Vec::new();
-                let mut search_sets = Vec::new();
-                if let Some(plugins) = result.get("plugins").and_then(Value::as_array) {
-                    for plugin in plugins {
-                        if let Some(error) = plugin.get("error").and_then(Value::as_str) {
-                            let spec = plugin
-                                .get("spec")
-                                .and_then(Value::as_str)
-                                .unwrap_or("plugin");
-                            self.logs
-                                .push("event", "error", &format!("{spec}: {error}"));
-                        }
-                        if let Some(tool_set) = parse_plugin_tool_set(plugin) {
-                            tool_sets.push(tool_set);
-                        }
-                        if let Some(search_set) = parse_plugin_search_set(plugin) {
-                            search_sets.push(search_set);
-                        }
-                    }
-                }
+                let plugins = result
+                    .get("plugins")
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
                 let mut inner = self.inner.lock().await;
+                let (tool_sets, search_sets, errors) =
+                    collect_loaded_plugin_sets(plugins, &inner.tools, &inner.searches);
+                for (spec, error) in &errors {
+                    self.logs
+                        .push("event", "error", &format!("{spec}: {error}"));
+                }
                 inner.tools = tool_sets;
                 inner.searches = search_sets;
                 inner.loaded_signature = Some(signature);
@@ -1162,7 +1193,7 @@ impl BunHost {
             let mut item = json!({
                 "spec": record.spec,
                 "target": target.to_string_lossy(),
-                "options": record.options,
+                "options": super::page_bridge::effective_runtime_options_for_plugin(&self.db, &record),
                 "path": record.source_type == "local",
             });
             let mut hooks_path_resolved: Option<String> = None;
@@ -1279,8 +1310,6 @@ impl BunHost {
             if let Some(process) = process.as_ref() {
                 process.alive.store(false, Ordering::SeqCst);
             }
-            inner.tools.clear();
-            inner.searches.clear();
             inner.loaded_signature = None;
             inner.loaded_gateway_addr = None;
             inner.model_tags.clear();
@@ -1317,8 +1346,6 @@ impl BunHost {
             for (_, pending) in inner.pending.drain() {
                 pending.fail("The plugin host was restarted");
             }
-            inner.tools.clear();
-            inner.searches.clear();
             inner.loaded_signature = None;
             inner.loaded_gateway_addr = None;
             inner.model_tags.clear();
@@ -1404,8 +1431,6 @@ impl BunHost {
             if let Some(process) = process.as_ref() {
                 process.alive.store(false, Ordering::SeqCst);
             }
-            inner.tools.clear();
-            inner.searches.clear();
             inner.loaded_signature = None;
             inner.loaded_gateway_addr = None;
             inner.model_tags.clear();
@@ -2195,6 +2220,60 @@ fn installed_gateway_hooks(db: &SqliteDbState) -> bool {
         .unwrap_or(false)
 }
 
+/// A whole JSON number, as JavaScript's `Number.isInteger` takes it.
+fn whole_number(value: Option<&Value>) -> Option<f64> {
+    let number = value?.as_f64()?;
+    (number.is_finite() && number.fract() == 0.0).then_some(number)
+}
+
+/// One hook's timeout in milliseconds, mirroring `host.js::gatewayTimeout`
+/// and Magpie's `gateway.go`: the user's saved `gatewayTimeoutMs` clamped to
+/// 100 ms–5 min, else the package's declared `magpie.options.gatewayTimeoutMs`
+/// clamped to 100 ms–30 s, else 1 s.
+fn gateway_hook_timeout_ms(options: Option<&Value>, declared_options: Option<&Value>) -> u64 {
+    let own = whole_number(options.and_then(|value| value.get("gatewayTimeoutMs")));
+    let (most, ms) = match own {
+        Some(ms) => (GATEWAY_HOOK_MOST_MS, Some(ms)),
+        None => (
+            GATEWAY_HOOK_DECLARED_MOST_MS,
+            whole_number(declared_options.and_then(|value| value.get("gatewayTimeoutMs"))),
+        ),
+    };
+    match ms {
+        Some(ms) => ms.clamp(GATEWAY_HOOK_LEAST_MS, most) as u64,
+        None => GATEWAY_HOOK_DEFAULT_MS,
+    }
+}
+
+/// The hook chain's budget in milliseconds, mirroring `host.js::gatewayBudget`
+/// and Magpie's `gateway.go`: the timeouts summed within 2–10 s, or the
+/// longest one when that is longer.
+fn gateway_budget_ms(timeouts_ms: &[u64]) -> u64 {
+    let sum = timeouts_ms
+        .iter()
+        .fold(0u64, |sum, timeout| sum.saturating_add(*timeout));
+    let chain = sum.clamp(2_000, 10_000);
+    timeouts_ms
+        .iter()
+        .copied()
+        .fold(chain, u64::max)
+}
+
+/// A package's `magpie.options` block from `<target>/package.json`, when the
+/// target is a directory with one. A single hook file has none.
+fn declared_gateway_options(target: &Path) -> Option<Value> {
+    if !target.is_dir() {
+        return None;
+    }
+    let bytes = std::fs::read(target.join("package.json")).ok()?;
+    let package: Value = serde_json::from_slice(&bytes).ok()?;
+    package
+        .get("magpie")?
+        .get("options")
+        .filter(|options| options.is_object())
+        .cloned()
+}
+
 /// The absolute file `host.js` imports as a plugin's `gateway` entry.
 ///
 /// A single-file hooks plugin is its own target; a package resolves
@@ -2306,6 +2385,10 @@ fn parse_plugin_search_set(plugin: &Value) -> Option<PluginSearchSet> {
                     .get("keyOptional")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
+                no_key: search
+                    .get("noKey")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
                 need_url: search
                     .get("needURL")
                     .and_then(Value::as_bool)
@@ -2354,6 +2437,62 @@ fn parse_plugin_search_set(plugin: &Value) -> Option<PluginSearchSet> {
         spec: spec.to_string(),
         searches,
     })
+}
+
+/// Parse the host's `init` `plugins` list into tool and search sets.
+///
+/// `keepNoted` (mirroring Magpie's `search.go` / `tools.go`): a plugin whose
+/// entry carries a non-empty `error` keeps whatever it gave the last time it
+/// loaded, so one failed load does not make its search APIs and tools vanish.
+/// A plugin that loaded successfully drops what it no longer exports, and a
+/// plugin that is disabled or uninstalled is no longer in the list at all.
+/// Returns the load errors for logging as `(spec, error)` pairs.
+fn collect_loaded_plugin_sets(
+    plugins: &[Value],
+    previous_tools: &[PluginToolSet],
+    previous_searches: &[PluginSearchSet],
+) -> (
+    Vec<PluginToolSet>,
+    Vec<PluginSearchSet>,
+    Vec<(String, String)>,
+) {
+    let mut tool_sets = Vec::new();
+    let mut search_sets = Vec::new();
+    let mut errors = Vec::new();
+    let mut errored_specs: HashSet<String> = HashSet::new();
+    for plugin in plugins {
+        let spec = plugin
+            .get("spec")
+            .and_then(Value::as_str)
+            .unwrap_or("plugin");
+        if let Some(error) = plugin.get("error").and_then(Value::as_str) {
+            errors.push((spec.to_string(), error.to_string()));
+            let trimmed = spec.trim();
+            if !trimmed.is_empty() {
+                errored_specs.insert(trimmed.to_string());
+            }
+            continue;
+        }
+        if let Some(tool_set) = parse_plugin_tool_set(plugin) {
+            tool_sets.push(tool_set);
+        }
+        if let Some(search_set) = parse_plugin_search_set(plugin) {
+            search_sets.push(search_set);
+        }
+    }
+    for spec in errored_specs {
+        if !tool_sets.iter().any(|set| set.spec == spec) {
+            if let Some(previous) = previous_tools.iter().find(|set| set.spec == spec) {
+                tool_sets.push(previous.clone());
+            }
+        }
+        if !search_sets.iter().any(|set| set.spec == spec) {
+            if let Some(previous) = previous_searches.iter().find(|set| set.spec == spec) {
+                search_sets.push(previous.clone());
+            }
+        }
+    }
+    (tool_sets, search_sets, errors)
 }
 
 /// Parse the host's answer to a `search` RPC: `{pages: [...]}` or the refusal
@@ -2815,8 +2954,6 @@ async fn on_process_gone(
     }
     logs.push("process", "error", &message);
     inner.last_error = Some(message.clone());
-    inner.tools.clear();
-    inner.searches.clear();
     inner.loaded_signature = None;
     inner.model_tags.clear();
     match next_backoff(inner.crashes) {
@@ -3656,7 +3793,8 @@ mod tests {
             },
         ];
 
-        let document = magpie_compat_plugins_document(&records);
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let document = magpie_compat_plugins_document(&db, &records);
         let plugins = document["plugins"].as_array().expect("plugins array");
         assert_eq!(plugins.len(), 3);
 
@@ -3677,6 +3815,77 @@ mod tests {
         assert_eq!(enabled["spec"], "magpie-claude-zh");
         assert!(enabled.get("off").is_none());
         assert!(enabled.get("options").is_none());
+    }
+
+    #[test]
+    fn host_plugin_items_and_compat_document_carry_moved_service_port_options() {
+        let (root, host) = test_host();
+        let make_record = |id: &str, sort_order: i64| {
+            let local_path = root.path().join(id);
+            std::fs::create_dir_all(&local_path).unwrap();
+            InstalledPluginRecord {
+                id: id.to_string(),
+                spec: id.to_string(),
+                package_name: id.to_string(),
+                display_name: id.to_string(),
+                version: "1.0.0".to_string(),
+                kind: crate::plugins::types::PluginKind::Provider,
+                enabled: true,
+                source_type: "local".to_string(),
+                local_path: local_path.to_string_lossy().to_string(),
+                has_provider_entry: true,
+                sort_order: Some(sort_order),
+                pages: vec![crate::plugins::types::PluginPageManifest {
+                    id: "default".to_string(),
+                    title: "Service".to_string(),
+                    entry_file: "index.html".to_string(),
+                    service_port: Some(3498),
+                    service_option: Some("port".to_string()),
+                    ..Default::default()
+                }],
+                options: json!({}),
+                ..InstalledPluginRecord::default()
+            }
+        };
+        let first = make_record("port-passthrough-a", 0);
+        let second = make_record("port-passthrough-b", 1);
+        let first_local_path = first.local_path.replace('\\', "/");
+        let second_local_path = second.local_path.replace('\\', "/");
+        store::upsert_installed_plugin(&host.db, &first).unwrap();
+        store::upsert_installed_plugin(&host.db, &second).unwrap();
+
+        let (items, _) = host.host_plugin_items_with_fingerprints().unwrap();
+        let item_for = |spec: &str| {
+            items
+                .iter()
+                .find(|item| item["spec"] == spec)
+                .unwrap_or_else(|| panic!("missing host item for {spec}: {items:?}"))
+        };
+        assert_eq!(item_for("port-passthrough-a")["options"], json!({}));
+        let moved_port = item_for("port-passthrough-b")["options"]["port"]
+            .as_u64()
+            .expect("the conflicting plugin's host options carry the moved port");
+        assert_ne!(moved_port, 3498);
+        assert!(moved_port > 0);
+
+        let records = store::list_installed_plugins(&host.db).unwrap();
+        let document = magpie_compat_plugins_document(&host.db, &records);
+        let plugins = document["plugins"].as_array().unwrap();
+        // Local plugins are listed by their absolute folder in plugins.json.
+        let compat_for = |path: &str| {
+            plugins
+                .iter()
+                .find(|item| {
+                    item["spec"]
+                        .as_str()
+                        .is_some_and(|spec| spec.replace('\\', "/") == path)
+                })
+                .unwrap_or_else(|| panic!("missing compat entry for {path}: {plugins:?}"))
+        };
+        assert!(compat_for(&first_local_path).get("options").is_none());
+        let compat_moved = compat_for(&second_local_path);
+        assert_ne!(compat_moved["options"]["port"].as_u64(), Some(3498));
+        assert!(compat_moved["options"]["port"].as_u64().is_some_and(|port| port > 0));
     }
 
     #[test]
@@ -3966,12 +4175,13 @@ mod tests {
                     "readPriority": true
                 },
                 { "id": "bare" },
+                { "id": "keyless", "noKey": true },
                 { "name": "no id" }
             ]
         });
         let set = parse_plugin_search_set(&plugin).unwrap();
         assert_eq!(set.spec, "@scope/demo");
-        assert_eq!(set.searches.len(), 3);
+        assert_eq!(set.searches.len(), 4);
         assert_eq!(
             set.searches[0],
             PluginSearchDef {
@@ -3979,6 +4189,7 @@ mod tests {
                 name: "Demo Web".to_string(),
                 keys_url: "https://example.com/keys".to_string(),
                 key_optional: true,
+                no_key: false,
                 need_url: true,
                 auth: "demo-auth".to_string(),
                 searches: true,
@@ -3995,6 +4206,7 @@ mod tests {
                 name: "reader".to_string(),
                 keys_url: String::new(),
                 key_optional: false,
+                no_key: false,
                 need_url: false,
                 auth: String::new(),
                 searches: false,
@@ -4008,9 +4220,11 @@ mod tests {
         assert_eq!(set.searches[2].name, "bare");
         assert!(set.searches[2].keys_url.is_empty());
         assert!(!set.searches[2].key_optional);
+        assert!(!set.searches[2].no_key);
         assert!(!set.searches[2].need_url);
         assert!(set.searches[2].auth.is_empty());
         assert!(set.searches[2].searches, "missing searches defaults to true");
+        assert!(set.searches[3].no_key, "noKey is read from host.js");
         assert!(!set.searches[2].reads);
         assert!(!set.searches[2].default_fallback_only);
         assert!(set.searches[2].default_modes.is_empty());
@@ -4103,5 +4317,166 @@ mod tests {
         let (_root, host) = test_host();
         assert!(host.list_searches().await.unwrap().is_empty());
         assert!(!host.status().await.running);
+    }
+
+    #[test]
+    fn gateway_hook_timeouts_follow_user_saved_then_declared_caps() {
+        // User-saved option: clamped to 100 ms–5 min.
+        assert_eq!(
+            gateway_hook_timeout_ms(Some(&json!({ "gatewayTimeoutMs": 500_000 })), None),
+            300_000
+        );
+        assert_eq!(
+            gateway_hook_timeout_ms(Some(&json!({ "gatewayTimeoutMs": 50 })), None),
+            100
+        );
+        assert_eq!(
+            gateway_hook_timeout_ms(Some(&json!({ "gatewayTimeoutMs": 20_000 })), None),
+            20_000
+        );
+        // Package declared default: clamped to 100 ms–30 s.
+        assert_eq!(
+            gateway_hook_timeout_ms(None, Some(&json!({ "gatewayTimeoutMs": 60_000 }))),
+            30_000
+        );
+        assert_eq!(
+            gateway_hook_timeout_ms(
+                Some(&json!({})),
+                Some(&json!({ "gatewayTimeoutMs": 5_000 }))
+            ),
+            5_000
+        );
+        assert_eq!(
+            gateway_hook_timeout_ms(Some(&json!({ "gatewayTimeoutMs": 1_500.5 })), None),
+            1_000,
+            "non-integer values fall back to the default"
+        );
+        assert_eq!(gateway_hook_timeout_ms(None, None), 1_000);
+        assert_eq!(gateway_hook_timeout_ms(Some(&json!({ "gatewayTimeoutMs": "5000" })), None), 1_000);
+    }
+
+    #[test]
+    fn gateway_hook_budget_and_begin_timeout_mirror_host_js() {
+        assert_eq!(gateway_budget_ms(&[]), 2_000);
+        assert_eq!(gateway_budget_ms(&[1_000, 1_000]), 2_000);
+        assert_eq!(gateway_budget_ms(&[3_000]), 3_000);
+        assert_eq!(gateway_budget_ms(&[5_000, 5_000, 5_000]), 10_000);
+        assert_eq!(
+            gateway_budget_ms(&[2_000, 20_000]),
+            20_000,
+            "the longest hook wins when the sum caps lower"
+        );
+
+        let root = tempfile::tempdir().unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let paths = PluginPaths::new(root.path());
+        let bun = Arc::new(BunRuntime::new(db.clone(), paths.clone()));
+        let host = BunHost::new(db.clone(), paths.clone(), bun);
+        assert_eq!(
+            host.gateway_hooks_begin_timeout(),
+            Duration::from_secs(11),
+            "no hooks still waits the gateway start minimum"
+        );
+
+        let record = hooks_record(&root, "slow-hooks");
+        let dir = PathBuf::from(&record.local_path);
+        std::fs::write(
+            dir.join("package.json"),
+            r#"{"name":"slow-hooks","magpie":{"options":{"gatewayTimeoutMs":60000}}}"#,
+        )
+        .unwrap();
+        store::upsert_installed_plugin(&db, &record).unwrap();
+        assert_eq!(
+            host.gateway_hooks_begin_timeout(),
+            Duration::from_secs(31),
+            "a package default caps at 30s, plus the 1s reply allowance"
+        );
+
+        let mut with_user_option = record.clone();
+        with_user_option.options = json!({ "gatewayTimeoutMs": 600_000 });
+        store::upsert_installed_plugin(&db, &with_user_option).unwrap();
+        assert_eq!(
+            host.gateway_hooks_begin_timeout(),
+            Duration::from_secs(301),
+            "the user-saved option caps at 5 minutes"
+        );
+
+        let mut disabled = with_user_option.clone();
+        disabled.enabled = false;
+        store::upsert_installed_plugin(&db, &disabled).unwrap();
+        assert_eq!(
+            host.gateway_hooks_begin_timeout(),
+            Duration::from_secs(11),
+            "a disabled hook plugin contributes no timeout"
+        );
+    }
+
+    #[test]
+    fn keep_noted_retains_failed_plugin_sets_until_reloaded_or_removed() {
+        let previous_tools = vec![PluginToolSet {
+            spec: "demo".to_string(),
+            tools: vec![PluginToolDef {
+                name: "search".to_string(),
+                description: "Search".to_string(),
+                parameters: json!({ "type": "object" }),
+            }],
+            reads_skills: true,
+        }];
+        let previous_searches = vec![PluginSearchSet {
+            spec: "demo".to_string(),
+            searches: vec![PluginSearchDef {
+                id: "web".to_string(),
+                name: "Web".to_string(),
+                keys_url: String::new(),
+                key_optional: false,
+                no_key: true,
+                need_url: false,
+                auth: String::new(),
+                searches: true,
+                reads: false,
+                default_fallback_only: false,
+                default_modes: Vec::new(),
+                read_priority: false,
+            }],
+        }];
+
+        // A load error keeps what the plugin gave last time.
+        let (tools, searches, errors) = collect_loaded_plugin_sets(
+            &[json!({ "spec": "demo", "error": "boom" })],
+            &previous_tools,
+            &previous_searches,
+        );
+        assert_eq!(tools, previous_tools);
+        assert_eq!(searches, previous_searches);
+        assert_eq!(errors, vec![("demo".to_string(), "boom".to_string())]);
+
+        // A successful reload with no exports drops them.
+        let (tools, searches, errors) =
+            collect_loaded_plugin_sets(&[json!({ "spec": "demo" })], &previous_tools, &previous_searches);
+        assert!(tools.is_empty());
+        assert!(searches.is_empty());
+        assert!(errors.is_empty());
+
+        // A disabled/uninstalled plugin is absent from the list and dropped.
+        let (tools, searches, _) =
+            collect_loaded_plugin_sets(&[], &previous_tools, &previous_searches);
+        assert!(tools.is_empty());
+        assert!(searches.is_empty());
+
+        // A successful reload replaces them with the new exports.
+        let (tools, searches, _) = collect_loaded_plugin_sets(
+            &[json!({
+                "spec": "demo",
+                "tools": [{ "name": "fresh", "description": "Fresh" }],
+                "searches": [{ "id": "fresh", "noKey": true }]
+            })],
+            &previous_tools,
+            &previous_searches,
+        );
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].tools[0].name, "fresh");
+        assert_eq!(searches.len(), 1);
+        assert_eq!(searches[0].searches[0].id, "fresh");
+        assert!(searches[0].searches[0].no_key);
     }
 }
