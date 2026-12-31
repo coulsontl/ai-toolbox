@@ -96,7 +96,7 @@ const DEFAULT_PLUGIN_SETTINGS: PluginSettings = {
   npmRegistry: 'https://registry.npmjs.org',
   followAppProxy: true,
   providerAutoCheckin: {},
-  autoUpdateEnabled: false,
+  autoUpdateEnabled: true,
   autoUpdateIntervalHours: 24,
   lastAutoUpdateCheckAt: null,
 };
@@ -282,7 +282,7 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
         changed = true;
       }
       if (!settingsDirtyRef.current) {
-        const autoUpdateEnabled = pluginSettings.autoUpdateEnabled ?? false;
+        const autoUpdateEnabled = pluginSettings.autoUpdateEnabled ?? true;
         const autoUpdateIntervalHours = pluginSettings.autoUpdateIntervalHours ?? 24;
         if (current.autoUpdateEnabled !== autoUpdateEnabled) {
           next.autoUpdateEnabled = autoUpdateEnabled;
@@ -346,7 +346,7 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
         lastAutoUpdateCheckAt: pluginSettings.lastAutoUpdateCheckAt,
       };
       if (!settingsDirtyRef.current) {
-        next.autoUpdateEnabled = pluginSettings.autoUpdateEnabled ?? false;
+        next.autoUpdateEnabled = pluginSettings.autoUpdateEnabled ?? true;
         next.autoUpdateIntervalHours = pluginSettings.autoUpdateIntervalHours ?? 24;
         next.readerRuntimes = { ...(pluginSettings.readerRuntimes ?? {}) };
         next.readerMaxFileSizeMb = readerLimitOrDefault(
@@ -408,7 +408,7 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
       draft.bunManualPath !== settings.bunManualPath
       || draft.npmRegistry !== settings.npmRegistry
       || draft.followAppProxy !== settings.followAppProxy
-      || (draft.autoUpdateEnabled ?? false) !== (settings.autoUpdateEnabled ?? false)
+      || (draft.autoUpdateEnabled ?? true) !== (settings.autoUpdateEnabled ?? true)
       || (draft.autoUpdateIntervalHours ?? 24) !== (settings.autoUpdateIntervalHours ?? 24)
       || (draft.readerRuntimes?.node ?? '').trim()
         !== (settings.readerRuntimes?.node ?? '').trim()
@@ -1115,7 +1115,7 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
             <div className={styles.settingControl}>
               <AppSwitch
                 size="sm"
-                checked={draft.autoUpdateEnabled ?? false}
+                checked={draft.autoUpdateEnabled ?? true}
                 ariaLabel={t('plugins.runtime.autoUpdate')}
                 onChange={(checked) => updateDraft({ autoUpdateEnabled: checked })}
               />
@@ -1132,7 +1132,7 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
             <div className={styles.settingField}>
               <Select
                 value={draft.autoUpdateIntervalHours ?? 24}
-                disabled={!(draft.autoUpdateEnabled ?? false)}
+                disabled={!(draft.autoUpdateEnabled ?? true)}
                 className={styles.settingSelect}
                 aria-label={t('plugins.runtime.updateInterval')}
                 options={updateIntervalOptions.map((hours) => ({

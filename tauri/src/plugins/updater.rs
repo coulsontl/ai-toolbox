@@ -1093,6 +1093,9 @@ mod tests {
     fn due_checks_respect_the_enabled_switch_and_interval() {
         let now = Utc.with_ymd_and_hms(2026, 11, 28, 12, 0, 0).unwrap();
         let mut settings = PluginSettings::default();
+        assert!(auto_update_due(&settings, now));
+
+        settings.auto_update_enabled = false;
         assert!(!auto_update_due(&settings, now));
 
         settings.auto_update_enabled = true;

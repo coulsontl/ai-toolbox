@@ -1662,12 +1662,12 @@ mod tests {
         set_last_auto_update_check_at(&db, "2026-11-28T12:00:00Z").unwrap();
 
         let mut stale = get_plugin_settings(&db).unwrap();
-        stale.auto_update_enabled = true;
+        stale.auto_update_enabled = false;
         // A caller that read settings before a newer check must not roll it back.
         stale.last_auto_update_check_at = Some("2020-01-01T00:00:00Z".to_string());
         let saved = save_plugin_settings(&db, &stale).unwrap();
 
-        assert!(saved.auto_update_enabled);
+        assert!(!saved.auto_update_enabled);
         assert_eq!(
             saved.last_auto_update_check_at.as_deref(),
             Some("2026-11-28T12:00:00Z")

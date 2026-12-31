@@ -2062,14 +2062,19 @@ mod tests {
         let changed = apply_settings_patch(
             &mut settings,
             &json!({
-                "autoUpdateEnabled": true,
+                "autoUpdateEnabled": false,
                 "autoUpdateIntervalHours": 12,
             }),
         )
         .unwrap();
         assert!(changed);
-        assert!(settings.auto_update_enabled);
+        assert!(!settings.auto_update_enabled);
         assert_eq!(settings.auto_update_interval_hours, 12);
+
+        let changed = apply_settings_patch(&mut settings, &json!({"autoUpdateEnabled": true}))
+            .unwrap();
+        assert!(changed);
+        assert!(settings.auto_update_enabled);
     }
 
     #[test]

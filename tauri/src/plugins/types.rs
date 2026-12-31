@@ -1651,7 +1651,7 @@ pub struct PluginSettings {
     #[serde(default)]
     pub provider_transform_options: HashMap<String, CustomTransformOptions>,
     /// Whether the background pass checks enabled, unpinned npm plugins.
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub auto_update_enabled: bool,
     /// How often the background pass checks for updates; clamped on save.
     #[serde(default = "default_auto_update_interval_hours")]
@@ -1763,7 +1763,7 @@ impl Default for PluginSettings {
             provider_header_overrides: HashMap::new(),
             provider_body_overrides: HashMap::new(),
             provider_transform_options: HashMap::new(),
-            auto_update_enabled: false,
+            auto_update_enabled: true,
             auto_update_interval_hours: default_auto_update_interval_hours(),
             last_auto_update_check_at: None,
             model_router_load_balancer_strategy: default_model_router_load_balancer_strategy(),
@@ -2410,7 +2410,7 @@ mod tests {
         assert_eq!(settings.reader_max_file_size_mb, 256);
         assert_eq!(settings.reader_job_timeout_secs, 1800);
         assert_eq!(settings.reader_idle_timeout_secs, 60);
-        assert!(!settings.auto_update_enabled);
+        assert!(settings.auto_update_enabled);
         assert_eq!(settings.auto_update_interval_hours, 24);
         assert!(settings.last_auto_update_check_at.is_none());
         assert_eq!(settings.model_router_load_balancer_strategy, "adaptive");
@@ -2426,7 +2426,7 @@ mod tests {
         assert_eq!(parsed.reader_max_file_size_mb, 256);
         assert_eq!(parsed.reader_job_timeout_secs, 1800);
         assert_eq!(parsed.reader_idle_timeout_secs, 60);
-        assert!(!parsed.auto_update_enabled);
+        assert!(parsed.auto_update_enabled);
         assert_eq!(parsed.auto_update_interval_hours, 24);
         assert!(parsed.last_auto_update_check_at.is_none());
         assert_eq!(parsed.model_router_load_balancer_strategy, "adaptive");
@@ -2435,6 +2435,10 @@ mod tests {
         assert!(!parsed.api_key_auth_enabled);
         assert!(!parsed.api_key_allow_remote);
         assert!(parsed.api_key_allowed_ips.is_empty());
+
+        let explicit_false: PluginSettings =
+            serde_json::from_value(json!({"autoUpdateEnabled": false})).unwrap();
+        assert!(!explicit_false.auto_update_enabled);
     }
 
     #[test]

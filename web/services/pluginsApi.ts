@@ -597,7 +597,7 @@ export interface PluginSettings {
   followAppProxy: boolean;
   /** Explicit per-channel auto check-in switches keyed by provider id. */
   providerAutoCheckin?: Record<string, boolean>;
-  /** Background auto-update opt-in; defaults to false. */
+  /** Background auto-update; defaults to true. */
   autoUpdateEnabled?: boolean;
   /** Hours between automatic checks; the backend clamps to 1..=720. */
   autoUpdateIntervalHours?: number;
