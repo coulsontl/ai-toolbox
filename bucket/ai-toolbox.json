@@ -1,12 +1,12 @@
 {
-    "version": "1.2.8",
+    "version": "1.2.9",
     "description": "Desktop toolbox for managing AI coding assistant configurations",
     "homepage": "https://github.com/coulsontl/ai-toolbox",
     "license": "AGPL-3.0-or-later",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/coulsontl/ai-toolbox/releases/download/v1.2.8/AI.Toolbox_1.2.8_x64-setup.exe#/dl.exe",
-            "hash": "sha256:da3e41c08bbb60c7013b69ac4f0ba75b320e98355141ff9a2a4e7d5e16a5dbb7"
+            "url": "https://github.com/coulsontl/ai-toolbox/releases/download/v1.2.9/AI.Toolbox_1.2.9_x64-setup.exe#/dl.exe",
+            "hash": "sha256:042f3744020f0e2fca87a5ef3d48b214127424c632afbd519b56cb801d1e15a0"
         }
     },
     "installer": {
