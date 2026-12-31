@@ -205,11 +205,12 @@ fn emit_config_changed(app: &crate::host::AppHandle) {
 /// Whether `base_url` points at this app's plugin route
 /// (`/plugin/<provider_id>/...`). Such providers only exist inside the gateway
 /// bridge, so a direct projection would point the CLI at nothing.
+#[cfg(test)]
 fn base_url_targets_plugin_route(base_url: &str, gateway_addrs: &[SocketAddr]) -> bool {
     base_url_targets_plugin_route_with_root_compat(base_url, gateway_addrs, false)
 }
 
-/// Root-compat aware variant of [`base_url_targets_plugin_route`].
+/// Root-compat aware variant of `base_url_targets_plugin_route`.
 fn base_url_targets_plugin_route_with_root_compat(
     base_url: &str,
     gateway_addrs: &[SocketAddr],
@@ -344,6 +345,7 @@ fn base_url_has_non_v1_version_segment(base_url: &str) -> bool {
 ///   projection; the gateway's version dedup must handle it.
 /// - A direct projection cannot translate protocols, so the provider's API
 ///   format must equal the protocol the package writes.
+#[cfg(test)]
 pub(crate) fn agent_provider_needs_gateway(
     agent: &AgentManifest,
     provider: &AgentProviderRecord,
@@ -352,7 +354,7 @@ pub(crate) fn agent_provider_needs_gateway(
     agent_provider_needs_gateway_with_root_compat(agent, provider, gateway_addrs, false)
 }
 
-/// Root-compat aware variant of [`agent_provider_needs_gateway`].
+/// Root-compat aware variant of `agent_provider_needs_gateway`.
 pub(crate) fn agent_provider_needs_gateway_with_root_compat(
     agent: &AgentManifest,
     provider: &AgentProviderRecord,

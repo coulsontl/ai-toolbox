@@ -5423,6 +5423,7 @@ fn codex_tool_profile_from_preset(meta: Option<&Value>) -> Option<CodexCatalogTo
 /// 3. A direct native Responses provider uses the user's explicit override.
 /// 4. Otherwise it uses the selected preset's declared default.
 /// 5. A custom provider with no declaration keeps the full template.
+#[cfg(test)]
 fn codex_catalog_tool_profile_for_provider(
     provider: &CodexProvider,
     gateway_addrs: &[std::net::SocketAddr],

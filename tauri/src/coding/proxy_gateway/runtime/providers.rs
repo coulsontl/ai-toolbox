@@ -865,6 +865,7 @@ pub(crate) fn provider_from_record_for_test(
     provider_from_record(cli_key, record, None)
 }
 
+#[cfg(test)]
 fn provider_from_record(
     cli_key: GatewayCliKey,
     record: Value,
@@ -888,6 +889,7 @@ fn provider_from_record_with_root_compat(
     )
 }
 
+#[cfg(test)]
 fn provider_from_record_with_listen_addr(
     cli_key: GatewayCliKey,
     record: Value,

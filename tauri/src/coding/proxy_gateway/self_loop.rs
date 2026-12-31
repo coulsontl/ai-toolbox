@@ -146,6 +146,7 @@ pub(crate) fn extract_plugin_provider_id_from_gateway_url_with_root_compat(
 
 /// Extract `<provider_id>` when a configured `base_url` points to any of this
 /// gateway's own listening addresses at `/plugin/<provider_id>(/...)`.
+#[cfg(test)]
 pub(crate) fn extract_local_gateway_plugin_provider_id(
     base_url: &str,
     gateway_addrs: &[SocketAddr],
@@ -154,7 +155,7 @@ pub(crate) fn extract_local_gateway_plugin_provider_id(
 }
 
 /// Root-compat aware variant of
-/// [`extract_local_gateway_plugin_provider_id`].
+/// `extract_local_gateway_plugin_provider_id`.
 pub(crate) fn extract_local_gateway_plugin_provider_id_with_root_compat(
     base_url: &str,
     gateway_addrs: &[SocketAddr],
@@ -180,6 +181,7 @@ pub(crate) fn extract_local_gateway_plugin_provider_id_with_root_compat(
 /// Whether `base_url` points at this gateway's own built-in model router
 /// route. Remote `/plugin/<id>` URLs are never matched, even when they share
 /// the gateway port.
+#[cfg(test)]
 pub(crate) fn is_local_gateway_model_router_url(
     base_url: &str,
     gateway_addrs: &[SocketAddr],
@@ -187,7 +189,7 @@ pub(crate) fn is_local_gateway_model_router_url(
     is_local_gateway_model_router_url_with_root_compat(base_url, gateway_addrs, false)
 }
 
-/// Root-compat aware variant of [`is_local_gateway_model_router_url`].
+/// Root-compat aware variant of `is_local_gateway_model_router_url`.
 pub(crate) fn is_local_gateway_model_router_url_with_root_compat(
     base_url: &str,
     gateway_addrs: &[SocketAddr],
@@ -239,11 +241,12 @@ fn is_loopback_plugin_route_path(url: &reqwest::Url) -> bool {
 /// Conservative fallback used only when the gateway's listening addresses are
 /// unknown: accept loopback-hosted `/plugin/<provider_id>(/...)` routes.
 /// Remote IPs and domains are never matched.
+#[cfg(test)]
 pub(crate) fn is_loopback_plugin_route_url(base_url: &str) -> bool {
     is_loopback_plugin_route_url_with_root_compat(base_url, false)
 }
 
-/// Root-compat aware variant of [`is_loopback_plugin_route_url`]. With the
+/// Root-compat aware variant of `is_loopback_plugin_route_url`. With the
 /// switch enabled, a loopback-hosted root path (`/`, `/v1`, `/v1beta`) also
 /// resolves to the local model router.
 pub(crate) fn is_loopback_plugin_route_url_with_root_compat(
@@ -556,6 +559,7 @@ pub(crate) fn ensure_cli_provider_not_gateway_self_loop<R: crate::host::Runtime>
 
 /// Takeover-layer guard ensuring a non-plugin candidate provider cannot route
 /// back into the running or configured proxy gateway port.
+#[cfg(test)]
 pub(crate) fn ensure_takeover_provider_not_gateway_self_loop(
     base_url: &str,
     is_plugin_provider: bool,
@@ -572,7 +576,7 @@ pub(crate) fn ensure_takeover_provider_not_gateway_self_loop(
 }
 
 /// Root-compat aware variant of
-/// [`ensure_takeover_provider_not_gateway_self_loop`].
+/// `ensure_takeover_provider_not_gateway_self_loop`.
 pub(crate) fn ensure_takeover_provider_not_gateway_self_loop_with_root_compat(
     base_url: &str,
     is_plugin_provider: bool,

@@ -6728,6 +6728,7 @@ fn gateway_addrs_for_context(context: &GatewayRuntimeContext) -> Vec<SocketAddr>
 /// Whether an upstream provider entry is the built-in model router. Takeover
 /// records carry `meta.pluginProvider`; custom records may only carry the
 /// direct-route base URL, which must belong to this gateway's own listener.
+#[cfg(test)]
 fn is_model_router_upstream_provider(
     provider: &UpstreamProvider,
     gateway_addrs: &[SocketAddr],
