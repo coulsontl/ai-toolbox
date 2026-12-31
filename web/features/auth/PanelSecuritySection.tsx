@@ -44,7 +44,7 @@ const formatPanelError = (error: unknown, fallback: string): string => {
 };
 
 /**
- * Settings -> General "Panel & access security" block, server mode only.
+ * Settings -> Security "Panel & access security" block, server mode only.
  *
  * Hosts the global IP allowlist and the dedicated panel entry path. Desktop
  * builds never render this section.

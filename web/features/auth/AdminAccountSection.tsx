@@ -8,7 +8,7 @@ import OAuthCallbackPasteHelper from './OAuthCallbackPasteHelper';
 import styles from './AdminAccountSection.module.less';
 
 /**
- * Settings -> General "Admin Account & Security" block, server mode only.
+ * Settings -> Security "Admin Account & Security" block, server mode only.
  */
 const AdminAccountSection: React.FC = () => {
   const { t } = useTranslation();

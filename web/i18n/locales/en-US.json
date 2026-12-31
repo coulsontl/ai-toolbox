@@ -1299,6 +1299,7 @@
     },
     "nav": {
       "general": "General Settings",
+      "security": "Security",
       "modules": "Modules",
       "agent": "Agent Integration",
       "data": "Data & Backup",

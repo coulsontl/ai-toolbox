@@ -237,7 +237,7 @@ Bun 的 asset 名与 SHA-256 必须与 `tauri/src/plugins/bun_runtime.rs` 保持
 
 - 默认方式：首次打开面板（`/web/` 下的任意面板路由）会显示「初始化管理员账号」，填写用户名与至少 8 位密码后点击「创建管理员并进入」，该请求只能成功一次；之后再次调用返回 `already_initialized`。
 - 无人值守方式：在首次启动前通过 `AI_TOOLBOX_ADMIN_USER` + `AI_TOOLBOX_ADMIN_PASSWORD`（至少 8 位）或 `AI_TOOLBOX_ADMIN_PASSWORD_HASH`（合法 bcrypt 哈希）播种。播种只在 SQLite 中还没有 `panel_admin` 记录时执行；之后**数据库是唯一事实源**，再改环境变量不会覆盖已有管理员。密码过短或哈希格式无效时会跳过播种并在日志打印警告，不会写入不可用记录。
-- 修改密码：登录后进入「设置 → 通用 → 管理员账号与安全」修改密码，改密会吊销其它会话链，只保留当前会话。修改密码时当前密码错误同样计入同源 IP 失败锁定（5 次锁定 5 分钟，HTTP 429）。如果同时忘记管理员密码，只能通过恢复备份或手工清理 `settings` 中的 `panel_admin` 记录后重新初始化（操作前先备份 `/data`）。
+- 修改密码：登录后进入「设置 → 安全设置 → 管理员账号与安全」修改密码，改密会吊销其它会话链，只保留当前会话。修改密码时当前密码错误同样计入同源 IP 失败锁定（5 次锁定 5 分钟，HTTP 429）。如果同时忘记管理员密码，只能通过恢复备份或手工清理 `settings` 中的 `panel_admin` 记录后重新初始化（操作前先备份 `/data`）。
 - Docker 模式下管理员凭据只保存在容器卷 `/data/ai-toolbox.db` 中，不会同步到桌面端。
 
 ### 4.2 会话与登录保护
@@ -277,7 +277,7 @@ Bun 的 asset 名与 SHA-256 必须与 `tauri/src/plugins/bun_runtime.rs` 保持
 
 ### 4.5 面板安全入口与全局 IP 白名单（服务器模式）
 
-在「设置 → 通用 → 面板与访问安全」中可配置以下两项，配置保存在 SQLite `settings` 的 `panel_security` 记录中（随 `/data` 持久化）：
+在「设置 → 安全设置 → 面板与访问安全」中可配置以下两项，配置保存在 SQLite `settings` 的 `panel_security` 记录中（随 `/data` 持久化）：
 
 - **全局 IP 白名单**：支持单 IP 与 CIDR 规则（自动归一化、去重，备注最长 128 字符），可选择作用范围 `all`（面板 + 网关）、`panel`（仅管理面板）或 `gateway`（仅网关）；`exempt_loopback` 开启时回环地址始终放行。启用时必须至少有一条合法规则，并且当作用范围包含面板时，新规则必须放行当前请求来源 IP，否则接口返回 HTTP 400 `{ "error": "would_lock_out_current_ip" }` 防止误锁。面板范围未命中时返回 403 `{ "error": "ip_not_allowed" }`；网关范围在单端口预检中未命中返回 403 `api_key_ip_forbidden`，并同步到插件 API Key 的全局来源白名单（`api_key_allowed_ips`），二者共用同一份数据源。
 - **管理面板安全入口**：启用后需先访问 `/<entry_path>`（区分大小写，6–64 位 `[A-Za-z0-9_-]`，不能使用 `api`、`_rpc`、`_plugin`、`health`、`web`、`v1`、`v1beta`、`plugin`、`mcp`、`agent`、`anthropic`、`openai`、`grok`、`kimi`、`gemini`、`antigravity`、`workbuddy`、`codebuddy`、`claude-desktop` 等保留前缀）。访问入口路径会返回 302 跳转到 `/web/`（保留 query）并下发 `HttpOnly; SameSite=Lax; Path=/` 的 `ai-toolbox-panel-entry` Cookie（HTTPS 或可信反代 `X-Forwarded-Proto: https` 时带 `Secure`）；未携带有效 Cookie 访问 `/`、`/web/*`、`/api/panel/*`、`/_rpc/*`、`/_plugin/*` 一律返回 404 `{ "error": "not_found" }`。修改入口路径后旧 Cookie 立即失效。网关路径（`/v1/*`、`/v1beta/*`、`/plugin/*`、`/mcp`、`/agent/*` 等）与 `/health` 永远不受安全入口影响。
@@ -323,7 +323,7 @@ Bun 的 asset 名与 SHA-256 必须与 `tauri/src/plugins/bun_runtime.rs` 保持
 
 1. 在面板中发起对应账号的 OAuth 登录（例如官方账号登录、Codex 浏览器授权或插件登录弹窗）。
 2. 在浏览器完成账号授权。浏览器跳转到 `http://localhost:<port>/...?...` 失败后，**复制地址栏中的完整回调 URL**（必须包含协议、端口、路径和查询参数如 `state`、`code`）。
-3. 回到面板，在出现了「OAuth 回调助手 / 粘贴回调 URL」区域的地方（服务端模式下可见于：登录面板的设置区域「管理员账号与安全」、Codex 浏览器 OAuth 弹窗、插件登录弹窗），粘贴完整 URL 并提交。
+3. 回到面板，在出现了「OAuth 回调助手 / 粘贴回调 URL」区域的地方（服务端模式下可见于：登录面板的「设置 → 安全设置 → 管理员账号与安全」、Codex 浏览器 OAuth 弹窗、插件登录弹窗），粘贴完整 URL 并提交。
 4. 服务端会校验该 URL 并把它重放到进程内正在等待的回调监听器，面板显示成功或失败原因；成功后登录流程继续完成。
 
 安全与排错要点：

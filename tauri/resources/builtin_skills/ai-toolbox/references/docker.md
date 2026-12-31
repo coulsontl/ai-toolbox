@@ -145,7 +145,7 @@ services:
 - 无人值守播种：仅在 SQLite 中还没有 `panel_admin` 记录且提供了非空 `AI_TOOLBOX_ADMIN_USER` 时执行一次；之后**数据库是唯一事实源**，再改环境变量不会覆盖已有管理员。
 - 播种校验：用户名超过 64 字符、密码为空或不足 8 位、bcrypt 哈希不是合法 `$2a$`/`$2b$`/`$2y$` 格式（支持 `user:$2b$...` 前缀）时会跳过播种并在日志打印警告，不会写入不可用记录。
 - 管理员密码使用 bcrypt（cost 10）存储，只保存在容器卷 `/data/ai-toolbox.db`，不会同步到桌面端。
-- 修改密码入口在面板「设置 → 通用设置 → 管理员账号与安全」；改密会吊销其它会话链，只保留当前会话。当前密码错误同样计入同源 IP 失败锁定。忘记密码只能通过恢复备份或手工清理 `settings` 中的 `panel_admin` 记录后重新初始化（操作前先备份 `/data`）。
+- 修改密码入口在面板「设置 → 安全设置 → 管理员账号与安全」；改密会吊销其它会话链，只保留当前会话。当前密码错误同样计入同源 IP 失败锁定。忘记密码只能通过恢复备份或手工清理 `settings` 中的 `panel_admin` 记录后重新初始化（操作前先备份 `/data`）。
 
 ### 4.2 会话 Cookie 与登录保护
 
@@ -200,7 +200,7 @@ docker exec ai-toolbox aitoolbox --help
 - **WSL 与 SSH**：`supportsWsl=false`，不支持 WSL；SSH 远端同步保留，为手动同步模型（点击「立即同步」或切换 active connection 才同步）。容器内 `~` 展开为 `/data/home`；若使用 `private_key_path`，请把私钥放在 `/data` 内或另行挂载到容器可读路径；远端需支持 POSIX Shell（远端 Windows `cmd.exe`/PowerShell 会在写入前拒绝）。
 - **无系统钥匙串与凭据加密**：无头环境没有系统钥匙串，需要凭据库的密钥使用 AES-256-GCM 加密文件 `/data/plugins/keys/credentials.enc`；主密钥优先取 `AI_TOOLBOX_MASTER_KEY`（64 位 hex 或 base64 编码的 32 字节，无效值 fail-closed），否则自动使用/生成 `/data/plugins/keys/master.key`。生产部署推荐外置 `AI_TOOLBOX_MASTER_KEY`，避免主密钥与密文同卷保存；恢复数据时必须使用同一主密钥。
 - **内置 Skill**：内置 `ai-toolbox` Skill 随二进制嵌入并写入 Skills 中央仓库（默认 `/data/skills/ai-toolbox`）；headless 构建或设置了 `AI_TOOLBOX_DATA_DIR` 的隔离目录不会自动写入宿主机 `~/.agents/skills`，仍可在面板中自行勾选要同步的工具目标。
-- **远程 OAuth**：浏览器运行在用户自己的电脑上，授权后跳转的 `http://localhost:<port>/...` 指向浏览器本机而非服务器。请复制浏览器地址栏中的完整回调 URL，提交到「设置 → 通用设置 → 管理员账号与安全」中的「远程 OAuth 回调助手」（Codex 浏览器 OAuth 弹窗与插件登录弹窗内也有同样入口）。只接受 `http://localhost:<port>/...` 或 `http://127.0.0.1:<port>/...`，拒绝用户名/密码、片段、反斜杠、NUL、`..` 路径段与保留端口（面板/网关/Control API），禁止重定向，超时 15 秒，响应体最多保留 64 KB；等待中的回调流程 15 分钟内有效。支持 Codex 浏览器 OAuth、Gemini CLI、Antigravity 以及插件托管的 OAuth 登录。
+- **远程 OAuth**：浏览器运行在用户自己的电脑上，授权后跳转的 `http://localhost:<port>/...` 指向浏览器本机而非服务器。请复制浏览器地址栏中的完整回调 URL，提交到「设置 → 安全设置 → 管理员账号与安全」中的「远程 OAuth 回调助手」（Codex 浏览器 OAuth 弹窗与插件登录弹窗内也有同样入口）。只接受 `http://localhost:<port>/...` 或 `http://127.0.0.1:<port>/...`，拒绝用户名/密码、片段、反斜杠、NUL、`..` 路径段与保留端口（面板/网关/Control API），禁止重定向，超时 15 秒，响应体最多保留 64 KB；等待中的回调流程 15 分钟内有效。支持 Codex 浏览器 OAuth、Gemini CLI、Antigravity 以及插件托管的 OAuth 登录。
 - **导出与本地备份**：无头环境没有原生保存对话框，服务端将导出文件暂存到 `/data/tmp/exports`（通过 `capabilities.exportStagingDir` 暴露给前端），由浏览器通过 `/_rpc/download` 下载。`/_rpc/download` 与 `/_rpc/asset` 只允许读取数据目录白名单子目录（`tmp/uploads`、`tmp/exports`、`image`、`image-studio/assets`、`backups`、`skills` 以及 `home/skill-group-*.json`），不会提供 `plugins/keys/`、`ai-toolbox.db`、`credentials.enc` 等敏感文件（返回 403）；作为 asset 返回的 `.html`/`.htm`/`.svg` 会附带 `Content-Security-Policy: sandbox`；上传文件名中的 `:`、`<`、`>`、`"`、`\`、`|`、`?`、`*` 等 Windows 非法字符会被替换为 `_`。备份加密密码也保存在 `/data/plugins/keys/credentials.enc`，请连同主密钥一起安全保存。
 - **其他桌面能力**：无托盘、自动启动、保持唤醒、迷你浏览器、原生目录/文件对话框与本机 CLI 接管；`supportsDesktopUpdater=false`，面板不提供进程内自动更新。
 - **无头下不可用的插件扩展能力**：系统托盘菜单（`aiToolbox.tray` 与 `window.aiToolbox.tray.setItems` / `getItems`）与隔离原生 Webview（`window.aiToolbox.webview.*`）在无头/Docker 模式返回 `unsupported_in_headless` 错误（`tray.clear()` 为 no-op）；插件页面应捕获该错误并降级，不要依赖这两类能力。

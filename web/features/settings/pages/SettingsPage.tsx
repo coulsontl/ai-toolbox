@@ -1,17 +1,18 @@
 import React from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
-import GeneralSettingsPage, {
-  isSettingsSection,
+import { useRuntimeStore } from '@/stores/runtimeStore';
+import GeneralSettingsPage from './GeneralSettingsPage';
+import {
+  resolveSettingsSection,
   type SettingsSection,
-} from './GeneralSettingsPage';
+} from '../utils/settingsSections';
 
 const SettingsPage: React.FC = () => {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const requestedSection = searchParams.get('section');
-  const activeSection: SettingsSection = isSettingsSection(requestedSection)
-    ? requestedSection
-    : 'general';
+  const runtimeMode = useRuntimeStore((state) => state.capabilities.runtimeMode);
+  const activeSection: SettingsSection = resolveSettingsSection(requestedSection, runtimeMode);
 
   // The gateway settings used to live at `/settings?section=gateway`; keep the
   // old link working so bookmarks and in-app shortcuts do not go stale.

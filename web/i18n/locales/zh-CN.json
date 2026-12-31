@@ -1299,6 +1299,7 @@
     },
     "nav": {
       "general": "通用设置",
+      "security": "安全设置",
       "modules": "模块显示",
       "agent": "Agent 集成",
       "data": "数据与备份",

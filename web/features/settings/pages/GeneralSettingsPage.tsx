@@ -11,6 +11,7 @@ import {
   Puzzle,
   RefreshCw,
   Settings as GeneralIcon,
+  Shield,
 } from 'lucide-react';
 import {
   EditOutlined,
@@ -135,15 +136,17 @@ import {
 } from '@/utils/toolbarCollapse';
 import { listen } from '@tauri-apps/api/event';
 import { open as openFolderDialog } from '@tauri-apps/plugin-dialog';
+import {
+  isSettingsSection,
+  resolveSettingsSection,
+  type SettingsSection,
+} from '../utils/settingsSections';
 import styles from './GeneralSettingsPage.module.less';
 
 const { Text } = Typography;
 
-export const SETTINGS_SECTIONS = ['general', 'modules', 'agent', 'network', 'data', 'about'] as const;
-export type SettingsSection = (typeof SETTINGS_SECTIONS)[number];
-
-export const isSettingsSection = (value: string | null | undefined): value is SettingsSection =>
-  typeof value === 'string' && (SETTINGS_SECTIONS as readonly string[]).includes(value);
+export { SETTINGS_SECTIONS, isSettingsSection } from '../utils/settingsSections';
+export type { SettingsSection } from '../utils/settingsSections';
 
 const TOOL_LABEL_KEYS: Record<string, string> = {
   opencode: 'subModules.opencode',
@@ -1487,6 +1490,9 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
 
   const settingNavItems: SettingsSplitLayoutItem[] = [
     { key: 'general', label: t('settings.nav.general'), icon: <GeneralIcon size={16} /> },
+    ...(capabilities.runtimeMode === 'server'
+      ? [{ key: 'security', label: t('settings.nav.security'), icon: <Shield size={16} /> }]
+      : []),
     { key: 'modules', label: t('settings.nav.modules'), icon: <ModulesIcon size={16} /> },
     { key: 'agent', label: t('settings.nav.agent'), icon: <AgentIcon size={16} /> },
     { key: 'network', label: t('settings.nav.network'), icon: <Globe size={16} /> },
@@ -1637,15 +1643,17 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
           </div>
         </>
       )}
+    </Card>
+  );
 
-      {capabilities.runtimeMode === 'server' && (
-        <>
-          <Divider />
-          <AdminAccountSection />
-          <Divider />
-          <PanelSecuritySection />
-        </>
-      )}
+  const securitySection = (
+    <Card
+      title={<CardTitle icon={<Shield size={16} aria-hidden="true" className={styles.dataDirIcon} />} title={t('settings.nav.security')} />}
+      className={styles.card}
+    >
+      <AdminAccountSection />
+      <Divider />
+      <PanelSecuritySection />
     </Card>
   );
 
@@ -2133,6 +2141,7 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
 
   const sectionContent: Record<SettingsSection, React.ReactNode> = {
     general: generalSection,
+    security: securitySection,
     modules: modulesSection,
     agent: agentSection,
     network: networkSection,
@@ -2140,11 +2149,15 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
     about: aboutSection,
   };
 
+  // Hidden sections (e.g. `security` on desktop) fall back to `general` so the
+  // sidebar always has a selected item and the detail pane is never empty.
+  const resolvedActiveSection = resolveSettingsSection(activeSection, capabilities.runtimeMode);
+
   return (
     <>
       <SettingsSplitLayout
         items={settingNavItems}
-        activeKey={activeSection}
+        activeKey={resolvedActiveSection}
         onChange={(key) => {
           if (isSettingsSection(key)) {
             onSectionChange(key);
@@ -2155,7 +2168,7 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
         title={t('settings.title')}
         ariaLabel={t('settings.title')}
       >
-        {sectionContent[activeSection]}
+        {sectionContent[resolvedActiveSection]}
       </SettingsSplitLayout>
 
       {/* Dialogs stay mounted outside the split layout so switching categories
