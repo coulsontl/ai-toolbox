@@ -45,6 +45,7 @@ import {
   openAiApiFormatFromBaseUrl,
   providerNeedsGatewayProxy,
   subscribeGatewayProviderProfiles,
+  useRootCompatEnabled,
 } from '@/features/coding/shared/gateway';
 import { usePluginProviderCardMeta } from '@/features/coding/shared/plugins/pluginCardMeta';
 import {
@@ -202,6 +203,7 @@ const KimiProviderCard: React.FC<KimiProviderCardProps> = ({
 }) => {
   const { t } = useTranslation();
   const navigate = useNavigate();
+  const rootCompatEnabled = useRootCompatEnabled();
   const [engagingGatewayProxy, setEngagingGatewayProxy] = React.useState(false);
   const [restoringDirect, setRestoringDirect] = React.useState(false);
   const [modelsSelectionMode, setModelsSelectionMode] = React.useState(false);
@@ -264,6 +266,7 @@ const KimiProviderCard: React.FC<KimiProviderCardProps> = ({
     providerNeedsGatewayProxy(providerApiFormat, 'openai_chat', {
       meta: provider.meta,
       baseUrl,
+      rootCompatEnabled,
     });
 
   const restoreDirectUnavailableTitle = t(

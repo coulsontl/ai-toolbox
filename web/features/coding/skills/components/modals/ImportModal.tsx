@@ -455,8 +455,9 @@ export const ImportModal: React.FC<ImportModalProps> = ({
           </Button>
         </div>
       </Spin>
+
+        {conflictModal}
       </Modal>
-      {conflictModal}
     </>
   );
 };

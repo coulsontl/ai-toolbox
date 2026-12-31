@@ -8,7 +8,7 @@ use ai_toolbox_lib::db::security_audit::{
     record_security_audit_event, sanitize_user_agent, SecurityAuditEvent,
 };
 use ai_toolbox_lib::plugins::api_keys::{
-    normalize_gateway_brute_force_config, GatewayBruteForceConfig, IpBanEntry,
+    normalize_gateway_brute_force_config, GatewayBruteForceConfig, IpBanEntry, IP_BAN_SCOPE_ALL,
     IP_BAN_SOURCE_GATEWAY_API_KEY, IP_BAN_SOURCE_MANUAL, IP_BAN_SOURCE_PANEL_LOGIN,
 };
 use ai_toolbox_lib::plugins::PluginManagerState;
@@ -190,8 +190,15 @@ async fn enforce_panel_security(
             let blocked = if ban.source == IP_BAN_SOURCE_PANEL_LOGIN {
                 // Login and password-change handlers answer 429 + Retry-After
                 // themselves; otherwise an authenticated admin session is
-                // never locked out by an automatic login ban.
+                // never locked out by an automatic login ban. A valid refresh
+                // cookie may still reach `/api/panel/refresh` so an expired
+                // access token can be renewed while the IP is auto-banned.
                 if path == "/api/panel/login" || path == "/api/panel/change-password" {
+                    false
+                } else if path == "/api/panel/refresh"
+                    && extract_refresh_token(request.headers())
+                        .is_some_and(|token| state.auth.has_valid_refresh_token(&token))
+                {
                     false
                 } else {
                     state.auth.authenticate_headers(request.headers()).is_none()
@@ -1331,6 +1338,26 @@ async fn add_panel_security_manual_ban(
             );
         }
     };
+    // Mirror the manual ban into the gateway brute-force guard so split-port
+    // deployments (where the gateway listener only checks its own guard) block
+    // the IP as well. `merged_ip_ban_items` deduplicates by `(ip, source)`, so
+    // the admin list still shows a single entry.
+    if let Some(manager) = state.app.try_state::<PluginManagerState>() {
+        if let Ok(ip) = entry.ip.parse::<IpAddr>() {
+            let api_keys = manager.api_keys();
+            api_keys.add_manual_ip_ban(
+                ip,
+                payload.duration_minutes,
+                entry.reason.clone(),
+                IP_BAN_SCOPE_ALL,
+            );
+            if let Err(error) = api_keys.persist_ip_bans(&state.db) {
+                log::warn!(
+                    "[server-http] Failed to persist mirrored gateway manual IP ban: {error}"
+                );
+            }
+        }
+    }
     record_panel_audit_event_with_target(
         &state,
         "security.ip_manual_banned",
@@ -1374,21 +1401,20 @@ async fn remove_panel_security_bans(
         }
     };
     if payload.all {
-        let panel_removed = state.security.clear_panel_bans();
-        let gateway_removed = match state.app.try_state::<PluginManagerState>() {
-            Some(manager) => {
-                let api_keys = manager.api_keys();
-                let removed = api_keys.clear_ip_bans();
-                if let Err(error) = api_keys.persist_ip_bans(&state.db) {
-                    log::warn!(
-                        "[server-http] Failed to persist cleared gateway IP bans: {error}"
-                    );
-                }
-                removed
+        // Count distinct logical bans `(ip, source)` before clearing: a panel
+        // manual ban is mirrored into the gateway guard, so summing both
+        // sides' counters would double count it.
+        let removed = merged_ip_ban_items(&state).len();
+        state.security.clear_panel_bans();
+        if let Some(manager) = state.app.try_state::<PluginManagerState>() {
+            let api_keys = manager.api_keys();
+            api_keys.clear_ip_bans();
+            if let Err(error) = api_keys.persist_ip_bans(&state.db) {
+                log::warn!(
+                    "[server-http] Failed to persist cleared gateway IP bans: {error}"
+                );
             }
-            None => 0,
-        };
-        let removed = panel_removed + gateway_removed;
+        }
         record_panel_audit_event_with_target(
             &state,
             "security.ip_ban_removed",
@@ -1440,53 +1466,53 @@ async fn remove_panel_security_bans(
             );
         }
     }
-    let panel_removed = match state.security.remove_panel_bans(&normalized_ip, source) {
-        Ok(removed) => removed,
-        Err(PanelManualBanError::InvalidIp(raw)) => {
-            return security_error_json(
+    let count_ban_sources_for_ip = |ip: &str| -> usize {
+        merged_ip_ban_items(&state)
+            .into_iter()
+            .filter(|entry| entry.ip == ip)
+            .map(|entry| entry.source)
+            .collect::<HashSet<_>>()
+            .len()
+    };
+    let before_ban_sources = count_ban_sources_for_ip(&normalized_ip);
+    if let Err(error) = state.security.remove_panel_bans(&normalized_ip, source) {
+        return match error {
+            PanelManualBanError::InvalidIp(raw) => security_error_json(
                 StatusCode::BAD_REQUEST,
                 "invalid_input",
                 format!("Invalid IP address: '{raw}'"),
-            );
-        }
-        Err(_) => {
-            return security_error_json(
+            ),
+            _ => security_error_json(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal_error",
                 "Internal server error",
-            );
-        }
-    };
-    let gateway_scope = source.is_none()
-        || source == Some(IP_BAN_SOURCE_GATEWAY_API_KEY)
-        || source == Some(IP_BAN_SOURCE_MANUAL);
-    let gateway_removed = if gateway_scope {
-        match state.app.try_state::<PluginManagerState>() {
-            Some(manager) => {
-                let api_keys = manager.api_keys();
-                match api_keys.unban_ip(&normalized_ip) {
-                    Ok(removed) => {
-                        if removed {
-                            if let Err(error) = api_keys.persist_ip_bans(&state.db) {
-                                log::warn!(
-                                    "[server-http] Failed to persist gateway IP unban: {error}"
-                                );
-                            }
-                        }
-                        usize::from(removed)
-                    }
-                    Err(error) => {
-                        log::warn!("[server-http] Gateway IP unban failed: {error}");
-                        0
+            ),
+        };
+    }
+    if source != Some(IP_BAN_SOURCE_PANEL_LOGIN) {
+        // `panel_login` bans only live in panel security state. A source
+        // filter (for example `manual`) removes only gateway bans with that
+        // same source, so a mirrored manual ban cannot drop a
+        // `gateway_api_key` automatic ban for the same IP.
+        if let Some(manager) = state.app.try_state::<PluginManagerState>() {
+            let api_keys = manager.api_keys();
+            match api_keys.unban_ip_with_source(&normalized_ip, source) {
+                Ok(true) => {
+                    if let Err(error) = api_keys.persist_ip_bans(&state.db) {
+                        log::warn!(
+                            "[server-http] Failed to persist gateway IP unban: {error}"
+                        );
                     }
                 }
+                Ok(false) => {}
+                Err(error) => {
+                    log::warn!("[server-http] Gateway IP unban failed: {error}");
+                }
             }
-            None => 0,
         }
-    } else {
-        0
-    };
-    let removed = panel_removed + gateway_removed;
+    }
+    let removed = before_ban_sources
+        .saturating_sub(count_ban_sources_for_ip(&normalized_ip));
     record_panel_audit_event_with_target(
         &state,
         "security.ip_ban_removed",

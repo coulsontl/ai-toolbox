@@ -6,6 +6,7 @@ import {
   AppInput,
   AppSwitch,
   InlineNotice,
+  Modal,
   Select,
 } from '@/ui';
 import { Check, Copy, Plus, RefreshCw, Trash2 } from 'lucide-react';
@@ -693,7 +694,7 @@ const PanelSecuritySection: React.FC = () => {
     }
   };
 
-  const handleClearBans = async () => {
+  const performClearBans = async () => {
     setBansNotice(null);
     setClearingBans(true);
     try {
@@ -720,6 +721,20 @@ const PanelSecuritySection: React.FC = () => {
     } finally {
       setClearingBans(false);
     }
+  };
+
+  const handleClearBans = () => {
+    if (clearingBans) {
+      return;
+    }
+    Modal.confirm({
+      title: t('auth.security.ipBans.clearAll'),
+      content: t('auth.security.ipBans.currentBansTitle', { count: bans.length }),
+      okText: t('common.confirm'),
+      cancelText: t('common.cancel'),
+      okButtonProps: { danger: true },
+      onOk: () => performClearBans(),
+    });
   };
 
   const refreshButton = (
@@ -1436,7 +1451,7 @@ const PanelSecuritySection: React.FC = () => {
                         variant="danger"
                         loading={clearingBans}
                         disabled={bansLoading || unbanningKey !== null}
-                        onClick={() => void handleClearBans()}
+                        onClick={handleClearBans}
                       >
                         {t('auth.security.ipBans.clearAll')}
                       </AppButton>

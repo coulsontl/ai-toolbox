@@ -387,6 +387,22 @@ test('root-compat local endpoints route through the gateway only when opted in',
   assert.equal(grokProviderNeedsGatewayProxy('openai_chat', rootCompatSource), true);
   assert.equal(isPluginRoutedProvider({ baseUrl: 'http://127.0.0.1:37123/v1' }), false);
   assert.equal(
+    providerNeedsGatewayProxy(
+      'openai_chat',
+      'openai_chat',
+      { baseUrl: 'http://127.0.0.1:37123/v1' },
+    ),
+    false,
+  );
+  assert.equal(
+    providerNeedsGatewayProxy(
+      'openai_chat',
+      'openai_chat',
+      { baseUrl: 'http://127.0.0.1:37123/v1', rootCompatEnabled: true },
+    ),
+    true,
+  );
+  assert.equal(
     isPluginRoutedProvider({
       baseUrl: 'http://192.0.2.10:37123/v1',
       rootCompatEnabled: true,

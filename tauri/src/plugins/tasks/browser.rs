@@ -93,6 +93,7 @@ mod imp {
     struct ActiveSession {
         task_id: String,
         base_url: String,
+        entry_path: String,
         target_host: String,
         capture: TaskBrowserCaptureConfig,
         current_url: Arc<Mutex<Option<String>>>,
@@ -287,6 +288,33 @@ mod imp {
         }
     }
 
+    /// Whether an already-open window still targets the same site and capture
+    /// configuration. Reusing it for a different site would capture the old
+    /// site's cookies for the new host.
+    fn session_matches_target(
+        session: &ActiveSession,
+        base_url: &str,
+        entry_path: &str,
+        target_host: &str,
+        target_url: &Url,
+        capture: &TaskBrowserCaptureConfig,
+    ) -> bool {
+        if session.base_url != base_url
+            || session.entry_path != entry_path
+            || session.target_host != target_host
+            || session.capture != *capture
+        {
+            return false;
+        }
+        let Ok(session_base) = Url::parse(&session.base_url) else {
+            return false;
+        };
+        session_base.origin().ascii_serialization() == target_url.origin().ascii_serialization()
+            && target_url
+                .host_str()
+                .is_some_and(|host| host.eq_ignore_ascii_case(target_host))
+    }
+
     async fn resolve_window_proxy(
         manager: &PluginManagerState,
         record: &ScheduledTaskRecord,
@@ -413,30 +441,49 @@ mod imp {
 
         let _guard = native_webview_lock().await;
         if let Some(window) = app.get_webview_window(&label) {
-            let _ = window.show();
-            let _ = window.unminimize();
-            let _ = window.set_focus();
-            if let Some(session) = get_session(&label) {
-                if let Some(values) = draft_values {
-                    if let Ok(mut guard) = session.draft_values.lock() {
-                        *guard = values;
+            match get_session(&label) {
+                Some(session)
+                    if session_matches_target(
+                        &session,
+                        &base_url,
+                        &entry_path,
+                        &target_host,
+                        &target_url,
+                        &capture,
+                    ) =>
+                {
+                    let _ = window.show();
+                    let _ = window.unminimize();
+                    let _ = window.set_focus();
+                    if let Some(values) = draft_values {
+                        if let Ok(mut guard) = session.draft_values.lock() {
+                            *guard = values;
+                        }
                     }
-                }
-                if let Some(mode) = requested_capture_mode {
-                    if let Ok(mut guard) = session.capture_mode.lock() {
-                        *guard = mode.to_string();
+                    if let Some(mode) = requested_capture_mode {
+                        if let Ok(mut guard) = session.capture_mode.lock() {
+                            *guard = mode.to_string();
+                        }
                     }
+                    let url = session
+                        .current_url
+                        .lock()
+                        .ok()
+                        .and_then(|guard| guard.clone())
+                        .or_else(|| Some(target_url.to_string()));
+                    return Ok(TaskBrowserStatusView {
+                        open: true,
+                        has_profile: profile_dir.is_dir(),
+                        supported: true,
+                        url,
+                    });
                 }
+                // The task now points at another site (or capture config):
+                // drop the old window and session without auto-sync and
+                // rebuild below for the new target.
+                Some(session) => destroy_window_locked(app, &window, &session, &label).await,
+                None => destroy_untracked_window_locked(app, &window, &label).await,
             }
-            let url = get_session(&label)
-                .and_then(|session| session.current_url.lock().ok().and_then(|guard| guard.clone()))
-                .or_else(|| Some(target_url.to_string()));
-            return Ok(TaskBrowserStatusView {
-                open: true,
-                has_profile: profile_dir.is_dir(),
-                supported: true,
-                url,
-            });
         }
         if let Err(error) = std::fs::create_dir_all(&profile_dir) {
             log::warn!(
@@ -484,6 +531,7 @@ mod imp {
         let session = Arc::new(ActiveSession {
             task_id: task_id.clone(),
             base_url,
+            entry_path,
             target_host,
             capture,
             current_url,
@@ -590,6 +638,12 @@ mod imp {
         let session = get_session(&label);
         if auto_sync {
             if let Some(session) = session {
+                // The window's `CloseRequested` handler and an IPC close can
+                // race; only the caller that wins `closing` runs the capture
+                // and action, so the on-capture action never fires twice.
+                if session.closing.swap(true, Ordering::SeqCst) {
+                    return Ok(());
+                }
                 finish_and_sync(app, manager, &window, &session, &label).await;
             } else {
                 destroy_untracked_window(app, &window, &label).await;
@@ -621,29 +675,117 @@ mod imp {
             return Err("Task id cannot be empty".to_string());
         }
         let label = window_label(&task_id);
+        // Hold the shared webview lock for the whole clear so an `open` cannot
+        // race the window teardown or recreate the profile directory while it
+        // is being removed.
+        let _guard = native_webview_lock().await;
+        #[cfg(target_os = "macos")]
+        let mut had_window = false;
         if let Some(window) = app.get_webview_window(&label) {
             #[cfg(target_os = "macos")]
             {
+                had_window = true;
                 let _ = window.clear_all_browsing_data();
+                // The clear is queued on the main thread; let it run before
+                // tearing the window down.
+                settle_main_thread(app).await;
             }
             match get_session(&label) {
-                Some(session) => destroy_window(app, &window, &session, &label).await,
-                None => destroy_untracked_window(app, &window, &label).await,
+                Some(session) => destroy_window_locked(app, &window, &session, &label).await,
+                None => destroy_untracked_window_locked(app, &window, &label).await,
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if !had_window {
+            clear_macos_data_store(app, &task_id, &label).await;
+        }
+        let directory = manager.paths().task_browser_profile_dir(&task_id);
+        remove_profile_directory_with_retry(&directory).await?;
+        let _ = app.emit(
+            "plugin-tasks-browser-changed",
+            json!({ "taskId": &task_id, "open": false, "captured": false }),
+        );
+        Ok(())
+    }
+
+    /// Mark a task's active browser session as being deleted.
+    ///
+    /// Runs synchronously before the task record is removed: a synchronous
+    /// Tauri command runs on the main thread that also drives the webview
+    /// event loop, so it cannot await the native teardown. Setting the flags
+    /// first guarantees a window closed in the meantime can never auto-sync.
+    pub fn prepare_delete(task_id: &str) {
+        let task_id = task_id.trim();
+        let label = window_label(task_id);
+        if let Some(session) = get_session(&label) {
+            session.skip_auto_sync.store(true, Ordering::SeqCst);
+            session.closing.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Best-effort teardown after a task was deleted: destroy any built-in
+    /// browser window (without auto-sync) and remove its persistent profile
+    /// directory once Windows has released the WebView2 file handles.
+    pub async fn cleanup_after_delete(
+        app: &AppHandle,
+        manager: &PluginManagerState,
+        task_id: String,
+    ) {
+        let task_id = task_id.trim().to_string();
+        if task_id.is_empty() {
+            return;
+        }
+        let label = window_label(&task_id);
+        let mut had_window = false;
+        {
+            let _guard = native_webview_lock().await;
+            if let Some(session) = get_session(&label) {
+                session.skip_auto_sync.store(true, Ordering::SeqCst);
+                session.closing.store(true, Ordering::SeqCst);
+            }
+            if let Some(window) = app.get_webview_window(&label) {
+                had_window = true;
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = window.clear_all_browsing_data();
+                    settle_main_thread(app).await;
+                }
+                let _ = window.destroy();
+                remove_session(&label);
+                settle_main_thread(app).await;
+            } else {
+                remove_session(&label);
+            }
+            #[cfg(target_os = "macos")]
+            if !had_window {
+                clear_macos_data_store(app, &task_id, &label).await;
             }
         }
         let directory = manager.paths().task_browser_profile_dir(&task_id);
-        let mut cleared = false;
+        if let Err(error) = remove_profile_directory_with_retry(&directory).await {
+            log::warn!(
+                "Failed to delete built-in browser profile {} for task {task_id}: {error}",
+                directory.display()
+            );
+        }
+        if had_window {
+            let _ = app.emit(
+                "plugin-tasks-browser-changed",
+                json!({ "taskId": &task_id, "open": false, "captured": false }),
+            );
+        }
+    }
+
+    /// Delete a profile directory with bounded retries: Windows keeps
+    /// WebView2's files locked briefly after its window is destroyed.
+    async fn remove_profile_directory_with_retry(
+        directory: &std::path::Path,
+    ) -> Result<(), String> {
         let mut last_error = None;
         for attempt in 0..PROFILE_CLEAR_ATTEMPTS {
-            match std::fs::remove_dir_all(&directory) {
-                Ok(()) => {
-                    cleared = true;
-                    break;
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    cleared = true;
-                    break;
-                }
+            match std::fs::remove_dir_all(directory) {
+                Ok(()) => return Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
                 Err(error) => {
                     last_error = Some(error);
                     if attempt + 1 < PROFILE_CLEAR_ATTEMPTS {
@@ -652,19 +794,49 @@ mod imp {
                 }
             }
         }
-        if !cleared {
-            return Err(format!(
-                "Failed to clear the browser profile: {}",
-                last_error
-                    .map(|error| error.to_string())
-                    .unwrap_or_else(|| "the directory is still in use".to_string())
-            ));
+        Err(format!(
+            "Failed to clear the browser profile: {}",
+            last_error
+                .map(|error| error.to_string())
+                .unwrap_or_else(|| "the directory is still in use".to_string())
+        ))
+    }
+
+    /// On macOS the persistent login state lives in the `WKWebsiteDataStore`
+    /// selected by `data_store_identifier`, not in a profile directory. When
+    /// no window is open, briefly open a hidden webview bound to the same
+    /// data store to clear it, then destroy that webview.
+    #[cfg(target_os = "macos")]
+    async fn clear_macos_data_store(app: &AppHandle, task_id: &str, label: &str) {
+        let blank_url = match Url::parse("about:blank") {
+            Ok(url) => url,
+            Err(error) => {
+                log::warn!(
+                    "Failed to build the blank URL for clearing the macOS browser profile: {error}"
+                );
+                return;
+            }
+        };
+        let temporary_label = format!("{label}-clear");
+        let builder =
+            WebviewWindowBuilder::new(app, &temporary_label, WebviewUrl::External(blank_url))
+                .visible(false)
+                .data_store_identifier(macos_data_store_identifier(task_id));
+        match builder.build() {
+            Ok(window) => {
+                let _ = window.clear_all_browsing_data();
+                // Let the queued clear run on the main thread before tearing
+                // the temporary webview down.
+                settle_main_thread(app).await;
+                let _ = window.destroy();
+                settle_main_thread(app).await;
+            }
+            Err(error) => {
+                log::warn!(
+                    "Failed to open a temporary webview to clear the macOS browser profile for task {task_id}: {error}"
+                );
+            }
         }
-        let _ = app.emit(
-            "plugin-tasks-browser-changed",
-            json!({ "taskId": &task_id, "open": false, "captured": false }),
-        );
-        Ok(())
     }
 
     pub async fn status(
@@ -694,28 +866,40 @@ mod imp {
         })
     }
 
-    async fn destroy_window(
+    /// Destroy a tracked window while the caller already holds the shared
+    /// webview lock. Waits for the queued teardown to run before returning so
+    /// a following rebuild cannot meet a half-dead webview.
+    async fn destroy_window_locked(
         app: &AppHandle,
         window: &TaskWindow,
         session: &ActiveSession,
         label: &str,
     ) {
         session.skip_auto_sync.store(true, Ordering::SeqCst);
-        {
-            let _guard = native_webview_lock().await;
-            let _ = window.destroy();
-            remove_session(label);
-        }
+        let _ = window.destroy();
+        remove_session(label);
+        settle_main_thread(app).await;
+    }
+
+    async fn destroy_window(
+        app: &AppHandle,
+        window: &TaskWindow,
+        session: &ActiveSession,
+        label: &str,
+    ) {
+        let _guard = native_webview_lock().await;
+        destroy_window_locked(app, window, session, label).await;
+    }
+
+    async fn destroy_untracked_window_locked(app: &AppHandle, window: &TaskWindow, label: &str) {
+        let _ = window.destroy();
+        remove_session(label);
         settle_main_thread(app).await;
     }
 
     async fn destroy_untracked_window(app: &AppHandle, window: &TaskWindow, label: &str) {
-        {
-            let _guard = native_webview_lock().await;
-            let _ = window.destroy();
-            remove_session(label);
-        }
-        settle_main_thread(app).await;
+        let _guard = native_webview_lock().await;
+        destroy_untracked_window_locked(app, window, label).await;
     }
 
     async fn finish_and_sync(
@@ -1145,6 +1329,74 @@ mod imp {
                 );
             }
         }
+
+        fn active_session(base_url: &str, entry_path: &str, target_host: &str) -> ActiveSession {
+            ActiveSession {
+                task_id: "task".to_string(),
+                base_url: base_url.to_string(),
+                entry_path: entry_path.to_string(),
+                target_host: target_host.to_string(),
+                capture: TaskBrowserCaptureConfig::default(),
+                current_url: Arc::new(Mutex::new(None)),
+                draft_values: Mutex::new(BTreeMap::new()),
+                capture_mode: Mutex::new("status".to_string()),
+                skip_auto_sync: AtomicBool::new(false),
+                closing: AtomicBool::new(false),
+            }
+        }
+
+        #[test]
+        fn reused_window_requires_same_target_and_capture_config() {
+            let session = active_session(
+                "https://console.example.com",
+                "/console",
+                "console.example.com",
+            );
+            let capture = TaskBrowserCaptureConfig::default();
+            let target_url = build_target_url("https://console.example.com", "/console").unwrap();
+            assert!(session_matches_target(
+                &session,
+                "https://console.example.com",
+                "/console",
+                "console.example.com",
+                &target_url,
+                &capture,
+            ));
+
+            // Same site, different entry path rebuilds the window.
+            assert!(!session_matches_target(
+                &session,
+                "https://console.example.com",
+                "/admin",
+                "console.example.com",
+                &build_target_url("https://console.example.com", "/admin").unwrap(),
+                &capture,
+            ));
+
+            // A different site never reuses the old session.
+            assert!(!session_matches_target(
+                &session,
+                "https://other.example.com",
+                "/console",
+                "other.example.com",
+                &build_target_url("https://other.example.com", "/console").unwrap(),
+                &capture,
+            ));
+
+            // A changed capture config rebuilds so the new action/keys apply.
+            let changed_capture = TaskBrowserCaptureConfig {
+                on_capture_action: "checkin".to_string(),
+                ..TaskBrowserCaptureConfig::default()
+            };
+            assert!(!session_matches_target(
+                &session,
+                "https://console.example.com",
+                "/console",
+                "console.example.com",
+                &target_url,
+                &changed_capture,
+            ));
+        }
     }
 }
 
@@ -1202,6 +1454,15 @@ mod imp {
         Err(UNSUPPORTED.to_string())
     }
 
+    pub fn prepare_delete(_task_id: &str) {}
+
+    pub async fn cleanup_after_delete(
+        _app: &AppHandle,
+        _manager: &PluginManagerState,
+        _task_id: String,
+    ) {
+    }
+
     pub async fn status(
         _app: &AppHandle,
         _manager: &PluginManagerState,
@@ -1216,4 +1477,4 @@ mod imp {
     }
 }
 
-pub use imp::{capture, clear, close, open, status};
+pub use imp::{capture, cleanup_after_delete, clear, close, open, prepare_delete, status};

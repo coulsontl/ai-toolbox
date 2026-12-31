@@ -33,6 +33,7 @@ import {
   isGatewayProxyMode,
   providerNeedsGatewayProxy,
   subscribeGatewayProviderProfiles,
+  useRootCompatEnabled,
 } from '@/features/coding/shared/gateway';
 import ClaudeStyleCard from '@/features/coding/shared/providerCardVariants/ClaudeStyleCard';
 import { usePluginProviderCardMeta } from '@/features/coding/shared/plugins/pluginCardMeta';
@@ -167,6 +168,7 @@ const GeminiCliProviderCard: React.FC<GeminiCliProviderCardProps> = ({
 }) => {
   const { t } = useTranslation();
   const navigate = useNavigate();
+  const rootCompatEnabled = useRootCompatEnabled();
   const [accountsCollapsed, setAccountsCollapsed] = React.useState(true);
   const [engagingGatewayProxy, setEngagingGatewayProxy] = React.useState(false);
   const [restoringDirect, setRestoringDirect] = React.useState(false);
@@ -207,6 +209,7 @@ const GeminiCliProviderCard: React.FC<GeminiCliProviderCardProps> = ({
     providerNeedsGatewayProxy(providerApiFormat, 'gemini_native', {
       meta: provider.meta,
       baseUrl,
+      rootCompatEnabled,
     });
   const restoreDirectUnavailableTitle = t(
     'gateway.proxy.restoreDirectUnavailableHintProtocol',

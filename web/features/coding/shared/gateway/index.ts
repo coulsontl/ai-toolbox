@@ -23,6 +23,12 @@ export {
   type GatewayProxyReason,
 } from './providerProtocol';
 export {
+  ensureRootCompatLoaded,
+  getRootCompatEnabled,
+  setRootCompatEnabled,
+  useRootCompatEnabled,
+} from './rootCompatState';
+export {
   getGatewayProviderApiFormatFromMeta,
   getGatewayProviderProfileReferenceFromMeta,
   getGatewayProviderProfilesVersion,

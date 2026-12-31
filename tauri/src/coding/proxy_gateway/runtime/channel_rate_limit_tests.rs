@@ -3390,6 +3390,137 @@ fn api_key_rpm_rejects_second_request_and_exemptions_do_not_consume_quota() {
     );
 }
 
+fn create_anthropic_custom_channel(db: &SqliteDbState, base_url: &str) -> String {
+    custom_channels::create_custom_channel(
+        db,
+        CustomChannelCreateInput {
+            name: "Anthropic Channel".to_string(),
+            protocol: "anthropic".to_string(),
+            base_url: base_url.to_string(),
+            api_key: "sk-upstream".to_string(),
+            key_strategy: None,
+            header_overrides: None,
+            body_overrides: None,
+            transform_options: None,
+            endpoints: None,
+            model_protocols: None,
+            tags: None,
+            models: vec![CustomChannelModel {
+                id: "public-model".to_string(),
+                name: String::new(),
+                api_id: "vendor-model".to_string(),
+            }],
+            auto_sync_models: None,
+            auto_sync_model_pattern: None,
+            enabled: None,
+            remark: None,
+            usage_query: None,
+            proxy: None,
+            rate_limit: None,
+        },
+    )
+    .expect("create anthropic custom channel")
+    .id
+}
+
+#[test]
+fn api_key_exempt_count_tokens_does_not_consume_or_persist_request_quota() {
+    let (_dir, db, context) = setup_with_paths(Vec::new(), |settings| {
+        settings.request_log_enabled = true;
+    });
+    let (base_url, captured) = spawn_scripted_chat_upstream(vec![
+        mock_reply("200 OK", r#"{"input_tokens":5}"#, &[]),
+        mock_reply("200 OK", CHAT_COMPLETION_OK_BODY, &[]),
+    ]);
+    let channel_id = create_anthropic_custom_channel(&db, &base_url);
+    let (key_id, secret) = create_test_api_key(
+        &db,
+        "Exempt count_tokens key",
+        ApiKeyAccessScope::All,
+        &[],
+        None,
+        Some(1),
+        None,
+    );
+    enable_api_key_auth(&db, &context);
+
+    let count_tokens_path = format!("/plugin/{channel_id}/v1/messages/count_tokens");
+    let count_tokens_body = serde_json::to_vec(&json!({
+        "model": "public-model",
+        "messages": [{"role": "user", "content": "hi"}],
+    }))
+    .expect("count_tokens body");
+    let count_tokens_request = with_api_key(
+        debug_request("POST", &count_tokens_path, &count_tokens_body),
+        &secret,
+    );
+    let count_tokens = crate::host::async_runtime::block_on(route_request(
+        &count_tokens_request,
+        &context,
+    ));
+    assert_eq!(
+        count_tokens.status_code, 200,
+        "{:?}",
+        count_tokens.body
+    );
+    assert_eq!(
+        count_tokens.api_key_id, None,
+        "an exempt /count_tokens request must not stamp api_key_id"
+    );
+    assert_eq!(
+        count_tokens.api_key_name.as_deref(),
+        Some("Exempt count_tokens key"),
+        "the key name stays visible in request logs"
+    );
+    assert_eq!(count_tokens.auth_outcome.as_deref(), Some("api_key"));
+    let now = Utc::now();
+    super::observability::record_gateway_observability(
+        &count_tokens_request,
+        &count_tokens,
+        &context,
+        now,
+        now,
+    );
+    assert_eq!(
+        manager(&context).api_keys().cached_quota_request_count(&key_id),
+        None,
+        "an exempt request must not reserve quota in memory"
+    );
+    let summary = crate::plugins::api_keys::usage::api_key_usage_summary(&db, &key_id)
+        .expect("api key usage summary");
+    assert_eq!(
+        summary.request_count, 0,
+        "an exempt request must not enter the persisted request quota baseline"
+    );
+
+    // A normal inference request still consumes the quota and is attributed.
+    let chat_path = format!("/plugin/{channel_id}/v1/chat/completions");
+    let chat_request_body = with_api_key(
+        chat_request(&chat_path, "public-model", false),
+        &secret,
+    );
+    let first = crate::host::async_runtime::block_on(route_request(
+        &chat_request_body,
+        &context,
+    ));
+    assert_eq!(first.status_code, 200, "{:?}", first.body);
+    assert_eq!(first.api_key_id.as_deref(), Some(key_id.as_str()));
+    assert_eq!(
+        manager(&context).api_keys().cached_quota_request_count(&key_id),
+        Some(1)
+    );
+    let second = crate::host::async_runtime::block_on(route_request(
+        &with_api_key(chat_request(&chat_path, "public-model", false), &secret),
+        &context,
+    ));
+    assert_api_key_quota_response(&second, "api_key_request_quota_exhausted");
+    assert_eq!(
+        captured.lock().unwrap().len(),
+        2,
+        "only the count_tokens probe and the first inference may reach upstream"
+    );
+}
+
 #[test]
 fn api_key_rph_and_rpd_rejections_use_api_key_error_codes() {
     for (label, expected_code, configure) in [

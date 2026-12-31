@@ -47,6 +47,7 @@ import {
   providerNeedsGatewayProxy,
   resolveGatewayReengageMode,
   subscribeGatewayProviderProfiles,
+  useRootCompatEnabled,
 } from '@/features/coding/shared/gateway';
 import {
   saveProviderWithGatewayReengage,
@@ -158,6 +159,7 @@ const KimiPage: React.FC = () => {
   const { shareProvider, shareModal } = useProviderSharing('kimi', () => loadConfig());
   const { modal } = App.useApp();
   const { sidebarHiddenByPage, setSidebarHidden } = useSettingsStore();
+  const rootCompatEnabled = useRootCompatEnabled();
   const [loading, setLoading] = React.useState(false);
   const [configPath, setConfigPath] = React.useState('');
   const [rootPathInfo, setRootPathInfo] = React.useState<Awaited<ReturnType<typeof getKimiRootPathInfo>> | null>(null);
@@ -218,8 +220,14 @@ const KimiPage: React.FC = () => {
     return providerNeedsGatewayProxy(providerApiFormat, 'openai_chat', {
       meta: primaryProvider.meta,
       baseUrl,
+      rootCompatEnabled,
     });
-  }, [gatewayCliStatus?.primary_provider_id, gatewayProviderProfilesVersion, providers]);
+  }, [
+    gatewayCliStatus?.primary_provider_id,
+    gatewayProviderProfilesVersion,
+    providers,
+    rootCompatEnabled,
+  ]);
   const primaryGatewayProviderNeedsProxyReason = primaryGatewayProviderNeedsProxy ? 'protocol' : null;
 
   // Alias keys of the applied provider's catalog — the options the swarm pool

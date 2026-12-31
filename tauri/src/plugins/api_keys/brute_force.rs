@@ -562,8 +562,22 @@ impl IpBruteForceGuard {
     ///
     /// Returns `true` when an active ban was removed.
     pub fn unban_ip(&self, ip: IpAddr) -> bool {
+        self.unban_ip_with_source(ip, None)
+    }
+
+    /// Remove an active ban for `ip` only when its source matches `source`
+    /// (any source when `source` is `None`), clearing the failure window.
+    ///
+    /// Returns `true` when an active ban was removed. A source mismatch
+    /// leaves the tracked ban and failure window untouched, so unbanning a
+    /// mirrored panel `manual` ban cannot drop an unrelated
+    /// `gateway_api_key` automatic ban for the same IP.
+    pub fn unban_ip_with_source(&self, ip: IpAddr, source: Option<&str>) -> bool {
         let ip = unmap_ip(ip);
         let now = self.now_secs();
+        let normalized_source = source
+            .map(|value| value.trim().to_ascii_lowercase())
+            .filter(|value| !value.is_empty());
         let mut state = self.lock_state();
         let Some(tracked) = state.get_mut(&ip) else {
             return false;
@@ -573,6 +587,15 @@ impl IpBruteForceGuard {
             .as_ref()
             .map(|ban| ban.is_active(now))
             .unwrap_or(false);
+        if let Some(expected) = normalized_source.as_deref() {
+            let matches_source = tracked
+                .ban
+                .as_ref()
+                .is_some_and(|ban| ban.is_active(now) && ban.source == expected);
+            if !matches_source {
+                return false;
+            }
+        }
         state.remove(&ip);
         had_active_ban
     }
@@ -716,11 +739,37 @@ mod tests {
         value.parse().expect("test ip")
     }
 
+    /// Serializes tests that read the process-wide `AI_TOOLBOX_IP_BAN_DISABLE`
+    /// environment variable: `env_disable_bypasses_blocking_but_keeps_listing_and_unban`
+    /// mutates it, which would otherwise poison tests running in parallel.
+    static ENV_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn lock_env_test() -> MutexGuard<'static, ()> {
+        ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Guard wrapper that holds [`ENV_TEST_LOCK`] for the test's lifetime.
+    struct SerialTestGuard {
+        guard: IpBruteForceGuard,
+        _lock: MutexGuard<'static, ()>,
+    }
+
+    impl std::ops::Deref for SerialTestGuard {
+        type Target = IpBruteForceGuard;
+
+        fn deref(&self) -> &Self::Target {
+            &self.guard
+        }
+    }
+
     fn test_guard(
         threshold: u32,
         window_secs: u64,
         ban_secs: u64,
-    ) -> (IpBruteForceGuard, Arc<AtomicU64>) {
+    ) -> (SerialTestGuard, Arc<AtomicU64>) {
+        let lock = lock_env_test();
         let clock = Arc::new(AtomicU64::new(1_000));
         let clock_clone = Arc::clone(&clock);
         let guard = IpBruteForceGuard::with_config(
@@ -729,7 +778,13 @@ mod tests {
             ban_secs,
             Arc::new(move || clock_clone.load(Ordering::SeqCst)),
         );
-        (guard, clock)
+        (
+            SerialTestGuard {
+                guard,
+                _lock: lock,
+            },
+            clock,
+        )
     }
 
     #[test]
@@ -874,6 +929,43 @@ mod tests {
     }
 
     #[test]
+    fn unban_with_source_only_removes_the_matching_ban() {
+        let (guard, _clock) = test_guard(0, 900, 3600);
+        let client = ip("203.0.113.11");
+        let auto = guard.record_auth_failure(client).expect("instant auto ban");
+        assert_eq!(auto.source, IP_BAN_SOURCE_GATEWAY_API_KEY);
+
+        // Unbanning the `manual` source leaves the automatic ban intact.
+        assert!(!guard.unban_ip_with_source(client, Some(IP_BAN_SOURCE_MANUAL)));
+        let still_banned = guard.check_banned(client).expect("auto ban remains");
+        assert_eq!(still_banned.source, IP_BAN_SOURCE_GATEWAY_API_KEY);
+
+        // A matching source removes the ban.
+        assert!(guard.unban_ip_with_source(client, Some(IP_BAN_SOURCE_GATEWAY_API_KEY)));
+        assert!(guard.check_banned(client).is_none());
+        assert!(guard.list_active_bans().is_empty());
+
+        // A manual ban is only removed by the `manual` source.
+        let manual_client = ip("203.0.113.12");
+        guard.add_manual_ban(manual_client, Some(10), Some("manual".to_string()), "all");
+        assert!(!guard.unban_ip_with_source(manual_client, Some(IP_BAN_SOURCE_GATEWAY_API_KEY)));
+        assert_eq!(
+            guard
+                .check_banned(manual_client)
+                .expect("manual ban remains")
+                .source,
+            IP_BAN_SOURCE_MANUAL
+        );
+        assert!(guard.unban_ip_with_source(manual_client, Some(IP_BAN_SOURCE_MANUAL)));
+        assert!(guard.check_banned(manual_client).is_none());
+
+        // No source filter keeps the legacy remove-any behavior.
+        guard.add_manual_ban(manual_client, Some(10), None, "gateway");
+        assert!(guard.unban_ip_with_source(manual_client, None));
+        assert!(guard.check_banned(manual_client).is_none());
+    }
+
+    #[test]
     fn clear_all_returns_the_number_of_active_bans() {
         let (guard, clock) = test_guard(0, 900, 20);
         let first = ip("203.0.113.30");
@@ -900,6 +992,7 @@ mod tests {
 
     #[test]
     fn tracked_ips_are_capped_by_evicting_the_least_recently_active() {
+        let _lock = lock_env_test();
         let clock = Arc::new(AtomicU64::new(100));
         let clock_clone = Arc::clone(&clock);
         let guard = IpBruteForceGuard::with_config_and_capacity(
@@ -942,7 +1035,8 @@ mod tests {
         assert!(guard.record_auth_failure(v4).is_some());
     }
 
-    fn test_guard_with_clock() -> (IpBruteForceGuard, Arc<AtomicU64>) {
+    fn test_guard_with_clock() -> (SerialTestGuard, Arc<AtomicU64>) {
+        let lock = lock_env_test();
         let clock = Arc::new(AtomicU64::new(1_000));
         let clock_clone = Arc::clone(&clock);
         let guard = IpBruteForceGuard::with_clock_and_config(
@@ -951,7 +1045,13 @@ mod tests {
             MAX_TRACKED_IPS,
             Arc::new(move || clock_clone.load(Ordering::SeqCst)),
         );
-        (guard, clock)
+        (
+            SerialTestGuard {
+                guard,
+                _lock: lock,
+            },
+            clock,
+        )
     }
 
     #[test]
@@ -1213,11 +1313,13 @@ mod tests {
     #[test]
     fn env_disable_bypasses_blocking_but_keeps_listing_and_unban() {
         let previous = std::env::var(ENV_IP_BAN_DISABLE).ok();
+        // Acquire the shared lock before touching process env; `_env_guard`
+        // is declared after `guard` so it restores the env var before the
+        // lock is released.
+        let (guard, clock) = test_guard(0, 900, 60);
         std::env::set_var(ENV_IP_BAN_DISABLE, "yes");
         let _env_guard = EnvDisableGuard { previous };
         assert!(ip_ban_disabled_by_env());
-
-        let (guard, clock) = test_guard(0, 900, 60);
         let client = ip("203.0.113.80");
         // No new automatic bans while disabled.
         assert_eq!(guard.record_auth_failure(client), None);

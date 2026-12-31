@@ -744,9 +744,9 @@ export const AddSkillModal: React.FC<AddSkillModalProps> = ({
             onConfirm={handleLocalPickConfirm}
           />
         )}
-      </Modal>
 
-      {conflictModal}
+        {conflictModal}
+      </Modal>
     </>
   );
 };

@@ -48,14 +48,21 @@ pub(crate) fn apply_main_window_zoom(app: &crate::host::AppHandle, zoom: u32) {
 }
 
 /// Save settings to database using adapter layer.
+///
+/// `ui_zoom` is owned by the dedicated `set_ui_zoom` single-key patch. A full
+/// save carries a settings-page snapshot that may predate a zoom change, so the
+/// persisted `ui_zoom` is preserved instead of letting a stale snapshot revert
+/// it and snap the live window back with a stale zoom value.
 #[ai_toolbox_rpc_macros::command]
 pub async fn save_settings(
     sqlite_state: crate::host::State<'_, SqliteDbState>,
     app: crate::host::AppHandle,
-    settings: AppSettings,
+    mut settings: AppSettings,
 ) -> Result<(), String> {
+    let persisted_ui_zoom = store::load_settings_from_sqlite_state(&sqlite_state)?.ui_zoom;
+    settings.ui_zoom = persisted_ui_zoom;
     store::save_settings_to_sqlite_state(&sqlite_state, &settings)?;
-    apply_main_window_zoom(&app, settings.ui_zoom);
+    apply_main_window_zoom(&app, persisted_ui_zoom);
 
     if let Err(err) = crate::host::refresh_tray_menu(&app).await {
         log::warn!("Failed to refresh tray after saving settings: {err}");

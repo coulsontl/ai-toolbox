@@ -342,11 +342,7 @@ const ApiKeyIpBansModal: React.FC<ApiKeyIpBansModalProps> = ({
       await loadBans(false);
     } catch (error) {
       const text = formatPluginError(error);
-      if (text.includes('would_lock_out_current_ip')) {
-        setManualError(t('plugins.apiKeys.ipBans.manualWouldLockOut'));
-      } else {
-        setManualError(t('plugins.apiKeys.ipBans.manualBanFailed', { error: text }));
-      }
+      setManualError(t('plugins.apiKeys.ipBans.manualBanFailed', { error: text }));
     } finally {
       setManualSaving(false);
     }

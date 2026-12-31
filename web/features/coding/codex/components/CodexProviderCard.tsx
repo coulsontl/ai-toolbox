@@ -49,6 +49,7 @@ import {
   isGatewayFailoverMode,
   isGatewayProxyMode,
   subscribeGatewayProviderProfiles,
+  useRootCompatEnabled,
 } from '@/features/coding/shared/gateway';
 import type { ProviderConnectivityStatusItem } from '@/components/common/ProviderCard/types';
 import CodexStyleCard, {
@@ -248,6 +249,7 @@ const CodexProviderCard: React.FC<CodexProviderCardProps> = ({
   const [launchingCli, setLaunchingCli] = React.useState(false);
   const codexCliLaunchFullAccess = useSettingsStore((state) => state.codexCliLaunchFullAccess);
   const preferredTerminal = useSettingsStore((state) => state.preferredTerminal);
+  const rootCompatEnabled = useRootCompatEnabled();
 
   // Parse settingsConfig JSON string
   const settingsConfig: CodexSettingsConfig = React.useMemo(() => {
@@ -382,8 +384,15 @@ const CodexProviderCard: React.FC<CodexProviderCardProps> = ({
   // gateway; everything else is the exact check the Codex page and the aggregate
   // settings panel run, kept in one place.
   const needsGatewayProxy = React.useMemo(
-    () => !isOfficialProvider && !isLocalProvider && codexProviderNeedsGatewayProxy(provider),
-    [gatewayProviderProfilesVersion, isLocalProvider, isOfficialProvider, provider],
+    () => !isOfficialProvider && !isLocalProvider
+      && codexProviderNeedsGatewayProxy(provider, rootCompatEnabled),
+    [
+      gatewayProviderProfilesVersion,
+      isLocalProvider,
+      isOfficialProvider,
+      provider,
+      rootCompatEnabled,
+    ],
   );
   const providerApiFormat = React.useMemo(
     () => resolveCodexProviderApiFormat(provider),

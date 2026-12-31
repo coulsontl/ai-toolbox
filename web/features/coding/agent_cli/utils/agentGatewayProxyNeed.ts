@@ -123,13 +123,18 @@ export function agentProviderNeedsGatewayProxy(
   provider: AgentProvider,
   providerMode: AgentProviderMode,
   gatewayProtocol: string,
+  rootCompatEnabled = false,
 ): boolean {
   if (providerMode === 'gateway_only') {
     return true;
   }
   if (
     Boolean(provider.pluginProviderId)
-    || isPluginRoutedProvider({ meta: provider.meta, baseUrl: provider.baseUrl })
+    || isPluginRoutedProvider({
+      meta: provider.meta,
+      baseUrl: provider.baseUrl,
+      rootCompatEnabled,
+    })
   ) {
     return true;
   }

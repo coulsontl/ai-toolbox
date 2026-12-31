@@ -283,7 +283,14 @@ pub async fn plugins_task_scripts_preview(
         .await
         {
             Ok((client, gateway_addrs)) => (Some(client), gateway_addrs),
-            Err(error) => return Err(error),
+            Err(error) => {
+                // Preview never calls the solver, so a broken captcha proxy
+                // must not block previewing the script.
+                log::warn!(
+                    "Failed to build the CF auto-solve HTTP client for script preview, continuing without captcha: {error}"
+                );
+                (None, Vec::new())
+            }
         }
     } else {
         (None, Vec::new())
@@ -404,8 +411,22 @@ pub fn plugins_tasks_delete(
     manager: State<'_, PluginManagerState>,
     id: String,
 ) -> Result<(), String> {
+    let manager = manager.inner().clone();
     let _ = manager.tasks().stop_task(&id);
-    if !store::delete_task(manager.db(), manager.paths(), &id)? {
+    // A synchronous Tauri command runs on the main thread that also pumps the
+    // webview event loop, so the native close cannot be awaited here. Disable
+    // auto-sync first, delete the record, then let the async runtime tear the
+    // window down and remove its profile once WebView2 releases the files.
+    browser::prepare_delete(&id);
+    let delete_result =
+        store::delete_task_without_browser_profile(manager.db(), manager.paths(), &id);
+    let cleanup_app = app.clone();
+    let cleanup_manager = manager.clone();
+    let cleanup_task_id = id.clone();
+    crate::host::async_runtime::spawn(async move {
+        browser::cleanup_after_delete(&cleanup_app, &cleanup_manager, cleanup_task_id).await;
+    });
+    if !delete_result? {
         return Err(format!("Scheduled task '{id}' was not found"));
     }
     emit_tasks_changed(&app, json!({ "taskId": id, "change": "deleted" }));

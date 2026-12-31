@@ -38,6 +38,7 @@ import {
   isGatewayProxyMode,
   openAiApiFormatFromBaseUrl,
   subscribeGatewayProviderProfiles,
+  useRootCompatEnabled,
 } from '@/features/coding/shared/gateway';
 import CodexStyleCard from '@/features/coding/shared/providerCardVariants/CodexStyleCard';
 import { usePluginProviderCardMeta } from '@/features/coding/shared/plugins/pluginCardMeta';
@@ -180,6 +181,7 @@ const GrokProviderCard: React.FC<GrokProviderCardProps> = ({
 }) => {
   const { t } = useTranslation();
   const navigate = useNavigate();
+  const rootCompatEnabled = useRootCompatEnabled();
   const [accountsCollapsed, setAccountsCollapsed] = React.useState(true);
   const [engagingGatewayProxy, setEngagingGatewayProxy] = React.useState(false);
   const [restoringDirect, setRestoringDirect] = React.useState(false);
@@ -298,6 +300,7 @@ const GrokProviderCard: React.FC<GrokProviderCardProps> = ({
     grokProviderNeedsGatewayProxy(providerApiFormat, {
       meta: provider.meta,
       baseUrl,
+      rootCompatEnabled,
     });
   const restoreDirectUnavailableTitle = t(
     'gateway.proxy.restoreDirectUnavailableHintProtocol',

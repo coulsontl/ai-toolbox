@@ -5891,11 +5891,17 @@ async fn route_magpie_video_task_request(
     )
     .await;
     // Attribute the request to the key that authenticated it, matching the
-    // `/plugin/*` path: a 403 channel rejection is not usage.
+    // `/plugin/*` path: a 403 channel rejection is not usage, and an exempt
+    // request (GET task polling) keeps only the name/outcome attribution so it
+    // never enters the per-key request-log quota baseline.
     if let Some(key) = auth_key.as_ref() {
         if !matches!(
             response.error_category.as_deref(),
             Some("api_key_channel_forbidden" | "api_key_model_forbidden")
+        ) && channel_rate_limit::gateway_request_rate_limit_enabled(
+            request,
+            options.provider_override_id.is_some(),
+            options.disable_health_mutation,
         ) {
             response.api_key_id = Some(key.id.clone());
         }

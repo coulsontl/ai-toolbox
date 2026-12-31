@@ -45,6 +45,12 @@ const NOTIFY_SETTINGS_ID: &str = "settings";
 const CAPTCHA_SETTINGS_ID: &str = "settings";
 const MAX_STORAGE_KEYS: usize = 256;
 const MAX_STORAGE_BYTES: usize = 256 * 1024;
+/// Bounded retry budget for deleting a built-in browser profile directory,
+/// matching `tasks::browser::clear`: Windows keeps WebView2's files locked
+/// briefly after its window is destroyed.
+const TASK_BROWSER_PROFILE_CLEAR_ATTEMPTS: u32 = 20;
+const TASK_BROWSER_PROFILE_CLEAR_RETRY_DELAY: std::time::Duration =
+    std::time::Duration::from_millis(50);
 
 fn table(kind: PluginEntityKind) -> DbTable {
     DbTable::PluginEntity(kind)
@@ -770,15 +776,21 @@ pub fn patch_task(
 
 fn remove_task_browser_profile_best_effort(paths: &PluginPaths, task_id: &str) {
     let dir = paths.task_browser_profile_dir(task_id);
-    match fs::remove_dir_all(&dir) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            log::warn!(
-                "Failed to delete built-in browser profile {} for task {}: {error}",
-                dir.display(),
-                task_id
-            );
+    for attempt in 0..TASK_BROWSER_PROFILE_CLEAR_ATTEMPTS {
+        match fs::remove_dir_all(&dir) {
+            Ok(()) => return,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(error) => {
+                if attempt + 1 < TASK_BROWSER_PROFILE_CLEAR_ATTEMPTS {
+                    std::thread::sleep(TASK_BROWSER_PROFILE_CLEAR_RETRY_DELAY);
+                } else {
+                    log::warn!(
+                        "Failed to delete built-in browser profile {} for task {}: {error}",
+                        dir.display(),
+                        task_id
+                    );
+                }
+            }
         }
     }
 }
@@ -788,6 +800,7 @@ fn delete_task_record(
     paths: &PluginPaths,
     id: &str,
     mark_manifest_dismissed: bool,
+    remove_browser_profile: bool,
 ) -> Result<bool, String> {
     let record = get_task_record(db, id)?;
     let deleted =
@@ -816,7 +829,9 @@ fn delete_task_record(
                 }
             }
         }
-        remove_task_browser_profile_best_effort(paths, id);
+        if remove_browser_profile {
+            remove_task_browser_profile_best_effort(paths, id);
+        }
         runs::delete_runs_file(paths, id)?;
         delete_task_storage(paths, id)?;
     }
@@ -824,14 +839,28 @@ fn delete_task_record(
 }
 
 pub fn delete_task(db: &SqliteDbState, paths: &PluginPaths, id: &str) -> Result<bool, String> {
-    delete_task_record(db, paths, id, true)
+    delete_task_record(db, paths, id, true, true)
+}
+
+/// Delete a task record without removing its built-in browser profile.
+///
+/// Used by the IPC delete command, which tears the browser window down and
+/// removes the profile asynchronously once the webview has released its files.
+pub fn delete_task_without_browser_profile(
+    db: &SqliteDbState,
+    paths: &PluginPaths,
+    id: &str,
+) -> Result<bool, String> {
+    delete_task_record(db, paths, id, true, false)
 }
 
 /// Remove every task owned by one plugin.
 ///
 /// The records are always removed so no orphan can keep running after the
 /// plugin is gone. Run logs and the encrypted storage are only deleted when
-/// `purge_data` is true; otherwise a reinstall can still inspect them.
+/// `purge_data` is true; otherwise a reinstall can still inspect them. The
+/// built-in browser profile is always removed: a reinstalled plugin gets new
+/// task ids, so a kept profile would be an unreachable login state on disk.
 pub fn delete_tasks_for_plugin(
     db: &SqliteDbState,
     paths: &PluginPaths,
@@ -849,6 +878,7 @@ pub fn delete_tasks_for_plugin(
             continue;
         }
         deleted += 1;
+        remove_task_browser_profile_best_effort(paths, &task.id);
         if purge_data {
             if let Err(error) = runs::delete_runs_file(paths, &task.id) {
                 log::warn!("Failed to delete task run log for {}: {error}", task.id);
@@ -856,7 +886,6 @@ pub fn delete_tasks_for_plugin(
             if let Err(error) = delete_task_storage(paths, &task.id) {
                 log::warn!("Failed to delete task storage for {}: {error}", task.id);
             }
-            remove_task_browser_profile_best_effort(paths, &task.id);
         }
     }
     crate::plugins::store::clear_dismissed_manifest_tasks_for_plugin(db, plugin_id)?;
@@ -1011,7 +1040,7 @@ pub fn sync_manifest_tasks_for_plugin(
 
     // Anything still here was removed from the manifest.
     for record in existing {
-        delete_task_record(db, paths, &record.id, false)?;
+        delete_task_record(db, paths, &record.id, false, true)?;
     }
     Ok(())
 }
@@ -1209,6 +1238,21 @@ pub fn record_task_execution_result(
 /// encrypted secrets map and always stripped from the in-memory outcome so
 /// they never reach the IPC response; other keys are written to `values`.
 pub fn apply_task_patch_form(
+    db: &SqliteDbState,
+    paths: &PluginPaths,
+    task_id: &str,
+    outcome: &mut TaskExecutionOutcome,
+) -> Result<(), String> {
+    let result = apply_task_patch_form_inner(db, paths, task_id, outcome);
+    if result.is_err() {
+        // Any early failure must never hand plaintext secret fields back to
+        // the caller through the IPC response.
+        outcome.patch_form = None;
+    }
+    result
+}
+
+fn apply_task_patch_form_inner(
     db: &SqliteDbState,
     paths: &PluginPaths,
     task_id: &str,

@@ -27,6 +27,7 @@ import {
   isGatewayProxyMode,
   providerNeedsGatewayProxy,
   subscribeGatewayProviderProfiles,
+  useRootCompatEnabled,
 } from '@/features/coding/shared/gateway';
 import type { ProviderConnectivityStatusItem } from '@/components/common/ProviderCard/types';
 import { usePluginProviderCardMeta } from '@/features/coding/shared/plugins/pluginCardMeta';
@@ -143,6 +144,7 @@ const ClaudeProviderCard: React.FC<ClaudeProviderCardProps> = ({
   const navigate = useNavigate();
   const claudeCliLaunchFullAccess = useSettingsStore((state) => state.claudeCliLaunchFullAccess);
   const preferredTerminal = useSettingsStore((state) => state.preferredTerminal);
+  const rootCompatEnabled = useRootCompatEnabled();
   const [engagingGatewayProxy, setEngagingGatewayProxy] = React.useState(false);
   const [restoringDirect, setRestoringDirect] = React.useState(false);
   const [switchingGatewayProvider, setSwitchingGatewayProvider] = React.useState(false);
@@ -228,6 +230,7 @@ const ClaudeProviderCard: React.FC<ClaudeProviderCardProps> = ({
     providerNeedsGatewayProxy(providerApiFormat, 'anthropic', {
       meta: provider.meta,
       baseUrl: configuredBaseUrl,
+      rootCompatEnabled,
     });
   const restoreDirectUnavailableTitle = t(
     'gateway.proxy.restoreDirectUnavailableHintProtocol',

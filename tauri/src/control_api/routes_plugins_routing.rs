@@ -564,7 +564,48 @@ fn list_sticky_sessions(
         model_id,
     )
     .map_err(ApiError::from)?;
-    Ok(redacted(serde_json::to_value(snapshot)?))
+    Ok(redacted_sticky_session_response(serde_json::to_value(snapshot)?))
+}
+
+/// Redact a sticky-session DTO while keeping the `sessionKey` / `accountKey`
+/// identifiers readable.
+///
+/// Those identifiers are how the management UI and CLI target the
+/// `sticky/rebind` and `sticky/delete` actions. `redact.rs` masks long opaque
+/// `*key` values globally, so this DTO-specific boundary restores only the
+/// exact identifier fields after the generic redaction pass; every other
+/// credential-shaped field stays masked.
+fn redacted_sticky_session_response(value: Value) -> Value {
+    let mut redacted_value = redacted(value.clone());
+    restore_sticky_session_identifiers(&value, &mut redacted_value);
+    redacted_value
+}
+
+fn restore_sticky_session_identifiers(original: &Value, redacted: &mut Value) {
+    match (original, redacted) {
+        (Value::Object(original_map), Value::Object(redacted_map)) => {
+            for (key, redacted_entry) in redacted_map.iter_mut() {
+                let Some(original_entry) = original_map.get(key) else {
+                    continue;
+                };
+                if matches!(key.as_str(), "sessionKey" | "accountKey")
+                    && original_entry.is_string()
+                {
+                    *redacted_entry = original_entry.clone();
+                    continue;
+                }
+                restore_sticky_session_identifiers(original_entry, redacted_entry);
+            }
+        }
+        (Value::Array(original_items), Value::Array(redacted_items)) => {
+            for (original_item, redacted_item) in
+                original_items.iter().zip(redacted_items.iter_mut())
+            {
+                restore_sticky_session_identifiers(original_item, redacted_item);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn parse_sticky_query(query: &HashMap<String, String>) -> ApiResult<Option<String>> {
@@ -633,7 +674,7 @@ async fn rebind_sticky_session(context: &ServerContext, body: &Value) -> ApiResu
         input,
     )
     .map_err(command_error)?;
-    Ok(redacted(serde_json::to_value(view)?))
+    Ok(redacted_sticky_session_response(serde_json::to_value(view)?))
 }
 
 fn parse_sticky_rebind_body(body: &Value) -> ApiResult<ModelRouterStickyRebindInput> {
@@ -3998,11 +4039,11 @@ mod tests {
                 rate_limit_exhausted: false,
             }],
         };
-        let snapshot = redacted(json!({
+        let snapshot = redacted_sticky_session_response(json!({
             "stickyMode": "prefer_previous_channel",
             "stickyTtlSecs": 1800,
             "totalCount": 1,
-            "sessions": [serde_json::to_value(view).unwrap()],
+            "sessions": [serde_json::to_value(view.clone()).unwrap()],
         }));
 
         assert_eq!(
@@ -4027,14 +4068,31 @@ mod tests {
             "Backup Channel"
         );
 
+        // The generic boundary no longer exempts `sessionKey` / `accountKey`;
+        // only the sticky-session DTO restores them.
+        let generic = redacted(json!({
+            "sessionKey": "session-0123456789abcdef0123456789abcdef",
+            "accountKey": "account-0123456789abcdef0123456789abcdef",
+        }));
+        assert_eq!(generic["sessionKey"], REDACTED);
+        assert_eq!(generic["accountKey"], REDACTED);
+
         // Real credentials in the same payload are still masked at the boundary.
-        let mixed = redacted(json!({
+        let mixed = redacted_sticky_session_response(json!({
             "sessions": snapshot["sessions"].clone(),
             "apiKey": "sk-real-secret",
             "secretKey": "sk-atb-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcd",
             "accessToken": "tok-real-secret",
             "sessionToken": "sess-token-secret",
         }));
+        assert_eq!(
+            mixed["sessions"][0]["sessionKey"],
+            "session-0123456789abcdef0123456789abcdef"
+        );
+        assert_eq!(
+            mixed["sessions"][0]["accountKey"],
+            "account-0123456789abcdef0123456789abcdef"
+        );
         assert_eq!(mixed["apiKey"], "***");
         assert_eq!(mixed["secretKey"], "***");
         assert_eq!(mixed["accessToken"], "***");

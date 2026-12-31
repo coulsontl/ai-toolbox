@@ -45,11 +45,11 @@ docker compose logs -f ai-toolbox
 
 默认单端口拓扑：
 
-- 面板：`http://<主机IP>:37123`
+- 面板：`http://<主机IP>:37123/web/`（访问根路径 `/` 或 `/web` 会 `302` 跳转到 `/web/` 并保留查询串；仅 `GET`/`HEAD`，其它方法返回 404）
 - 网关：`http://<主机IP>:37123/v1`（OpenAI 兼容；其他协议与插件入口见面板展示，如 `/plugin/<id>/...`、`/anthropic`、`/v1beta`）
-- 面板与网关共用 `AI_TOOLBOX_GATEWAY_PORT`（默认 `37123`）。面板进程把网关路径（`/v1/*`、`/plugin/*`、`/anthropic`、`/openai`、`/grok`、`/kimi`、`/gemini`、`/antigravity`、`/claude-desktop`、`/workbuddy`、`/codebuddy`、`/jina`、`/typesafe`、`/doubao`、`/v1beta`、`/mcp`、`/agent`、`/dashboard`（含经典查余额路径 `/dashboard/billing/*`）、`/chat/completions`、`/responses`、`/messages`、`/api/hello` 等）反向代理到只监听 `127.0.0.1` 随机端口的内部网关。面板监听与内部网关监听分离，热重启网关不会中断面板访问。
+- 面板与网关共用 `AI_TOOLBOX_GATEWAY_PORT`（默认 `37123`）。面板进程把网关路径（`/v1/*`、`/plugin/*`、`/anthropic`、`/openai`、`/grok`、`/kimi`、`/gemini`、`/antigravity`、`/claude-desktop`、`/workbuddy`、`/codebuddy`、`/jina`、`/typesafe`、`/doubao`、`/v1beta`、精确 `/mcp` 与 `/mcp/*`（如 `/mcp/plugins`）、`/agent`、`/dashboard`（含经典查余额路径 `/dashboard/billing/*`）、`/chat/completions`、`/responses`、`/messages`、`/api/hello` 等）反向代理到只监听 `127.0.0.1` 随机端口的内部网关。面板静态资源统一挂在 `/web/*` 下，`/v1/magpie`、`/mcp` 等根路径不会被面板 SPA 占用。面板监听与内部网关监听分离，热重启网关不会中断面板访问。
 - **非对话接口入口**：embeddings、rerank、systemone、decisions、图像、音频与视频等非对话接口以 `/plugin/model-router/...` 与 `/plugin/<channel_id>/...` 为主入口（视频任务单条路径同样是 `/plugin/<channel_id>/v1/videos/{id}` 或 `/plugin/<channel_id>/doubao/v3/contents/generations/tasks/{id}`）。根路径 `/v1/*` 是 Magpie `<provider>/<model>` 兼容面，包含 `/v1/videos`（`model` 写 `<provider>/<model>`）与 `/v1/videos/{id}`（`GET`/`DELETE`）。`/jina`、`/typesafe`、`/doubao`、`/v1beta` 前缀供单端口反代把这类网关路径直通给内部网关路由使用，避免被面板 SPA fallback 吞掉。
-- 单端口代理在读取请求体前先执行 IP 封禁预检（命中返回 429 `ip_temporarily_banned` + `Retry-After`）与 Fail-Closed 轻量预认证（白名单 + API Key）；请求体上限由 `ProxyGatewaySettings.max_request_body_mb` 控制（默认 200，范围 1..=512），环境变量 `AI_TOOLBOX_MAX_REQUEST_BODY_MB` 优先并实时生效，超限返回 413 `payload_too_large`。
+- 单端口代理在读取请求体前先执行 IP 封禁预检（命中返回 429 `ip_temporarily_banned` + `Retry-After`，永久封禁不带该头）与 Fail-Closed 轻量预认证（全局 IP 白名单 + API Key）；请求体上限由 `ProxyGatewaySettings.max_request_body_mb` 控制（默认 200，范围 1..=512），环境变量 `AI_TOOLBOX_MAX_REQUEST_BODY_MB` 优先并实时生效，单端口代理预读超限返回 413 `payload_too_large`，转发到内部网关后由网关自身拒绝时返回 413 `request_body_too_large`（错误体为 `{ "error": { "code": "request_body_too_large", ... } }`）。
 
 ### 2.2 分端口（面板与网关分开暴露）
 
@@ -61,7 +61,7 @@ docker compose logs -f ai-toolbox
 
 分端口模式下：
 
-- 管理面板（界面、`/api/*`、`/_rpc/*`、`/_plugin/*`）监听面板端口，由管理员登录保护；
+- 管理面板（`/web/*` 界面、`/api/*`、`/_rpc/*`、`/_plugin/*`）监听面板端口，由管理员登录保护；访问 `/` 或 `/web` 同样 `302` 跳转到 `/web/`；
 - 网关只在 `AI_TOOLBOX_GATEWAY_PORT`（默认 `37123`），由 API Key 保护；
 - 面板端口不再转发网关路径，访问面板端口上的网关路径会返回 404，属预期行为。
 
@@ -104,7 +104,7 @@ services:
 
 ## 3. 环境变量完整对照表
 
-`docker-compose.yml` 会透传下表变量，`.env.example` 提供可直接复制的模板。`config.rs` 是服务端运行时变量名、解析规则与默认值的唯一事实源；`AI_TOOLBOX_MASTER_KEY` 由 `host/file_credentials.rs` 读取；`TZ` 由镜像 `ENV` / compose 提供并被 tzdata/chrono 读取。
+`docker-compose.yml` 的 `environment:` 已透传下表中 15 个常用变量；`AI_TOOLBOX_PLUGIN_PORT`、`AI_TOOLBOX_PLUGIN_ORIGIN`、`AI_TOOLBOX_IP_WHITELIST_DISABLE`、`AI_TOOLBOX_PANEL_ENTRY_DISABLE`、`AI_TOOLBOX_IP_BAN_DISABLE`、`AI_TOOLBOX_MAX_REQUEST_BODY_MB` 目前未写入 compose 且 `.env.example` 也未列出，使用 Compose 时需手动把对应 `- KEY: ${KEY:-}` 行加入 `environment:`（仅写进 `.env` 不会注入容器），或改用 `docker run -e`。`config.rs` 是服务端运行时变量名、解析规则与默认值的唯一事实源；`AI_TOOLBOX_MASTER_KEY` 由 `host/file_credentials.rs` 读取；`TZ` 由镜像 `ENV` / compose 提供并被 tzdata/chrono 读取。
 
 | 变量 | 默认值 | 说明 |
 |---|---|---|
@@ -121,6 +121,8 @@ services:
 | `AI_TOOLBOX_ADMIN_PASSWORD` | 空 | 首次播种的明文密码（至少 8 位，不足 8 位会被跳过并告警）；启动时自动转为 bcrypt 哈希，库中只存哈希。 |
 | `AI_TOOLBOX_ADMIN_PASSWORD_HASH` | 空 | 首次播种的 bcrypt 哈希（必须以 `$2a$` / `$2b$` / `$2y$` 开头且格式、成本合法，支持 `user:$2b$...` 前缀）；无效哈希会被跳过并告警；与明文密码二选一。 |
 | `AI_TOOLBOX_ALLOW_NO_KEY` | `0`（false） | Fail-Closed 开关。`0` 时来自非回环地址的受保护网关请求必须携带有效且已启用的 API Key 并通过全局/单 Key IP 白名单，否则 401/403；仅在完全可信内网才设 `1`。布尔值非法时按 `false`。 |
+| `AI_TOOLBOX_IP_WHITELIST_DISABLE` | `0`（false） | 应急开关：设为 `1`/`true`/`yes`/`on` 时临时停用面板中配置的全局 IP 白名单（面板与网关范围同时放行，`GET /api/panel/security` 返回 `ipWhitelist.disabledByEnv: true`），不改动 `panel_security` 里的白名单配置；但启动时的网关白名单同步会把 `api_key_allowed_ips` 清空并持久化：若已保存过 `panel_security`，移除该变量重启后会按面板白名单重新同步恢复；若从未保存过 `panel_security`，原先在 API 密钥页配置的旧全局白名单会被清空且不会自动恢复，需重新填写。 |
+| `AI_TOOLBOX_PANEL_ENTRY_DISABLE` | `0`（false） | 应急开关：设为 `1`/`true`/`yes`/`on` 时临时停用管理面板安全入口（无需入口路径与 Cookie 即可访问 `/web/` 与面板接口，`GET /api/panel/security` 返回 `panelEntry.disabledByEnv: true`），不改动数据库里的配置；移除该变量并重启即恢复。 |
 | `AI_TOOLBOX_IP_BAN_DISABLE` | `0`（false） | 应急开关：设为 `1`/`true`/`yes`/`on` 时临时停用面板与网关的全部 IP 封禁拦截，并停止自动封禁计数（列表/手动封禁/解封仍可用，`GET /api/panel/security/bans` 返回 `disabledByEnv: true`），不改动数据库里的封禁与策略配置；移除该变量并重启即恢复。 |
 | `AI_TOOLBOX_MAX_REQUEST_BODY_MB` | 空 | 网关与单端口代理的请求体上限（MiB），优先于已保存的 `maxRequestBodyMb`（默认 200，clamp 到 1..=512），实时生效且不写库；空值或非数字忽略。 |
 | `AI_TOOLBOX_TRUSTED_PROXIES` | 空 | 可信反向代理白名单，逗号/分号/空格分隔的 IP 或 CIDR。只有来自白名单对端的 `X-Forwarded-For` / `X-Forwarded-Proto` 才会被信任；无效条目会被忽略并告警。 |
@@ -132,7 +134,7 @@ services:
 
 - `AI_TOOLBOX_CONTROL_FILE`（默认 `$HOME/.ai-toolbox/control.json`）：`aitoolbox` CLI 读取的 Control API 发现文件路径；容器内 `HOME=/data/home`，默认即 `/data/home/.ai-toolbox/control.json`，一般无需设置。
 - `AI_TOOLBOX_PLUGINS_DATA_DIR`、`AI_TOOLBOX_GATEWAY_HOST_TOKEN`、`MAGPIE_ADDR`：由服务端启动 Bun 插件宿主时自动注入子进程，**不要**在 `.env` 中手动设置。
-- 布尔型变量（`AI_TOOLBOX_IS_DOCKER`、`AI_TOOLBOX_ALLOW_NO_KEY`、`AI_TOOLBOX_IP_BAN_DISABLE`）接受 `1/true/yes/on` 与 `0/false/no/off`（大小写不敏感）。
+- 布尔型变量（`AI_TOOLBOX_IS_DOCKER`、`AI_TOOLBOX_ALLOW_NO_KEY`、`AI_TOOLBOX_IP_WHITELIST_DISABLE`、`AI_TOOLBOX_PANEL_ENTRY_DISABLE`、`AI_TOOLBOX_IP_BAN_DISABLE`）接受 `1/true/yes/on` 与 `0/false/no/off`（大小写不敏感）。
 
 ## 4. 安全边界与认证
 
@@ -169,15 +171,42 @@ services:
   - 没有任何启用的 API Key 时，非本机网关请求返回 HTTP 401（`error: invalid_api_key`），启动日志会打印 `Gateway Fail-Closed protection is active` 提示；
   - 管理员在面板的 Plugins / API 密钥页面创建并启用至少一把 Key 后，携带该有效 Key 且通过 IP 白名单的远程请求即可放行——即使桌面端的 `api_key_auth_enabled` 开关尚未手动打开（仅服务端 Fail-Closed 模式如此，桌面端行为保持不变）；
   - 缺失/无效/停用的 Key 返回 401 `invalid_api_key`；来源 IP 不在全局或该 Key 白名单返回 403 `api_key_ip_forbidden`。
-- 单端口网关代理会在读取请求体之前先检查 IP 封禁（命中返回 429 `{ "error": "ip_temporarily_banned", ... }` + `Retry-After`，永久封禁不带该头，不读请求体也不转发内部网关），再执行上述轻量预认证；过期 Key 返回 401 `api_key_expired` 且**不**计入暴力枚举失败，缺失/无效/停用 Key 返回 401 `invalid_api_key` 并计入网关失败窗口（默认 15 分钟内超过 100 次封禁 60 分钟，策略可经 `/api/panel/security/bans/gateway-policy` 配置，触发新封禁时写 `security.ip_brute_force_banned` 审计并持久化到 `settings/gateway_ip_bans`）；请求体上限为动态生效值（`max_request_body_mb` 默认 200，`AI_TOOLBOX_MAX_REQUEST_BODY_MB` 优先），超限返回 413 `payload_too_large`；单端口模式下 `/api/hello` 也会交给网关处理。
+- 单端口网关代理会在读取请求体之前先检查 IP 封禁（命中返回 429 `{ "error": "ip_temporarily_banned", ... }` + `Retry-After`，永久封禁不带该头，不读请求体也不转发内部网关）、全局网关 IP 白名单（未命中返回 403 `api_key_ip_forbidden` 并写 `security.ip_whitelist_denied` 审计）与上述轻量预认证；过期 Key 返回 401 `api_key_expired` 且**不**计入暴力枚举失败，缺失/无效/停用 Key 返回 401 `invalid_api_key` 并计入网关失败窗口（默认 15 分钟内超过 100 次封禁 60 分钟，策略可经 `/api/panel/security/bans/gateway-policy` 配置，触发新封禁时写 `security.ip_brute_force_banned` 审计并持久化到 `settings/gateway_ip_bans`）；请求体上限为动态生效值（`max_request_body_mb` 默认 200，`AI_TOOLBOX_MAX_REQUEST_BODY_MB` 优先），单端口代理预读超限返回 413 `payload_too_large`，内部网关自身拒绝时返回 413 `request_body_too_large`；单端口模式下 `/api/hello` 也会交给网关处理。
 - **MCP 渠道作用域**：`/mcp/plugins`（兼容别名 `/mcp/magpie/tools`）会暴露所有渠道的插件工具。当 Fail-Closed 或 API Key 认证开启时，仅允许不限制渠道的全局 Key（`allowed_channel_ids` 为空）访问；携带渠道受限 Key 的请求返回 403 `api_key_channel_forbidden`。
 - **经典 OpenAI 查余额接口**：网关本地与单端口反代提供 `GET`/`HEAD` 的 `/v1/dashboard/billing/subscription`、`/dashboard/billing/subscription`、`/plugin/model-router/v1/dashboard/billing/subscription` 以及对应 `.../billing/usage`（忽略末尾 `/`，其它方法 405）。始终要求有效且已启用的已配置 API Key（即使全局验证开关关闭；过期 401 `api_key_expired`，封禁 429，非回环受全局与单 Key IP 白名单 403 约束），但不检查渠道范围、模型白名单、限流与配额；`subscription` 返回密钥额度上限与 `accessUntil`（密钥过期 Unix 秒，未设 0），`usage` 支持 `start_date`/`end_date`（`YYYY-MM-DD`）并按明细与日汇总合并成本返回美分 `total_usage`；这两类路由不写入请求日志/统计。
 - 客户端访问网关时使用 `Authorization: Bearer <API Key>` 或对应 provider 的认证头；不同协议入口（`/v1`、`/anthropic`、`/plugin/<id>/...`）共用同一套 Key 体系。
 - 只有确实不需要网关鉴权的纯内网环境才考虑设置 `AI_TOOLBOX_ALLOW_NO_KEY=1`。
 
-### 4.5 IP 黑名单与防爆破（面板与网关共享）
+### 4.5 全局 IP 白名单与管理面板安全入口
 
-面板「设置 → 安全设置 → IP 黑名单与防爆破」使用受保护接口 `/api/panel/security/bans`（以下均需管理员会话）：
+入口在面板「设置 → 安全设置 → 面板与访问安全」（同页还包含「IP 黑名单与防爆破」，见 §4.6；安全设置是 server 模式下的独立设置菜单，内含「管理员账号与安全」与「面板与访问安全」）。配置保存在 SQLite `settings` 的 `panel_security` 记录中（随 `/data` 持久化），相关接口均需管理员会话：
+
+- `GET /api/panel/security`：返回 `{ currentIp, trustedProxiesConfigured, ipWhitelist: { enabled, exemptLoopback, scope, rules, disabledByEnv }, panelEntry: { enabled, entryPath, disabledByEnv } }`。
+- `PUT /api/panel/security/ip-whitelist`：保存全局 IP 白名单 `{ enabled, exemptLoopback, scope, rules: [{ cidr, remark? }] }`；写 `security.ip_whitelist_updated` 审计，并在保存后同步网关白名单。
+- `PUT /api/panel/security/panel-entry`：保存管理面板安全入口 `{ enabled, entryPath }`；写 `security.panel_entry_updated` 审计，响应附带当前入口 Cookie（关闭或清空时下发清除 Cookie）。
+
+**全局 IP 白名单**：
+
+- 支持单 IP 与 CIDR 规则（自动归一化为网络地址、去重，备注最长 128 字符）；作用范围 `scope` 为 `all`（面板 + 网关）、`panel`（仅管理面板）或 `gateway`（仅网关）；`exemptLoopback` 开启时回环地址始终放行。启用时必须至少有一条合法规则，且作用范围包含面板时新规则必须放行当前请求来源 IP，否则返回 HTTP 400 `{ "error": "would_lock_out_current_ip" }` 防止误锁；回环豁免同样参与该预检。
+- 面板范围（`/`、`/web`、`/web/*`、`/api/panel/*`、`/api/oauth/*`、`/_rpc/*`、`/_plugin/*` 及当前安全入口路径）未命中时返回 403 `{ "error": "ip_not_allowed" }`，并写拒访审计 `security.ip_whitelist_denied`（`detail={scope:"panel"}`）。
+- 网关范围在单端口预检中未命中时返回 403 `{ "error": "api_key_ip_forbidden" }`，并写 `security.ip_whitelist_denied`（`detail={scope:"gateway"}`）；同时会同步到插件 API Key 的全局来源白名单 `api_key_allowed_ips`（保存后立即同步，启动时也会按 `panel_security` 同步一次），二者共用同一份数据源。`/health` 的 `GET`/`HEAD` 始终不受白名单、安全入口与封禁拦截。
+- 应急解除：设置 `AI_TOOLBOX_IP_WHITELIST_DISABLE=1`（也接受 `true`/`yes`/`on`）并重启，面板与网关范围立即放行；`panel_security` 配置不被改动，但网关 `api_key_allowed_ips` 会被清空并持久化——已保存过 `panel_security` 时移除变量重启会按面板白名单重新同步；从未保存过 `panel_security` 时，原先在 API 密钥页配置的旧全局白名单不会自动恢复，需重新填写。
+
+**管理面板安全入口**：
+
+- 启用后需先访问 `/<entry_path>` 或 `/<entry_path>/`（GET/HEAD，路径区分大小写）：服务端返回 `302` 跳转到 `/web/`（保留查询串）并下发 `HttpOnly; SameSite=Lax; Path=/` 的 `ai-toolbox-panel-entry` Cookie（HTTPS 或可信反代 `X-Forwarded-Proto: https` 时带 `Secure`）。Cookie 值是该入口路径的 128 位 HMAC 令牌，修改入口路径或吊销后旧 Cookie 立即失效。
+- `entryPath` 规范化（去首尾空白与 `/`）后必须是 6–64 位 `[A-Za-z0-9_-]`，且不能等于保留名称（大小写不敏感）：`api`、`_rpc`、`_plugin`、`health`、`web`、`v1`、`v1beta`、`plugin`、`mcp`、`agent`、`anthropic`、`openai`、`grok`、`kimi`、`gemini`、`antigravity`、`workbuddy`、`codebuddy`、`claude-desktop`；启用时路径必填，非法值返回 400 `invalid_input`。
+- 启用且未携带有效 Cookie 时，访问 `/`、`/web`、`/web/*`、`/api/panel/*`、`/api/oauth/*`、`/_rpc/*`、`/_plugin/*` 一律返回 404 `{ "error": "not_found" }`，并写 `security.panel_entry_denied` 拒访审计。网关路径（`/v1/*`、`/v1beta/*`、`/plugin/*`、以及精确 `/mcp` 与 `/mcp/*`、`/agent/*` 等）与 `/health` 永远不受安全入口影响。
+- 应急解除：设置 `AI_TOOLBOX_PANEL_ENTRY_DISABLE=1`（也接受 `true`/`yes`/`on`）并重启，无需入口路径与 Cookie 即可访问面板；不改动数据库配置，移除变量并重启即恢复。
+
+**安全审计**：
+
+- 以下事件写入主库 `/data/ai-toolbox.db` 的 `security_audit_logs` 表（v44 迁移，滚动保留最新 5000 行）：面板初始化/登录（成功、失败、锁定）/登出/改密（`panel.setup`、`panel.login`、`panel.login_locked`、`panel.logout`、`panel.change_password`），IP 白名单与安全入口变更（`security.ip_whitelist_updated`、`security.panel_entry_updated`），拒访（`security.ip_whitelist_denied`、`security.panel_entry_denied`），IP 封禁策略/手动封禁/解封/清空与网关自动封禁（`security.ip_ban_policy_updated`、`security.ip_manual_banned`、`security.ip_ban_removed`、`security.ip_brute_force_banned`），以及 Control API L1/L2 审批决策（`control_api.approval`）。不记录明文密码、Token 或入口 secret。
+- 拒访类事件按 `(event_type, client_ip)` 每 60 秒最多记录一条（节流表硬上限 1024 条，超出丢弃新键），避免扫描器刷爆数据库。
+
+### 4.6 IP 黑名单与防爆破（面板与网关共享）
+
+面板「设置 → 安全设置 → 面板与访问安全 → IP 黑名单与防爆破」使用受保护接口 `/api/panel/security/bans`（以下均需管理员会话）：
 
 - `GET /api/panel/security/bans`：返回 `{ disabledByEnv, currentIp, trustedProxiesConfigured, panelLogin, gatewayApi, items }`；`items` 合并面板封禁（`panel_login`、`manual`）与网关封禁（`gateway_api_key`、`manual`），按 `(ip, source)` 去重并按 `bannedAt` 倒序。持久化位置：面板策略与封禁在 SQLite `settings/panel_security`（`antiBruteForce`、`ipBans`），网关策略与封禁在 `settings/gateway_ip_bans`，零 Schema 迁移（保持 v44）；重启保留未过期封禁。
 - `PUT /api/panel/security/bans/panel-policy`：保存面板登录防爆破策略（范围校验，越界 400 `invalid_input`），写 `security.ip_ban_policy_updated` 审计（`target=panel_login`）。`panelLogin.banScope=panel` 时自动封禁只拦截面板；`all` 时同时覆盖网关预检。
@@ -187,7 +216,7 @@ services:
 - 拦截语义：面板命中有效封禁时返回 403 `{ "error": "ip_banned", "message": "..." }`；其中 `panel_login` 自动封禁在 `/api/panel/login` 与 `/api/panel/change-password` 仍由处理器返回 429 + `Retry-After`，且**不会**拦截已携带有效管理员会话的自动封禁请求（避免管理员自锁），手动封禁则始终拦截。网关非探活请求命中任一有效封禁（含 `manual` 与 `banScope=all` 的 `panel_login` 封禁）时在读取请求体前返回 429 `ip_temporarily_banned` + `Retry-After`。
 - 应急解除：设置 `AI_TOOLBOX_IP_BAN_DISABLE=1` 后所有封禁不再拦截且停止自动封禁计数（列表、手动封禁与解封仍可用，`disabledByEnv=true`），不改数据库配置；移除该变量并重启即恢复。
 
-### 4.6 插件页面隔离与页面策略
+### 4.7 插件页面隔离与页面策略
 
 - 无头单端口/分端口默认拓扑下，插件页面 `/_plugin/*` 与主管理面板同源：iframe 固定使用 `sandbox allow-scripts`（opaque origin），`connect-src` 只放行页面自身与 token 作用域服务代理，页面无法读取面板 Cookie 或调用同源 `/_rpc`。逐插件的 `allow-same-origin` 在此形态下被前后端双重硬拒绝（服务端 `PUT page-policy` 返回 400；页面打开时 `effectiveAllowSameOrigin` 强制为 `false`），不要尝试绕过。
 - 配置 `AI_TOOLBOX_PLUGIN_PORT` 或与 `AI_TOOLBOX_PUBLIC_URL` 异源的 `AI_TOOLBOX_PLUGIN_ORIGIN` 后，插件页面由独立端口/域名提供，与主面板异源；此时用户可通过 `aitoolbox plugin page-policy set <pluginId> --allow-same-origin true`（或桌面插件详情）逐插件开启 `allow-same-origin`。开启后页面服务代理仍只接受 `Origin` 为空、`null` 或与插件页面 origin 完全一致的请求，其它来源 403；iframe 的 `frame-ancestors` 仅允许 `'self'` 与主面板 origin。
@@ -256,7 +285,7 @@ docker exec ai-toolbox aitoolbox --help
 - **提示未初始化 / 环境变量播种没生效**：播种只在数据库不存在 `panel_admin` 记录时执行一次；已有管理员后修改环境变量不会生效。用户名超过 64 字符、密码不足 8 位、bcrypt 哈希不合法都会跳过并记录警告。公开暴露面板前先完成注册或预置管理员（见 §4.1）。
 - **登录被锁定 `too_many_attempts`**：默认同一真实客户端 IP 连续 5 次失败锁定 5 分钟，响应带 `Retry-After`；可在面板「IP 黑名单与防爆破」调整阈值/基础分钟/递增/作用范围，等待到期或由管理员解除封禁；反代后若未配置 `AI_TOOLBOX_TRUSTED_PROXIES`，所有用户共享反代对端 IP 会互相触发锁定；重启容器后仍无法登录通常是 Access Token 内存态失效，需要重新登录（预期行为）；面板返回 `ip_banned` 时检查「IP 黑名单与防爆破」或临时设置 `AI_TOOLBOX_IP_BAN_DISABLE=1`。
 - **HTTPS 反代后 Cookie 没有 `Secure` 或登录态异常**：把反代对端 IP/CIDR 写入 `AI_TOOLBOX_TRUSTED_PROXIES`，让反代传递 `X-Forwarded-Proto: https`；检查 `AI_TOOLBOX_PUBLIC_URL` 与子路径反向代理是否保留路径前缀。
-- **网关请求返回 401/403/429/413**：默认 Fail-Closed，先确认面板中至少有一把**已启用**的 API Key 且请求正确携带 `Authorization: Bearer <key>`（仅非回环来源要求 Key，本机回环请求默认放行）；缺失/无效/停用返回 401 `invalid_api_key`，过期 Key 返回 401 `api_key_expired`（不计入暴力枚举），IP 不在全局或单 Key 白名单返回 403 `api_key_ip_forbidden`；429 `ip_temporarily_banned` 表示来源 IP 被封禁（面板「IP 黑名单与防爆破」或 `AI_TOOLBOX_IP_BAN_DISABLE=1`）；413 `payload_too_large` 表示超出 `max_request_body_mb` 或 `AI_TOOLBOX_MAX_REQUEST_BODY_MB`；请求 `/mcp/plugins` 或 `/mcp/magpie/tools` 返回 403 `api_key_channel_forbidden` 表示使用了渠道受限 Key，应改用不带渠道限制的全局 Key；`/health` 仅 `GET`/`HEAD` 免 Key，`POST /health` 受保护；不要在公网设置 `AI_TOOLBOX_ALLOW_NO_KEY=1`。
+- **网关请求返回 401/403/429/413**：默认 Fail-Closed，先确认面板中至少有一把**已启用**的 API Key 且请求正确携带 `Authorization: Bearer <key>`（仅非回环来源要求 Key，本机回环请求默认放行）；缺失/无效/停用返回 401 `invalid_api_key`，过期 Key 返回 401 `api_key_expired`（不计入暴力枚举），IP 不在全局或单 Key 白名单返回 403 `api_key_ip_forbidden`；429 `ip_temporarily_banned` 表示来源 IP 被封禁（面板「设置 → 安全设置 → 面板与访问安全 → IP 黑名单与防爆破」或 `AI_TOOLBOX_IP_BAN_DISABLE=1`）；413 `payload_too_large`（单端口代理预读）或 `request_body_too_large`（内部网关）表示超出 `max_request_body_mb` 或 `AI_TOOLBOX_MAX_REQUEST_BODY_MB`；请求 `/mcp/plugins` 或 `/mcp/magpie/tools` 返回 403 `api_key_channel_forbidden` 表示使用了渠道受限 Key，应改用不带渠道限制的全局 Key；`/health` 仅 `GET`/`HEAD` 免 Key，`POST /health` 受保护；不要在公网设置 `AI_TOOLBOX_ALLOW_NO_KEY=1`。
 - **远程 OAuth 回调失败**：确认粘贴的是完整回调 URL、来自当前仍在等待的登录流程（15 分钟有效）且主机是 `localhost` 或 `127.0.0.1`；不要粘贴 `0.0.0.0`、局域网 IP、`https://` 或带用户信息的 URL；若回调端口被保留端口（面板、网关、Control API）占用会被拒绝，需重新发起登录并使用工具给出的回调端口。
 - **Bun / 插件安装失败**：`docker exec ai-toolbox /usr/local/bin/bun --version` 应为 `1.4.2`；检查 `/data/plugins/keys/` 权限与主密钥（无效 `AI_TOOLBOX_MASTER_KEY` 会导致凭据读写失败并记录错误）；确认容器具备出站网络/代理访问 npm registry 与官方 dist 分支；插件运行态与缓存都在 `/data/plugins`，确认磁盘空间充足。
 - **Git / monorepo 插件安装或更新失败**：先执行 `docker exec ai-toolbox git --version` 与 `docker exec ai-toolbox ssh -V` 确认 `git` 与 `openssh-client` 可用；检查容器出站网络/代理与内网 Git 服务连通性；`git+http://` 仅用于可信内网，优先使用 `git+https://`；HTTP(S) URL 禁止嵌入凭据，请改用 git credential helper 或 SSH key；`git+ssh://` 失败时确认私钥和 `/data/home/.ssh/known_hosts` 已就绪（默认 `BatchMode=yes` 严格校验主机指纹且不交互询问）。Git 子目录插件物化在 `/data/plugins/git-plugins/`，确认 `/data` 归属 `65532:65532` 且磁盘空间充足。

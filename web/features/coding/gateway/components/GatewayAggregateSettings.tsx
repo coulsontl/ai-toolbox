@@ -45,6 +45,7 @@ import {
   shortAggregateSiteId,
   subscribeGatewayProviderProfiles,
   subscribeGatewayAggregateConfig,
+  useRootCompatEnabled,
   runGatewayAggregateMutation,
   SUBAGENT_EXPOSED_MODEL_LIMIT,
   toAggregateSiteCandidates,
@@ -244,14 +245,21 @@ const GatewayAggregateSettings: React.FC<GatewayAggregateSettingsProps> = ({
   // gateway dialog refuses to restore direct while that provider still needs the
   // gateway for protocol conversion, so this entry point must refuse too —
   // otherwise the switch silently writes a direct config Codex cannot use.
+  const rootCompatEnabled = useRootCompatEnabled();
   const primaryNeedsProxy = React.useMemo(
     () =>
       primaryCodexProviderNeedsGatewayProxy(
         providers,
         selectedStatus?.primary_provider_id,
         isCodexLocalProviderId,
+        rootCompatEnabled,
       ),
-    [gatewayProviderProfilesVersion, providers, selectedStatus?.primary_provider_id],
+    [
+      gatewayProviderProfilesVersion,
+      providers,
+      rootCompatEnabled,
+      selectedStatus?.primary_provider_id,
+    ],
   );
   const restoreDirectBlocked = engaged && primaryNeedsProxy.needsProxy;
   const restoreDirectBlockedHint = t(

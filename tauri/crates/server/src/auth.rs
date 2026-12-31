@@ -672,6 +672,28 @@ impl AuthState {
         }
         None
     }
+
+    /// Whether `refresh_token` matches an unexpired stored refresh token.
+    ///
+    /// Read-only: does not rotate, consume or revoke any token. The panel
+    /// security middleware uses it so an administrator holding a valid refresh
+    /// cookie can renew a session through `/api/panel/refresh` even while
+    /// their IP is auto-banned by failed logins.
+    pub fn has_valid_refresh_token(&self, refresh_token: &str) -> bool {
+        let token = refresh_token.trim();
+        if token.is_empty() {
+            return false;
+        }
+        let now = now_unix_secs();
+        let token_hash = sha256_hex(token);
+        self.load_refresh_records()
+            .map(|records| {
+                records
+                    .iter()
+                    .any(|record| record.expires_at > now && record.hash == token_hash)
+            })
+            .unwrap_or(false)
+    }
 }
 
 fn parse_admin_record(value: Value) -> Result<AdminRecord, String> {

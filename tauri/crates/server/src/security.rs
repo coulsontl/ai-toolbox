@@ -1042,6 +1042,10 @@ impl PanelSecurityState {
 
     /// Remove active panel-managed bans for `raw_ip`, optionally filtered by
     /// `source`, and reset the IP's failure window and escalation level.
+    ///
+    /// A source-filtered call only resets the tracker when the active ban's
+    /// source matches (or when no source filter is given); a mismatch leaves
+    /// the failure window and escalation level untouched.
     pub fn remove_panel_bans(
         &self,
         raw_ip: &str,
@@ -1066,6 +1070,7 @@ impl PanelSecurityState {
                 .panel_bans
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut remove_entry = false;
             if let Some(tracker) = trackers.get_mut(&ip) {
                 let should_remove = match tracker.ban.as_ref() {
                     Some(ban) if ban.is_active(now) => match normalized_source.as_deref() {
@@ -1078,12 +1083,15 @@ impl PanelSecurityState {
                     tracker.ban = None;
                     removed = 1;
                 }
-                tracker.failures.clear();
-                tracker.escalation_level = 0;
-                tracker.last_auto_ban_at = 0;
-                if tracker.is_empty() {
-                    trackers.remove(&ip);
+                if should_remove || normalized_source.is_none() {
+                    tracker.failures.clear();
+                    tracker.escalation_level = 0;
+                    tracker.last_auto_ban_at = 0;
+                    remove_entry = tracker.is_empty();
                 }
+            }
+            if remove_entry {
+                trackers.remove(&ip);
             }
         }
         if removed > 0 {
@@ -1192,6 +1200,11 @@ impl PanelSecurityState {
     /// Append a throttled denial audit row (`security.ip_whitelist_denied` /
     /// `security.panel_entry_denied`): at most one row per
     /// `(event_type, client_ip)` every 60 seconds.
+    ///
+    /// The throttle table has a hard cap of [`MAX_DENIED_AUDIT_ENTRIES`]:
+    /// once full (after dropping expired entries) new keys are skipped instead
+    /// of growing without bound, so an IPv6 flood cannot cause O(n²) scans or
+    /// unbounded SQLite writes.
     pub fn record_denied_audit(
         &self,
         db: &SqliteDbState,
@@ -1214,10 +1227,13 @@ impl PanelSecurityState {
                     return;
                 }
             }
-            throttler.insert(key, now);
-            if throttler.len() > MAX_DENIED_AUDIT_ENTRIES {
+            if !throttler.contains_key(&key) && throttler.len() >= MAX_DENIED_AUDIT_ENTRIES {
                 throttler.retain(|_, last| now.duration_since(*last) < throttle_window);
+                if throttler.len() >= MAX_DENIED_AUDIT_ENTRIES {
+                    return;
+                }
             }
+            throttler.insert(key, now);
         }
         record_security_audit_event(
             db,
@@ -1652,13 +1668,16 @@ pub fn validate_panel_entry_path(raw: &str) -> Result<String, PanelEntryPathErro
 }
 
 /// Whether a path belongs to the panel surface (guarded by the IP allowlist):
-/// `/`, `/web`, `/web/*`, `/api/panel/*`, `/_rpc/*`, `/_plugin/*` and the
-/// currently active entry path.
+/// `/`, `/web`, `/web/*`, `/api/panel/*`, `/api/oauth/*`, `/_rpc/*`,
+/// `/_plugin/*` and the currently active entry path.
 pub fn is_panel_surface_path(path: &str, active_entry_path: Option<&str>) -> bool {
     if path == "/" || path == "/web" || path.starts_with("/web/") {
         return true;
     }
     if path == "/api/panel" || path.starts_with("/api/panel/") {
+        return true;
+    }
+    if path == "/api/oauth" || path.starts_with("/api/oauth/") {
         return true;
     }
     if path == "/_rpc" || path.starts_with("/_rpc/") {
@@ -1816,6 +1835,8 @@ mod tests {
             "/web/mcp",
             "/api/panel/status",
             "/api/panel/security",
+            "/api/oauth",
+            "/api/oauth/complete-url",
             "/_rpc/invoke",
             "/_plugin/token/index.html",
             "/EntryPath",
@@ -1840,5 +1861,111 @@ mod tests {
             );
         }
         assert!(!is_panel_surface_path("/v1/models", None));
+    }
+
+    #[test]
+    fn remove_panel_bans_source_mismatch_keeps_failure_window() {
+        let db = SqliteDbState::in_memory_for_test().expect("in-memory database");
+        let security = PanelSecurityState::new(db, false, false, false);
+        let ip: IpAddr = "203.0.113.50".parse().unwrap();
+        let now = now_unix_secs();
+        assert!(security
+            .record_panel_login_failure(ip, now, Some((2, 300)))
+            .is_none());
+        assert_eq!(
+            security
+                .remove_panel_bans("203.0.113.50", Some("manual"))
+                .expect("remove mismatched source"),
+            0
+        );
+        let entry = security
+            .record_panel_login_failure(ip, now + 1, Some((2, 300)))
+            .expect("second failure still triggers the ban");
+        assert_eq!(entry.source, "panel_login");
+        assert_eq!(
+            security
+                .remove_panel_bans("203.0.113.50", Some("panel_login"))
+                .expect("remove matching source"),
+            1
+        );
+        assert!(security.list_panel_bans().is_empty());
+    }
+
+    #[test]
+    fn denied_audit_throttler_is_capped_under_distinct_ip_flood() {
+        let db = SqliteDbState::in_memory_for_test().expect("in-memory database");
+        let security = PanelSecurityState::new(db.clone(), false, false, false);
+        let headers = HeaderMap::new();
+        let count_audit_rows = || -> usize {
+            db.with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM security_audit_logs WHERE event_type = ?1",
+                    [DENIED_AUDIT_EVENT_IP_WHITELIST],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map_err(|error| error.to_string())
+            })
+            .expect("count audit rows") as usize
+        };
+
+        for index in 0..MAX_DENIED_AUDIT_ENTRIES {
+            let ip = IpAddr::V6(std::net::Ipv6Addr::from(
+                0x2001_0db8_0000_0000_0000_0000_0000_0000u128 + index as u128,
+            ));
+            security.record_denied_audit(
+                &db,
+                DENIED_AUDIT_EVENT_IP_WHITELIST,
+                ip,
+                &headers,
+                None,
+            );
+        }
+        assert_eq!(
+            security
+                .denied_audit_throttler
+                .lock()
+                .unwrap()
+                .len(),
+            MAX_DENIED_AUDIT_ENTRIES
+        );
+        assert_eq!(count_audit_rows(), MAX_DENIED_AUDIT_ENTRIES);
+
+        // A new key beyond the hard cap is skipped instead of growing the
+        // table or writing another audit row.
+        let overflow_ip: IpAddr = "2001:db8:ffff::1".parse().unwrap();
+        security.record_denied_audit(
+            &db,
+            DENIED_AUDIT_EVENT_IP_WHITELIST,
+            overflow_ip,
+            &headers,
+            None,
+        );
+        assert_eq!(
+            security
+                .denied_audit_throttler
+                .lock()
+                .unwrap()
+                .len(),
+            MAX_DENIED_AUDIT_ENTRIES
+        );
+        assert_eq!(count_audit_rows(), MAX_DENIED_AUDIT_ENTRIES);
+        assert!(!security
+            .denied_audit_throttler
+            .lock()
+            .unwrap()
+            .contains_key(&(DENIED_AUDIT_EVENT_IP_WHITELIST.to_string(), overflow_ip)));
+
+        // Keys already tracked stay throttled inside the 60s window.
+        let tracked_ip = IpAddr::V6(std::net::Ipv6Addr::from(
+            0x2001_0db8_0000_0000_0000_0000_0000_0000u128,
+        ));
+        security.record_denied_audit(
+            &db,
+            DENIED_AUDIT_EVENT_IP_WHITELIST,
+            tracked_ip,
+            &headers,
+            None,
+        );
+        assert_eq!(count_audit_rows(), MAX_DENIED_AUDIT_ENTRIES);
     }
 }

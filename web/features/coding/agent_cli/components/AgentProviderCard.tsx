@@ -16,7 +16,7 @@ import { BarChart2 } from 'lucide-react';
 import AppliedTag from '@/components/common/AppliedTag';
 import ProxyTag from '@/components/common/ProxyTag';
 import ProviderNameLink from '@/components/common/ProviderNameLink';
-import { isPluginRoutedProvider } from '@/features/coding/shared/gateway';
+import { isPluginRoutedProvider, useRootCompatEnabled } from '@/features/coding/shared/gateway';
 import { normalizeGatewayApiFormat } from '@/features/coding/shared/gateway/providerProtocol';
 import type { ProviderBatchSelection } from '@/features/coding/shared/providerList';
 import type { ProviderViewMode } from '@/features/coding/shared/providerList/useProviderListViewPrefs';
@@ -157,6 +157,7 @@ const AgentProviderCard: React.FC<AgentProviderCardProps> = ({
 }) => {
   const { t } = useTranslation();
   const navigate = useNavigate();
+  const rootCompatEnabled = useRootCompatEnabled();
 
   // `multi_catalog` writes every provider into one catalog and has no
   // per-provider apply action.
@@ -171,8 +172,13 @@ const AgentProviderCard: React.FC<AgentProviderCardProps> = ({
    * never be written as a direct endpoint.
    */
   const needsGatewayProxy = React.useMemo(
-    () => agentProviderNeedsGatewayProxy(provider, providerMode, gatewayProtocol),
-    [gatewayProtocol, provider, providerMode],
+    () => agentProviderNeedsGatewayProxy(
+      provider,
+      providerMode,
+      gatewayProtocol,
+      rootCompatEnabled,
+    ),
+    [gatewayProtocol, provider, providerMode, rootCompatEnabled],
   );
   /**
    * `direct` on the takeover status tells whether the current takeover wrote
@@ -246,7 +252,11 @@ const AgentProviderCard: React.FC<AgentProviderCardProps> = ({
   const restoreDirectUnavailableTitle = providerMode === 'gateway_only'
     ? t('gateway.proxy.restoreDirectUnavailableHintGatewayOnly')
     : (Boolean(provider.pluginProviderId)
-        || isPluginRoutedProvider({ meta: provider.meta, baseUrl: provider.baseUrl }))
+        || isPluginRoutedProvider({
+          meta: provider.meta,
+          baseUrl: provider.baseUrl,
+          rootCompatEnabled,
+        }))
       ? t('gateway.proxy.restoreDirectUnavailableHintPlugin')
       : channelRequiresGatewayAdaptation
         ? t('gateway.proxy.restoreDirectUnavailableHintChannel')

@@ -139,6 +139,7 @@ import {
   saveProviderWithGatewayReengage,
   subscribeGatewayProviderProfiles,
   toGatewayAggregateReengageConfig,
+  useRootCompatEnabled,
 } from '@/features/coding/shared/gateway';
 import ProviderConnectivityTestModal, {
   buildCodexProviderConnectivityInfo,
@@ -338,6 +339,7 @@ const CodexPage: React.FC = () => {
     setCodexCliLaunchFullAccess,
     setSyncCodexModelsToPaseo,
   } = useSettingsStore();
+  const rootCompatEnabled = useRootCompatEnabled();
   const [loading, setLoading] = React.useState(false);
   const [configPath, setConfigPath] = React.useState<string>('');
   const [rootPathInfo, setRootPathInfo] = React.useState<ConfigPathInfo | null>(null);
@@ -374,8 +376,14 @@ const CodexPage: React.FC = () => {
         providers,
         gatewayCliStatus?.primary_provider_id,
         isCodexLocalProviderId,
+        rootCompatEnabled,
       ),
-    [gatewayCliStatus?.primary_provider_id, gatewayProviderProfilesVersion, providers],
+    [
+      gatewayCliStatus?.primary_provider_id,
+      gatewayProviderProfilesVersion,
+      providers,
+      rootCompatEnabled,
+    ],
   );
 
   const applyGatewayCliStatus = React.useCallback((nextStatus: GatewayCliTakeoverStatus) => {
@@ -1365,7 +1373,7 @@ const CodexPage: React.FC = () => {
     }
 
     setConnectivityInfo(buildCodexProviderConnectivityInfo(provider));
-    setConnectivityUsesGateway(codexProviderNeedsGatewayProxy(provider));
+    setConnectivityUsesGateway(codexProviderNeedsGatewayProxy(provider, rootCompatEnabled));
     setConnectivityModalOpen(true);
   };
 
@@ -1941,7 +1949,7 @@ const CodexPage: React.FC = () => {
       const hasExplicitBaseUrl = Boolean(
         settingsConfig.config?.match(/^\s*base_url\s*=\s*['"]/m),
       );
-      const useGateway = codexProviderNeedsGatewayProxy(provider);
+      const useGateway = codexProviderNeedsGatewayProxy(provider, rootCompatEnabled);
 
       if (provider.category !== 'official' && !hasExplicitBaseUrl) {
         return {
@@ -2000,7 +2008,7 @@ const CodexPage: React.FC = () => {
     } finally {
       setBatchTestingProviders(false);
     }
-  }, [providers, t, favoriteProviders, gatewayProviderProfilesVersion]);
+  }, [providers, t, favoriteProviders, gatewayProviderProfilesVersion, rootCompatEnabled]);
 
   const handleDeleteProvider = (provider: CodexProvider) => {
     const performDelete = async () => {

@@ -78,6 +78,16 @@ test('codexProviderNeedsGatewayProxy prefers meta over config.toml', () => {
   assert.equal(codexProviderNeedsGatewayProxy(provider), false);
 });
 
+test('codexProviderNeedsGatewayProxy recognizes root-compat model router endpoints', () => {
+  const provider = buildProvider({
+    meta: { apiFormat: 'openai_responses' },
+    settingsConfig: JSON.stringify({ config: 'base_url = "http://127.0.0.1:37123/v1"\n' }),
+  });
+  assert.equal(codexProviderNeedsGatewayProxy(provider), false);
+  assert.equal(codexProviderNeedsGatewayProxy(provider, false), false);
+  assert.equal(codexProviderNeedsGatewayProxy(provider, true), true);
+});
+
 test('primaryCodexProviderNeedsGatewayProxy resolves the id against the provider list', () => {
   const providers = [
     buildProvider({ id: 'needs-proxy', meta: { apiFormat: 'openai_chat' } }),

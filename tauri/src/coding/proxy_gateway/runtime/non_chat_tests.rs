@@ -5106,11 +5106,19 @@ fn magpie_root_video_task_get_delete_lifecycle_and_ownership() {
         ),
     );
     assert_eq!(response.status_code, 200);
+    // GET task polling is exempt from quota/rate-limit admission: it keeps
+    // name/outcome attribution but must not stamp `api_key_id`, otherwise
+    // polling would be counted into the persisted per-key request quota.
     assert_eq!(
-        response.api_key_id.as_deref(),
-        Some(key_a_id.as_str()),
-        "Magpie root GET must attribute the authenticated key"
+        response.api_key_id, None,
+        "Magpie root GET must not attribute api_key_id to the key"
     );
+    assert_eq!(
+        response.api_key_name.as_deref(),
+        Some("magpie-video-key-a"),
+        "Magpie root GET must keep the key name for observability"
+    );
+    assert_eq!(response.auth_outcome.as_deref(), Some("api_key"));
     assert_eq!(response_json(&response)["status"], "in_progress");
     assert_eq!(response.route_name, "magpie");
     assert_eq!(
@@ -5243,6 +5251,129 @@ fn magpie_root_video_task_get_delete_lifecycle_and_ownership() {
     );
     assert_eq!(response.status_code, 404);
     assert_eq!(upstream.request_count(), 4);
+}
+
+#[test]
+fn magpie_root_video_get_polling_is_exempt_from_request_quota_and_baseline() {
+    let upstream = spawn_mock_upstream(vec![
+        json_reply("200 OK", r#"{"id":"magpie-poll-1"}"#),
+        json_reply(
+            "200 OK",
+            r#"{"id":"magpie-poll-1","object":"video","status":"in_progress","created_at":1700000000}"#,
+        ),
+        json_reply(
+            "200 OK",
+            r#"{"id":"magpie-poll-1","object":"video","status":"completed","created_at":1700000000}"#,
+        ),
+    ]);
+    let (_dir, db, context) = setup_with(Vec::new(), |settings| {
+        settings.request_log_enabled = true;
+    });
+    let channel_id = create_channel(
+        &db,
+        "Magpie Polling Video",
+        "openai-video",
+        &upstream.base_url,
+        "sk-magpie-poll",
+        vec![channel_model("public-video", "vendor-video")],
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
+    enable_api_key_auth(&db, &context);
+    let (record, secret) = create_api_key(
+        &db,
+        CreatePluginApiKeyInput {
+            name: "magpie-video-polling-key".to_string(),
+            channel_scope: Some(ApiKeyAccessScope::Selected),
+            allowed_channel_ids: Some(vec![channel_id.clone()]),
+            max_total_requests: Some(1),
+            ..CreatePluginApiKeyInput::default()
+        },
+    )
+    .expect("create plugin API key");
+    refresh_api_keys(&db, &context);
+
+    let create_request = with_bearer(
+        debug_request(
+            "/v1/videos",
+            &json!({
+                "model": format!("{channel_id}/public-video"),
+                "prompt": "root polling",
+            }),
+        ),
+        &secret,
+    );
+    let create_response = send(&context, create_request.clone());
+    assert_eq!(
+        create_response.status_code, 200,
+        "{:?}",
+        create_response.body
+    );
+    assert_eq!(
+        create_response.api_key_id.as_deref(),
+        Some(record.id.as_str()),
+        "video creation is quota-admitted and attributed"
+    );
+    let now = chrono::Utc::now();
+    super::observability::record_gateway_observability(
+        &create_request,
+        &create_response,
+        &context,
+        now,
+        now,
+    );
+    assert_eq!(
+        context
+            .plugin_manager
+            .as_ref()
+            .expect("plugin manager")
+            .api_keys()
+            .cached_quota_request_count(&record.id),
+        Some(1)
+    );
+
+    // Poll the task twice: GET is exempt, so it must not stamp api_key_id nor
+    // add to the persisted request quota baseline.
+    for _ in 0..2 {
+        let get_request = with_bearer(
+            request_with_method("GET", "/v1/videos/magpie-poll-1"),
+            &secret,
+        );
+        let get_response = send(&context, get_request.clone());
+        assert_eq!(get_response.status_code, 200, "{:?}", get_response.body);
+        assert_eq!(
+            get_response.api_key_id, None,
+            "exempt GET polling must not attribute api_key_id"
+        );
+        assert_eq!(
+            get_response.api_key_name.as_deref(),
+            Some("magpie-video-polling-key")
+        );
+        assert_eq!(get_response.auth_outcome.as_deref(), Some("api_key"));
+        super::observability::record_gateway_observability(
+            &get_request,
+            &get_response,
+            &context,
+            now,
+            now,
+        );
+    }
+    let summary = crate::plugins::api_keys::usage::api_key_usage_summary(&db, &record.id)
+        .expect("api key usage summary");
+    assert_eq!(
+        summary.request_count, 1,
+        "only the video creation counts toward the persisted request quota baseline"
+    );
+    assert_eq!(
+        context
+            .plugin_manager
+            .as_ref()
+            .expect("plugin manager")
+            .api_keys()
+            .cached_quota_request_count(&record.id),
+        Some(1)
+    );
 }
 
 // ---- Decisions <-> System One bridging and plugin boundaries ----------------

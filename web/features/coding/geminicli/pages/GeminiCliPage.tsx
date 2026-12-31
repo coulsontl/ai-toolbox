@@ -46,6 +46,7 @@ import {
   saveProviderWithGatewayReengage,
   subscribeGatewayProviderProfiles,
   toGatewayAggregateReengageConfig,
+  useRootCompatEnabled,
 } from '@/features/coding/shared/gateway';
 import { GlobalPromptSettings } from '@/features/coding/shared/prompt';
 import { SessionManagerPanel } from '@/features/coding/shared/sessionManager';
@@ -162,6 +163,7 @@ const GeminiCliPage: React.FC = () => {
   const { t } = useTranslation();
   const { isActive } = useKeepAlive();
   const { sidebarHiddenByPage, setSidebarHidden } = useSettingsStore();
+  const rootCompatEnabled = useRootCompatEnabled();
   const [loading, setLoading] = React.useState(false);
   const [configPath, setConfigPath] = React.useState('');
   const [rootPathInfo, setRootPathInfo] = React.useState<ConfigPathInfo | null>(null);
@@ -192,8 +194,14 @@ const GeminiCliPage: React.FC = () => {
     );
     return providerNeedsGatewayProxy(providerApiFormat, 'gemini_native', {
       meta: primaryProvider.meta,
+      rootCompatEnabled,
     });
-  }, [gatewayCliStatus?.primary_provider_id, gatewayProviderProfilesVersion, providers]);
+  }, [
+    gatewayCliStatus?.primary_provider_id,
+    gatewayProviderProfilesVersion,
+    providers,
+    rootCompatEnabled,
+  ]);
   const primaryGatewayProviderNeedsProxyReason = primaryGatewayProviderNeedsProxy ? 'protocol' : null;
   const [refreshingOfficialAccountId, setRefreshingOfficialAccountId] = React.useState<string | null>(null);
   const [savingOfficialAccountId, setSavingOfficialAccountId] = React.useState<string | null>(null);

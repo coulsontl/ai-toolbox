@@ -141,6 +141,25 @@ test('a remote AI Toolbox plugin URL is not treated as the local gateway', () =>
   );
 });
 
+test('root-compat local root endpoints need the gateway only when root compat is enabled', () => {
+  const rootCompatProvider = buildProvider({
+    apiFormat: 'openai_chat',
+    baseUrl: 'http://127.0.0.1:37123/v1',
+  });
+  assert.equal(
+    agentProviderNeedsGatewayProxy(rootCompatProvider, 'single_active', 'chat'),
+    false,
+  );
+  assert.equal(
+    agentProviderNeedsGatewayProxy(rootCompatProvider, 'single_active', 'chat', false),
+    false,
+  );
+  assert.equal(
+    agentProviderNeedsGatewayProxy(rootCompatProvider, 'single_active', 'chat', true),
+    true,
+  );
+});
+
 test('an unknown provider API format fails safe to the gateway', () => {
   // The backend's `agent_provider_needs_gateway` treats an unrecognized format
   // as "cannot project directly" (and refuses a forced direct restore), so the

@@ -202,11 +202,6 @@ fn is_secret_key(key: &str, value: &Value) -> bool {
         // Search source identifiers (`<pluginId>:<searchId>`) can exceed the
         // generic `*key` length heuristic; they are names, not credentials.
         || normalized == "sourcekey"
-        // Model-router sticky-session views expose session/account identifiers
-        // that the management UI uses to target rebind/delete actions; they
-        // are display metadata, not credentials.
-        || normalized == "sessionkey"
-        || normalized == "accountkey"
     {
         return false;
     }
@@ -1516,7 +1511,7 @@ mod tests {
     }
 
     #[test]
-    fn sticky_session_identifiers_survive_redaction_while_credentials_stay_masked() {
+    fn sticky_session_identifiers_are_masked_by_generic_redaction() {
         let session_key = "session-0123456789abcdef0123456789abcdef";
         let account_key = "account-0123456789abcdef0123456789abcdef";
         let mut value = json!({
@@ -1533,8 +1528,10 @@ mod tests {
 
         redact_value(&mut value);
 
-        assert_eq!(value["sessionKey"], session_key);
-        assert_eq!(value["accountKey"], account_key);
+        // `sessionKey` / `accountKey` are no longer exempt globally: a long
+        // opaque value under those names is masked like any other `*key`.
+        assert_eq!(value["sessionKey"], REDACTED);
+        assert_eq!(value["accountKey"], REDACTED);
         assert_eq!(value["apiKeyId"], "key-1");
         assert_eq!(value["apiKeyName"], "Primary Gateway Key");
         assert_eq!(value["secretKey"], REDACTED);
@@ -1544,6 +1541,8 @@ mod tests {
         assert_eq!(value["apiKeys"], json!(["***", "***"]));
         let text = value.to_string();
         for secret in [
+            session_key,
+            account_key,
             "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789",
             "sk-real-secret",
             "tok-real-secret",

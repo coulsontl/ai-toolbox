@@ -110,6 +110,7 @@ import {
   resolveGatewayReengageMode,
   saveProviderWithGatewayReengage,
   subscribeGatewayProviderProfiles,
+  useRootCompatEnabled,
 } from '@/features/coding/shared/gateway';
 import ProviderConnectivityTestModal, {
   buildGrokProviderConnectivityInfo,
@@ -221,6 +222,7 @@ const GrokPage: React.FC = () => {
     sidebarHiddenByPage,
     setSidebarHidden,
   } = useSettingsStore();
+  const rootCompatEnabled = useRootCompatEnabled();
   const [loading, setLoading] = React.useState(false);
   const [configPath, setConfigPath] = React.useState<string>('');
   const [rootPathInfo, setRootPathInfo] = React.useState<ConfigPathInfo | null>(null);
@@ -260,8 +262,14 @@ const GrokPage: React.FC = () => {
     return grokProviderNeedsGatewayProxy(providerApiFormat, {
       meta: primaryProvider.meta,
       baseUrl,
+      rootCompatEnabled,
     });
-  }, [gatewayCliStatus?.primary_provider_id, gatewayProviderProfilesVersion, providers]);
+  }, [
+    gatewayCliStatus?.primary_provider_id,
+    gatewayProviderProfilesVersion,
+    providers,
+    rootCompatEnabled,
+  ]);
   const primaryGatewayProviderNeedsProxyReason = primaryGatewayProviderNeedsProxy ? 'protocol' : null;
   const [refreshingOfficialAccountId, setRefreshingOfficialAccountId] = React.useState<string | null>(null);
   const [refreshingOfficialTokenAccountId, setRefreshingOfficialTokenAccountId] = React.useState<string | null>(null);
@@ -1244,6 +1252,7 @@ const GrokPage: React.FC = () => {
       grokProviderNeedsGatewayProxy(providerApiFormat, {
         meta: provider.meta,
         baseUrl,
+        rootCompatEnabled,
       }),
     );
     setConnectivityModalOpen(true);

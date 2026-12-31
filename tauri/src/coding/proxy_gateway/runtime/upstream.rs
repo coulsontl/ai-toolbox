@@ -3678,13 +3678,19 @@ fn boxed_admit_plugin_api_key_limits<'a>(
 /// request is rolled back, the concurrency lease is released and the response
 /// is not attributed.
 /// Every other response is attributed to the key and keeps its lease attached
-/// alongside any downstream channel lease.
+/// alongside any downstream channel lease. `api_key_id` is only stamped when
+/// `limit_admitted` is true (the request passed the shared rate-limit/quota
+/// gate): exempt requests (`/count_tokens`, read-only methods, connectivity
+/// tests, internal safeguards) still keep `api_key_name` / `auth_outcome` for
+/// observability, but must not enter the per-key request-log usage baseline
+/// that `max_total_requests` reads after a restart.
 #[inline(never)]
 fn finalize_plugin_api_key_limits(
     response: &mut DebugHttpResponse,
     auth_key: Option<&AuthenticatedApiKey>,
     context: &GatewayRuntimeContext,
     quota_reserved: bool,
+    limit_admitted: bool,
     api_key_rate_limit_lease: &mut Option<Box<channel_rate_limit::ChannelRateLimitLease>>,
     auth_outcome: &str,
 ) {
@@ -3704,7 +3710,9 @@ fn finalize_plugin_api_key_limits(
         *api_key_rate_limit_lease = None;
         return;
     }
-    response.api_key_id = Some(key.id.clone());
+    if limit_admitted {
+        response.api_key_id = Some(key.id.clone());
+    }
     apply_plugin_api_key_auth(response, Some(key), Some(auth_outcome));
     channel_rate_limit::attach_api_key_rate_limit_lease(
         response,
@@ -3855,16 +3863,25 @@ struct TakeoverPluginApiKeyGuard<'a> {
     // future state and does not enlarge its poll frame.
     auth_key: Option<Box<AuthenticatedApiKey>>,
     quota_reserved: bool,
+    /// Whether this request passed the shared rate-limit/quota admission gate.
+    /// Exempt requests keep auth attribution but are not stamped with
+    /// `api_key_id` (see `finalize_plugin_api_key_limits`).
+    limit_admitted: bool,
     lease: Option<Box<channel_rate_limit::ChannelRateLimitLease>>,
     finalized: bool,
 }
 
 impl<'a> TakeoverPluginApiKeyGuard<'a> {
-    fn new(context: &'a GatewayRuntimeContext, auth_key: Option<AuthenticatedApiKey>) -> Self {
+    fn new(
+        context: &'a GatewayRuntimeContext,
+        auth_key: Option<AuthenticatedApiKey>,
+        limit_admitted: bool,
+    ) -> Self {
         Self {
             context,
             auth_key: auth_key.map(Box::new),
             quota_reserved: false,
+            limit_admitted,
             lease: None,
             finalized: false,
         }
@@ -3885,6 +3902,7 @@ impl<'a> TakeoverPluginApiKeyGuard<'a> {
             self.auth_key.as_deref(),
             self.context,
             self.quota_reserved,
+            self.limit_admitted,
             &mut self.lease,
             "takeover_api_key",
         );
@@ -4059,10 +4077,11 @@ async fn route_plugin_request_authenticated(
     // API key rate limits and all-time quotas guard inference / non-chat
     // traffic only. Probe, model catalogs, `/count_tokens`, read-only methods,
     // connectivity tests and internal safeguards are exempt through the shared
-    // gateway exemption check.
+    // gateway exemption check. The same predicate decides whether the response
+    // may carry `api_key_id` (the per-key usage/quota attribution).
     let mut api_key_rate_limit_lease: Option<Box<channel_rate_limit::ChannelRateLimitLease>> = None;
     let mut api_key_quota_reserved = false;
-    if auth_key.is_some()
+    let api_key_limit_admitted = auth_key.is_some()
         && matches!(
             plugin_route.kind,
             PluginRouteKind::Inference { .. } | PluginRouteKind::NonChat { .. }
@@ -4071,8 +4090,8 @@ async fn route_plugin_request_authenticated(
             request,
             options.provider_override_id.is_some(),
             options.disable_health_mutation,
-        )
-    {
+        );
+    if api_key_limit_admitted {
         if let Some(key) = auth_key {
             match boxed_admit_plugin_api_key_limits(&route, context, key).await {
                 Ok(admission) => {
@@ -4275,6 +4294,7 @@ async fn route_plugin_request_authenticated(
                 auth_key,
                 context,
                 api_key_quota_reserved,
+                api_key_limit_admitted,
                 &mut api_key_rate_limit_lease,
                 "api_key",
             );
@@ -4309,6 +4329,7 @@ async fn route_plugin_request_authenticated(
                 auth_key,
                 context,
                 api_key_quota_reserved,
+                api_key_limit_admitted,
                 &mut api_key_rate_limit_lease,
                 "api_key",
             );
@@ -10192,7 +10213,8 @@ pub(super) async fn forward_to_upstream(
                     return response;
                 }
             };
-            let mut api_key_guard = TakeoverPluginApiKeyGuard::new(context, auth_key);
+            let mut api_key_guard =
+                TakeoverPluginApiKeyGuard::new(context, auth_key, rate_limit_enabled);
             if api_key_guard
                 .auth_key()
                 .is_some_and(|key| !key.allows_model(&requested_model))
@@ -10419,7 +10441,8 @@ pub(super) async fn forward_to_upstream(
                     return response;
                 }
             };
-            let mut guard = TakeoverPluginApiKeyGuard::new(context, auth_key);
+            let mut guard =
+                TakeoverPluginApiKeyGuard::new(context, auth_key, rate_limit_enabled);
             if guard
                 .auth_key()
                 .is_some_and(|key| !key.allows_model(&requested_model))

@@ -6774,7 +6774,15 @@ fn root_compat_serves_gemini_catalog_generate_and_count_tokens() {
         count_tokens.provider_id.as_deref(),
         Some("channel-anthropic")
     );
-    assert_eq!(count_tokens.api_key_id.as_deref(), Some(key_id.as_str()));
+    // `/count_tokens` is exempt from API key quota/rate-limit admission: it
+    // keeps name/outcome attribution for logs but must not stamp `api_key_id`
+    // (which feeds the persisted per-key request quota baseline).
+    assert_eq!(count_tokens.api_key_id, None);
+    assert_eq!(
+        count_tokens.api_key_name.as_deref(),
+        Some("root compat channels")
+    );
+    assert_eq!(count_tokens.auth_outcome.as_deref(), Some("api_key"));
 
     let unauthorized = send_root_request_with_options(&context, &without_api_key(debug_request("GET", "/v1beta/models", b"")), &GatewayRequestOptions::default());
     assert_eq!(unauthorized.status_code, 401);

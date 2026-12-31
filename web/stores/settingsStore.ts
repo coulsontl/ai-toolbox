@@ -306,6 +306,9 @@ const defaultS3: S3ConfigFE = {
   publicDomain: '',
 };
 
+/** Monotonic sequence guarding `setUiZoom` against out-of-order responses. */
+let uiZoomRequestSeq = 0;
+
 export const useSettingsStore = create<SettingsState>()((set, get) => ({
   ...createKeepAwakeSettingsSlice(set, { getSettings, saveSettings, setKeepAwake }),
   isLoading: false,
@@ -711,13 +714,18 @@ export const useSettingsStore = create<SettingsState>()((set, get) => ({
   setUiZoom: async (zoom) => {
     const previous = get().uiZoom;
     const normalized = normalizeUiZoom(zoom);
+    const requestSeq = ++uiZoomRequestSeq;
     set({ uiZoom: normalized });
 
     try {
       const saved = await setUiZoomApi(normalized);
-      set({ uiZoom: normalizeUiZoom(saved) });
+      if (requestSeq === uiZoomRequestSeq) {
+        set({ uiZoom: normalizeUiZoom(saved) });
+      }
     } catch (error) {
-      set({ uiZoom: previous });
+      if (requestSeq === uiZoomRequestSeq) {
+        set({ uiZoom: previous });
+      }
       throw error;
     }
   },

@@ -5,6 +5,7 @@ import {
   providerNeedsGatewayProxy,
   type GatewayApiFormat,
   type GatewayProxyReason,
+  type PluginProviderSource,
 } from '../../shared/gateway/providerProtocol';
 import { getGatewayProviderApiFormatFromMeta } from '../../shared/gateway/providerProfiles';
 import type { CodexProvider } from '../../../../types/codex';
@@ -18,7 +19,7 @@ import { parseCodexSettingsConfig } from './codexSettingsConfig';
  */
 export const codexApiFormatNeedsGatewayProxy = (
   apiFormat?: string | null,
-  pluginSource?: { meta?: unknown; baseUrl?: string | null } | null,
+  pluginSource?: PluginProviderSource | null,
 ): boolean => providerNeedsGatewayProxy(apiFormat, 'openai_responses', pluginSource);
 
 /**
@@ -31,13 +32,17 @@ export const codexApiFormatNeedsGatewayProxy = (
  * settings panel has to refuse the same action instead of quietly restoring a
  * config that cannot work.
  */
-export const codexProviderNeedsGatewayProxy = (provider: CodexProvider): boolean => {
+export const codexProviderNeedsGatewayProxy = (
+  provider: CodexProvider,
+  rootCompatEnabled = false,
+): boolean => {
   const settingsConfig = parseCodexSettingsConfig(provider.settingsConfig);
   return codexApiFormatNeedsGatewayProxy(
     resolveCodexProviderApiFormat(provider),
     {
       meta: provider.meta,
       baseUrl: extractCodexBaseUrl(settingsConfig.config),
+      rootCompatEnabled,
     },
   );
 };
@@ -83,6 +88,7 @@ export const primaryCodexProviderNeedsGatewayProxy = (
   providers: readonly CodexProvider[],
   primaryProviderId: string | null | undefined,
   isLocalProviderId: (providerId: string) => boolean,
+  rootCompatEnabled = false,
 ): { needsProxy: boolean; reason: GatewayProxyReason } => {
   const primaryProvider = providers.find((provider) => provider.id === primaryProviderId);
   if (
@@ -92,6 +98,6 @@ export const primaryCodexProviderNeedsGatewayProxy = (
   ) {
     return { needsProxy: false, reason: null };
   }
-  const needsProxy = codexProviderNeedsGatewayProxy(primaryProvider);
+  const needsProxy = codexProviderNeedsGatewayProxy(primaryProvider, rootCompatEnabled);
   return { needsProxy, reason: needsProxy ? 'protocol' : null };
 };

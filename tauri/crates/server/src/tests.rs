@@ -5824,7 +5824,13 @@ async fn panel_security_bans_management_and_persistence_chain() {
     reloaded_after_gateway_unban
         .load_ip_bans(&server.db)
         .expect("reload gateway bans");
-    assert!(reloaded_after_gateway_unban.list_ip_bans().is_empty());
+    let remaining_gateway_bans = reloaded_after_gateway_unban.list_ip_bans();
+    assert!(remaining_gateway_bans
+        .iter()
+        .all(|entry| entry.ip != "198.51.100.50"));
+    assert!(remaining_gateway_bans.iter().any(|entry| {
+        entry.ip == "198.51.100.41" && entry.source == "manual"
+    }));
 
     // Clear all removes panel + gateway bans together.
     server
@@ -6019,6 +6025,412 @@ async fn panel_security_ip_ban_disable_env_bypasses_blocking() {
         .unwrap()
         .iter()
         .any(|entry| entry["ip"] == json!("203.0.113.90")));
+}
+
+#[tokio::test]
+async fn panel_security_covers_oauth_route_with_ip_whitelist_and_entry_cookie() {
+    let server = TestServer::start(TestServerOptions::default()).await;
+    let session = setup_panel(&server).await;
+
+    // Panel-scoped IP whitelist allowing only loopback.
+    let (status, _headers, _body) = send(
+        &server.router,
+        json_request(
+            Method::PUT,
+            "/api/panel/security/ip-whitelist",
+            Some(&json!({
+                "enabled": true,
+                "exemptLoopback": false,
+                "scope": "panel",
+                "rules": [{"cidr": "127.0.0.1"}]
+            })),
+            Some(&session.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // A non-whitelisted IP is rejected on the OAuth relay route.
+    let (status, _headers, body) = send(
+        &server.router,
+        with_peer(
+            json_request(
+                Method::POST,
+                "/api/oauth/complete-url",
+                Some(&json!({"callbackUrl": "http://127.0.0.1:1/auth/callback"})),
+                Some(&session.cookie),
+            ),
+            "203.0.113.10:5000",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body_json(&body)["error"], "ip_not_allowed");
+
+    // Enable the dedicated panel entry path.
+    let (status, headers, _body) = send(
+        &server.router,
+        json_request(
+            Method::PUT,
+            "/api/panel/security/panel-entry",
+            Some(&json!({"enabled": true, "entryPath": "Entry-Path_01"})),
+            Some(&session.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let entry_cookie = cookie_pair(
+        &set_cookie_with_prefix(&headers, "ai-toolbox-panel-entry=")
+            .expect("panel entry Set-Cookie"),
+    );
+
+    // Loopback is allowed by the whitelist rule, but without the entry cookie
+    // the OAuth relay route is hidden as 404.
+    let (status, _headers, body) = send(
+        &server.router,
+        json_request(
+            Method::POST,
+            "/api/oauth/complete-url",
+            Some(&json!({"callbackUrl": "http://127.0.0.1:1/auth/callback"})),
+            Some(&session.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body_json(&body)["error"], "not_found");
+
+    // With the entry cookie the request reaches the handler (missing
+    // callbackUrl returns 400 invalid_request, not 403/404).
+    let combined_cookie = format!("{}; {entry_cookie}", session.cookie);
+    let (status, _headers, body) = send(
+        &server.router,
+        json_request(
+            Method::POST,
+            "/api/oauth/complete-url",
+            Some(&json!({})),
+            Some(&combined_cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(&body)["code"], "invalid_request");
+}
+
+#[tokio::test]
+async fn panel_security_auto_login_ban_allows_valid_refresh_cookie() {
+    let server = TestServer::start(TestServerOptions::default()).await;
+    let session = setup_panel(&server).await;
+
+    let (status, _headers, _body) = send(
+        &server.router,
+        json_request(
+            Method::PUT,
+            "/api/panel/security/bans/panel-policy",
+            Some(&json!({
+                "enabled": true,
+                "progressiveEnabled": true,
+                "exemptLoopback": true,
+                "failureThreshold": 2,
+                "baseBanMinutes": 5,
+                "banScope": "panel",
+            })),
+            Some(&session.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let banned_peer = "203.0.113.21:5000";
+    for _ in 0..2 {
+        let (status, _headers, _body) = send(
+            &server.router,
+            with_peer(
+                json_request(
+                    Method::POST,
+                    "/api/panel/login",
+                    Some(&json!({"username": "admin", "password": "wrong-password"})),
+                    None,
+                ),
+                banned_peer,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    // The next login attempt from the banned IP hits the automatic ban.
+    let (status, _headers, body) = send(
+        &server.router,
+        with_peer(
+            json_request(
+                Method::POST,
+                "/api/panel/login",
+                Some(&json!({"username": "admin", "password": "Passw0rd!"})),
+                None,
+            ),
+            banned_peer,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(body_json(&body)["code"], "too_many_attempts");
+
+    // The refresh cookie check is read-only: repeated probes never consume or
+    // rotate the token.
+    assert!(server
+        .state
+        .auth
+        .has_valid_refresh_token(&session.refresh_token));
+    assert!(server
+        .state
+        .auth
+        .has_valid_refresh_token(&session.refresh_token));
+    assert!(!server
+        .state
+        .auth
+        .has_valid_refresh_token("not-a-real-refresh-token"));
+
+    // Without a refresh cookie the auto ban still blocks the refresh route.
+    let (status, _headers, body) = send(
+        &server.router,
+        with_peer(
+            json_request(Method::POST, "/api/panel/refresh", Some(&json!({})), None),
+            banned_peer,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body_json(&body)["error"], "ip_banned");
+
+    // A fully invalid cookie (unknown access token + bogus refresh token) is
+    // rejected by the ban middleware too.
+    let bogus_cookie = "ai-toolbox-panel=stale-access-token.not-a-real-refresh";
+    let (status, _headers, body) = send(
+        &server.router,
+        with_peer(
+            json_request(
+                Method::POST,
+                "/api/panel/refresh",
+                Some(&json!({})),
+                Some(bogus_cookie),
+            ),
+            banned_peer,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body_json(&body)["error"], "ip_banned");
+
+    // A valid refresh cookie renews the session even while the IP is banned.
+    let (status, headers, body) = send(
+        &server.router,
+        with_peer(
+            json_request(
+                Method::POST,
+                "/api/panel/refresh",
+                Some(&json!({})),
+                Some(&session.cookie),
+            ),
+            banned_peer,
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "refresh failed: {}",
+        String::from_utf8_lossy(&body)
+    );
+    let payload = body_json(&body);
+    assert_eq!(payload["ok"], json!(true));
+    let refreshed = parse_panel_session(&headers);
+    assert_ne!(refreshed.refresh_token, session.refresh_token);
+    assert_ne!(refreshed.access_token, session.access_token);
+
+    // The rotated refresh cookie keeps working for the next renewal.
+    let (status, _headers, _body) = send(
+        &server.router,
+        with_peer(
+            json_request(
+                Method::POST,
+                "/api/panel/refresh",
+                Some(&json!({})),
+                Some(&refreshed.cookie),
+            ),
+            banned_peer,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Non-refresh panel routes remain blocked for unauthenticated requests.
+    let (status, _headers, body) = send(
+        &server.router,
+        with_peer(
+            request_builder(Method::GET, "/api/panel/status")
+                .body(Body::empty())
+                .unwrap(),
+            banned_peer,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body_json(&body)["error"], "ip_banned");
+}
+
+#[tokio::test]
+async fn panel_manual_ban_mirrors_to_gateway_guard_and_unbans_by_source() {
+    // Split-port deployment: the gateway listener only enforces its own
+    // `IpBruteForceGuard`, so panel manual bans must be mirrored there.
+    let server = TestServer::start(TestServerOptions {
+        panel_port: Some(40001),
+        gateway_port: Some(40002),
+        ..Default::default()
+    })
+    .await;
+    let session = setup_panel(&server).await;
+
+    let (status, _headers, body) = send(
+        &server.router,
+        json_request(
+            Method::POST,
+            "/api/panel/security/bans",
+            Some(&json!({
+                "ip": "198.51.100.70",
+                "durationMinutes": 15,
+                "reason": "mirror me",
+            })),
+            Some(&session.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let payload = body_json(&body);
+    let matching: Vec<_> = payload["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["ip"] == json!("198.51.100.70"))
+        .collect();
+    assert_eq!(
+        matching.len(),
+        1,
+        "mirrored manual ban must not duplicate in the merged list: {payload}"
+    );
+    assert_eq!(matching[0]["source"], json!("manual"));
+
+    let mirrored = server
+        .plugin_manager
+        .api_keys()
+        .check_ip_banned("198.51.100.70".parse().unwrap())
+        .expect("gateway guard mirrors the manual ban");
+    assert_eq!(mirrored.source, "manual");
+    assert_eq!(mirrored.scope, "all");
+    assert_eq!(mirrored.reason.as_deref(), Some("mirror me"));
+    assert_eq!(
+        mirrored.expires_at.unwrap() - mirrored.banned_at,
+        15 * 60
+    );
+
+    // The mirrored ban is persisted for restarts.
+    let reloaded = ai_toolbox_lib::plugins::api_keys::ApiKeyRuntime::new();
+    reloaded.load_ip_bans(&server.db).expect("reload gateway bans");
+    assert!(reloaded.list_ip_bans().iter().any(|entry| {
+        entry.ip == "198.51.100.70" && entry.source == "manual" && entry.scope == "all"
+    }));
+
+    // Unbanning the manual source removes both sides but counts one logical ban.
+    let (status, _headers, body) = send(
+        &server.router,
+        json_request(
+            Method::DELETE,
+            "/api/panel/security/bans",
+            Some(&json!({"ip": "198.51.100.70", "source": "manual"})),
+            Some(&session.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let payload = body_json(&body);
+    assert_eq!(payload["removed"], json!(1));
+    assert!(server
+        .plugin_manager
+        .api_keys()
+        .check_ip_banned("198.51.100.70".parse().unwrap())
+        .is_none());
+    assert!(payload["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|entry| entry["ip"] != json!("198.51.100.70")));
+
+    // Source isolation: a gateway `gateway_api_key` auto-ban for the same IP
+    // survives unbanning a panel-only `manual` ban.
+    let (status, _headers, _body) = send(
+        &server.router,
+        json_request(
+            Method::PUT,
+            "/api/panel/security/bans/gateway-policy",
+            Some(&json!({
+                "enabled": true,
+                "threshold": 1,
+                "windowSecs": 60,
+                "banMinutes": 1,
+                "exemptLoopback": true,
+            })),
+            Some(&session.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let auto_ip: IpAddr = "198.51.100.71".parse().unwrap();
+    let api_keys = server.plugin_manager.api_keys();
+    assert!(api_keys.record_auth_failure(auto_ip).is_none());
+    let auto_entry = api_keys.record_auth_failure(auto_ip).expect("auto ban");
+    assert_eq!(auto_entry.source, "gateway_api_key");
+    api_keys
+        .persist_ip_bans(&server.db)
+        .expect("persist auto ban");
+
+    // Store a panel-only manual ban directly (simulating a panel record that
+    // has no mirrored gateway copy).
+    server
+        .state
+        .security
+        .add_panel_manual_ban(
+            "127.0.0.1".parse().unwrap(),
+            "198.51.100.71",
+            Some(15),
+            Some("panel only"),
+        )
+        .expect("panel manual ban");
+
+    let (status, _headers, body) = send(
+        &server.router,
+        json_request(
+            Method::DELETE,
+            "/api/panel/security/bans",
+            Some(&json!({"ip": "198.51.100.71", "source": "manual"})),
+            Some(&session.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let payload = body_json(&body);
+    assert_eq!(payload["removed"], json!(1));
+    let remaining = server
+        .plugin_manager
+        .api_keys()
+        .check_ip_banned(auto_ip)
+        .expect("gateway_api_key auto ban must not be removed by a manual unban");
+    assert_eq!(remaining.source, "gateway_api_key");
+    let items = payload["items"].as_array().unwrap();
+    assert!(items.iter().any(|entry| {
+        entry["ip"] == json!("198.51.100.71")
+            && entry["source"] == json!("gateway_api_key")
+    }));
+    assert!(!items.iter().any(|entry| {
+        entry["ip"] == json!("198.51.100.71") && entry["source"] == json!("manual")
+    }));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

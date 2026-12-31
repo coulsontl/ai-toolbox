@@ -790,6 +790,9 @@ pub async fn plugins_uninstall(
     // Rate limit configs and counters of providers owned exclusively by the
     // departing plugin must not outlive it.
     clear_provider_rate_limits(&manager, &uninstalling_providers);
+    // Request overrides and transform options keyed by the departing provider
+    // ids must not leak into a later provider that reuses the same id.
+    clear_provider_request_overlays(&manager, &uninstalling_providers);
     // Delete the record first so a Bun host that starts or reloads while the
     // old process is shutting down never loads the departing plugin again.
     let uninstall = installer::prepare_plugin_uninstall(manager.db(), &id)?;
@@ -3242,6 +3245,30 @@ fn clear_provider_rate_limits(manager: &PluginManagerState, provider_ids: &HashS
         }
         manager.rate_limiter().sync_channel_config(provider_id, None);
         let _ = manager.rate_limiter().reset_channel(provider_id, None);
+    }
+}
+
+/// Remove persisted request header/body overrides and transform options of
+/// plugin providers that no longer belong to any installed plugin, so a later
+/// provider reusing the same id never inherits stale request rewriting.
+fn clear_provider_request_overlays(manager: &PluginManagerState, provider_ids: &HashSet<String>) {
+    for provider_id in provider_ids {
+        if let Err(error) =
+            store::set_provider_overrides(manager.db(), provider_id, Vec::new(), Vec::new())
+        {
+            log::warn!(
+                "Failed to remove the request overrides of uninstalled plugin provider '{provider_id}': {error}"
+            );
+        }
+        if let Err(error) = store::set_provider_transform_options(
+            manager.db(),
+            provider_id,
+            CustomTransformOptions::default(),
+        ) {
+            log::warn!(
+                "Failed to remove the transform options of uninstalled plugin provider '{provider_id}': {error}"
+            );
+        }
     }
 }
 
@@ -5856,5 +5883,54 @@ mod tests {
             .rate_limiter()
             .get_cached_channel_config(&db, provider_id)
             .is_none());
+    }
+
+    #[test]
+    fn clear_provider_request_overlays_removes_only_uninstalled_providers() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let manager = PluginManager::new(db.clone(), root.path().join("app-data"));
+        let removed_id = "provider-removed";
+        let kept_id = "provider-kept";
+        let header_overrides = vec![CustomHeaderOverride {
+            op: "set".to_string(),
+            name: "X-API-Key".to_string(),
+            value: "sk-secret".to_string(),
+            ..CustomHeaderOverride::default()
+        }];
+        let body_overrides = vec![CustomBodyOverride {
+            op: "set".to_string(),
+            path: "temperature".to_string(),
+            value: Some(json!(0.2)),
+            ..CustomBodyOverride::default()
+        }];
+        let transform_options = CustomTransformOptions {
+            force_array_inputs: true,
+            ..CustomTransformOptions::default()
+        };
+        for provider_id in [removed_id, kept_id] {
+            store::set_provider_overrides(
+                &db,
+                provider_id,
+                header_overrides.clone(),
+                body_overrides.clone(),
+            )
+            .expect("store provider overrides");
+            store::set_provider_transform_options(&db, provider_id, transform_options.clone())
+                .expect("store provider transform options");
+        }
+
+        let provider_ids = HashSet::from([removed_id.to_string()]);
+        clear_provider_request_overlays(&manager, &provider_ids);
+
+        let cleared = store::get_provider_request_overlays(&db, removed_id).unwrap();
+        assert!(cleared.header_overrides.is_empty());
+        assert!(cleared.body_overrides.is_empty());
+        assert!(cleared.transform_options.is_empty());
+
+        let kept = store::get_provider_request_overlays(&db, kept_id).unwrap();
+        assert_eq!(kept.header_overrides, header_overrides);
+        assert_eq!(kept.body_overrides, body_overrides);
+        assert_eq!(kept.transform_options, transform_options);
     }
 }

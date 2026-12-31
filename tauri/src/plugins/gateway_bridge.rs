@@ -2091,6 +2091,9 @@ where
     };
     let mut reloaded = false;
     let session = session_from_headers(headers);
+    // Auth headers the user explicitly overrode for this provider may keep
+    // their value across the host boundary; everything else stays host-owned.
+    let explicit_auth_headers = explicit_auth_header_overrides(manager, &reference.provider_id);
 
     loop {
         let resolved_proxy =
@@ -2102,7 +2105,7 @@ where
             "npm": npm,
             "url": url,
             "method": method,
-            "headers": header_map_to_json(headers),
+            "headers": header_map_to_json(headers, &explicit_auth_headers),
             "body": base64::engine::general_purpose::STANDARD.encode(body),
             "proxy": resolved_proxy,
         });
@@ -2364,28 +2367,86 @@ fn session_from_headers(headers: &HeaderMap) -> Option<&str> {
     })
 }
 
-/// Request headers forwarded to the host. Inbound placeholder credentials are
-/// dropped: the host injects the signed-in account's real key itself, and a
-/// stale gateway placeholder must never overwrite it. `x-magpie-account` and
-/// the process-local `x-ai-toolbox-host-token` are gateway directives, never
-/// upstream headers, so plugin code must not see them either.
-fn header_map_to_json(headers: &HeaderMap) -> Value {
+/// Auth headers the Bun host normally owns: the gateway drops the inbound
+/// values so the host can inject the selected account's credential instead.
+const HOST_OWNED_AUTH_HEADERS: [&str; 3] = ["authorization", "x-api-key", "x-goog-api-key"];
+
+/// Whether a header value is empty or one of the placeholder credentials the
+/// gateway writes into CLI configs (or a `{{...}}` template). Such a value
+/// must never cross the host boundary as if it were a user override.
+fn is_placeholder_auth_header_value(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let token = trimmed
+        .strip_prefix("Bearer ")
+        .or_else(|| trimmed.strip_prefix("bearer "))
+        .unwrap_or(trimmed)
+        .trim();
+    token.is_empty()
+        || matches!(
+            token,
+            crate::plugins::cli_integration::PLUGIN_API_KEY
+                | "plugin-managed"
+                | "ai-toolbox-gateway"
+        )
+        || super::channel_usage::types::is_placeholder_template_value(token)
+}
+
+/// Auth header names this provider explicitly overrides with a `set` row and
+/// a non-empty, non-placeholder value.
+fn explicit_auth_header_overrides(
+    manager: &PluginManagerState,
+    provider_id: &str,
+) -> HashSet<String> {
+    let overlays = match store::get_provider_request_overlays(manager.db(), provider_id) {
+        Ok(overlays) => overlays,
+        Err(error) => {
+            log::debug!(
+                "Failed to load request overlays for plugin provider '{provider_id}': {error}"
+            );
+            return HashSet::new();
+        }
+    };
+    overlays
+        .header_overrides
+        .iter()
+        .filter(|row| row.op.trim().eq_ignore_ascii_case("set"))
+        .filter_map(|row| {
+            let name = row.name.trim().to_ascii_lowercase();
+            (HOST_OWNED_AUTH_HEADERS.contains(&name.as_str())
+                && !is_placeholder_auth_header_value(&row.value))
+            .then_some(name)
+        })
+        .collect()
+}
+
+/// Request headers forwarded to the host. Host-owned credentials are dropped
+/// by default: the host injects the signed-in account's real key itself, and a
+/// stale gateway placeholder must never overwrite it. Only an auth header the
+/// user explicitly configured as a `set` override for this provider keeps its
+/// value (and only when that value is not a placeholder). `x-magpie-account`
+/// and the process-local `x-ai-toolbox-host-token` are gateway directives,
+/// never upstream headers, so plugin code must not see them either.
+fn header_map_to_json(headers: &HeaderMap, explicit_auth_headers: &HashSet<String>) -> Value {
     let mut object = JsonMap::new();
     for (name, value) in headers {
         let lower = name.as_str().to_ascii_lowercase();
         if matches!(
             lower.as_str(),
-            "authorization"
-                | "x-api-key"
-                | "x-goog-api-key"
-                | "x-magpie-account"
-                | "x-ai-toolbox-host-token"
+            "x-magpie-account" | "x-ai-toolbox-host-token"
         ) {
             continue;
         }
         let Ok(text) = value.to_str() else {
             continue;
         };
+        if HOST_OWNED_AUTH_HEADERS.contains(&lower.as_str())
+            && (!explicit_auth_headers.contains(&lower) || is_placeholder_auth_header_value(text))
+        {
+            continue;
+        }
         object.insert(lower, Value::String(text.to_string()));
     }
     Value::Object(object)
@@ -2498,12 +2559,108 @@ mod tests {
         );
         headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
 
-        let value = header_map_to_json(&headers);
+        let value = header_map_to_json(&headers, &HashSet::new());
         assert!(value.get("authorization").is_none());
         assert!(value.get("x-api-key").is_none());
         assert!(value.get("x-goog-api-key").is_none());
         assert!(value.get("x-ai-toolbox-host-token").is_none());
         assert_eq!(value["anthropic-version"], "2023-06-01");
+    }
+
+    #[test]
+    fn explicit_auth_header_overrides_pass_only_the_overridden_headers() {
+        use crate::coding::proxy_gateway::types::CustomHeaderOverride;
+
+        let root = tempfile::tempdir().unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let manager = crate::plugins::PluginManager::new(db.clone(), root.path().to_path_buf());
+        store::set_provider_overrides(
+            &db,
+            "demo",
+            vec![
+                CustomHeaderOverride {
+                    op: "set".to_string(),
+                    name: "X-API-Key".to_string(),
+                    value: "sk-user-override".to_string(),
+                    ..CustomHeaderOverride::default()
+                },
+                CustomHeaderOverride {
+                    op: "set".to_string(),
+                    name: "Authorization".to_string(),
+                    value: "Bearer sk-user-bearer".to_string(),
+                    ..CustomHeaderOverride::default()
+                },
+            ],
+            Vec::new(),
+        )
+        .unwrap();
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "authorization",
+            HeaderValue::from_static("Bearer sk-user-bearer"),
+        );
+        headers.insert("x-api-key", HeaderValue::from_static("sk-user-override"));
+        headers.insert(
+            "x-goog-api-key",
+            HeaderValue::from_static("gemini-placeholder"),
+        );
+        headers.insert("x-magpie-account", HeaderValue::from_static("acct-1"));
+        headers.insert(
+            "x-ai-toolbox-host-token",
+            HeaderValue::from_static("process-local"),
+        );
+        headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+
+        let allowed = explicit_auth_header_overrides(&manager, "demo");
+        let value = header_map_to_json(&headers, &allowed);
+        assert_eq!(value["authorization"], "Bearer sk-user-bearer");
+        assert_eq!(value["x-api-key"], "sk-user-override");
+        assert!(value.get("x-goog-api-key").is_none());
+        assert!(value.get("x-magpie-account").is_none());
+        assert!(value.get("x-ai-toolbox-host-token").is_none());
+        assert_eq!(value["anthropic-version"], "2023-06-01");
+
+        // A provider without explicit auth overrides keeps the default
+        // host-owned credential filtering.
+        let other = explicit_auth_header_overrides(&manager, "other");
+        let other_value = header_map_to_json(&headers, &other);
+        assert!(other_value.get("authorization").is_none());
+        assert!(other_value.get("x-api-key").is_none());
+        assert!(other_value.get("x-goog-api-key").is_none());
+    }
+
+    #[test]
+    fn explicit_override_never_forwards_placeholder_or_empty_values() {
+        use crate::coding::proxy_gateway::types::CustomHeaderOverride;
+
+        let root = tempfile::tempdir().unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let manager = crate::plugins::PluginManager::new(db.clone(), root.path().to_path_buf());
+        store::set_provider_overrides(
+            &db,
+            "demo",
+            vec![CustomHeaderOverride {
+                op: "set".to_string(),
+                name: "X-Goog-Api-Key".to_string(),
+                value: "real-google-key".to_string(),
+                ..CustomHeaderOverride::default()
+            }],
+            Vec::new(),
+        )
+        .unwrap();
+        let allowed = explicit_auth_header_overrides(&manager, "demo");
+        assert!(allowed.contains("x-goog-api-key"));
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-goog-api-key",
+            HeaderValue::from_static("ai-toolbox-plugin"),
+        );
+        headers.insert("x-api-key", HeaderValue::from_static(""));
+        let value = header_map_to_json(&headers, &allowed);
+        assert!(value.get("x-goog-api-key").is_none());
+        assert!(value.get("x-api-key").is_none());
     }
 
     #[test]

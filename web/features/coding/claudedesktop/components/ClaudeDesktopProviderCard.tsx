@@ -30,6 +30,7 @@ import {
   providerNeedsGatewayProxy,
   restoreDirectUnavailableHintKey,
   subscribeGatewayProviderProfiles,
+  useRootCompatEnabled,
   type GatewayProxyReason,
 } from '@/features/coding/shared/gateway';
 import {
@@ -151,6 +152,7 @@ const ClaudeDesktopProviderCard: React.FC<ClaudeDesktopProviderCardProps> = ({
 }) => {
   const { t } = useTranslation();
   const navigate = useNavigate();
+  const rootCompatEnabled = useRootCompatEnabled();
   const [engagingGatewayProxy, setEngagingGatewayProxy] = React.useState(false);
   const [restoringDirect, setRestoringDirect] = React.useState(false);
   const [switchingGatewayProvider, setSwitchingGatewayProvider] = React.useState(false);
@@ -261,7 +263,7 @@ const ClaudeDesktopProviderCard: React.FC<ClaudeDesktopProviderCardProps> = ({
   const needsProtocolProxy = !isOfficialProvider && providerNeedsGatewayProxy(
     providerApiFormat,
     'anthropic',
-    { meta: provider.meta, baseUrl: configuredBaseUrl },
+    { meta: provider.meta, baseUrl: configuredBaseUrl, rootCompatEnabled },
   );
   const needsRoutingModelProxy =
     !isOfficialProvider && hasClaudeDesktopRoutingModels(effectiveRoutes);

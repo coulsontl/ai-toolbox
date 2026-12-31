@@ -79,6 +79,7 @@ import {
   saveProviderWithGatewayReengage,
   subscribeGatewayProviderProfiles,
   toGatewayAggregateReengageConfig,
+  useRootCompatEnabled,
 } from '@/features/coding/shared/gateway';
 import ProviderConnectivityTestModal, {
   buildClaudeProviderConnectivityInfo,
@@ -245,6 +246,7 @@ const ClaudeCodePage: React.FC = () => {
   const [appliedProviderId, setAppliedProviderId] = React.useState<string>('');
   const [gatewayCliStatus, setGatewayCliStatus] = React.useState<GatewayCliTakeoverStatus | null>(null);
   const gatewayTakeoverActive = Boolean(gatewayCliStatus?.can_restore_direct);
+  const rootCompatEnabled = useRootCompatEnabled();
   const gatewayProviderProfilesVersion = React.useSyncExternalStore(
     subscribeGatewayProviderProfiles,
     getGatewayProviderProfilesVersion,
@@ -277,8 +279,14 @@ const ClaudeCodePage: React.FC = () => {
     return providerNeedsGatewayProxy(providerApiFormat, 'anthropic', {
       meta: primaryProvider.meta,
       baseUrl: settingsConfig.env?.ANTHROPIC_BASE_URL?.trim(),
+      rootCompatEnabled,
     });
-  }, [gatewayCliStatus?.primary_provider_id, gatewayProviderProfilesVersion, providers]);
+  }, [
+    gatewayCliStatus?.primary_provider_id,
+    gatewayProviderProfilesVersion,
+    providers,
+    rootCompatEnabled,
+  ]);
   const primaryGatewayProviderNeedsProxyReason = primaryGatewayProviderNeedsProxy ? 'protocol' : null;
 
   // 模态框状态
@@ -717,6 +725,7 @@ const ClaudeCodePage: React.FC = () => {
     setConnectivityUsesGateway(providerNeedsGatewayProxy(providerApiFormat, 'anthropic', {
       meta: provider.meta,
       baseUrl: settingsConfig.env?.ANTHROPIC_BASE_URL?.trim(),
+      rootCompatEnabled,
     }));
     setConnectivityModalOpen(true);
   };
@@ -791,6 +800,7 @@ const ClaudeCodePage: React.FC = () => {
       const useGateway = providerNeedsGatewayProxy(providerApiFormat, 'anthropic', {
         meta: provider.meta,
         baseUrl: settingsConfig.env?.ANTHROPIC_BASE_URL?.trim(),
+        rootCompatEnabled,
       });
 
       if (provider.category !== 'official' && !hasExplicitBaseUrl) {
@@ -850,7 +860,7 @@ const ClaudeCodePage: React.FC = () => {
     } finally {
       setBatchTestingProviders(false);
     }
-  }, [providers, t, favoriteProviders, gatewayProviderProfilesVersion]);
+  }, [providers, t, favoriteProviders, gatewayProviderProfilesVersion, rootCompatEnabled]);
 
   const handleDeleteProvider = (provider: ClaudeCodeProvider) => {
     const performDelete = async () => {

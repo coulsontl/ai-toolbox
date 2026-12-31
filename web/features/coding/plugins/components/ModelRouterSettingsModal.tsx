@@ -16,6 +16,7 @@ import {
   type ProxyGatewaySettings,
 } from '@/services';
 import { copyTextToClipboard } from '@/services/clipboardApi';
+import { setRootCompatEnabled as syncRootCompatEnabledCache } from '@/features/coding/shared/gateway/rootCompatState';
 import { formatPluginError } from '../utils/pluginFormatters';
 import {
   deriveModelRouterEndpoints,
@@ -91,6 +92,7 @@ const ModelRouterSettingsModal: React.FC<ModelRouterSettingsModalProps> = ({
         if (!disposed) {
           setLoadError(null);
           applySettings(next);
+          syncRootCompatEnabledCache(Boolean(next.rootCompatEnabled));
         }
       })
       .catch((error) => {
@@ -203,6 +205,7 @@ const ModelRouterSettingsModal: React.FC<ModelRouterSettingsModalProps> = ({
         stickyTtlSecs,
         rootCompatEnabled,
       });
+      syncRootCompatEnabledCache(Boolean(saved.rootCompatEnabled));
       message.success(t('plugins.routes.settings.saveSuccess'));
       onSaved(saved);
     } catch (error) {

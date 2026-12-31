@@ -89,7 +89,6 @@ export const SkillConflictModal: React.FC<SkillConflictModalProps> = ({
       onCancel={() => onResolve({ action: 'skip' })}
       footer={null}
       width={580}
-      zIndex={1050}
     >
       <p className={styles.description}>
         {t('skills.overwrite.messageWithAlias', { name: skillName })}

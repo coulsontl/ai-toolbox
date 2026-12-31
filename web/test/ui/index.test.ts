@@ -37,6 +37,9 @@ const personaEditorDrawerSource = readRepoFile(
 const managementControlsSource = readRepoFile(
   'web/features/coding/shared/management/ManagementControls.tsx',
 );
+const skillConflictModalSource = readRepoFile(
+  'web/features/coding/skills/components/modals/SkillConflictModal.tsx',
+);
 
 function collectReexportedNames(source: string): Set<string> {
   const names = new Set<string>();
@@ -389,6 +392,10 @@ function assertModalsNestedInsideParentModal(
   }
 }
 
+test('SkillConflictModal inherits the parent modal ZIndexContext instead of a hardcoded zIndex', () => {
+  assert.equal(/zIndex=/.test(skillConflictModalSource), false);
+});
+
 test('Modal-on-Modal children are nested inside their parent Modal to inherit ZIndexContext', () => {
   assertModalsNestedInsideParentModal(
     readRepoFile('web/features/settings/components/SSHSyncModal.tsx'),
@@ -411,7 +418,13 @@ test('Modal-on-Modal children are nested inside their parent Modal to inherit ZI
   assertModalsNestedInsideParentModal(
     readRepoFile('web/features/coding/skills/components/modals/AddSkillModal.tsx'),
     'AddSkillModal',
-    ['<GitPickModal'],
+    ['<GitPickModal', '{conflictModal}'],
+    '</Spin>',
+  );
+  assertModalsNestedInsideParentModal(
+    readRepoFile('web/features/coding/skills/components/modals/ImportModal.tsx'),
+    'ImportModal',
+    ['{conflictModal}'],
     '</Spin>',
   );
   assertModalsNestedInsideParentModal(

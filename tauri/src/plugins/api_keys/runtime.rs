@@ -269,11 +269,23 @@ impl ApiKeyRuntime {
     ///
     /// Returns `true` when an active ban was removed.
     pub fn unban_ip(&self, raw_ip: &str) -> Result<bool, String> {
+        self.unban_ip_with_source(raw_ip, None)
+    }
+
+    /// Remove an IP ban only when its source matches `source` (any source
+    /// when `None`), clearing its failure window.
+    ///
+    /// Returns `true` when an active ban was removed.
+    pub fn unban_ip_with_source(
+        &self,
+        raw_ip: &str,
+        source: Option<&str>,
+    ) -> Result<bool, String> {
         let ip: IpAddr = raw_ip
             .trim()
             .parse()
             .map_err(|_| format!("Invalid IP address: '{}'", raw_ip.trim()))?;
-        Ok(self.brute_force.unban_ip(ip))
+        Ok(self.brute_force.unban_ip_with_source(ip, source))
     }
 
     /// Clear every IP ban and failure window; returns active bans removed.

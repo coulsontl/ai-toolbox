@@ -132,6 +132,7 @@ pub enum PluginCommand {
     /// or a monorepo subdirectory (`#ref:subdir` or `#:subdir`)
     Install {
         spec: String,
+        /// Optional market listing id to record on the installed plugin
         #[arg(long)]
         market_id: Option<String>,
     },
@@ -1068,7 +1069,7 @@ pub enum PluginTaskCaptchaCommand {
     },
     /// Test one CF auto-solve service with stored or draft settings
     Test {
-        /// Stored service id to test (default: first enabled stored service)
+        /// Stored service id to test (default: first enabled stored service, else the first configured service)
         #[arg(long, value_name = "ID")]
         service_id: Option<String>,
         /// Draft CF auto-solve settings patch JSON object (file path or - for stdin)

@@ -177,7 +177,7 @@ pub async fn dispatch(
             let listing = plugin_commands::plugins_list_providers(manager_state(context))
                 .await
                 .map_err(ApiError::from)?;
-            Ok(redacted(listing))
+            Ok(provider_listing_response(listing))
         }
         // Global refresh route: `aitoolbox plugin refresh-models` posts here.
         (&Method::POST, "providers")
@@ -229,7 +229,7 @@ pub async fn dispatch(
         (&Method::GET, "settings") => {
             let settings = plugin_commands::plugins_get_settings(manager_state(context))
                 .map_err(ApiError::from)?;
-            Ok(redacted(serde_json::to_value(settings)?))
+            plugin_settings_response(settings)
         }
         (&Method::PUT, "settings") => save_settings(context, &body).await,
         (&Method::PUT, "order") if is_reorder_route(method, segments) => {
@@ -870,7 +870,37 @@ async fn save_settings(context: &ServerContext, body: &Value) -> ApiResult<Value
     settings.last_auto_update_check_at = None;
     let saved = plugin_commands::plugins_save_settings(manager_state(context), settings)
         .map_err(ApiError::from)?;
-    Ok(redacted(serde_json::to_value(saved)?))
+    plugin_settings_response(saved)
+}
+
+/// Response boundary for a provider listing (`GET /v1/plugins/providers` and
+/// `refresh_models`): mask credential-shaped `headerOverrides` rows on every
+/// provider row before the generic redaction pass.
+fn provider_listing_response(mut listing: Value) -> Value {
+    if let Some(rows) = listing.as_array_mut() {
+        for row in rows {
+            if let Some(header_overrides) = row.get_mut("headerOverrides") {
+                mask_secret_header_overrides(header_overrides);
+            }
+        }
+    }
+    redacted(listing)
+}
+
+/// Response boundary for `PluginSettings` (`GET`/`PUT /v1/plugins/settings`):
+/// mask credential-shaped values inside the per-provider
+/// `providerHeaderOverrides` map before the generic redaction pass.
+fn plugin_settings_response(settings: PluginSettings) -> ApiResult<Value> {
+    let mut value = serde_json::to_value(settings)?;
+    if let Some(map) = value
+        .get_mut("providerHeaderOverrides")
+        .and_then(Value::as_object_mut)
+    {
+        for header_overrides in map.values_mut() {
+            mask_secret_header_overrides(header_overrides);
+        }
+    }
+    Ok(redacted(value))
 }
 
 /// Overlays the supplied camelCase fields onto `settings`; returns whether the
@@ -1156,7 +1186,7 @@ async fn refresh_models(context: &ServerContext, provider: Option<&str>) -> ApiR
     let listing = plugin_commands::plugins_refresh_provider_models(manager_state(context))
         .await
         .map_err(ApiError::from)?;
-    Ok(redacted(listing))
+    Ok(provider_listing_response(listing))
 }
 
 async fn install(context: &ServerContext, body: Value) -> ApiResult<Value> {
@@ -1654,7 +1684,7 @@ fn parse_provider_overrides_body(body: &Value) -> ApiResult<ProviderOverridesPat
 fn merge_provider_overrides_patch(
     db: &crate::db::SqliteDbState,
     provider: &str,
-    patch: ProviderOverridesPatch,
+    patch: &ProviderOverridesPatch,
 ) -> ApiResult<(Vec<CustomHeaderOverride>, Vec<CustomBodyOverride>)> {
     let current = if patch.header_overrides.is_none() || patch.body_overrides.is_none() {
         Some(store::get_provider_request_overlays(db, provider).map_err(ApiError::from)?)
@@ -1663,6 +1693,7 @@ fn merge_provider_overrides_patch(
     };
     let header_overrides = patch
         .header_overrides
+        .clone()
         .or_else(|| {
             current
                 .as_ref()
@@ -1671,6 +1702,7 @@ fn merge_provider_overrides_patch(
         .unwrap_or_default();
     let body_overrides = patch
         .body_overrides
+        .clone()
         .or_else(|| {
             current
                 .as_ref()
@@ -1687,21 +1719,27 @@ async fn set_provider_overrides(
 ) -> ApiResult<Value> {
     let provider = require_path_id(raw_provider, "provider")?;
     let patch = parse_provider_overrides_body(body)?;
-    let (header_overrides, body_overrides) =
-        merge_provider_overrides_patch(manager_state(context).db(), provider, patch)?;
+    // Trial merge only feeds the approval summary; nothing from this snapshot
+    // is written back. The prompt can stay open for a while, so the stored
+    // half must be re-read after approval to avoid rolling back a concurrent
+    // edit to the other half.
+    let (trial_headers, trial_body) =
+        merge_provider_overrides_patch(manager_state(context).db(), provider, &patch)?;
     approve_write(
         context,
         RiskLevel::L1,
         "plugin.provider.overrides",
         format!(
             "Update plugin provider '{provider}' request overrides ({} header, {} body)",
-            header_overrides.len(),
-            body_overrides.len()
+            trial_headers.len(),
+            trial_body.len()
         ),
         Some(provider.to_string()),
         false,
     )
     .await?;
+    let (header_overrides, body_overrides) =
+        merge_provider_overrides_patch(manager_state(context).db(), provider, &patch)?;
     let saved = plugin_commands::plugins_set_provider_overrides(
         manager_state(context),
         provider.to_string(),
@@ -3054,7 +3092,7 @@ mod tests {
             "bodyOverrides": [{"op": "set", "path": "temperature", "value": 0.2}]
         }))
         .unwrap();
-        let (headers, body) = merge_provider_overrides_patch(&db, "demo", patch).unwrap();
+        let (headers, body) = merge_provider_overrides_patch(&db, "demo", &patch).unwrap();
         let saved = plugin_commands::plugins_set_provider_overrides(
             app.state::<PluginManagerState>(),
             "demo".to_string(),
@@ -3085,7 +3123,7 @@ mod tests {
             "headerOverrides": [{"op": "set", "name": "X-New", "value": "yes"}]
         }))
         .unwrap();
-        let (headers, body) = merge_provider_overrides_patch(&db, "demo", header_only).unwrap();
+        let (headers, body) = merge_provider_overrides_patch(&db, "demo", &header_only).unwrap();
         let saved = plugin_commands::plugins_set_provider_overrides(
             app.state::<PluginManagerState>(),
             "demo".to_string(),
@@ -3130,6 +3168,113 @@ mod tests {
             .unwrap()
             .transform_options
             .is_empty());
+    }
+
+    #[cfg(feature = "desktop")]
+    #[tokio::test]
+    async fn provider_listing_and_settings_responses_mask_secret_header_overrides() {
+        let (_dir, db, manager) = test_plugin_app();
+        let app = tauri::test::mock_app();
+        app.manage(manager);
+
+        let patch = parse_provider_overrides_body(&json!({
+            "headerOverrides": [
+                {"op": "set", "name": "X-API-Key", "value": "sk-secret-123"},
+                {"op": "set", "name": "Authorization", "value": "Bearer sk-secret-456"},
+                {"op": "set", "name": "X-Custom-Header", "value": "visible"}
+            ]
+        }))
+        .unwrap();
+        let (headers, body) = merge_provider_overrides_patch(&db, "demo", &patch).unwrap();
+        plugin_commands::plugins_set_provider_overrides(
+            app.state::<PluginManagerState>(),
+            "demo".to_string(),
+            headers,
+            body,
+        )
+        .unwrap();
+
+        // `GET /v1/plugins/providers` response shape: each row carries the
+        // merged channel settings, including `headerOverrides`.
+        let listing = json!([
+            {
+                "id": "demo",
+                "name": "Demo",
+                "headerOverrides": serde_json::to_value(
+                    store::get_provider_request_overlays(&db, "demo")
+                        .unwrap()
+                        .header_overrides
+                )
+                .unwrap(),
+            },
+            {"id": "other", "name": "Other", "headerOverrides": []},
+        ]);
+        let providers = provider_listing_response(listing);
+        assert_eq!(providers[0]["headerOverrides"][0]["value"], "***");
+        assert_eq!(providers[0]["headerOverrides"][1]["value"], "***");
+        assert_eq!(providers[0]["headerOverrides"][2]["value"], "visible");
+        let providers_text = providers.to_string();
+        assert!(!providers_text.contains("sk-secret-123"), "{providers_text}");
+        assert!(!providers_text.contains("sk-secret-456"), "{providers_text}");
+
+        // `GET /v1/plugins/settings` response shape: `providerHeaderOverrides`
+        // maps provider ids to the same rows.
+        let settings =
+            plugin_commands::plugins_get_settings(app.state::<PluginManagerState>()).unwrap();
+        let settings_value = plugin_settings_response(settings).unwrap();
+        assert_eq!(
+            settings_value["providerHeaderOverrides"]["demo"][0]["value"],
+            "***"
+        );
+        assert_eq!(
+            settings_value["providerHeaderOverrides"]["demo"][1]["value"],
+            "***"
+        );
+        assert_eq!(
+            settings_value["providerHeaderOverrides"]["demo"][2]["value"],
+            "visible"
+        );
+        let settings_text = settings_value.to_string();
+        assert!(!settings_text.contains("sk-secret-123"), "{settings_text}");
+        assert!(!settings_text.contains("sk-secret-456"), "{settings_text}");
+    }
+
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn provider_overrides_merge_rereads_the_stored_half_after_approval() {
+        let (_dir, db, _manager) = test_plugin_app();
+        let header_patch = parse_provider_overrides_body(&json!({
+            "headerOverrides": [{"op": "set", "name": "X-New", "value": "yes"}]
+        }))
+        .unwrap();
+
+        // Trial merge used for the approval summary before any prompt.
+        let (trial_headers, trial_body) =
+            merge_provider_overrides_patch(&db, "demo", &header_patch).unwrap();
+        assert_eq!(trial_headers.len(), 1);
+        assert!(trial_body.is_empty());
+
+        // While the approval prompt is open, another writer stores body
+        // overrides for the same provider.
+        store::set_provider_overrides(
+            &db,
+            "demo",
+            Vec::new(),
+            vec![CustomBodyOverride {
+                op: "set".to_string(),
+                path: "temperature".to_string(),
+                value: Some(json!(0.2)),
+                ..CustomBodyOverride::default()
+            }],
+        )
+        .unwrap();
+
+        // The post-approval merge re-reads the latest row and keeps the
+        // concurrent body half instead of rolling it back.
+        let (headers, body) = merge_provider_overrides_patch(&db, "demo", &header_patch).unwrap();
+        assert_eq!(headers[0].name, "X-New");
+        assert_eq!(body.len(), 1);
+        assert_eq!(body[0].path, "temperature");
     }
 
     #[test]
