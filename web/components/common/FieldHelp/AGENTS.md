@@ -30,6 +30,7 @@
 - **宽度限制设在 `container` 上，不是 `root`。** antd 6 的 `styles.root` 是定位外层，`styles.container` 才是带内边距的内容盒；设在 `root` 上会让内边距落在 360px 之外。
 - **`parseHelpText` 的分段依赖空行。** 文案里一个换行是段内换行（渲染成 `<br>`），两个换行才分段——改文案时把 `\n\n` 删掉会静默变成一行。
 - **列表块要求**每一行**都以 `- ` 开头。** 混入一行不带 `- ` 的，整块会退化成段落。
+- **不要在 `Tooltip` 内用 `<Typography.Text code>` 渲染行内代码。** AntD `.ant-typography` 会强制使用页面正文色（亮色模式为深黑），在亮色主题的深色 Tooltip 上变成深字深底不可读；行内代码必须使用原生 `<code>` 并以 `color: inherit` 配合 `currentColor` 派生淡底与描边（见 `FieldHelp.module.less`）。
 
 ## 跨模块依赖
 

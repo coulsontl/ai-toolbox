@@ -1,9 +1,8 @@
 import React from 'react';
-import { Tooltip, Typography } from 'antd';
+import { Tooltip } from 'antd';
 import { QuestionCircleOutlined } from '@ant-design/icons';
 import { parseHelpInline, parseHelpText } from './parseHelpText';
-
-const { Text } = Typography;
+import styles from './FieldHelp.module.less';
 
 /** Renders one line, turning `**bold**` and `` `code` `` into their elements. */
 const renderInline = (text: string): React.ReactNode[] =>
@@ -13,9 +12,9 @@ const renderInline = (text: string): React.ReactNode[] =>
     }
     if (run.kind === 'code') {
       return (
-        <Text key={index} code>
+        <code key={index} className={styles.inlineCode}>
           {run.text}
-        </Text>
+        </code>
       );
     }
     return run.text;
