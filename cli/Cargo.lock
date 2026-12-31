@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "aitoolbox"
-version = "1.2.8"
+version = "1.2.9"
 dependencies = [
  "clap",
  "serde",

@@ -5,7 +5,7 @@ resolver = "2"
 
 [package]
 name = "ai-toolbox"
-version = "1.2.8"
+version = "1.2.9"
 description = "AI Toolbox - Personal AI Tools Collection"
 authors = ["you"]
 license = "AGPL-3.0-or-later"
