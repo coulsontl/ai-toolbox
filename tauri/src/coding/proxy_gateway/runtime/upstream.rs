@@ -6515,8 +6515,8 @@ pub(super) async fn forward_plugin_inference(
         }
     };
     if !gateway_bridge::is_direct_local_caller(options.peer_ip, &request.headers)
-        && gateway_bridge::is_local_folder_provider(
-            db,
+        && gateway_bridge::is_local_folder_provider_cached(
+            manager,
             &endpoint.provider_id,
             Some(&endpoint.plugin_spec),
         )
@@ -7307,8 +7307,8 @@ async fn forward_model_router_targets(
         // skip the candidate without cooling it or recording a health failure.
         if let ChannelEndpoint::PluginHost(plugin_endpoint) = &endpoint {
             if !direct_local_caller
-                && gateway_bridge::is_local_folder_provider(
-                    db,
+                && gateway_bridge::is_local_folder_provider_cached(
+                    manager,
                     &plugin_endpoint.provider_id,
                     Some(&plugin_endpoint.plugin_spec),
                 )

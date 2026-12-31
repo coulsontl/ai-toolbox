@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -676,15 +676,58 @@ pub fn read_market_cache(paths: &PluginPaths, market_id: &str) -> Option<Vec<Mar
     parse_registry_with_limit(&bytes, MAX_TAGGED_CATALOG_BYTES).ok()
 }
 
-/// Every package this machine's market caches can describe, keyed by package
-/// name.
-///
-/// This is display metadata only: it reads `plugins/cache/markets/*.json` plus
-/// the compiled-in built-in snapshot, so it never touches the network, Bun or
-/// the market source table. It lets an installed package whose `package.json`
-/// has no `magpie` block keep its channel list, icon and summary. Earlier
-/// caches win; a later cache only fills fields the first one left empty.
-pub fn local_market_metadata(paths: &PluginPaths) -> HashMap<String, MarketListing> {
+/// Cheap description of the files behind [`local_market_metadata_shared`]:
+/// `(file_name, byte_len, modified)` for every `.json` in the market cache
+/// directory, sorted by file name. A single `read_dir` + `stat` per call is
+/// enough to notice a cache file being added, replaced or edited.
+pub(crate) type MarketCacheDirFingerprint = Vec<(String, u64, Option<std::time::SystemTime>)>;
+
+pub(crate) fn local_market_metadata_fingerprint(
+    paths: &PluginPaths,
+) -> MarketCacheDirFingerprint {
+    let Ok(entries) = std::fs::read_dir(paths.market_cache_dir()) else {
+        return Vec::new();
+    };
+    let mut fingerprint = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        fingerprint.push((
+            file_name.to_string(),
+            metadata.len(),
+            metadata.modified().ok(),
+        ));
+    }
+    fingerprint.sort_by(|left, right| left.0.cmp(&right.0));
+    fingerprint
+}
+
+struct LocalMarketMetadataCacheEntry {
+    fingerprint: MarketCacheDirFingerprint,
+    index: Arc<HashMap<String, MarketListing>>,
+}
+
+static LOCAL_MARKET_METADATA_CACHE: OnceLock<
+    Mutex<HashMap<PathBuf, LocalMarketMetadataCacheEntry>>,
+> = OnceLock::new();
+
+fn local_market_metadata_cache(
+) -> &'static Mutex<HashMap<PathBuf, LocalMarketMetadataCacheEntry>> {
+    LOCAL_MARKET_METADATA_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn read_local_market_metadata(paths: &PluginPaths) -> HashMap<String, MarketListing> {
     let mut cache_paths: Vec<PathBuf> = std::fs::read_dir(paths.market_cache_dir())
         .into_iter()
         .flatten()
@@ -726,6 +769,58 @@ pub fn local_market_metadata(paths: &PluginPaths) -> HashMap<String, MarketListi
         }
     }
     index
+}
+
+/// Shared [`local_market_metadata`] index cached per market cache directory.
+///
+/// While the fingerprint of `plugins/cache/markets/*.json` is unchanged this
+/// returns the same `Arc` without reading or parsing any cache file, so the
+/// installed-plugin list refresh does not re-parse the multi-megabyte tagged
+/// catalog on every poll.
+pub(crate) fn local_market_metadata_shared(
+    paths: &PluginPaths,
+) -> Arc<HashMap<String, MarketListing>> {
+    let cache_dir = paths.market_cache_dir();
+    let fingerprint = local_market_metadata_fingerprint(paths);
+    {
+        let cache = local_market_metadata_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = cache.get(&cache_dir) {
+            if entry.fingerprint == fingerprint {
+                return Arc::clone(&entry.index);
+            }
+        }
+    }
+    let index = Arc::new(read_local_market_metadata(paths));
+    let mut cache = local_market_metadata_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // Tests create many temporary plugin roots; bound the map so directories
+    // that no longer exist cannot accumulate forever.
+    if cache.len() >= 32 && !cache.contains_key(&cache_dir) {
+        cache.clear();
+    }
+    cache.insert(
+        cache_dir,
+        LocalMarketMetadataCacheEntry {
+            fingerprint,
+            index: Arc::clone(&index),
+        },
+    );
+    index
+}
+
+/// Every package this machine's market caches can describe, keyed by package
+/// name.
+///
+/// This is display metadata only: it reads `plugins/cache/markets/*.json` plus
+/// the compiled-in built-in snapshot, so it never touches the network, Bun or
+/// the market source table. It lets an installed package whose `package.json`
+/// has no `magpie` block keep its channel list, icon and summary. Earlier
+/// caches win; a later cache only fills fields the first one left empty.
+pub fn local_market_metadata(paths: &PluginPaths) -> HashMap<String, MarketListing> {
+    (*local_market_metadata_shared(paths)).clone()
 }
 
 /// What a refresh produced. `last_error` is set when the list shown is not the
@@ -1688,6 +1783,57 @@ mod tests {
         assert!(outcome.from_fallback);
         assert_eq!(outcome.last_error.as_deref(), Some("network down"));
         assert!(!outcome.listings.is_empty());
+    }
+
+    #[test]
+    fn shared_local_market_metadata_reuses_the_index_until_cache_files_change() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(root.path());
+        assert!(local_market_metadata_fingerprint(&paths).is_empty());
+
+        let first = local_market_metadata_shared(&paths);
+        assert!(first.contains_key("@magpie-community/opencode-zen-free-auth"));
+        let second = local_market_metadata_shared(&paths);
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "unchanged cache files must reuse the same cached index"
+        );
+
+        write_market_cache(
+            &paths,
+            "test-market",
+            &[MarketListing {
+                package: "cached-provider".to_string(),
+                name: "Cached".to_string(),
+                icon: "cached-icon".to_string(),
+                providers: vec!["cached-api".to_string()],
+                summary: BTreeMap::from([("en".to_string(), "From cache".to_string())]),
+                ..MarketListing::default()
+            }],
+        )
+        .unwrap();
+        let added = local_market_metadata_shared(&paths);
+        assert!(!Arc::ptr_eq(&first, &added));
+        assert_eq!(added["cached-provider"].icon, "cached-icon");
+
+        // Rewriting the cache with longer content changes the fingerprint even
+        // on filesystems with coarse mtime resolution.
+        write_market_cache(
+            &paths,
+            "test-market",
+            &[MarketListing {
+                package: "cached-provider".to_string(),
+                name: "Cached Updated".to_string(),
+                icon: "cached-icon-v2".to_string(),
+                providers: vec!["cached-api".to_string()],
+                summary: BTreeMap::from([("en".to_string(), "Updated summary".to_string())]),
+                ..MarketListing::default()
+            }],
+        )
+        .unwrap();
+        let modified = local_market_metadata_shared(&paths);
+        assert!(!Arc::ptr_eq(&added, &modified));
+        assert_eq!(modified["cached-provider"].icon, "cached-icon-v2");
     }
 
     #[test]

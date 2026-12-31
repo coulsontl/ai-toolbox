@@ -146,6 +146,7 @@ pub fn reorder_installed_plugins(
             )
         })?;
     }
+    super::gateway_bridge::bump_installed_plugins_generation();
     list_installed_plugins(db)
 }
 
@@ -173,12 +174,19 @@ pub fn upsert_installed_plugin(
     }
     record.updated_at = now;
     insert_record(db, PluginEntityKind::InstalledPlugin, &record.id, &record)?;
-    get_installed_plugin(db, &record.id)?
-        .ok_or_else(|| format!("Installed plugin '{}' disappeared after write", record.id))
+    let saved = get_installed_plugin(db, &record.id)?
+        .ok_or_else(|| format!("Installed plugin '{}' disappeared after write", record.id))?;
+    super::gateway_bridge::bump_installed_plugins_generation();
+    Ok(saved)
 }
 
 pub fn delete_installed_plugin(db: &SqliteDbState, id: &str) -> Result<bool, String> {
-    db.with_conn(|conn| db_delete(conn, table(PluginEntityKind::InstalledPlugin), id))
+    let deleted =
+        db.with_conn(|conn| db_delete(conn, table(PluginEntityKind::InstalledPlugin), id))?;
+    if deleted {
+        super::gateway_bridge::bump_installed_plugins_generation();
+    }
+    Ok(deleted)
 }
 
 pub fn set_plugin_enabled(
@@ -197,10 +205,12 @@ pub fn set_plugin_enabled(
             ],
         )
     })?;
-    value
+    let record = value
         .map(|value| parse_value(value, "installed plugin"))
         .transpose()?
-        .ok_or_else(|| format!("Plugin '{id}' is not installed"))
+        .ok_or_else(|| format!("Plugin '{id}' is not installed"))?;
+    super::gateway_bridge::bump_installed_plugins_generation();
+    Ok(record)
 }
 
 pub fn set_plugin_options(

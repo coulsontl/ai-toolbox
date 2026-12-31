@@ -259,13 +259,27 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
 
   // Tools are optional decoration for this page: a failing backend command
   // (older build, host not ready) hides the strip instead of blocking the list.
-  const loadTools = React.useCallback(async () => {
+  const fetchToolsSummary = React.useCallback(async (): Promise<PluginToolsSummaryDto | null> => {
     try {
-      setToolsSummary(await listPluginTools());
+      return await listPluginTools();
     } catch {
-      setToolsSummary(null);
+      return null;
     }
   }, []);
+
+  // `listPluginTools` may start the Bun host, so an installed list without any
+  // enabled host plugin (provider entry, hooks or host-runner tasks) skips it.
+  const hasEnabledHostPlugin = React.useMemo(
+    () => plugins.some((plugin) => (
+      plugin.enabled
+      && (
+        plugin.hasProviderEntry
+        || Boolean(plugin.contributions?.hasHooks)
+        || (plugin.tasks ?? []).some((task) => task.runner === 'host')
+      )
+    )),
+    [plugins],
+  );
 
   // Every installed-list refresh — first load, manual refresh, enable/disable,
   // uninstall, update, `plugins-updated` — hands down a new `plugins` array, so
@@ -274,8 +288,20 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
     if (loading) {
       return;
     }
-    void loadTools();
-  }, [loadTools, loading, plugins]);
+    if (!hasEnabledHostPlugin) {
+      setToolsSummary(null);
+      return;
+    }
+    let cancelled = false;
+    void fetchToolsSummary().then((summary) => {
+      if (!cancelled) {
+        setToolsSummary(summary);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [fetchToolsSummary, hasEnabledHostPlugin, loading, plugins]);
 
   const toolsByPlugin = React.useMemo(() => {
     const grouped = new Map<string, PluginToolDto[]>();
@@ -422,7 +448,7 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
     try {
       await syncPluginToolsMcpServer();
       message.success(t('plugins.installed.tools.syncSuccess'));
-      await loadTools();
+      setToolsSummary(await fetchToolsSummary());
     } catch (error) {
       message.error(
         t('plugins.installed.tools.syncFailed', { error: formatPluginError(error) }),

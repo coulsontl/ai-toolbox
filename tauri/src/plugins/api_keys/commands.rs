@@ -5,6 +5,7 @@
 //! successful write. The command signatures stay free of Tauri-specific state
 //! beyond `AppHandle` / `State`, so the Control API can reuse the same logic.
 
+use std::collections::HashMap;
 use std::str::FromStr;
 
 use rust_decimal::Decimal;
@@ -25,8 +26,9 @@ use super::types::{
     api_key_last4, api_key_prefix, format_api_key_preview, normalize_max_total_cost_usd,
     normalize_max_total_requests, parse_max_total_cost_usd, ApiKeyAccessScope,
     ApiKeyRateLimitConfig, CreatePluginApiKeyInput, PluginApiKeyCreatedView,
-    PluginApiKeyLimitStatus, PluginApiKeyListResponse, PluginApiKeyUsageDetail, PluginApiKeyView,
-    SetPluginApiKeyNetworkAccessInput, UpdatePluginApiKeyInput,
+    PluginApiKeyLimitStatus, PluginApiKeyListResponse, PluginApiKeyUsageDetail,
+    PluginApiKeyUsageSummary, PluginApiKeyView, SetPluginApiKeyNetworkAccessInput,
+    UpdatePluginApiKeyInput,
 };
 use super::usage;
 use crate::plugins::{store as plugin_store, PluginManagerState};
@@ -72,10 +74,22 @@ fn list_response(
     db: &SqliteDbState,
 ) -> Result<PluginApiKeyListResponse, String> {
     let settings = plugin_store::get_plugin_settings(db)?;
-    let items = store::list_api_keys(db)?
-        .into_iter()
-        .map(|record| view_for(db, &record))
-        .collect::<Result<Vec<_>, _>>()?;
+    let records = store::list_api_keys(db)?;
+    let usage_summaries = if records.is_empty() {
+        HashMap::new()
+    } else {
+        usage::api_key_usage_summaries_batch(db)?
+    };
+    let items = records
+        .iter()
+        .map(|record| {
+            let summary = usage_summaries
+                .get(&record.id)
+                .cloned()
+                .unwrap_or_else(usage::empty_api_key_usage_summary);
+            view_for_with_usage(record, summary)
+        })
+        .collect::<Vec<_>>();
     let network = gateway_network_snapshot(app, db);
     Ok(PluginApiKeyListResponse {
         auth_enabled: settings.api_key_auth_enabled,
@@ -97,6 +111,14 @@ fn view_for(
     db: &SqliteDbState,
     record: &super::types::PluginApiKeyRecord,
 ) -> Result<PluginApiKeyView, String> {
+    let summary = usage::api_key_usage_summary(db, &record.id)?;
+    Ok(view_for_with_usage(record, summary))
+}
+
+fn view_for_with_usage(
+    record: &super::types::PluginApiKeyRecord,
+    usage: PluginApiKeyUsageSummary,
+) -> PluginApiKeyView {
     let channel_scope = record.effective_channel_scope();
     let tool_scope = record.effective_tool_scope();
     let allowed_channel_ids = if channel_scope == ApiKeyAccessScope::Selected {
@@ -109,7 +131,7 @@ fn view_for(
     } else {
         Vec::new()
     };
-    Ok(PluginApiKeyView {
+    PluginApiKeyView {
         id: record.id.clone(),
         name: record.name.clone(),
         remark: record.remark.clone(),
@@ -129,8 +151,8 @@ fn view_for(
         allowed_models: record.allowed_models.clone(),
         created_at: record.created_at.clone(),
         updated_at: record.updated_at.clone(),
-        usage: usage::api_key_usage_summary(db, &record.id)?,
-    })
+        usage,
+    }
 }
 
 /// Sync the shared rate limiter and counters after an API key rate limit save.

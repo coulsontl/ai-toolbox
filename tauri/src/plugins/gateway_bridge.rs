@@ -47,6 +47,22 @@ use super::PluginManagerState;
 /// keeping a local alias avoids widening that module's visibility.
 pub type PluginGatewayBody = Pin<Box<dyn Stream<Item = Result<Vec<u8>, String>> + Send + 'static>>;
 
+/// Process-wide generation of the persisted installed plugin records. Every
+/// write that can change a record's provider metadata bumps it, so each
+/// gateway state knows when its in-memory `localFolder` snapshot is stale
+/// without touching SQLite.
+static INSTALLED_PLUGINS_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+/// Invalidate every gateway state's cached installed plugin snapshot.
+pub fn bump_installed_plugins_generation() {
+    INSTALLED_PLUGINS_GENERATION.fetch_add(1, Ordering::Release);
+}
+
+/// Current installed plugins generation (read by tests and diagnostics).
+pub fn installed_plugins_generation() -> u64 {
+    INSTALLED_PLUGINS_GENERATION.load(Ordering::Acquire)
+}
+
 /// How a gateway provider that references a plugin picks accounts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -545,6 +561,43 @@ pub fn ordered_plugin_account_candidates(
     healthy
 }
 
+/// Lightweight view of one installed plugin record kept by the gateway's
+/// `localFolder` snapshot. The fields mirror the matching inputs of
+/// [`installed_plugin_record_for_provider`] / [`provider_installed_metadata`]
+/// so cached results stay identical to a direct SQLite read.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)] // id / package_name / enabled mirror the record for parity diagnostics
+struct LocalFolderPluginEntry {
+    id: String,
+    spec: String,
+    package_name: String,
+    enabled: bool,
+    providers: Vec<String>,
+    provider_risk_ids: Vec<String>,
+    local_folder_providers: Vec<String>,
+}
+
+impl LocalFolderPluginEntry {
+    fn from_record(record: &InstalledPluginRecord) -> Self {
+        Self {
+            id: record.id.clone(),
+            spec: record.spec.clone(),
+            package_name: record.package_name.clone(),
+            enabled: record.enabled,
+            providers: record.providers.clone(),
+            provider_risk_ids: record.provider_risks.keys().cloned().collect(),
+            local_folder_providers: record.local_folder_providers.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct LocalFolderCacheSnapshot {
+    loaded_generation: u64,
+    has_any_local_folder: bool,
+    entries: Vec<LocalFolderPluginEntry>,
+}
+
 /// Provider rows fetched from the host plus a short-lived cache.
 pub struct PluginGatewayState {
     pub accounts: PluginAccountRouter,
@@ -556,6 +609,9 @@ pub struct PluginGatewayState {
     provider_listing_generation: AtomicU64,
     /// Serializes host `providers` RPCs so concurrent tabs share one probe.
     provider_listing_lock: tokio::sync::Mutex<()>,
+    /// Cached installed-plugin records used by the gateway's `localFolder`
+    /// gate, stamped with the process-wide generation it was loaded at.
+    local_folder_cache: std::sync::RwLock<LocalFolderCacheSnapshot>,
     /// `(provider_id, account_key)` pairs already announced as `signed-out`,
     /// so one expired sign-in does not spawn a hook notice per request. A
     /// successful request of the same account removes the pair, making a
@@ -571,6 +627,7 @@ impl Default for PluginGatewayState {
             raw_provider_listing: Mutex::new(None),
             provider_listing_generation: AtomicU64::new(0),
             provider_listing_lock: tokio::sync::Mutex::new(()),
+            local_folder_cache: std::sync::RwLock::new(LocalFolderCacheSnapshot::default()),
             notified_sign_in_expired: Mutex::new(HashSet::new()),
         }
     }
@@ -579,6 +636,73 @@ impl Default for PluginGatewayState {
 impl PluginGatewayState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Cached `localFolder` check for one installed plugin provider.
+    ///
+    /// Steady state is one atomic generation read plus a read lock on the
+    /// in-memory snapshot: no SQLite lock and no disk IO. A read failure keeps
+    /// the previous snapshot and generation so a transient SQLite error is
+    /// retried instead of caching an empty result.
+    pub fn is_local_folder_provider(
+        &self,
+        db: &SqliteDbState,
+        provider_id: &str,
+        plugin_spec: Option<&str>,
+    ) -> bool {
+        let current_generation = installed_plugins_generation();
+        {
+            let snapshot = self
+                .local_folder_cache
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if snapshot.loaded_generation == current_generation {
+                if !snapshot.has_any_local_folder {
+                    return false;
+                }
+                return local_folder_declared(&snapshot.entries, provider_id, plugin_spec);
+            }
+        }
+        let records = match store::list_installed_plugins(db) {
+            Ok(records) => records,
+            Err(error) => {
+                log::warn!("Failed to load installed plugins for localFolder cache: {error}");
+                let snapshot = self
+                    .local_folder_cache
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if !snapshot.has_any_local_folder {
+                    return false;
+                }
+                return local_folder_declared(&snapshot.entries, provider_id, plugin_spec);
+            }
+        };
+        let entries: Vec<LocalFolderPluginEntry> = records
+            .iter()
+            .map(LocalFolderPluginEntry::from_record)
+            .collect();
+        let has_any_local_folder = entries
+            .iter()
+            .any(|entry| !entry.local_folder_providers.is_empty());
+        {
+            let mut snapshot = self
+                .local_folder_cache
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if snapshot.loaded_generation <= current_generation {
+                snapshot.loaded_generation = current_generation;
+                snapshot.has_any_local_folder = has_any_local_folder;
+                snapshot.entries = entries;
+            }
+        }
+        let snapshot = self
+            .local_folder_cache
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !snapshot.has_any_local_folder {
+            return false;
+        }
+        local_folder_declared(&snapshot.entries, provider_id, plugin_spec)
     }
 
     /// Record a `signed-out` notice. `true` means this is the first time for
@@ -863,6 +987,95 @@ pub struct ProviderInstalledMetadata {
     pub local_folder: bool,
 }
 
+/// Minimal matching view shared by a live [`InstalledPluginRecord`] and a
+/// cached [`LocalFolderPluginEntry`], so both paths run the same match rules.
+trait InstalledPluginMatchView {
+    fn matching_spec(&self) -> &str;
+    fn matching_providers(&self) -> &[String];
+    fn declares_provider_risk(&self, provider_id: &str) -> bool;
+    fn matching_local_folder_providers(&self) -> &[String];
+}
+
+impl InstalledPluginMatchView for InstalledPluginRecord {
+    fn matching_spec(&self) -> &str {
+        &self.spec
+    }
+
+    fn matching_providers(&self) -> &[String] {
+        &self.providers
+    }
+
+    fn declares_provider_risk(&self, provider_id: &str) -> bool {
+        self.provider_risks.contains_key(provider_id)
+    }
+
+    fn matching_local_folder_providers(&self) -> &[String] {
+        &self.local_folder_providers
+    }
+}
+
+impl InstalledPluginMatchView for LocalFolderPluginEntry {
+    fn matching_spec(&self) -> &str {
+        &self.spec
+    }
+
+    fn matching_providers(&self) -> &[String] {
+        &self.providers
+    }
+
+    fn declares_provider_risk(&self, provider_id: &str) -> bool {
+        self.provider_risk_ids
+            .iter()
+            .any(|risk_id| risk_id == provider_id)
+    }
+
+    fn matching_local_folder_providers(&self) -> &[String] {
+        &self.local_folder_providers
+    }
+}
+
+fn installed_plugin_for_provider<'a, T: InstalledPluginMatchView>(
+    records: &'a [T],
+    provider_id: &str,
+    plugin_spec: Option<&str>,
+) -> Option<&'a T> {
+    if let Some(plugin_spec) = plugin_spec.map(str::trim).filter(|spec| !spec.is_empty()) {
+        return records
+            .iter()
+            .find(|record| record.matching_spec().trim() == plugin_spec);
+    }
+    records.iter().find(|record| {
+        record
+            .matching_providers()
+            .iter()
+            .any(|provider| provider.trim() == provider_id)
+            || record.declares_provider_risk(provider_id)
+            || record
+                .matching_local_folder_providers()
+                .iter()
+                .any(|provider| provider.trim() == provider_id)
+    })
+}
+
+fn record_declares_local_folder<T: InstalledPluginMatchView>(
+    record: &T,
+    provider_id: &str,
+) -> bool {
+    record
+        .matching_local_folder_providers()
+        .iter()
+        .any(|provider| provider.trim() == provider_id)
+}
+
+fn local_folder_declared<T: InstalledPluginMatchView>(
+    records: &[T],
+    provider_id: &str,
+    plugin_spec: Option<&str>,
+) -> bool {
+    installed_plugin_for_provider(records, provider_id, plugin_spec)
+        .is_some_and(|record| record_declares_local_folder(record, provider_id))
+}
+
 /// Find the installed plugin record that owns one provider.
 ///
 /// A non-empty `plugin_spec` is authoritative (it is the row's `spec` from the
@@ -873,22 +1086,7 @@ pub fn installed_plugin_record_for_provider<'a>(
     provider_id: &str,
     plugin_spec: Option<&str>,
 ) -> Option<&'a InstalledPluginRecord> {
-    if let Some(plugin_spec) = plugin_spec.map(str::trim).filter(|spec| !spec.is_empty()) {
-        return records
-            .iter()
-            .find(|record| record.spec.trim() == plugin_spec);
-    }
-    records.iter().find(|record| {
-        record
-            .providers
-            .iter()
-            .any(|provider| provider.trim() == provider_id)
-            || record.provider_risks.contains_key(provider_id)
-            || record
-                .local_folder_providers
-                .iter()
-                .any(|provider| provider.trim() == provider_id)
-    })
+    installed_plugin_for_provider(records, provider_id, plugin_spec)
 }
 
 /// Read `risk` / `riskNote` / `localFolder` for one provider from the
@@ -910,10 +1108,7 @@ pub fn provider_installed_metadata(
             .map(str::trim)
             .filter(|note| !note.is_empty())
             .map(str::to_string),
-        local_folder: record
-            .local_folder_providers
-            .iter()
-            .any(|provider| provider.trim() == provider_id),
+        local_folder: record_declares_local_folder(record, provider_id),
     }
 }
 
@@ -931,7 +1126,9 @@ pub fn apply_installed_provider_metadata(
 }
 
 /// Whether one provider belongs to a plugin that declared
-/// `magpie.providers.<id>.localFolder: true`.
+/// `magpie.providers.<id>.localFolder: true` (reads SQLite directly; kept for
+/// existing callers and tests, gateway hot paths use
+/// [`is_local_folder_provider_cached`]).
 pub fn is_local_folder_provider(
     db: &SqliteDbState,
     provider_id: &str,
@@ -940,7 +1137,19 @@ pub fn is_local_folder_provider(
     let Ok(records) = store::list_installed_plugins(db) else {
         return false;
     };
-    provider_installed_metadata(&records, provider_id, plugin_spec).local_folder
+    local_folder_declared(&records, provider_id, plugin_spec)
+}
+
+/// Cached counterpart of [`is_local_folder_provider`] backed by the owning
+/// manager's generation-stamped snapshot. Steady state avoids touching SQLite.
+pub fn is_local_folder_provider_cached(
+    manager: &PluginManagerState,
+    provider_id: &str,
+    plugin_spec: Option<&str>,
+) -> bool {
+    manager
+        .gateway()
+        .is_local_folder_provider(manager.db(), provider_id, plugin_spec)
 }
 
 /// Whether the caller is a direct local caller for `localFolder` providers:
@@ -5341,6 +5550,294 @@ mod tests {
             "local",
             Some("other-plugin")
         ));
+    }
+
+    fn local_folder_test_record(
+        id: &str,
+        spec: &str,
+        sort_order: i64,
+        providers: &[&str],
+        local_folder_providers: &[&str],
+    ) -> InstalledPluginRecord {
+        InstalledPluginRecord {
+            id: id.to_string(),
+            spec: spec.to_string(),
+            package_name: spec.to_string(),
+            enabled: true,
+            providers: providers.iter().map(|p| p.to_string()).collect(),
+            local_folder_providers: local_folder_providers
+                .iter()
+                .map(|p| p.to_string())
+                .collect(),
+            sort_order: Some(sort_order),
+            ..InstalledPluginRecord::default()
+        }
+    }
+
+    fn local_folder_snapshot_state(manager: &PluginManagerState) -> (u64, bool) {
+        let snapshot = manager
+            .gateway()
+            .local_folder_cache
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (snapshot.loaded_generation, snapshot.has_any_local_folder)
+    }
+
+    /// Assert a steady-state lookup is served from memory: the snapshot
+    /// generation is already current, the call leaves it untouched, and the
+    /// answer matches `expected`. Retries only when another parallel test bumps
+    /// the process-wide generation in the middle of the measurement.
+    fn assert_local_folder_cache_hit(
+        manager: &PluginManagerState,
+        provider_id: &str,
+        plugin_spec: Option<&str>,
+        expected: bool,
+    ) {
+        for _ in 0..1000 {
+            let global_before = installed_plugins_generation();
+            let (loaded_before, _) = local_folder_snapshot_state(manager);
+            if loaded_before != global_before {
+                let _ = is_local_folder_provider_cached(manager, provider_id, plugin_spec);
+                std::thread::yield_now();
+                continue;
+            }
+            let result = is_local_folder_provider_cached(manager, provider_id, plugin_spec);
+            let (loaded_after, _) = local_folder_snapshot_state(manager);
+            let global_after = installed_plugins_generation();
+            if global_before != global_after {
+                std::thread::yield_now();
+                continue;
+            }
+            assert_eq!(result, expected);
+            assert_eq!(
+                loaded_after, loaded_before,
+                "a cache hit must not reload the installed plugin snapshot"
+            );
+            return;
+        }
+        panic!("localFolder cache hit measurement kept racing with other tests");
+    }
+
+    #[test]
+    fn local_folder_cache_hit_and_empty_fast_path() {
+        let root = tempfile::tempdir().unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let manager = crate::plugins::PluginManager::new(db.clone(), root.path().join("app-data"));
+
+        // No installed plugin declares a local folder: one load, then the
+        // `has_any_local_folder == false` fast path answers false.
+        assert!(!is_local_folder_provider_cached(&manager, "local", None));
+        let (_, has_any_local_folder) = local_folder_snapshot_state(&manager);
+        assert!(!has_any_local_folder);
+        assert_local_folder_cache_hit(&manager, "local", None, false);
+
+        // Installing a local-folder plugin invalidates the cache and the next
+        // lookup loads and caches the new snapshot.
+        let generation_before = installed_plugins_generation();
+        store::upsert_installed_plugin(
+            &db,
+            &local_folder_test_record("plugin-a", "magpie-plugin-a", 0, &["local"], &["local"]),
+        )
+        .unwrap();
+        assert!(installed_plugins_generation() > generation_before);
+        assert!(is_local_folder_provider_cached(
+            &manager,
+            "local",
+            Some("magpie-plugin-a")
+        ));
+        let (loaded_generation, has_any_local_folder) = local_folder_snapshot_state(&manager);
+        assert!(loaded_generation > generation_before);
+        assert!(has_any_local_folder);
+        assert_local_folder_cache_hit(&manager, "local", Some("magpie-plugin-a"), true);
+        assert_local_folder_cache_hit(&manager, "local", None, true);
+        assert_local_folder_cache_hit(&manager, "demo", Some("magpie-plugin-a"), false);
+    }
+
+    #[test]
+    fn installed_plugin_writes_and_generation_bump_invalidate_local_folder_cache() {
+        let root = tempfile::tempdir().unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let manager = crate::plugins::PluginManager::new(db.clone(), root.path().join("app-data"));
+
+        assert!(!is_local_folder_provider_cached(&manager, "local", None));
+
+        // upsert_installed_plugin bumps the generation.
+        let generation_before_upsert = installed_plugins_generation();
+        store::upsert_installed_plugin(
+            &db,
+            &local_folder_test_record("plugin-a", "magpie-plugin-a", 0, &["local"], &["local"]),
+        )
+        .unwrap();
+        assert!(installed_plugins_generation() > generation_before_upsert);
+        assert!(is_local_folder_provider_cached(&manager, "local", None));
+        let (loaded_generation, _) = local_folder_snapshot_state(&manager);
+        assert!(loaded_generation > generation_before_upsert);
+
+        // set_plugin_enabled bumps the generation and keeps the direct-read
+        // semantics (disabled plugins still declare localFolder metadata).
+        let generation_before_enable = installed_plugins_generation();
+        store::set_plugin_enabled(&db, "plugin-a", false).unwrap();
+        assert!(installed_plugins_generation() > generation_before_enable);
+        let cached = is_local_folder_provider_cached(&manager, "local", None);
+        assert_eq!(cached, is_local_folder_provider(&db, "local", None));
+        assert!(cached);
+        let (loaded_generation, _) = local_folder_snapshot_state(&manager);
+        assert!(loaded_generation > generation_before_enable);
+
+        // A direct generation bump forces a reload on the next lookup.
+        let generation_before_bump = installed_plugins_generation();
+        bump_installed_plugins_generation();
+        assert!(installed_plugins_generation() > generation_before_bump);
+        assert_eq!(
+            is_local_folder_provider_cached(&manager, "local", None),
+            is_local_folder_provider(&db, "local", None)
+        );
+        let (loaded_generation, _) = local_folder_snapshot_state(&manager);
+        assert!(loaded_generation > generation_before_bump);
+
+        // delete_installed_plugin bumps the generation and the cache sees false.
+        let generation_before_delete = installed_plugins_generation();
+        assert!(store::delete_installed_plugin(&db, "plugin-a").unwrap());
+        assert!(installed_plugins_generation() > generation_before_delete);
+        assert!(!is_local_folder_provider_cached(&manager, "local", None));
+        let (loaded_generation, has_any_local_folder) = local_folder_snapshot_state(&manager);
+        assert!(loaded_generation > generation_before_delete);
+        assert!(!has_any_local_folder);
+
+        // Deleting a missing row reports false and leaves the cache in sync.
+        assert!(!store::delete_installed_plugin(&db, "plugin-a").unwrap());
+        assert!(!is_local_folder_provider_cached(&manager, "local", None));
+    }
+
+    #[test]
+    fn local_folder_cache_is_isolated_per_plugin_manager() {
+        let root_a = tempfile::tempdir().unwrap();
+        let root_b = tempfile::tempdir().unwrap();
+        let db_a = SqliteDbState::in_memory_for_test().unwrap();
+        let db_b = SqliteDbState::in_memory_for_test().unwrap();
+        let manager_a =
+            crate::plugins::PluginManager::new(db_a.clone(), root_a.path().join("app-data"));
+        let manager_b =
+            crate::plugins::PluginManager::new(db_b.clone(), root_b.path().join("app-data"));
+
+        store::upsert_installed_plugin(
+            &db_a,
+            &local_folder_test_record("plugin-a", "magpie-plugin-a", 0, &["local"], &["local"]),
+        )
+        .unwrap();
+
+        assert!(is_local_folder_provider_cached(&manager_a, "local", None));
+        assert!(!is_local_folder_provider_cached(&manager_b, "local", None));
+        let (_, has_any_a) = local_folder_snapshot_state(&manager_a);
+        let (_, has_any_b) = local_folder_snapshot_state(&manager_b);
+        assert!(has_any_a);
+        assert!(!has_any_b);
+        assert_eq!(
+            is_local_folder_provider_cached(&manager_b, "local", None),
+            is_local_folder_provider(&db_b, "local", None)
+        );
+
+        // Installing into B only changes B's snapshot; A still answers true.
+        store::upsert_installed_plugin(
+            &db_b,
+            &local_folder_test_record("plugin-b", "magpie-plugin-b", 0, &["local"], &["local"]),
+        )
+        .unwrap();
+        assert!(is_local_folder_provider_cached(&manager_a, "local", None));
+        assert!(is_local_folder_provider_cached(&manager_b, "local", None));
+        assert_eq!(
+            is_local_folder_provider_cached(&manager_a, "local", None),
+            is_local_folder_provider(&db_a, "local", None)
+        );
+        assert_eq!(
+            is_local_folder_provider_cached(&manager_b, "local", None),
+            is_local_folder_provider(&db_b, "local", None)
+        );
+    }
+
+    #[test]
+    fn local_folder_cache_matches_direct_read_for_duplicate_provider_ids() {
+        use crate::plugins::types::ProviderRiskManifest;
+
+        let root = tempfile::tempdir().unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let manager = crate::plugins::PluginManager::new(db.clone(), root.path().join("app-data"));
+
+        // Record order matters when no plugin spec is given: the first record
+        // that declares the provider owns it, even when a later record sets
+        // localFolder. Record A declares "shared" only through provider_risks.
+        let mut record_a =
+            local_folder_test_record("plugin-a", "magpie-plugin-a", 0, &["shared"], &[]);
+        record_a.provider_risks.insert(
+            "shared".to_string(),
+            ProviderRiskManifest { note: None },
+        );
+        let record_b =
+            local_folder_test_record("plugin-b", "magpie-plugin-b", 1, &["shared"], &["shared"]);
+        store::upsert_installed_plugin(&db, &record_a).unwrap();
+        store::upsert_installed_plugin(&db, &record_b).unwrap();
+
+        for (provider_id, plugin_spec) in [
+            ("shared", None),
+            ("shared", Some("magpie-plugin-a")),
+            ("shared", Some("magpie-plugin-b")),
+            ("shared", Some("missing-plugin")),
+            ("other", None),
+        ] {
+            let direct = is_local_folder_provider(&db, provider_id, plugin_spec);
+            let cached = is_local_folder_provider_cached(&manager, provider_id, plugin_spec);
+            assert_eq!(
+                cached, direct,
+                "cached mismatch for provider={provider_id:?} spec={plugin_spec:?}"
+            );
+        }
+        assert!(!is_local_folder_provider_cached(&manager, "shared", None));
+        assert!(!is_local_folder_provider_cached(
+            &manager,
+            "shared",
+            Some("magpie-plugin-a")
+        ));
+        assert!(is_local_folder_provider_cached(
+            &manager,
+            "shared",
+            Some("magpie-plugin-b")
+        ));
+
+        // Removing the first owner promotes the second record to owner: the
+        // provider id now matches the localFolder declaration.
+        assert!(store::delete_installed_plugin(&db, "plugin-a").unwrap());
+        assert_eq!(
+            is_local_folder_provider_cached(&manager, "shared", None),
+            is_local_folder_provider(&db, "shared", None)
+        );
+        assert!(is_local_folder_provider_cached(
+            &manager,
+            "shared",
+            None
+        ));
+
+        // Reinstalling a record that declares the provider in its providers
+        // list without localFolder restores the earlier false result, and a
+        // disabled localFolder record still matches the direct read.
+        let record_c =
+            local_folder_test_record("plugin-c", "magpie-plugin-c", 0, &["shared"], &[]);
+        store::upsert_installed_plugin(&db, &record_c).unwrap();
+        assert_eq!(
+            is_local_folder_provider_cached(&manager, "shared", None),
+            is_local_folder_provider(&db, "shared", None)
+        );
+        assert!(!is_local_folder_provider_cached(&manager, "shared", None));
+
+        store::delete_installed_plugin(&db, "plugin-c").unwrap();
+        let mut disabled_b =
+            local_folder_test_record("plugin-b", "magpie-plugin-b", 1, &["shared"], &["shared"]);
+        disabled_b.enabled = false;
+        store::upsert_installed_plugin(&db, &disabled_b).unwrap();
+        assert_eq!(
+            is_local_folder_provider_cached(&manager, "shared", None),
+            is_local_folder_provider(&db, "shared", None)
+        );
+        assert!(is_local_folder_provider_cached(&manager, "shared", None));
     }
 
     #[test]

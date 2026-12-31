@@ -58,3 +58,19 @@ test('installed view imports UI through the shared gateway and never imports ant
   assert.equal(/from ['"]antd['"]/.test(installedSource), false);
   assert.match(installedSource, /import \{ App, Checkbox, Dropdown, Modal, Spin, Tooltip \} from '@\/ui';/);
 });
+
+test('installed view skips listPluginTools when no enabled host plugin exists', () => {
+  assert.match(
+    installedSource,
+    /const hasEnabledHostPlugin = React\.useMemo\(\s*\(\) => plugins\.some\(\(plugin\) => \(\s*plugin\.enabled\s*&& \(\s*plugin\.hasProviderEntry\s*\|\| Boolean\(plugin\.contributions\?\.hasHooks\)\s*\|\| \(plugin\.tasks \?\? \[\]\)\.some\(\(task\) => task\.runner === 'host'\)\s*\)\s*\)\),\s*\[plugins\],\s*\);/,
+  );
+  assert.match(
+    installedSource,
+    /React\.useEffect\(\(\) => \{\s*if \(loading\) \{\s*return;\s*\}\s*if \(!hasEnabledHostPlugin\) \{\s*setToolsSummary\(null\);\s*return;\s*\}\s*let cancelled = false;\s*void fetchToolsSummary\(\)\.then\(\(summary\) => \{\s*if \(!cancelled\) \{\s*setToolsSummary\(summary\);/,
+  );
+  const guardIndex = installedSource.indexOf('if (!hasEnabledHostPlugin)');
+  const effectToolsCallIndex = installedSource.indexOf('void fetchToolsSummary().then(');
+  assert.ok(guardIndex > 0);
+  assert.ok(effectToolsCallIndex > guardIndex);
+  assert.equal(/void loadTools\(\)/.test(installedSource), false);
+});

@@ -4559,7 +4559,7 @@ async fn route_video_task_request(
         }
     };
     if !gateway_bridge::is_direct_local_caller(options.peer_ip, &request.headers)
-        && gateway_bridge::is_local_folder_provider(db, &row.id, Some(&row.spec))
+        && gateway_bridge::is_local_folder_provider_cached(manager, &row.id, Some(&row.spec))
     {
         return plugin_failure_response(
             route,
@@ -4838,7 +4838,7 @@ pub(super) async fn route_plugin_non_chat_request(
             }
         };
         if !gateway_bridge::is_direct_local_caller(options.peer_ip, &request.headers)
-            && gateway_bridge::is_local_folder_provider(db, &row.id, Some(&row.spec))
+            && gateway_bridge::is_local_folder_provider_cached(manager, &row.id, Some(&row.spec))
         {
             return plugin_failure_response(
                 route,
@@ -5510,8 +5510,8 @@ async fn forward_non_chat_model_router(
         };
         if let NonChatEndpoint::Plugin(plugin_endpoint) = &endpoint {
             if !direct_local_caller
-                && gateway_bridge::is_local_folder_provider(
-                    db,
+                && gateway_bridge::is_local_folder_provider_cached(
+                    manager,
                     &plugin_endpoint.target.provider_id,
                     Some(&plugin_endpoint.target.plugin_spec),
                 )

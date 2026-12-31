@@ -495,10 +495,19 @@ fn list_installed_with_builtin_agents(
 pub fn plugins_list_installed(
     manager: State<'_, PluginManagerState>,
 ) -> Result<Vec<InstalledPluginRecord>, String> {
-    let installed = installer::refresh_installed_plugins(manager.db(), manager.paths())?;
+    let installed = installer::refresh_installed_plugins_cached(manager.db(), manager.paths())?;
     // The manifest refresh may have added or removed `magpie.hooks`, and the
-    // gateway reads the cached flag on every request.
-    manager.host().refresh_gateway_hooks_flag();
+    // gateway reads the cached flag on every request. The refresh already read
+    // every record, so only re-read SQLite when the records disagree with the
+    // cached flag instead of querying the installed table on every poll.
+    let hooks_enabled = installed.iter().any(|record| {
+        record.enabled
+            && record.contributions.has_hooks
+            && !record.contributions.hooks_entry.trim().is_empty()
+    });
+    if manager.host().has_enabled_gateway_hooks() != hooks_enabled {
+        manager.host().refresh_gateway_hooks_flag();
+    }
     list_installed_with_builtin_agents(manager.inner(), installed)
 }
 

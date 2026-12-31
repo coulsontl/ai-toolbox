@@ -9,7 +9,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, SystemTime};
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -4687,9 +4688,9 @@ fn finalize_installed_plugin(
         }
     }
     let market_index = if missing_market_metadata(&record) {
-        market::local_market_metadata(paths)
+        market::local_market_metadata_shared(paths)
     } else {
-        HashMap::new()
+        Arc::new(HashMap::new())
     };
     let market_key = record.package_name.clone();
     fill_missing_metadata(
@@ -4702,8 +4703,17 @@ fn finalize_installed_plugin(
 }
 
 /// Whether a record still lacks metadata the package itself does not declare.
+///
+/// Providers only exist on provider-capable packages; page, extension,
+/// middleware and agent packages have no provider list, so asking the local
+/// market cache for them would re-read the multi-megabyte catalog on every
+/// refresh for nothing.
 fn missing_market_metadata(record: &InstalledPluginRecord) -> bool {
-    record.providers.is_empty() || record.summary.is_empty() || record.icon.is_empty()
+    let expects_providers = record.has_provider_entry
+        || matches!(record.kind, PluginKind::Provider | PluginKind::Both);
+    (expects_providers && record.providers.is_empty())
+        || record.summary.is_empty()
+        || record.icon.is_empty()
 }
 
 /// Fill metadata a package.json does not declare.
@@ -4746,21 +4756,151 @@ fn fill_missing_metadata(
     }
 }
 
-/// Re-read every installed package and persist metadata changes. A package that
-/// is missing or broken keeps its last-known fields and gains `lastError`.
-pub fn refresh_installed_plugins(
+/// Cheap stat fingerprint of one installed package plus the market cache
+/// files it could consult. Matching this stamp lets the cached refresh return
+/// the stored record without re-materialising or re-inspecting the package.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct InstalledPackageRefreshStamp {
+    record_id: String,
+    record_updated_at: String,
+    source_type: String,
+    target_is_dir: bool,
+    target_len: u64,
+    target_mtime: Option<SystemTime>,
+    package_json_len: Option<u64>,
+    package_json_mtime: Option<SystemTime>,
+    market_fingerprint: Option<market::MarketCacheDirFingerprint>,
+}
+
+static INSTALLED_REFRESH_STAMPS: OnceLock<
+    Mutex<HashMap<PathBuf, InstalledPackageRefreshStamp>>,
+> = OnceLock::new();
+
+fn installed_refresh_stamps() -> &'static Mutex<HashMap<PathBuf, InstalledPackageRefreshStamp>> {
+    INSTALLED_REFRESH_STAMPS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Drop every cached installed-package refresh stamp. Called after a backup
+/// restore replaces the database and files out from under the process.
+pub fn clear_installed_refresh_cache() {
+    if let Some(stamps) = INSTALLED_REFRESH_STAMPS.get() {
+        stamps
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+    }
+}
+
+fn installed_refresh_cache_key(target: &Path) -> PathBuf {
+    fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf())
+}
+
+#[cfg(test)]
+pub(crate) fn installed_refresh_cache_contains(target: &Path) -> bool {
+    installed_refresh_stamps()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains_key(&installed_refresh_cache_key(target))
+}
+
+fn installed_refresh_stamp(
+    record: &InstalledPluginRecord,
+    target: &Path,
+    paths: &PluginPaths,
+) -> Option<InstalledPackageRefreshStamp> {
+    let target_metadata = fs::metadata(target).ok()?;
+    let target_is_dir = target_metadata.is_dir();
+    let (package_json_len, package_json_mtime) = if target_is_dir {
+        match fs::metadata(target.join("package.json")) {
+            Ok(metadata) => (Some(metadata.len()), metadata.modified().ok()),
+            Err(_) => (None, None),
+        }
+    } else {
+        (None, None)
+    };
+    let market_fingerprint = if missing_market_metadata(record) {
+        Some(market::local_market_metadata_fingerprint(paths))
+    } else {
+        None
+    };
+    Some(InstalledPackageRefreshStamp {
+        record_id: record.id.clone(),
+        record_updated_at: record.updated_at.clone(),
+        source_type: record.source_type.clone(),
+        target_is_dir,
+        target_len: target_metadata.len(),
+        target_mtime: target_metadata.modified().ok(),
+        package_json_len,
+        package_json_mtime,
+        market_fingerprint,
+    })
+}
+
+fn installed_refresh_stamp_matches(
+    cache_key: &Path,
+    stamp: &InstalledPackageRefreshStamp,
+) -> bool {
+    let stamps = installed_refresh_stamps()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    stamps
+        .get(cache_key)
+        .is_some_and(|cached| cached == stamp)
+}
+
+fn store_installed_refresh_stamp(
+    cache_key: &Path,
+    record: &InstalledPluginRecord,
+    target: &Path,
+    paths: &PluginPaths,
+) {
+    // Compute stat + market fingerprint before taking the global cache lock so
+    // filesystem IO never blocks concurrent `plugins_list_installed` readers.
+    let stamp = installed_refresh_stamp(record, target, paths);
+    let mut stamps = installed_refresh_stamps()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(stamp) = stamp {
+        if stamps.len() >= 256 && !stamps.contains_key(cache_key) {
+            stamps.clear();
+        }
+        stamps.insert(cache_key.to_path_buf(), stamp);
+    } else {
+        stamps.remove(cache_key);
+    }
+}
+
+fn remove_installed_refresh_stamp(cache_key: &Path) {
+    installed_refresh_stamps()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(cache_key);
+}
+
+fn refresh_installed_plugins_inner(
     db: &SqliteDbState,
     paths: &PluginPaths,
+    use_cache: bool,
 ) -> Result<Vec<InstalledPluginRecord>, String> {
     let records = store::list_installed_plugins(db)?;
     // Only touch the local market caches when some record actually needs them.
     let market_index = if records.iter().any(missing_market_metadata) {
-        market::local_market_metadata(paths)
+        market::local_market_metadata_shared(paths)
     } else {
-        HashMap::new()
+        Arc::new(HashMap::new())
     };
     let mut refreshed = Vec::with_capacity(records.len());
     for record in records {
+        let target = target_path(paths, &record);
+        let cache_key = installed_refresh_cache_key(&target);
+        if use_cache && record.last_error.is_none() {
+            if let Some(stamp) = installed_refresh_stamp(&record, &target, paths) {
+                if installed_refresh_stamp_matches(&cache_key, &stamp) {
+                    refreshed.push(record);
+                    continue;
+                }
+            }
+        }
         if record.source_type == "builtin" {
             if let Some(def) = super::builtin_plugins::find_builtin_plugin(&record.spec)
                 .or_else(|| super::builtin_plugins::find_builtin_plugin(&record.id))
@@ -4770,7 +4910,6 @@ pub fn refresh_installed_plugins(
                 }
             }
         }
-        let target = target_path(paths, &record);
         let updated = match inspect_installed_package(&target) {
             Ok(inspection) => {
                 let mut updated = InstalledPluginRecord {
@@ -4818,13 +4957,42 @@ pub fn refresh_installed_plugins(
                 ..record.clone()
             },
         };
-        if updated == record {
-            refreshed.push(record);
+        let saved = if updated == record {
+            record
         } else {
-            refreshed.push(store::upsert_installed_plugin(db, &updated)?);
+            store::upsert_installed_plugin(db, &updated)?
+        };
+        if saved.last_error.is_none() {
+            store_installed_refresh_stamp(&cache_key, &saved, &target, paths);
+        } else {
+            remove_installed_refresh_stamp(&cache_key);
         }
+        refreshed.push(saved);
     }
     Ok(refreshed)
+}
+
+/// Re-read every installed package and persist metadata changes. A package that
+/// is missing or broken keeps its last-known fields and gains `lastError`.
+///
+/// Always re-inspects every package; list polling uses
+/// [`refresh_installed_plugins_cached`] instead.
+pub fn refresh_installed_plugins(
+    db: &SqliteDbState,
+    paths: &PluginPaths,
+) -> Result<Vec<InstalledPluginRecord>, String> {
+    refresh_installed_plugins_inner(db, paths, false)
+}
+
+/// Like [`refresh_installed_plugins`], but an installed package whose target
+/// directory, `package.json` (and, while metadata is still missing, the market
+/// cache files) is unchanged since the last successful refresh is returned from
+/// the database without re-materialising or re-inspecting it.
+pub fn refresh_installed_plugins_cached(
+    db: &SqliteDbState,
+    paths: &PluginPaths,
+) -> Result<Vec<InstalledPluginRecord>, String> {
+    refresh_installed_plugins_inner(db, paths, true)
 }
 
 /// The record of a plugin whose database row has already been deleted, so the
@@ -7411,6 +7579,125 @@ mod tests {
             refreshed[0].summary.get("en").map(String::as_str),
             Some("Cached summary")
         );
+    }
+
+    #[test]
+    fn missing_market_metadata_only_checks_providers_for_provider_plugins() {
+        let page = InstalledPluginRecord {
+            kind: PluginKind::Page,
+            summary: BTreeMap::from([("en".to_string(), "Page".to_string())]),
+            icon: "page-icon".to_string(),
+            ..InstalledPluginRecord::default()
+        };
+        assert!(!missing_market_metadata(&page));
+
+        let page_without_summary = InstalledPluginRecord {
+            kind: PluginKind::Page,
+            icon: "page-icon".to_string(),
+            ..InstalledPluginRecord::default()
+        };
+        assert!(missing_market_metadata(&page_without_summary));
+
+        let provider_without_providers = InstalledPluginRecord {
+            kind: PluginKind::Provider,
+            summary: BTreeMap::from([("en".to_string(), "Provider".to_string())]),
+            icon: "provider-icon".to_string(),
+            ..InstalledPluginRecord::default()
+        };
+        assert!(missing_market_metadata(&provider_without_providers));
+
+        let provider_entry_without_providers = InstalledPluginRecord {
+            kind: PluginKind::Unknown,
+            has_provider_entry: true,
+            summary: BTreeMap::from([("en".to_string(), "Provider".to_string())]),
+            icon: "provider-icon".to_string(),
+            ..InstalledPluginRecord::default()
+        };
+        assert!(missing_market_metadata(&provider_entry_without_providers));
+    }
+
+    #[test]
+    fn cached_refresh_reuses_unchanged_packages_and_detects_edits() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(root.path());
+        let plugin = paths.root().join("cached-page");
+        write_package(
+            &plugin,
+            r#"{"name":"cached-page","version":"1.0.0","description":"First summary","magpie":{"page":{"file":"index.html"},"icon":"page-icon"}}"#,
+        );
+        write_page(&plugin, "index.html", "<html></html>");
+
+        store::upsert_installed_plugin(
+            &db,
+            &InstalledPluginRecord {
+                id: "cached-page".to_string(),
+                spec: plugin.to_string_lossy().to_string(),
+                package_name: "cached-page".to_string(),
+                source_type: "local".to_string(),
+                local_path: plugin.to_string_lossy().to_string(),
+                enabled: true,
+                ..InstalledPluginRecord::default()
+            },
+        )
+        .unwrap();
+
+        let first = refresh_installed_plugins_cached(&db, &paths).unwrap();
+        assert_eq!(first[0].kind, PluginKind::Page);
+        assert_eq!(first[0].version, "1.0.0");
+        assert_eq!(
+            first[0].summary.get("en").map(String::as_str),
+            Some("First summary")
+        );
+        let cache_key = installed_refresh_cache_key(&plugin);
+        assert!(installed_refresh_stamps()
+            .lock()
+            .unwrap()
+            .contains_key(&cache_key));
+
+        let second = refresh_installed_plugins_cached(&db, &paths).unwrap();
+        assert_eq!(second, first);
+
+        // A content change with a different length invalidates the stamp.
+        write_package(
+            &plugin,
+            r#"{"name":"cached-page","version":"1.0.1","description":"Updated summary with more text","magpie":{"page":{"file":"index.html"},"icon":"page-icon"}}"#,
+        );
+        let third = refresh_installed_plugins_cached(&db, &paths).unwrap();
+        assert_eq!(third[0].version, "1.0.1");
+        assert_eq!(
+            third[0].summary.get("en").map(String::as_str),
+            Some("Updated summary with more text")
+        );
+
+        // A broken package records the error and drops its stamp so the next
+        // call always retries.
+        write_package(&plugin, r#"{"name":"cached-page", broken"#);
+        let broken = refresh_installed_plugins_cached(&db, &paths).unwrap();
+        assert!(broken[0].last_error.is_some());
+        assert!(!installed_refresh_stamps()
+            .lock()
+            .unwrap()
+            .contains_key(&cache_key));
+
+        write_package(
+            &plugin,
+            r#"{"name":"cached-page","version":"1.0.1","description":"Updated summary with more text","magpie":{"page":{"file":"index.html"},"icon":"page-icon"}}"#,
+        );
+        let recovered = refresh_installed_plugins_cached(&db, &paths).unwrap();
+        assert!(recovered[0].last_error.is_none());
+        assert!(installed_refresh_stamps()
+            .lock()
+            .unwrap()
+            .contains_key(&cache_key));
+
+        clear_installed_refresh_cache();
+        assert!(!installed_refresh_stamps()
+            .lock()
+            .unwrap()
+            .contains_key(&cache_key));
+        let after_clear = refresh_installed_plugins_cached(&db, &paths).unwrap();
+        assert_eq!(after_clear, recovered);
     }
 
     #[test]

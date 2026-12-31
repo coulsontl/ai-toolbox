@@ -349,6 +349,9 @@ impl PluginManager {
         // A backup restore overwrites plugin rows directly; force the next
         // request to reload rate limit configs from the restored database.
         channel_rate_limit::bump_rate_limit_config_generation();
+        gateway_bridge::bump_installed_plugins_generation();
+        self.agents.reset_antigravity_migration();
+        installer::clear_installed_refresh_cache();
         self.sync_model_router_root_compat();
         self.host.stop_for_restore().await;
     }
@@ -796,8 +799,48 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let db = SqliteDbState::in_memory_for_test().unwrap();
         let manager = PluginManager::new(db, temp.path().join("app-data"));
+        let plugin = temp.path().join("restore-plugin");
+        std::fs::create_dir_all(&plugin).unwrap();
+        std::fs::write(
+            plugin.join("package.json"),
+            r#"{"name":"restore-plugin","version":"1.0.0","description":"Restore test"}"#,
+        )
+        .unwrap();
+        store::upsert_installed_plugin(
+            manager.db(),
+            &types::InstalledPluginRecord {
+                id: "restore-plugin".to_string(),
+                spec: plugin.to_string_lossy().to_string(),
+                package_name: "restore-plugin".to_string(),
+                source_type: "local".to_string(),
+                local_path: plugin.to_string_lossy().to_string(),
+                enabled: true,
+                ..types::InstalledPluginRecord::default()
+            },
+        )
+        .unwrap();
+        installer::refresh_installed_plugins_cached(manager.db(), manager.paths()).unwrap();
+        assert!(installer::installed_refresh_cache_contains(&plugin));
+        manager
+            .agents()
+            .ensure_antigravity_migrated(manager.db(), manager.paths());
+        assert!(manager.agents().antigravity_migration_completed());
+
         let before = channel_rate_limit::rate_limit_config_generation();
+        let installed_plugins_before = gateway_bridge::installed_plugins_generation();
         manager.stop_runtimes_for_restore().await;
         assert!(channel_rate_limit::rate_limit_config_generation() > before);
+        assert!(
+            gateway_bridge::installed_plugins_generation() > installed_plugins_before,
+            "restore must invalidate cached installed plugin metadata"
+        );
+        assert!(
+            !installer::installed_refresh_cache_contains(&plugin),
+            "restore must clear cached installed-package stamps"
+        );
+        assert!(
+            !manager.agents().antigravity_migration_completed(),
+            "restore must let the next agent command re-run the migration"
+        );
     }
 }

@@ -220,6 +220,7 @@ const PluginsPage: React.FC = () => {
   const pendingNewTaskSeqRef = React.useRef(0);
   const pageSortRequestSeqRef = React.useRef(0);
   const toolBadgeSeqRef = React.useRef(0);
+  const slotRefreshSeqRef = React.useRef(0);
   const prefetchTimerRef = React.useRef<number | null>(null);
   const providerMutationGenRef = React.useRef(0);
   const visitedTabsRef = React.useRef<Set<PluginsPageTab>>(visitedTabs);
@@ -294,98 +295,26 @@ const PluginsPage: React.FC = () => {
     );
   }, []);
 
-  const scheduleProviderPrefetch = React.useCallback((pluginsSnapshot: InstalledPluginRecord[]) => {
-    clearProviderPrefetchTimer();
-    const hasProviderPlugins = pluginsSnapshot.some(
-      (plugin) => plugin.enabled && plugin.hasProviderEntry,
-    );
-    if (!hasProviderPlugins) {
-      return;
-    }
-    const visited = visitedTabsRef.current;
-    if (!visited.has('accounts') && !visited.has('routes') && !visited.has('api-keys')) {
-      return;
-    }
-    const mutationGeneration = providerMutationGenRef.current;
-    const timer = window.setTimeout(() => {
-      prefetchTimerRef.current = null;
-      // Reuse an in-flight probe when an active tab already started one, or
-      // prime the 30s cache for keep-alive tabs so the next activation is
-      // instant. Never bump `refreshKey` here: that would re-trigger active
-      // consumer loads and could oscillate with this timer.
-      void loadPluginProvidersShared(false)
-        .then(() => {
-          if (providerMutationGenRef.current !== mutationGeneration) {
-            return;
-          }
-          setProvidersPrefetchedSeq((current) => current + 1);
-        })
-        .catch(() => undefined);
-    }, PROVIDER_PREFETCH_DEBOUNCE_MS);
-    prefetchTimerRef.current = timer;
-  }, [clearProviderPrefetchTimer]);
-
-  const executeSharedRefresh = React.useCallback(async (options: SharedRefreshOptions): Promise<boolean> => {
-    // Cache invalidation happens synchronously at `refreshSharedData` entry so
-    // queued trailing runs never clear a fresh provider cache written by a
-    // caller such as `refreshAfterSignIn()` in the meantime.
-    // Actions, panels and the sidebar counts are a separate, silent group: a
-    // backend that does not answer those commands yet must not raise the
-    // page-level load error. Provider rows stay lazy inside the accounts and
-    // model-routes views so opening the installed tab never starts Bun.
-    const [results, slotResults] = await Promise.all([
-      Promise.allSettled([
-        listInstalledPlugins(),
-        listPluginAccounts(),
-        getPluginMiddlewareStates(),
-        getPluginBunStatus(),
-        getPluginSettings(),
-        listPluginPages(),
-      ]),
-      Promise.allSettled([
-        listPluginActions(),
-        listPluginPanels(),
-        listPluginModelRoutes(),
-        listCustomChannels(),
-        listPersonas(),
-        listPluginTasks(),
-        listPluginApiKeys(),
-      ]),
+  // Actions, panels and the sidebar counts are a separate, silent group: a
+  // backend that does not answer those commands yet must not raise the
+  // page-level load error. They run in the background so the core installed
+  // list never waits on slower slot commands (for example `listPluginApiKeys`).
+  const refreshSidebarSlots = React.useCallback(async (
+    options: Pick<SharedRefreshOptions, 'silent'>,
+  ): Promise<void> => {
+    const seq = slotRefreshSeqRef.current + 1;
+    slotRefreshSeqRef.current = seq;
+    const slotResults = await Promise.allSettled([
+      listPluginActions(),
+      listPluginPanels(),
+      listPluginModelRoutes(),
+      listCustomChannels(),
+      listPersonas(),
+      listPluginTasks(),
+      listPluginApiKeys(),
     ]);
-    const [
-      installedResult,
-      accountsResult,
-      middlewareResult,
-      bunResult,
-      settingsResult,
-      pagesResult,
-    ] = results;
-
-    let nextInstalledPlugins: InstalledPluginRecord[] | null = null;
-    if (installedResult.status === 'fulfilled') {
-      nextInstalledPlugins = installedResult.value;
-      setInstalledPlugins(nextInstalledPlugins);
-      setInstalledPluginsLoaded(true);
-    }
-    if (accountsResult.status === 'fulfilled') {
-      setAccounts(accountsResult.value);
-    }
-    if (middlewareResult.status === 'fulfilled') {
-      setMiddlewareStates(middlewareResult.value);
-    }
-    if (bunResult.status === 'fulfilled') {
-      setBunStatus(bunResult.value);
-    }
-    if (settingsResult.status === 'fulfilled') {
-      setPluginSettings(settingsResult.value);
-    }
-    if (pagesResult.status === 'fulfilled') {
-      setRegisteredPages(pagesResult.value);
-      setPagesError(null);
-    } else if (!options.silent) {
-      // Keep the last known pages so a transient failure doesn't tear down
-      // frames the reader still has open.
-      setPagesError(formatPluginError(pagesResult.reason));
+    if (seq !== slotRefreshSeqRef.current) {
+      return;
     }
     if (slotResults[0].status === 'fulfilled') {
       setPluginActions(slotResults[0].value);
@@ -429,7 +358,90 @@ const PluginsPage: React.FC = () => {
     } else if (!options.silent) {
       setApiKeysCount(0);
     }
+  }, []);
 
+  const scheduleProviderPrefetch = React.useCallback((pluginsSnapshot: InstalledPluginRecord[]) => {
+    clearProviderPrefetchTimer();
+    const hasProviderPlugins = pluginsSnapshot.some(
+      (plugin) => plugin.enabled && plugin.hasProviderEntry,
+    );
+    if (!hasProviderPlugins) {
+      return;
+    }
+    const visited = visitedTabsRef.current;
+    if (!visited.has('accounts') && !visited.has('routes') && !visited.has('api-keys')) {
+      return;
+    }
+    const mutationGeneration = providerMutationGenRef.current;
+    const timer = window.setTimeout(() => {
+      prefetchTimerRef.current = null;
+      // Reuse an in-flight probe when an active tab already started one, or
+      // prime the 30s cache for keep-alive tabs so the next activation is
+      // instant. Never bump `refreshKey` here: that would re-trigger active
+      // consumer loads and could oscillate with this timer.
+      void loadPluginProvidersShared(false)
+        .then(() => {
+          if (providerMutationGenRef.current !== mutationGeneration) {
+            return;
+          }
+          setProvidersPrefetchedSeq((current) => current + 1);
+        })
+        .catch(() => undefined);
+    }, PROVIDER_PREFETCH_DEBOUNCE_MS);
+    prefetchTimerRef.current = timer;
+  }, [clearProviderPrefetchTimer]);
+
+  const executeSharedRefresh = React.useCallback(async (options: SharedRefreshOptions): Promise<boolean> => {
+    // Cache invalidation happens synchronously at `refreshSharedData` entry so
+    // queued trailing runs never clear a fresh provider cache written by a
+    // caller such as `refreshAfterSignIn()` in the meantime.
+    // Actions, panels and the sidebar counts are a separate, silent group: a
+    // backend that does not answer those commands yet must not raise the
+    // page-level load error. Provider rows stay lazy inside the accounts and
+    // model-routes views so opening the installed tab never starts Bun.
+    const results = await Promise.allSettled([
+      listInstalledPlugins(),
+      listPluginAccounts(),
+      getPluginMiddlewareStates(),
+      getPluginBunStatus(),
+      getPluginSettings(),
+      listPluginPages(),
+    ]);
+    const [
+      installedResult,
+      accountsResult,
+      middlewareResult,
+      bunResult,
+      settingsResult,
+      pagesResult,
+    ] = results;
+
+    let nextInstalledPlugins: InstalledPluginRecord[] | null = null;
+    if (installedResult.status === 'fulfilled') {
+      nextInstalledPlugins = installedResult.value;
+      setInstalledPlugins(nextInstalledPlugins);
+      setInstalledPluginsLoaded(true);
+    }
+    if (accountsResult.status === 'fulfilled') {
+      setAccounts(accountsResult.value);
+    }
+    if (middlewareResult.status === 'fulfilled') {
+      setMiddlewareStates(middlewareResult.value);
+    }
+    if (bunResult.status === 'fulfilled') {
+      setBunStatus(bunResult.value);
+    }
+    if (settingsResult.status === 'fulfilled') {
+      setPluginSettings(settingsResult.value);
+    }
+    if (pagesResult.status === 'fulfilled') {
+      setRegisteredPages(pagesResult.value);
+      setPagesError(null);
+    } else if (!options.silent) {
+      // Keep the last known pages so a transient failure doesn't tear down
+      // frames the reader still has open.
+      setPagesError(formatPluginError(pagesResult.reason));
+    }
     if (!options.silent) {
       const firstFailure = results.find(
         (result): result is PromiseRejectedResult => result.status === 'rejected',
@@ -440,6 +452,10 @@ const PluginsPage: React.FC = () => {
     if (nextInstalledPlugins) {
       void refreshToolBadgeCounts(nextInstalledPlugins);
     }
+    // Fire the slower slot group only after the six core commands settle, so
+    // it never takes the first wave of browser connections or SQLite locks
+    // away from `listInstalledPlugins()` and friends.
+    void refreshSidebarSlots(options);
     if (options.bumpRefreshKey) {
       // Keep-alive views reload from this counter when they become visible.
       // Without it a provider installed or enabled elsewhere stays missing
@@ -453,7 +469,7 @@ const PluginsPage: React.FC = () => {
       scheduleProviderPrefetch(nextInstalledPlugins);
     }
     return !results.some((result) => result.status === 'rejected');
-  }, [refreshToolBadgeCounts, scheduleProviderPrefetch]);
+  }, [refreshSidebarSlots, refreshToolBadgeCounts, scheduleProviderPrefetch]);
 
   const runSharedRefresh = React.useMemo(
     () => createCoalescedAsyncRunner<SharedRefreshOptions, boolean>(

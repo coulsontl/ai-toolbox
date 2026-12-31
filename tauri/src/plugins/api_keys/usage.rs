@@ -149,6 +149,12 @@ pub(crate) fn format_cost(value: Decimal) -> String {
     format!("{:.6}", value.round_dp(6))
 }
 
+/// Summary for a key with no usage rows: zero counters and the same formatted
+/// zero cost [`api_key_usage_summary`] returns.
+pub fn empty_api_key_usage_summary() -> PluginApiKeyUsageSummary {
+    Accumulator::default().summary(None)
+}
+
 fn local_midnight_seconds(date: NaiveDate) -> i64 {
     let mut naive = date
         .and_hms_opt(0, 0, 0)
@@ -448,6 +454,165 @@ pub fn api_key_usage_summary(
         );
         let accumulator = merged.remove("").unwrap_or_default();
         Ok(accumulator.summary(last_used_at(conn, api_key_id, &bounds)?))
+    })
+}
+
+#[derive(Default)]
+struct BatchUsageEntry {
+    total: Accumulator,
+    detail_last_used_at: Option<i64>,
+    rollup_last_used_at: Option<String>,
+}
+
+/// All-time summaries for every key that has usage rows, grouped in two
+/// queries (one for `proxy_request_logs`, one for `usage_daily_rollups`).
+///
+/// The list view uses this instead of calling [`api_key_usage_summary`] once
+/// per key. Counts, `Decimal` cost sums and the `last_used_at` precedence
+/// (detail timestamp first, rollup date otherwise) match that single-key
+/// function exactly.
+pub fn api_key_usage_summaries_batch(
+    db: &SqliteDbState,
+) -> Result<HashMap<String, PluginApiKeyUsageSummary>, String> {
+    db.with_conn(|conn| {
+        let mut entries: HashMap<String, BatchUsageEntry> = HashMap::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT l.api_key_id,
+                            COALESCE(SUM(COALESCE(l.usage_request_count, 0)), 0),
+                            COALESCE(SUM(CASE WHEN (l.stream_outcome = 'completed'
+                                                  OR (l.stream_outcome IS NULL
+                                                      AND l.status_code >= 200 AND l.status_code < 400))
+                                              THEN l.usage_request_count ELSE 0 END), 0),
+                            COALESCE(SUM(l.input_tokens), 0),
+                            COALESCE(SUM(l.output_tokens), 0),
+                            COALESCE(SUM(l.cache_read_tokens), 0),
+                            COALESCE(SUM(l.cache_creation_tokens), 0),
+                            COALESCE(GROUP_CONCAT(COALESCE(l.total_cost_usd, '0'), '|'), ''),
+                            MAX(l.created_at)
+                     FROM proxy_request_logs l
+                     WHERE l.api_key_id IS NOT NULL
+                       AND l.api_key_id != ''
+                     GROUP BY l.api_key_id",
+                )
+                .map_err(|error| {
+                    format!("Failed to prepare API key usage batch query: {error}")
+                })?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, i64>(5)?,
+                        row.get::<_, i64>(6)?,
+                        row.get::<_, String>(7)?,
+                        row.get::<_, Option<i64>>(8)?,
+                    ))
+                })
+                .map_err(|error| format!("Failed to query API key usage batch: {error}"))?;
+            for row in rows {
+                let (
+                    api_key_id,
+                    requests,
+                    successes,
+                    input,
+                    output,
+                    cache_read,
+                    cache_creation,
+                    costs,
+                    detail_last_used_at,
+                ) = row
+                    .map_err(|error| format!("Failed to read API key usage batch row: {error}"))?;
+                let entry = entries.entry(api_key_id).or_default();
+                entry.total.add(
+                    requests.max(0) as u64,
+                    successes.max(0) as u64,
+                    input.max(0) as u64,
+                    output.max(0) as u64,
+                    cache_read.max(0) as u64,
+                    cache_creation.max(0) as u64,
+                    &costs,
+                );
+                entry.detail_last_used_at = detail_last_used_at;
+            }
+        }
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT r.api_key_id,
+                            COALESCE(SUM(r.request_count), 0),
+                            COALESCE(SUM(r.success_count), 0),
+                            COALESCE(SUM(r.input_tokens), 0),
+                            COALESCE(SUM(r.output_tokens), 0),
+                            COALESCE(SUM(r.cache_read_tokens), 0),
+                            COALESCE(SUM(r.cache_creation_tokens), 0),
+                            COALESCE(GROUP_CONCAT(COALESCE(r.total_cost_usd, '0'), '|'), ''),
+                            MAX(r.date)
+                     FROM usage_daily_rollups r
+                     WHERE r.api_key_id != ''
+                     GROUP BY r.api_key_id",
+                )
+                .map_err(|error| {
+                    format!("Failed to prepare API key rollup batch query: {error}")
+                })?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, i64>(5)?,
+                        row.get::<_, i64>(6)?,
+                        row.get::<_, String>(7)?,
+                        row.get::<_, Option<String>>(8)?,
+                    ))
+                })
+                .map_err(|error| format!("Failed to query API key rollup batch: {error}"))?;
+            for row in rows {
+                let (
+                    api_key_id,
+                    requests,
+                    successes,
+                    input,
+                    output,
+                    cache_read,
+                    cache_creation,
+                    costs,
+                    rollup_last_used_at,
+                ) = row
+                    .map_err(|error| format!("Failed to read API key rollup batch row: {error}"))?;
+                let entry = entries.entry(api_key_id).or_default();
+                entry.total.add(
+                    requests.max(0) as u64,
+                    successes.max(0) as u64,
+                    input.max(0) as u64,
+                    output.max(0) as u64,
+                    cache_read.max(0) as u64,
+                    cache_creation.max(0) as u64,
+                    &costs,
+                );
+                entry.rollup_last_used_at = rollup_last_used_at;
+            }
+        }
+        Ok(entries
+            .into_iter()
+            .map(|(api_key_id, entry)| {
+                let last_used_at = match entry.detail_last_used_at {
+                    Some(timestamp) => timestamp_to_rfc3339(timestamp),
+                    None => entry
+                        .rollup_last_used_at
+                        .as_deref()
+                        .and_then(date_to_rfc3339),
+                };
+                (api_key_id, entry.total.summary(last_used_at))
+            })
+            .collect())
     })
 }
 
@@ -755,6 +920,153 @@ mod tests {
         let summary = api_key_usage_summary(&db, "key-1").expect("summary");
         assert_eq!(summary.request_count, 7);
         assert_eq!(summary.total_cost_usd, "0.600000");
+    }
+
+    #[test]
+    fn batch_usage_summaries_match_single_key_summaries() {
+        let db = test_db();
+        let today = today_date();
+        let base = local_noon(today - Duration::days(2));
+        // Detail-only key with fractional cost precision.
+        insert_detail(
+            &db,
+            "detail-1",
+            "key-detail",
+            "provider-a",
+            "model-a",
+            base,
+            100,
+            20,
+            5,
+            3,
+            "0.123456",
+            200,
+        );
+        insert_detail(
+            &db,
+            "detail-2",
+            "key-detail",
+            "provider-a",
+            "model-a",
+            base + 60,
+            50,
+            10,
+            0,
+            0,
+            "0.000001",
+            500,
+        );
+        // Rollup-only key.
+        insert_rollup(
+            &db,
+            &(today - Duration::days(30)).format("%Y-%m-%d").to_string(),
+            "key-rollup",
+            "provider-a",
+            "model-a",
+            4,
+            400,
+            "1.250000",
+        );
+        insert_rollup(
+            &db,
+            &(today - Duration::days(20)).format("%Y-%m-%d").to_string(),
+            "key-rollup",
+            "provider-a",
+            "model-a",
+            3,
+            300,
+            "0.000003",
+        );
+        // Mixed key: detail and rollup rows merge; detail timestamp wins.
+        insert_detail(
+            &db,
+            "mixed-1",
+            "key-mixed",
+            "provider-a",
+            "model-a",
+            base,
+            10,
+            5,
+            1,
+            1,
+            "0.500000",
+            200,
+        );
+        insert_rollup(
+            &db,
+            &(today - Duration::days(1)).format("%Y-%m-%d").to_string(),
+            "key-mixed",
+            "provider-a",
+            "model-a",
+            2,
+            20,
+            "0.250000",
+        );
+        // Unattributed rows must never appear.
+        insert_detail(
+            &db,
+            "unattributed",
+            "",
+            "provider-a",
+            "model-a",
+            base,
+            999,
+            999,
+            0,
+            0,
+            "9.000000",
+            200,
+        );
+
+        let batch = api_key_usage_summaries_batch(&db).expect("batch summaries");
+        assert_eq!(batch.len(), 3);
+        assert!(!batch.contains_key("key-empty"));
+
+        for key_id in [
+            "key-detail",
+            "key-rollup",
+            "key-mixed",
+            "key-empty",
+            "missing-key",
+        ] {
+            let single = api_key_usage_summary(&db, key_id).expect("single summary");
+            match batch.get(key_id) {
+                Some(summary) => assert_eq!(summary, &single, "{key_id}"),
+                None => assert_eq!(
+                    single,
+                    empty_api_key_usage_summary(),
+                    "{key_id} has no usage rows"
+                ),
+            }
+        }
+
+        let detail = batch.get("key-detail").unwrap();
+        assert_eq!(detail.request_count, 4);
+        assert_eq!(detail.success_count, 4);
+        assert_eq!(detail.input_tokens, 150);
+        assert_eq!(detail.output_tokens, 30);
+        assert_eq!(detail.cache_read_tokens, 5);
+        assert_eq!(detail.cache_creation_tokens, 3);
+        assert_eq!(detail.total_tokens, 188);
+        assert_eq!(detail.total_cost_usd, "0.123457");
+        assert_eq!(detail.last_used_at, timestamp_to_rfc3339(base + 60));
+
+        let rollup = batch.get("key-rollup").unwrap();
+        assert_eq!(rollup.request_count, 7);
+        assert_eq!(rollup.input_tokens, 700);
+        assert_eq!(rollup.total_cost_usd, "1.250003");
+        assert_eq!(
+            rollup.last_used_at,
+            date_to_rfc3339(&(today - Duration::days(20)).format("%Y-%m-%d").to_string())
+        );
+
+        let mixed = batch.get("key-mixed").unwrap();
+        assert_eq!(mixed.request_count, 4);
+        assert_eq!(mixed.input_tokens, 30);
+        assert_eq!(mixed.output_tokens, 8);
+        assert_eq!(mixed.total_tokens, 40);
+        assert_eq!(mixed.total_cost_usd, "0.750000");
+        assert_eq!(mixed.last_used_at, timestamp_to_rfc3339(base));
     }
 
     #[test]

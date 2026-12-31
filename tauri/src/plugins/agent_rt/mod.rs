@@ -23,20 +23,16 @@ pub fn discovery_for_manager(
     // One-time (idempotent) upgrade of the pre-shared-scope Antigravity data.
     // A migration failure must not hide every agent, so it is logged and the
     // discovery continues from whatever is still readable.
-    if let Err(error) = store::migrate_antigravity_shared_scopes(
-        manager.db(),
-        &crate::coding::proxy_gateway::paths::ProxyGatewayPaths::new(
-            manager.paths().app_data_dir().to_path_buf(),
-        ),
-    ) {
-        log::warn!("failed to migrate Antigravity shared agent scopes: {error}");
-    }
+    manager
+        .agents()
+        .ensure_antigravity_migrated(manager.db(), manager.paths());
     manager.agents().discover(manager.db(), manager.paths())
 }
 
 use std::env;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
@@ -1054,6 +1050,7 @@ pub struct AgentLoadError {
 /// compiling any JavaScript.
 pub struct AgentRegistry {
     cache: Mutex<Option<AgentRegistryCache>>,
+    antigravity_migration_done: AtomicBool,
     #[cfg(test)]
     load_count: std::sync::atomic::AtomicU64,
 }
@@ -1093,6 +1090,7 @@ impl Default for AgentRegistry {
     fn default() -> Self {
         Self {
             cache: Mutex::new(None),
+            antigravity_migration_done: AtomicBool::new(false),
             #[cfg(test)]
             load_count: std::sync::atomic::AtomicU64::new(0),
         }
@@ -1100,6 +1098,40 @@ impl Default for AgentRegistry {
 }
 
 impl AgentRegistry {
+    /// Run the idempotent Antigravity shared-scope migration once per process
+    /// lifetime (per registry). A failure stays retryable on the next call.
+    pub fn ensure_antigravity_migrated(
+        &self,
+        db: &crate::db::SqliteDbState,
+        paths: &PluginPaths,
+    ) {
+        if self.antigravity_migration_done.load(Ordering::Acquire) {
+            return;
+        }
+        if let Err(error) = store::migrate_antigravity_shared_scopes(
+            db,
+            &crate::coding::proxy_gateway::paths::ProxyGatewayPaths::new(
+                paths.app_data_dir().to_path_buf(),
+            ),
+        ) {
+            log::warn!("failed to migrate Antigravity shared agent scopes: {error}");
+            return;
+        }
+        self.antigravity_migration_done.store(true, Ordering::Release);
+    }
+
+    /// Let the next discovery / agent command run the migration again, after a
+    /// backup restore replaces the database rows.
+    pub fn reset_antigravity_migration(&self) {
+        self.antigravity_migration_done
+            .store(false, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn antigravity_migration_completed(&self) -> bool {
+        self.antigravity_migration_done.load(Ordering::Acquire)
+    }
+
     /// Built-in plus installed marketplace agents, reusing the cached result
     /// when nothing relevant changed on disk.
     pub fn discover(
@@ -3681,6 +3713,24 @@ mod tests {
         std::fs::write(&entry, content).unwrap();
         let _ = registry.discover(&db, &paths).expect("discovery after entry change");
         assert_eq!(registry.load_count(), 3);
+    }
+
+    #[test]
+    fn antigravity_migration_flag_short_circuits_until_reset() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(temp.path().join("app-data"));
+        let db = crate::db::SqliteDbState::in_memory_for_test().unwrap();
+        let registry = AgentRegistry::default();
+
+        assert!(!registry.antigravity_migration_completed());
+        registry.ensure_antigravity_migrated(&db, &paths);
+        assert!(registry.antigravity_migration_completed());
+
+        registry.reset_antigravity_migration();
+        assert!(!registry.antigravity_migration_completed());
+
+        registry.ensure_antigravity_migrated(&db, &paths);
+        assert!(registry.antigravity_migration_completed());
     }
 
     #[test]

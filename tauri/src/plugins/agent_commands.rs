@@ -50,15 +50,9 @@ pub struct AgentProviderConnectivityInput {
 fn discover(manager: &PluginManagerState) -> Result<(Vec<AgentManifest>, Vec<AgentLoadError>), String> {
     // Idempotent upgrade of the pre-shared-scope Antigravity rows. Every agent
     // command funnels through here (provider, prompt, official-account and
-    // takeover entries), so the first command after an upgrade migrates the
-    // data before anything reads it.
-    if let Err(error) = store::migrate_antigravity_shared_scopes(
-        manager.db(),
-        &ProxyGatewayPaths::new(manager.paths().app_data_dir().to_path_buf()),
-    ) {
-        log::warn!("failed to migrate Antigravity shared agent scopes: {error}");
-    }
-    let discovery = manager.agents().discover(manager.db(), manager.paths())?;
+    // takeover entries), and the registry's one-time flag keeps subsequent
+    // commands from re-running the migration SQL.
+    let discovery = agent_rt::discovery_for_manager(manager)?;
     Ok((discovery.agents, discovery.errors))
 }
 
