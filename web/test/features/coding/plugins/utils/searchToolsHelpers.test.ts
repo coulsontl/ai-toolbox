@@ -13,7 +13,13 @@ import type {
 import {
   BUILTIN_SEARCH_X_CONFIG_PAGE_ID,
   BUILTIN_SEARCH_X_SPEC,
+  MCP_TOOLS_TABLE_COLUMN_DEFS,
+  MCP_TOOLS_TABLE_COLUMN_SPECS,
+  SEARCH_SOURCES_TABLE_COLUMN_DEFS,
+  SEARCH_SOURCES_TABLE_COLUMN_SPECS,
+  buildMcpToolsTableGridLayout,
   buildSearchRoutingPreview,
+  buildSearchSourcesTableGridLayout,
   filterSourceOptions,
   findInstalledPluginForSource,
   getSourceCapabilities,
@@ -614,4 +620,163 @@ test('buildSearchRoutingPreview keeps fallbackOnly readers in the fetch chain', 
   const balanced = preview.searchModes.find((modePreview) => modePreview.mode === 'balanced');
   assert.deepEqual(balanced?.primary.map((item) => item.name), ['Firecrawl']);
   assert.deepEqual(balanced?.fallback.map((item) => item.name), ['Tavily']);
+});
+
+test('Tools Center column defs decouple default minimum widths from shrink limits', () => {
+  const sourceDefs = new Map(
+    SEARCH_SOURCES_TABLE_COLUMN_DEFS.map((column) => [column.key, column]),
+  );
+  const sourceExpected = [
+    ['source', 200, 100],
+    ['capabilities', 108, 56],
+    ['modes', 168, 72],
+    ['fallbackOnly', 72, 46],
+    ['order', 72, 52],
+    ['timeout', 88, 60],
+    ['enabled', 60, 44],
+    ['actions', 84, 52],
+  ] as const;
+  for (const [key, defaultMinWidth, minWidth] of sourceExpected) {
+    assert.equal(sourceDefs.get(key)?.defaultMinWidth, defaultMinWidth, `${key} defaultMinWidth`);
+    assert.equal(sourceDefs.get(key)?.minWidth, minWidth, `${key} minWidth`);
+  }
+
+  const mcpDefs = new Map(
+    MCP_TOOLS_TABLE_COLUMN_DEFS.map((column) => [column.key, column]),
+  );
+  const mcpExpected = [
+    ['tool', 190, 96],
+    ['plugin', 140, 80],
+    ['description', 220, 100],
+    ['tags', 128, 64],
+  ] as const;
+  for (const [key, defaultMinWidth, minWidth] of mcpExpected) {
+    assert.equal(mcpDefs.get(key)?.defaultMinWidth, defaultMinWidth, `${key} defaultMinWidth`);
+    assert.equal(mcpDefs.get(key)?.minWidth, minWidth, `${key} minWidth`);
+  }
+});
+
+test('Tools Center column width specs use the shrink lower bounds', () => {
+  assert.deepEqual(SEARCH_SOURCES_TABLE_COLUMN_SPECS.source, { minWidth: 100 });
+  assert.deepEqual(SEARCH_SOURCES_TABLE_COLUMN_SPECS.capabilities, { minWidth: 56 });
+  assert.deepEqual(SEARCH_SOURCES_TABLE_COLUMN_SPECS.modes, { minWidth: 72 });
+  assert.deepEqual(SEARCH_SOURCES_TABLE_COLUMN_SPECS.fallbackOnly, { minWidth: 46 });
+  assert.deepEqual(SEARCH_SOURCES_TABLE_COLUMN_SPECS.order, { minWidth: 52 });
+  assert.deepEqual(SEARCH_SOURCES_TABLE_COLUMN_SPECS.timeout, { minWidth: 60 });
+  assert.deepEqual(SEARCH_SOURCES_TABLE_COLUMN_SPECS.enabled, { minWidth: 44 });
+  assert.deepEqual(SEARCH_SOURCES_TABLE_COLUMN_SPECS.actions, { minWidth: 52 });
+
+  assert.deepEqual(MCP_TOOLS_TABLE_COLUMN_SPECS.tool, { minWidth: 96 });
+  assert.deepEqual(MCP_TOOLS_TABLE_COLUMN_SPECS.plugin, { minWidth: 80 });
+  assert.deepEqual(MCP_TOOLS_TABLE_COLUMN_SPECS.description, { minWidth: 100 });
+  assert.deepEqual(MCP_TOOLS_TABLE_COLUMN_SPECS.tags, { minWidth: 64 });
+});
+
+test('buildSearchSourcesTableGridLayout keeps the default baseline before customization', () => {
+  assert.deepEqual(buildSearchSourcesTableGridLayout(), {
+    gridTemplateColumns:
+      'minmax(200px, 1.6fr) 108px 168px 72px 72px 88px 60px 84px',
+    minWidth: 946,
+  });
+});
+
+test('buildSearchSourcesTableGridLayout shrinks fixed columns and actions to their lower bounds', () => {
+  assert.deepEqual(
+    buildSearchSourcesTableGridLayout({ capabilities: 56, modes: 72, actions: 52 }),
+    {
+      gridTemplateColumns:
+        'minmax(200px, 1.6fr) 56px 72px 72px 72px 88px 60px 52px',
+      minWidth: 766,
+    },
+  );
+  assert.deepEqual(
+    buildSearchSourcesTableGridLayout({
+      source: 100,
+      capabilities: 56,
+      modes: 72,
+      fallbackOnly: 46,
+      order: 52,
+      timeout: 60,
+      enabled: 44,
+      actions: 52,
+    }),
+    {
+      gridTemplateColumns: '100px 56px 72px 46px 52px 60px 44px 52px',
+      minWidth: 576,
+    },
+  );
+});
+
+test('buildSearchSourcesTableGridLayout clamps custom widths to the shrink bounds', () => {
+  assert.deepEqual(
+    buildSearchSourcesTableGridLayout({
+      source: 10,
+      capabilities: 10,
+      modes: 10,
+      fallbackOnly: 10,
+      order: 10,
+      timeout: 10,
+      enabled: 10,
+      actions: 10,
+    }),
+    {
+      gridTemplateColumns: '100px 56px 72px 46px 52px 60px 44px 52px',
+      minWidth: 576,
+    },
+  );
+  assert.deepEqual(
+    buildSearchSourcesTableGridLayout({ capabilities: 10, modes: 10, actions: 10 }),
+    {
+      gridTemplateColumns:
+        'minmax(200px, 1.6fr) 56px 72px 72px 72px 88px 60px 52px',
+      minWidth: 766,
+    },
+  );
+  assert.deepEqual(buildSearchSourcesTableGridLayout({ source: 9999 }), {
+    gridTemplateColumns: '1200px 108px 168px 72px 72px 88px 60px 84px',
+    minWidth: 1946,
+  });
+});
+
+test('buildMcpToolsTableGridLayout keeps the default baseline before customization', () => {
+  assert.deepEqual(buildMcpToolsTableGridLayout(), {
+    gridTemplateColumns:
+      'minmax(190px, 1.15fr) minmax(140px, 0.9fr) minmax(220px, 1.7fr) 128px',
+    minWidth: 732,
+  });
+});
+
+test('buildMcpToolsTableGridLayout shrinks columns and tags to their lower bounds', () => {
+  assert.deepEqual(buildMcpToolsTableGridLayout({ description: 100, tags: 64 }), {
+    gridTemplateColumns:
+      'minmax(190px, 1.15fr) minmax(140px, 0.9fr) 100px 64px',
+    minWidth: 548,
+  });
+  assert.deepEqual(
+    buildMcpToolsTableGridLayout({ tool: 96, plugin: 80, description: 100, tags: 64 }),
+    {
+      gridTemplateColumns: '96px 80px 100px 64px',
+      minWidth: 394,
+    },
+  );
+});
+
+test('buildMcpToolsTableGridLayout clamps custom widths to the shrink bounds', () => {
+  assert.deepEqual(
+    buildMcpToolsTableGridLayout({ tool: 10, plugin: 10, description: 10, tags: 10 }),
+    {
+      gridTemplateColumns: '96px 80px 100px 64px',
+      minWidth: 394,
+    },
+  );
+  assert.deepEqual(buildMcpToolsTableGridLayout({ tags: 64 }), {
+    gridTemplateColumns:
+      'minmax(190px, 1.15fr) minmax(140px, 0.9fr) minmax(220px, 1.7fr) 64px',
+    minWidth: 668,
+  });
+  assert.deepEqual(buildMcpToolsTableGridLayout({ description: 9999 }), {
+    gridTemplateColumns:
+      'minmax(190px, 1.15fr) minmax(140px, 0.9fr) 1200px 128px',
+    minWidth: 1712,
+  });
 });

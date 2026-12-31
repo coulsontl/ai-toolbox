@@ -526,10 +526,6 @@
   justify-content: center;
 }
 
-.tableHeaderActions {
-  text-align: right;
-}
-
 .familyRow {
   display: flex;
   width: 100%;
@@ -622,6 +618,7 @@
 .modelIdCell {
   display: flex;
   min-width: 0;
+  overflow: hidden;
   align-items: center;
 }
 
@@ -670,6 +667,7 @@
 .strategyCell {
   display: flex;
   min-width: 0;
+  overflow: hidden;
   flex-direction: column;
   gap: 1px;
 }
@@ -695,6 +693,7 @@
 .associatedCell {
   display: flex;
   min-width: 0;
+  overflow: hidden;
   align-items: center;
 }
 
@@ -740,6 +739,8 @@
 
 .enabledCell {
   display: flex;
+  min-width: 0;
+  overflow: hidden;
   align-items: center;
 }
 
@@ -756,6 +757,8 @@
 
 .actionsCell {
   display: flex;
+  min-width: 0;
+  overflow: hidden;
   align-items: center;
   justify-content: flex-end;
   gap: 2px;

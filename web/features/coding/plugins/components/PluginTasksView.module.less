@@ -404,13 +404,6 @@
 .taskTableHeader,
 .taskTableRow {
   display: grid;
-  min-width: 900px;
-  grid-template-columns:
-    minmax(240px, 2fr)
-    minmax(210px, 1.7fr)
-    minmax(170px, 1.35fr)
-    58px
-    minmax(148px, auto);
   align-items: center;
   gap: 10px;
 }
@@ -448,18 +441,6 @@
   &:hover {
     background: color-mix(in srgb, var(--pl-surface-raised) 55%, var(--pl-surface));
   }
-}
-
-.taskTableHeaderSortable,
-.taskTableRowSortable {
-  min-width: 932px;
-  grid-template-columns:
-    28px
-    minmax(240px, 2fr)
-    minmax(210px, 1.7fr)
-    minmax(170px, 1.35fr)
-    58px
-    minmax(148px, auto);
 }
 
 .taskTableRow.tableRowDragging,
@@ -513,6 +494,7 @@
 
 .taskMainCell {
   min-width: 0;
+  overflow: hidden;
 }
 
 .taskTitleRow {
@@ -597,9 +579,10 @@
 .proxyPill {
   display: inline-flex;
   overflow: hidden;
+  min-width: 0;
   max-width: 160px;
   min-height: 18px;
-  flex: 0 0 auto;
+  flex: 0 1 auto;
   align-items: center;
   gap: 3px;
   padding: 0 6px;
@@ -717,6 +700,7 @@
   min-width: 0;
   align-items: center;
   gap: 6px;
+  overflow: hidden;
 }
 
 .statusPill {
@@ -795,15 +779,19 @@
 
 .enableCell {
   display: flex;
+  min-width: 0;
   align-items: center;
   justify-content: center;
+  overflow: hidden;
 }
 
 .actionsCell {
   display: flex;
+  min-width: 0;
   align-items: center;
   justify-content: flex-end;
   gap: 2px;
+  overflow: hidden;
 }
 
 // ---- script table ----------------------------------------------------------
@@ -811,14 +799,6 @@
 .scriptTableHeader,
 .scriptTableRow {
   display: grid;
-  min-width: 860px;
-  grid-template-columns:
-    minmax(250px, 2.2fr)
-    minmax(160px, 1.3fr)
-    82px
-    58px
-    58px
-    minmax(172px, auto);
   align-items: center;
   gap: 10px;
 }
@@ -858,21 +838,9 @@
   }
 }
 
-.scriptTableHeaderSortable,
-.scriptTableRowSortable {
-  min-width: 888px;
-  grid-template-columns:
-    28px
-    minmax(250px, 2.2fr)
-    minmax(160px, 1.3fr)
-    82px
-    58px
-    58px
-    minmax(172px, auto);
-}
-
 .scriptMainCell {
   min-width: 0;
+  overflow: hidden;
 }
 
 .scriptTitleRow {
@@ -958,12 +926,16 @@
 .instanceCell {
   display: flex;
   min-width: 0;
+  overflow: hidden;
   align-items: baseline;
   gap: 4px;
 }
 
 .instanceButton {
   display: inline-flex;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
   align-items: baseline;
   gap: 4px;
   padding: 0;

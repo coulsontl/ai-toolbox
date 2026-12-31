@@ -450,26 +450,42 @@
 
 .statsTable {
   width: 100%;
-  min-width: 820px;
+  table-layout: fixed;
   border-collapse: collapse;
   font-size: 12px;
 
   thead th {
     padding: 8px 12px;
+    overflow: hidden;
     border-bottom: 1px solid var(--pl-divider);
     background: var(--pl-surface-raised);
     color: var(--pl-text-muted);
     font-size: 11.5px;
     font-weight: 500;
     text-align: left;
+    text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  th[data-resizable-col='true'] {
+    padding-right: 14px;
   }
 
   tbody td {
     padding: 8px 12px;
+    overflow: hidden;
     border-bottom: 1px solid var(--pl-divider);
     color: var(--pl-text-secondary);
     vertical-align: top;
+  }
+
+  thead th.orderCell,
+  tbody td.orderCell {
+    padding-inline: 8px;
+  }
+
+  thead th.orderCell[data-resizable-col='true'] {
+    padding-right: 14px;
   }
 
   tbody tr:last-child td {
@@ -487,12 +503,7 @@
   white-space: nowrap;
 }
 
-.orderHeader {
-  width: 1%;
-}
-
 .orderCell {
-  width: 1%;
   white-space: nowrap;
 }
 
@@ -500,7 +511,7 @@
   display: inline-flex;
   min-height: 24px;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
 }
 
 .orderIndex {
@@ -512,12 +523,12 @@
 .orderActions {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
+  gap: 1px;
 }
 
 .orderButton {
   display: inline-flex;
-  width: 24px;
+  width: 20px;
   height: 24px;
   align-items: center;
   justify-content: center;
@@ -553,6 +564,7 @@
   max-width: 240px;
   flex-direction: column;
   gap: 1px;
+  overflow: hidden;
 }
 
 .identityName {
@@ -575,14 +587,19 @@
 
 .hookList {
   display: flex;
+  min-width: 0;
   flex-wrap: wrap;
   gap: 4px;
+  overflow: hidden;
 }
 
 .hook {
   display: inline-flex;
+  min-width: 0;
+  max-width: 100%;
   min-height: 18px;
   align-items: center;
+  overflow: hidden;
   padding: 0 6px;
   border-radius: var(--pl-radius-tag);
   background: var(--pl-surface-raised);
@@ -599,6 +616,7 @@
 
 .errorCell {
   display: block;
+  min-width: 0;
   max-width: 240px;
   overflow: hidden;
   color: var(--pl-error);
@@ -656,8 +674,10 @@
 
 .readerStatus {
   display: inline-flex;
+  max-width: 100%;
   min-height: 18px;
   align-items: center;
+  overflow: hidden;
   padding: 0 6px;
   border: 1px solid var(--pl-border);
   border-radius: var(--pl-radius-tag);
@@ -796,6 +816,7 @@
   max-width: 210px;
   flex-direction: column;
   gap: 1px;
+  overflow: hidden;
 }
 
 .readerIdentityName {
@@ -808,6 +829,8 @@
 }
 
 .readerIdentityMeta {
+  max-width: 100%;
+  min-width: 0;
   overflow: hidden;
   color: var(--pl-text-muted);
   font-size: 11.5px;
@@ -821,6 +844,7 @@
   flex-direction: column;
   align-items: flex-start;
   gap: 2px;
+  overflow: hidden;
 }
 
 .readerTargetList {
@@ -828,12 +852,16 @@
   min-width: 0;
   flex-wrap: wrap;
   gap: 4px 6px;
+  overflow: hidden;
 }
 
 .readerTargetItem {
   display: inline-flex;
+  min-width: 0;
+  max-width: 100%;
   align-items: center;
   gap: 4px;
+  overflow: hidden;
 
   /* The status pill already carries the tone background; strip the code chip
      fill so it does not cover the pill underneath. */

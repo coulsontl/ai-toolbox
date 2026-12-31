@@ -400,6 +400,7 @@
   align-items: center;
   flex-wrap: wrap;
   gap: 4px;
+  overflow: hidden;
 }
 
 .tagChip {
@@ -435,12 +436,9 @@
   font-size: 12px;
 }
 
-.mcpTableGrid {
-  grid-template-columns: minmax(190px, 1.15fr) minmax(140px, 0.9fr) minmax(220px, 1.7fr) 128px;
-  min-width: 760px;
-}
-
 .mcpToolName {
+  min-width: 0;
+  overflow: hidden;
   color: var(--pl-text-primary);
   font-family: var(--font-mono);
   font-size: 12px;
@@ -449,6 +447,8 @@
 }
 
 .mcpDescription {
+  min-width: 0;
+  overflow: hidden;
   color: var(--pl-text-secondary);
   font-size: 12px;
   line-height: 1.45;

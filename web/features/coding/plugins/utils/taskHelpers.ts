@@ -27,6 +27,12 @@ import {
   normalizePluginListSortMode,
   sortItemsByCustomOrder,
 } from './listSortHelpers';
+import {
+  buildColumnWidthSpecs,
+  buildResizableGridLayout,
+  type ColumnWidthsMap,
+  type ResizableGridColumnDef,
+} from '../../../../components/common/TableColumnResize/columnWidths';
 
 /** Ready-made cron expressions shown in the schedule editor. */
 export type TaskCronPresetId =
@@ -316,6 +322,79 @@ export const filterTaskScripts = (
     (script.domains ?? []).join(' '),
   ].join('\n').toLowerCase().includes(needle));
 };
+
+/** Column keys of the scheduled-task instance table. */
+export type TaskInstancesColumnKey =
+  | 'dragHandle'
+  | 'task'
+  | 'schedule'
+  | 'lastRun'
+  | 'enabled'
+  | 'actions';
+
+/** Column keys of the task template & script table. */
+export type TaskScriptsColumnKey =
+  | 'dragHandle'
+  | 'script'
+  | 'defaultSchedule'
+  | 'instances'
+  | 'enabled'
+  | 'notify'
+  | 'actions';
+
+export const TASK_INSTANCES_COLUMN_DEFS: readonly ResizableGridColumnDef<TaskInstancesColumnKey>[] = [
+  { key: 'dragHandle', track: '28px', minWidth: 28, resizable: false },
+  { key: 'task', track: 'minmax(240px, 2fr)', minWidth: 120, defaultMinWidth: 240 },
+  { key: 'schedule', track: 'minmax(210px, 1.7fr)', minWidth: 100, defaultMinWidth: 210 },
+  { key: 'lastRun', track: 'minmax(170px, 1.35fr)', minWidth: 96, defaultMinWidth: 170 },
+  { key: 'enabled', track: '58px', minWidth: 42, defaultMinWidth: 58 },
+  { key: 'actions', track: 'minmax(148px, auto)', minWidth: 88, defaultMinWidth: 148 },
+];
+
+export const TASK_SCRIPTS_COLUMN_DEFS: readonly ResizableGridColumnDef<TaskScriptsColumnKey>[] = [
+  { key: 'dragHandle', track: '28px', minWidth: 28, resizable: false },
+  { key: 'script', track: 'minmax(250px, 2.2fr)', minWidth: 120, defaultMinWidth: 250 },
+  { key: 'defaultSchedule', track: 'minmax(160px, 1.3fr)', minWidth: 88, defaultMinWidth: 160 },
+  { key: 'instances', track: '82px', minWidth: 52, defaultMinWidth: 82 },
+  { key: 'enabled', track: '58px', minWidth: 42, defaultMinWidth: 58 },
+  { key: 'notify', track: '58px', minWidth: 42, defaultMinWidth: 58 },
+  { key: 'actions', track: 'minmax(172px, auto)', minWidth: 88, defaultMinWidth: 172 },
+];
+
+export const TASK_INSTANCES_COLUMN_SPECS = buildColumnWidthSpecs(TASK_INSTANCES_COLUMN_DEFS);
+
+export const TASK_SCRIPTS_COLUMN_SPECS = buildColumnWidthSpecs(TASK_SCRIPTS_COLUMN_DEFS);
+
+/**
+ * Grid template and minimum width of the task-instance table. The drag-handle
+ * column only exists while the list is in reorder mode; custom widths override
+ * resizable tracks, clamp to each column's shrink lower bound and update the
+ * table's minimum scroll width.
+ */
+export const buildTaskInstancesTableGridLayout = (
+  showDragHandle: boolean,
+  columnWidths: ColumnWidthsMap<TaskInstancesColumnKey> = {},
+): { gridTemplateColumns: string; minWidth: number } => buildResizableGridLayout({
+  columns: showDragHandle
+    ? TASK_INSTANCES_COLUMN_DEFS
+    : TASK_INSTANCES_COLUMN_DEFS.filter((column) => column.key !== 'dragHandle'),
+  widths: columnWidths,
+  gap: 10,
+  horizontalPadding: 28,
+});
+
+/** Grid template and minimum width of the task template & script table. */
+export const buildTaskScriptsTableGridLayout = (
+  showDragHandle: boolean,
+  columnWidths: ColumnWidthsMap<TaskScriptsColumnKey> = {},
+): { gridTemplateColumns: string; minWidth: number } => buildResizableGridLayout({
+  columns: showDragHandle
+    ? TASK_SCRIPTS_COLUMN_DEFS
+    : TASK_SCRIPTS_COLUMN_DEFS.filter((column) => column.key !== 'dragHandle'),
+  widths: columnWidths,
+  gap: 10,
+  horizontalPadding: 28,
+});
 
 /** Sort modes offered by the task list reorder UI. */
 export type TaskListSortMode = 'default' | 'custom';

@@ -1,6 +1,6 @@
 import React from 'react';
 import { App, Button, Input, Select, Spin, Table, Tooltip } from '@/ui';
-import type { ColumnsType } from '@/ui';
+import type { ColumnsType, ColumnType } from '@/ui';
 import {
   Activity,
   Loader2,
@@ -13,6 +13,13 @@ import { useTranslation } from 'react-i18next';
 import InlineNotice from '@/components/common/InlineNotice';
 import { AppSearchInput } from '@/components/common/AppInput';
 import { AppSwitch } from '@/components/common/AppSwitch';
+import {
+  computeResizableTableScrollX,
+  ResizableTableHeaderCell,
+  useResizableColumns,
+  type ColumnWidthSpecs,
+  type ResizableTableHeaderCellProps,
+} from '@/components/common/TableColumnResize';
 import {
   deleteProxyProfile,
   getProxyProfileReferences,
@@ -34,6 +41,33 @@ import ProxyProfileEditorModal from './ProxyProfileEditorModal';
 import styles from './NetworkProxySettings.module.less';
 
 type GlobalProxySelectionMode = 'system' | 'direct' | 'profile';
+
+type NetworkProxyColumnKey = 'name' | 'address' | 'status' | 'enabled' | 'actions';
+
+const NETWORK_PROXY_COLUMN_WIDTHS_STORAGE_KEY = 'ai-toolbox:settings-network-proxies:column-widths';
+const NETWORK_PROXY_TABLE_MIN_SCROLL_X = 760;
+
+const NETWORK_PROXY_COLUMN_WIDTH_SPECS: ColumnWidthSpecs<NetworkProxyColumnKey> = {
+  name: { minWidth: 88 },
+  address: { minWidth: 100 },
+  status: { minWidth: 88 },
+  enabled: { minWidth: 56 },
+  actions: { minWidth: 84 },
+};
+
+const NETWORK_PROXY_COLUMN_DEFAULT_WIDTHS: Record<NetworkProxyColumnKey, number> = {
+  name: 190,
+  address: 210,
+  status: 190,
+  enabled: 84,
+  actions: 128,
+};
+
+const NETWORK_PROXY_COLUMN_SCROLL_COLUMNS: readonly { key: NetworkProxyColumnKey; defaultWidth: number }[] =
+  (Object.keys(NETWORK_PROXY_COLUMN_DEFAULT_WIDTHS) as NetworkProxyColumnKey[]).map((key) => ({
+    key,
+    defaultWidth: NETWORK_PROXY_COLUMN_DEFAULT_WIDTHS[key],
+  }));
 
 interface NormalizedProxyReferences {
   global: boolean;
@@ -119,6 +153,14 @@ const NetworkProxySettings: React.FC = () => {
   const testUrlDirtyRef = React.useRef(false);
   const savingTestUrlRef = React.useRef(false);
   const globalSavingRef = React.useRef(false);
+  const { columnWidths, resizingKey, startResize, resetColumnWidth } = useResizableColumns<NetworkProxyColumnKey>({
+    storageKey: NETWORK_PROXY_COLUMN_WIDTHS_STORAGE_KEY,
+    specs: NETWORK_PROXY_COLUMN_WIDTH_SPECS,
+  });
+  const tableComponents = React.useMemo(
+    () => ({ header: { cell: ResizableTableHeaderCell } }),
+    [],
+  );
 
   /**
    * Re-read the global proxy fields from persisted settings after a
@@ -614,12 +656,25 @@ const NetworkProxySettings: React.FC = () => {
     [t],
   );
 
+  const resizableColumnProps = (
+    columnKey: NetworkProxyColumnKey,
+  ): Pick<ColumnType<ProxyProfile>, 'width' | 'onHeaderCell'> => ({
+    width: columnWidths[columnKey] ?? NETWORK_PROXY_COLUMN_DEFAULT_WIDTHS[columnKey],
+    onHeaderCell: () => ({
+      resizable: true,
+      resizing: resizingKey === columnKey,
+      onResizeStart: (event: React.PointerEvent<HTMLSpanElement>) =>
+        startResize(columnKey, event, NETWORK_PROXY_COLUMN_DEFAULT_WIDTHS[columnKey]),
+      onResizeReset: () => resetColumnWidth(columnKey),
+    } as ResizableTableHeaderCellProps),
+  });
+
   const columns: ColumnsType<ProxyProfile> = [
     {
       title: t('settings.network.columns.name'),
       dataIndex: 'name',
       key: 'name',
-      width: 190,
+      ...resizableColumnProps('name'),
       render: (_value, profile) => {
         const displayName = profile.name?.trim() || profile.id;
         const isActive = selectedGlobalMode === 'profile' && activeProxyId === profile.id;
@@ -640,7 +695,7 @@ const NetworkProxySettings: React.FC = () => {
       title: t('settings.network.columns.address'),
       dataIndex: 'host',
       key: 'address',
-      width: 210,
+      ...resizableColumnProps('address'),
       render: (_value, profile) => {
         const hasAuth = Boolean(profile.username || profile.password);
         const authTooltip = profile.username
@@ -665,7 +720,7 @@ const NetworkProxySettings: React.FC = () => {
       title: t('settings.network.columns.status'),
       dataIndex: 'lastTest',
       key: 'status',
-      width: 190,
+      ...resizableColumnProps('status'),
       render: (_value, profile) => {
         if (testingIds.has(profile.id)) {
           return (
@@ -715,7 +770,7 @@ const NetworkProxySettings: React.FC = () => {
       title: t('settings.network.columns.enabled'),
       dataIndex: 'enabled',
       key: 'enabled',
-      width: 84,
+      ...resizableColumnProps('enabled'),
       render: (_value, profile) => (
         <AppSwitch
           size="sm"
@@ -729,7 +784,7 @@ const NetworkProxySettings: React.FC = () => {
     {
       title: t('settings.network.columns.actions'),
       key: 'actions',
-      width: 128,
+      ...resizableColumnProps('actions'),
       fixed: 'right',
       render: (_value, profile) => {
         const displayName = profile.name?.trim() || profile.id;
@@ -778,6 +833,13 @@ const NetworkProxySettings: React.FC = () => {
       },
     },
   ];
+
+  const scrollX = computeResizableTableScrollX(
+    NETWORK_PROXY_COLUMN_SCROLL_COLUMNS,
+    columnWidths,
+    NETWORK_PROXY_COLUMN_WIDTH_SPECS,
+    NETWORK_PROXY_TABLE_MIN_SCROLL_X,
+  );
 
   const defaultTestUrl = snapshot?.defaultTestUrl ?? '';
   const savedTestUrl = snapshot?.testUrl ?? '';
@@ -1013,8 +1075,10 @@ const NetworkProxySettings: React.FC = () => {
               dataSource={filteredProfiles}
               rowKey="id"
               size="small"
+              tableLayout="fixed"
+              components={tableComponents}
               pagination={false}
-              scroll={{ x: 760 }}
+              scroll={{ x: scrollX }}
               locale={{ emptyText: emptyStateNode }}
               rowClassName={(profile) => (profile.enabled ? '' : styles.profileRowDisabled)}
             />

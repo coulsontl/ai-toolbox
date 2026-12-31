@@ -775,6 +775,7 @@ async fn control_api(
         "control_api_save_settings" => invoke_rpc!(crate::control_api::commands::__rpc_control_api_save_settings, app, args),
         "control_api_status" => invoke_rpc!(crate::control_api::commands::__rpc_control_api_status, app, args),
         "control_api_resolve_approval" => invoke_rpc!(crate::control_api::commands::__rpc_control_api_resolve_approval, app, args),
+        "control_api_resolve_ui_storage" => invoke_rpc!(crate::control_api::commands::__rpc_control_api_resolve_ui_storage, app, args),
         "control_api_list_pending_approvals" => invoke_rpc!(crate::control_api::commands::__rpc_control_api_list_pending_approvals, app, args),
         "control_api_cli_status" => invoke_rpc!(crate::control_api::commands::__rpc_control_api_cli_status, app, args),
         "control_api_install_cli" => invoke_rpc!(crate::control_api::commands::__rpc_control_api_install_cli, app, args),

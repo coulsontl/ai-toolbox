@@ -9,6 +9,10 @@ import {
 import { useTranslation } from 'react-i18next';
 import InlineNotice from '@/components/common/InlineNotice';
 import {
+  ResizableGridHeaderCell,
+  useResizableColumns,
+} from '@/components/common/TableColumnResize';
+import {
   listPluginTools,
   syncPluginToolsMcpServer,
   type InstalledPluginRecord,
@@ -19,6 +23,11 @@ import { copyTextToClipboard } from '@/services/clipboardApi';
 import { useRuntimeStore } from '@/stores/runtimeStore';
 import { applyPublicUrl } from '@/utils/publicUrl';
 import { formatPluginError } from '../utils/pluginFormatters';
+import {
+  MCP_TOOLS_TABLE_COLUMN_SPECS,
+  buildMcpToolsTableGridLayout,
+  type McpToolsTableColumnKey,
+} from '../utils/searchToolsHelpers';
 import styles from './PluginToolsCenterView.module.less';
 
 interface PluginMcpToolsTabProps {
@@ -28,6 +37,7 @@ interface PluginMcpToolsTabProps {
 }
 
 const SKILLS_READ_PERMISSION = 'skills:read';
+const MCP_COLUMN_WIDTHS_STORAGE_KEY = 'ai-toolbox:plugin-tools-mcp:column-widths';
 
 const PluginMcpToolsTab: React.FC<PluginMcpToolsTabProps> = ({
   active,
@@ -43,6 +53,23 @@ const PluginMcpToolsTab: React.FC<PluginMcpToolsTabProps> = ({
   const [refreshing, setRefreshing] = React.useState(false);
   const [syncing, setSyncing] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
+  const {
+    columnWidths: mcpColumnWidths,
+    resizingKey: resizingMcpColumn,
+    startResize: startMcpResize,
+    resetColumnWidth: resetMcpColumnWidth,
+  } = useResizableColumns<McpToolsTableColumnKey>({
+    storageKey: MCP_COLUMN_WIDTHS_STORAGE_KEY,
+    specs: MCP_TOOLS_TABLE_COLUMN_SPECS,
+  });
+  const mcpTableGridLayout = React.useMemo(
+    () => buildMcpToolsTableGridLayout(mcpColumnWidths),
+    [mcpColumnWidths],
+  );
+  const mcpTableGridStyle: React.CSSProperties = {
+    gridTemplateColumns: mcpTableGridLayout.gridTemplateColumns,
+    minWidth: mcpTableGridLayout.minWidth,
+  };
 
   const load = React.useCallback(async (manual: boolean) => {
     if (manual) {
@@ -231,11 +258,39 @@ const PluginMcpToolsTab: React.FC<PluginMcpToolsTabProps> = ({
             </span>
           </div>
           <div className={styles.tableScroll}>
-            <div className={`${styles.tableGrid} ${styles.mcpTableGrid} ${styles.tableHeader}`}>
-              <span>{t('plugins.tools.mcp.columnTool')}</span>
-              <span>{t('plugins.tools.mcp.columnPlugin')}</span>
-              <span>{t('plugins.tools.mcp.columnDescription')}</span>
-              <span>{t('plugins.tools.mcp.columnTags')}</span>
+            <div className={`${styles.tableGrid} ${styles.tableHeader}`} style={mcpTableGridStyle}>
+              <ResizableGridHeaderCell
+                onResizeStart={(event) => startMcpResize('tool', event)}
+                onReset={() => resetMcpColumnWidth('tool')}
+                active={resizingMcpColumn === 'tool'}
+                gap={10}
+              >
+                {t('plugins.tools.mcp.columnTool')}
+              </ResizableGridHeaderCell>
+              <ResizableGridHeaderCell
+                onResizeStart={(event) => startMcpResize('plugin', event)}
+                onReset={() => resetMcpColumnWidth('plugin')}
+                active={resizingMcpColumn === 'plugin'}
+                gap={10}
+              >
+                {t('plugins.tools.mcp.columnPlugin')}
+              </ResizableGridHeaderCell>
+              <ResizableGridHeaderCell
+                onResizeStart={(event) => startMcpResize('description', event)}
+                onReset={() => resetMcpColumnWidth('description')}
+                active={resizingMcpColumn === 'description'}
+                gap={10}
+              >
+                {t('plugins.tools.mcp.columnDescription')}
+              </ResizableGridHeaderCell>
+              <ResizableGridHeaderCell
+                onResizeStart={(event) => startMcpResize('tags', event)}
+                onReset={() => resetMcpColumnWidth('tags')}
+                active={resizingMcpColumn === 'tags'}
+                placement="edge"
+              >
+                {t('plugins.tools.mcp.columnTags')}
+              </ResizableGridHeaderCell>
             </div>
             {tools.map((tool) => {
               const record = recordForTool(tool);
@@ -244,7 +299,8 @@ const PluginMcpToolsTab: React.FC<PluginMcpToolsTabProps> = ({
               return (
                 <div
                   key={`${tool.pluginId}:${tool.mcpName}`}
-                  className={`${styles.tableGrid} ${styles.mcpTableGrid} ${styles.tableRow}`}
+                  className={`${styles.tableGrid} ${styles.tableRow}`}
+                  style={mcpTableGridStyle}
                 >
                   <div className={styles.cellMain}>
                     <span className={styles.mcpToolName}>{tool.mcpName}</span>

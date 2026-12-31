@@ -7,6 +7,7 @@ import { TRAY_CONFIG_REFRESH_EVENT } from '@/constants/configEvents';
 import UpdateProgressModal from '@/components/common/UpdateProgressModal';
 import DeepLinkImportDialog from '@/features/shared/deepLink/DeepLinkImportDialog';
 import ControlApiApprovalModal from '@/components/common/ControlApiApprovalModal';
+import ControlApiUiStorageBridge from '@/components/common/ControlApiUiStorageBridge';
 import { useDeepLinkImport } from '@/features/shared/deepLink/useDeepLinkImport';
 import type { DeepLinkErrorPayload } from '@/services/deeplinkApi';
 import { useAppStore, useSettingsStore } from '@/stores';
@@ -327,6 +328,8 @@ const AppInitializer: React.FC<{ children: React.ReactNode }> = ({ children }) =
       <DeepLinkImportMount />
       {/* Local Agent Control API approval gate */}
       <ControlApiApprovalModal />
+      {/* Local Agent Control API page localStorage bridge */}
+      <ControlApiUiStorageBridge />
       {/* Update Progress Modal */}
       <UpdateProgressModal
         open={updateModalOpen}

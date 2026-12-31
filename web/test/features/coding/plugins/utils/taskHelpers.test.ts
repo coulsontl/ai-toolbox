@@ -20,8 +20,14 @@ import type {
 import {
   MASKED_SECRET_DISPLAY,
   TASK_CRON_PRESETS,
+  TASK_INSTANCES_COLUMN_DEFS,
+  TASK_INSTANCES_COLUMN_SPECS,
+  TASK_SCRIPTS_COLUMN_DEFS,
+  TASK_SCRIPTS_COLUMN_SPECS,
   TASK_TIMEZONE_PRESETS,
+  buildTaskInstancesTableGridLayout,
   buildTaskProxySelectionPayload,
+  buildTaskScriptsTableGridLayout,
   canDeletePluginTask,
   collectManifestTaskTemplates,
   collectTemplateScriptItems,
@@ -1663,5 +1669,181 @@ test('resolveTaskBrowserEntryUrl rejects invalid entry paths', () => {
     ),
     `https://example.com/${'a'.repeat(255)}`,
     '256 characters is within the backend entry path limit',
+  );
+});
+
+test('task table column defs decouple default minimum widths from shrink limits', () => {
+  const instanceDefs = new Map(
+    TASK_INSTANCES_COLUMN_DEFS.map((column) => [column.key, column]),
+  );
+  assert.equal(instanceDefs.get('task')?.defaultMinWidth, 240);
+  assert.equal(instanceDefs.get('task')?.minWidth, 120);
+  assert.equal(instanceDefs.get('schedule')?.defaultMinWidth, 210);
+  assert.equal(instanceDefs.get('schedule')?.minWidth, 100);
+  assert.equal(instanceDefs.get('lastRun')?.defaultMinWidth, 170);
+  assert.equal(instanceDefs.get('lastRun')?.minWidth, 96);
+  assert.equal(instanceDefs.get('enabled')?.defaultMinWidth, 58);
+  assert.equal(instanceDefs.get('enabled')?.minWidth, 42);
+  assert.equal(instanceDefs.get('actions')?.defaultMinWidth, 148);
+  assert.equal(instanceDefs.get('actions')?.minWidth, 88);
+
+  const scriptDefs = new Map(
+    TASK_SCRIPTS_COLUMN_DEFS.map((column) => [column.key, column]),
+  );
+  assert.equal(scriptDefs.get('script')?.defaultMinWidth, 250);
+  assert.equal(scriptDefs.get('script')?.minWidth, 120);
+  assert.equal(scriptDefs.get('defaultSchedule')?.defaultMinWidth, 160);
+  assert.equal(scriptDefs.get('defaultSchedule')?.minWidth, 88);
+  assert.equal(scriptDefs.get('instances')?.defaultMinWidth, 82);
+  assert.equal(scriptDefs.get('instances')?.minWidth, 52);
+  assert.equal(scriptDefs.get('enabled')?.defaultMinWidth, 58);
+  assert.equal(scriptDefs.get('enabled')?.minWidth, 42);
+  assert.equal(scriptDefs.get('notify')?.defaultMinWidth, 58);
+  assert.equal(scriptDefs.get('notify')?.minWidth, 42);
+  assert.equal(scriptDefs.get('actions')?.defaultMinWidth, 172);
+  assert.equal(scriptDefs.get('actions')?.minWidth, 88);
+});
+
+test('task table column width specs use the shrink lower bounds', () => {
+  assert.deepEqual(TASK_INSTANCES_COLUMN_SPECS.task, { minWidth: 120 });
+  assert.deepEqual(TASK_INSTANCES_COLUMN_SPECS.schedule, { minWidth: 100 });
+  assert.deepEqual(TASK_INSTANCES_COLUMN_SPECS.lastRun, { minWidth: 96 });
+  assert.deepEqual(TASK_INSTANCES_COLUMN_SPECS.enabled, { minWidth: 42 });
+  assert.deepEqual(TASK_INSTANCES_COLUMN_SPECS.actions, { minWidth: 88 });
+
+  assert.deepEqual(TASK_SCRIPTS_COLUMN_SPECS.script, { minWidth: 120 });
+  assert.deepEqual(TASK_SCRIPTS_COLUMN_SPECS.defaultSchedule, { minWidth: 88 });
+  assert.deepEqual(TASK_SCRIPTS_COLUMN_SPECS.instances, { minWidth: 52 });
+  assert.deepEqual(TASK_SCRIPTS_COLUMN_SPECS.enabled, { minWidth: 42 });
+  assert.deepEqual(TASK_SCRIPTS_COLUMN_SPECS.notify, { minWidth: 42 });
+  assert.deepEqual(TASK_SCRIPTS_COLUMN_SPECS.actions, { minWidth: 88 });
+});
+
+test('buildTaskInstancesTableGridLayout keeps the default baseline before customization', () => {
+  assert.deepEqual(buildTaskInstancesTableGridLayout(false), {
+    gridTemplateColumns:
+      'minmax(240px, 2fr) minmax(210px, 1.7fr) minmax(170px, 1.35fr) 58px minmax(148px, auto)',
+    minWidth: 894,
+  });
+  assert.deepEqual(buildTaskInstancesTableGridLayout(true), {
+    gridTemplateColumns:
+      '28px minmax(240px, 2fr) minmax(210px, 1.7fr) minmax(170px, 1.35fr) 58px minmax(148px, auto)',
+    minWidth: 932,
+  });
+});
+
+test('buildTaskInstancesTableGridLayout shrinks every column to its lower bound', () => {
+  assert.deepEqual(
+    buildTaskInstancesTableGridLayout(false, {
+      task: 120,
+      schedule: 100,
+      lastRun: 96,
+      enabled: 42,
+      actions: 88,
+    }),
+    {
+      gridTemplateColumns: '120px 100px 96px 42px 88px',
+      minWidth: 514,
+    },
+  );
+  assert.deepEqual(
+    buildTaskInstancesTableGridLayout(true, { enabled: 42, actions: 88 }),
+    {
+      gridTemplateColumns:
+        '28px minmax(240px, 2fr) minmax(210px, 1.7fr) minmax(170px, 1.35fr) 42px 88px',
+      minWidth: 856,
+    },
+  );
+});
+
+test('buildTaskInstancesTableGridLayout clamps custom widths to the shrink bounds', () => {
+  assert.deepEqual(
+    buildTaskInstancesTableGridLayout(false, { task: 10, schedule: 10, enabled: 10 }),
+    {
+      gridTemplateColumns:
+        '120px 100px minmax(170px, 1.35fr) 42px minmax(148px, auto)',
+      minWidth: 648,
+    },
+  );
+  assert.deepEqual(
+    buildTaskInstancesTableGridLayout(false, { actions: 88 }),
+    {
+      gridTemplateColumns:
+        'minmax(240px, 2fr) minmax(210px, 1.7fr) minmax(170px, 1.35fr) 58px 88px',
+      minWidth: 834,
+    },
+  );
+  assert.deepEqual(
+    buildTaskInstancesTableGridLayout(true, { task: 9999 }),
+    {
+      gridTemplateColumns:
+        '28px 1200px minmax(210px, 1.7fr) minmax(170px, 1.35fr) 58px minmax(148px, auto)',
+      minWidth: 1892,
+    },
+  );
+});
+
+test('buildTaskScriptsTableGridLayout keeps the default baseline before customization', () => {
+  assert.deepEqual(buildTaskScriptsTableGridLayout(false), {
+    gridTemplateColumns:
+      'minmax(250px, 2.2fr) minmax(160px, 1.3fr) 82px 58px 58px minmax(172px, auto)',
+    minWidth: 858,
+  });
+  assert.deepEqual(buildTaskScriptsTableGridLayout(true), {
+    gridTemplateColumns:
+      '28px minmax(250px, 2.2fr) minmax(160px, 1.3fr) 82px 58px 58px minmax(172px, auto)',
+    minWidth: 896,
+  });
+});
+
+test('buildTaskScriptsTableGridLayout shrinks every column to its lower bound', () => {
+  assert.deepEqual(
+    buildTaskScriptsTableGridLayout(false, {
+      script: 120,
+      defaultSchedule: 88,
+      instances: 52,
+      enabled: 42,
+      notify: 42,
+      actions: 88,
+    }),
+    {
+      gridTemplateColumns: '120px 88px 52px 42px 42px 88px',
+      minWidth: 510,
+    },
+  );
+  assert.deepEqual(
+    buildTaskScriptsTableGridLayout(true, { actions: 88 }),
+    {
+      gridTemplateColumns:
+        '28px minmax(250px, 2.2fr) minmax(160px, 1.3fr) 82px 58px 58px 88px',
+      minWidth: 812,
+    },
+  );
+});
+
+test('buildTaskScriptsTableGridLayout clamps custom widths to the shrink bounds', () => {
+  assert.deepEqual(
+    buildTaskScriptsTableGridLayout(false, { script: 10, instances: 10, actions: 10 }),
+    {
+      gridTemplateColumns:
+        '120px minmax(160px, 1.3fr) 52px 58px 58px 88px',
+      minWidth: 614,
+    },
+  );
+  assert.deepEqual(
+    buildTaskScriptsTableGridLayout(false, { actions: 88 }),
+    {
+      gridTemplateColumns:
+        'minmax(250px, 2.2fr) minmax(160px, 1.3fr) 82px 58px 58px 88px',
+      minWidth: 774,
+    },
+  );
+  assert.deepEqual(
+    buildTaskScriptsTableGridLayout(false, { script: 9999 }),
+    {
+      gridTemplateColumns:
+        '1200px minmax(160px, 1.3fr) 82px 58px 58px minmax(172px, auto)',
+      minWidth: 1808,
+    },
   );
 });

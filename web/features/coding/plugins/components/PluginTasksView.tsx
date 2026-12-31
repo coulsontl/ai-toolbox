@@ -55,6 +55,10 @@ import { useTranslation } from 'react-i18next';
 import { AppSearchInput } from '@/components/common/AppInput';
 import { AppSwitch } from '@/components/common/AppSwitch';
 import { SegmentedTabs } from '@/components/common/SegmentedTabs';
+import {
+  ResizableGridHeaderCell,
+  useResizableColumns,
+} from '@/components/common/TableColumnResize';
 import { useProxyProfiles } from '@/features/settings/hooks/useProxyProfiles';
 import { isWebRuntime } from '@/platform/runtimeCapabilities';
 import {
@@ -83,6 +87,10 @@ import {
 import { formatPluginError } from '../utils/pluginFormatters';
 import { normalizePluginOrderIds, reorderIdsByDrag } from '../utils/listSortHelpers';
 import {
+  TASK_INSTANCES_COLUMN_SPECS,
+  TASK_SCRIPTS_COLUMN_SPECS,
+  buildTaskInstancesTableGridLayout,
+  buildTaskScriptsTableGridLayout,
   canDeletePluginTask,
   collectManifestTaskTemplates,
   collectTemplateScriptItems,
@@ -108,7 +116,9 @@ import {
   taskSupportsBrowserCapture,
   type ManifestTaskTemplate,
   type PendingNewPluginTask,
+  type TaskInstancesColumnKey,
   type TaskListSortMode,
+  type TaskScriptsColumnKey,
   type TaskSourceFilter,
   type TaskStatusFilter,
 } from '../utils/taskHelpers';
@@ -137,6 +147,9 @@ type Subview = 'instances' | 'scripts';
 
 const TEMPLATE_ICON_URL_PATTERN = /^(data:|https?:\/\/)/i;
 
+const INSTANCES_COLUMN_WIDTHS_STORAGE_KEY = 'ai-toolbox:plugin-tasks-instances:column-widths';
+const SCRIPTS_COLUMN_WIDTHS_STORAGE_KEY = 'ai-toolbox:plugin-tasks-scripts:column-widths';
+
 const resolveTemplateIconUrl = (icon: string | undefined): string | null => {
   const trimmed = (icon ?? '').trim();
   return TEMPLATE_ICON_URL_PATTERN.test(trimmed) ? trimmed : null;
@@ -147,6 +160,7 @@ interface SortableTaskRowProps {
   draggable: boolean;
   dragHandleLabel: string;
   rowClassName: string;
+  rowStyle?: React.CSSProperties;
   children: (dragHandle: React.ReactNode) => React.ReactNode;
 }
 
@@ -156,6 +170,7 @@ const SortableTaskRow: React.FC<SortableTaskRowProps> = ({
   draggable,
   dragHandleLabel,
   rowClassName,
+  rowStyle,
   children,
 }) => {
   const {
@@ -176,6 +191,7 @@ const SortableTaskRow: React.FC<SortableTaskRowProps> = ({
       ref={setNodeRef}
       className={`${rowClassName}${isDragging ? ` ${styles.tableRowDragging}` : ''}`}
       style={{
+        ...rowStyle,
         transform: CSS.Transform.toString(transform),
         transition,
       }}
@@ -257,6 +273,24 @@ const PluginTasksView: React.FC<PluginTasksViewProps> = ({
     useSensor(PointerSensor, { activationConstraint: { distance: 5 } }),
     useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
   );
+  const {
+    columnWidths: taskInstanceColumnWidths,
+    resizingKey: resizingTaskInstanceColumn,
+    startResize: startTaskInstanceResize,
+    resetColumnWidth: resetTaskInstanceColumnWidth,
+  } = useResizableColumns<TaskInstancesColumnKey>({
+    storageKey: INSTANCES_COLUMN_WIDTHS_STORAGE_KEY,
+    specs: TASK_INSTANCES_COLUMN_SPECS,
+  });
+  const {
+    columnWidths: taskScriptColumnWidths,
+    resizingKey: resizingTaskScriptColumn,
+    startResize: startTaskScriptResize,
+    resetColumnWidth: resetTaskScriptColumnWidth,
+  } = useResizableColumns<TaskScriptsColumnKey>({
+    storageKey: SCRIPTS_COLUMN_WIDTHS_STORAGE_KEY,
+    specs: TASK_SCRIPTS_COLUMN_SPECS,
+  });
 
   React.useEffect(() => {
     onCountChangeRef.current = onCountChange;
@@ -498,6 +532,22 @@ const PluginTasksView: React.FC<PluginTasksViewProps> = ({
   const canReorder = sortableItemCount > 1;
   const showReorderControls = reorderMode && canReorder;
   const currentSortMode = subview === 'instances' ? taskSortMode : taskTemplateSortMode;
+  const instancesTableGridLayout = React.useMemo(
+    () => buildTaskInstancesTableGridLayout(showReorderControls, taskInstanceColumnWidths),
+    [showReorderControls, taskInstanceColumnWidths],
+  );
+  const scriptsTableGridLayout = React.useMemo(
+    () => buildTaskScriptsTableGridLayout(showReorderControls, taskScriptColumnWidths),
+    [showReorderControls, taskScriptColumnWidths],
+  );
+  const instancesGridStyle: React.CSSProperties = {
+    gridTemplateColumns: instancesTableGridLayout.gridTemplateColumns,
+    minWidth: instancesTableGridLayout.minWidth,
+  };
+  const scriptsGridStyle: React.CSSProperties = {
+    gridTemplateColumns: scriptsTableGridLayout.gridTemplateColumns,
+    minWidth: scriptsTableGridLayout.minWidth,
+  };
 
   React.useEffect(() => {
     if (!active) {
@@ -1282,14 +1332,15 @@ const PluginTasksView: React.FC<PluginTasksViewProps> = ({
           rowId={sortableRowId}
           draggable
           dragHandleLabel={t('plugins.tasks.sort.dragHandleLabel')}
-          rowClassName={`${styles.taskTableRow} ${styles.taskTableRowSortable}`}
+          rowClassName={styles.taskTableRow}
+          rowStyle={instancesGridStyle}
         >
           {(dragHandle) => cells(dragHandle)}
         </SortableTaskRow>
       );
     }
     return (
-      <div className={styles.taskTableRow} key={task.id}>
+      <div className={styles.taskTableRow} style={instancesGridStyle} key={task.id}>
         {cells(null)}
       </div>
     );
@@ -1370,14 +1421,15 @@ const PluginTasksView: React.FC<PluginTasksViewProps> = ({
           rowId={manifestTaskItemKey(plugin.id, manifestTask.id)}
           draggable
           dragHandleLabel={t('plugins.tasks.sort.dragHandleLabel')}
-          rowClassName={`${styles.scriptTableRow} ${styles.scriptTableRowSortable}`}
+          rowClassName={styles.scriptTableRow}
+          rowStyle={scriptsGridStyle}
         >
           {(dragHandle) => cells(dragHandle)}
         </SortableTaskRow>
       );
     }
     return (
-      <div className={styles.scriptTableRow} key={`manifest:${template.key}`}>
+      <div className={styles.scriptTableRow} style={scriptsGridStyle} key={`manifest:${template.key}`}>
         {cells(null)}
       </div>
     );
@@ -1522,14 +1574,15 @@ const PluginTasksView: React.FC<PluginTasksViewProps> = ({
           rowId={scriptTaskItemKey(script.id)}
           draggable
           dragHandleLabel={t('plugins.tasks.sort.dragHandleLabel')}
-          rowClassName={`${styles.scriptTableRow} ${styles.scriptTableRowSortable}`}
+          rowClassName={styles.scriptTableRow}
+          rowStyle={scriptsGridStyle}
         >
           {(dragHandle) => cells(dragHandle)}
         </SortableTaskRow>
       );
     }
     return (
-      <div className={styles.scriptTableRow} key={script.id}>
+      <div className={styles.scriptTableRow} style={scriptsGridStyle} key={script.id}>
         {cells(null)}
       </div>
     );
@@ -1871,15 +1924,49 @@ const PluginTasksView: React.FC<PluginTasksViewProps> = ({
           </div>
         ) : (
           <div className={styles.tableScroll} role="region" aria-label={t('plugins.tasks.tabs.instances')}>
-            <div
-              className={`${styles.taskTableHeader}${showReorderControls ? ` ${styles.taskTableHeaderSortable}` : ''}`}
-            >
+            <div className={styles.taskTableHeader} style={instancesGridStyle}>
               {showReorderControls ? <span aria-hidden="true" /> : null}
-              <span>{t('plugins.tasks.table.task')}</span>
-              <span>{t('plugins.tasks.table.schedule')}</span>
-              <span>{t('plugins.tasks.table.lastRun')}</span>
-              <span>{t('plugins.tasks.table.enabled')}</span>
-              <span>{t('plugins.tasks.table.actions')}</span>
+              <ResizableGridHeaderCell
+                onResizeStart={(event) => startTaskInstanceResize('task', event)}
+                onReset={() => resetTaskInstanceColumnWidth('task')}
+                active={resizingTaskInstanceColumn === 'task'}
+                gap={10}
+              >
+                {t('plugins.tasks.table.task')}
+              </ResizableGridHeaderCell>
+              <ResizableGridHeaderCell
+                onResizeStart={(event) => startTaskInstanceResize('schedule', event)}
+                onReset={() => resetTaskInstanceColumnWidth('schedule')}
+                active={resizingTaskInstanceColumn === 'schedule'}
+                gap={10}
+              >
+                {t('plugins.tasks.table.schedule')}
+              </ResizableGridHeaderCell>
+              <ResizableGridHeaderCell
+                onResizeStart={(event) => startTaskInstanceResize('lastRun', event)}
+                onReset={() => resetTaskInstanceColumnWidth('lastRun')}
+                active={resizingTaskInstanceColumn === 'lastRun'}
+                gap={10}
+              >
+                {t('plugins.tasks.table.lastRun')}
+              </ResizableGridHeaderCell>
+              <ResizableGridHeaderCell
+                onResizeStart={(event) => startTaskInstanceResize('enabled', event)}
+                onReset={() => resetTaskInstanceColumnWidth('enabled')}
+                active={resizingTaskInstanceColumn === 'enabled'}
+                gap={10}
+              >
+                {t('plugins.tasks.table.enabled')}
+              </ResizableGridHeaderCell>
+              <ResizableGridHeaderCell
+                onResizeStart={(event) => startTaskInstanceResize('actions', event)}
+                onReset={() => resetTaskInstanceColumnWidth('actions')}
+                active={resizingTaskInstanceColumn === 'actions'}
+                placement="edge"
+                align="right"
+              >
+                {t('plugins.tasks.table.actions')}
+              </ResizableGridHeaderCell>
             </div>
             {filteredTasks.length === 0 ? (
               <div className={styles.inlineEmpty}>{t('plugins.tasks.empty.filteredTasks')}</div>
@@ -1930,16 +2017,57 @@ const PluginTasksView: React.FC<PluginTasksViewProps> = ({
         </div>
       ) : (
         <div className={styles.tableScroll} role="region" aria-label={t('plugins.tasks.tabs.scripts')}>
-          <div
-            className={`${styles.scriptTableHeader}${showReorderControls ? ` ${styles.scriptTableHeaderSortable}` : ''}`}
-          >
+          <div className={styles.scriptTableHeader} style={scriptsGridStyle}>
             {showReorderControls ? <span aria-hidden="true" /> : null}
-            <span>{t('plugins.tasks.table.script')}</span>
-            <span>{t('plugins.tasks.table.defaultSchedule')}</span>
-            <span>{t('plugins.tasks.table.instances')}</span>
-            <span>{t('plugins.tasks.table.enabled')}</span>
-            <span>{t('plugins.tasks.table.notify')}</span>
-            <span>{t('plugins.tasks.table.actions')}</span>
+            <ResizableGridHeaderCell
+              onResizeStart={(event) => startTaskScriptResize('script', event)}
+              onReset={() => resetTaskScriptColumnWidth('script')}
+              active={resizingTaskScriptColumn === 'script'}
+              gap={10}
+            >
+              {t('plugins.tasks.table.script')}
+            </ResizableGridHeaderCell>
+            <ResizableGridHeaderCell
+              onResizeStart={(event) => startTaskScriptResize('defaultSchedule', event)}
+              onReset={() => resetTaskScriptColumnWidth('defaultSchedule')}
+              active={resizingTaskScriptColumn === 'defaultSchedule'}
+              gap={10}
+            >
+              {t('plugins.tasks.table.defaultSchedule')}
+            </ResizableGridHeaderCell>
+            <ResizableGridHeaderCell
+              onResizeStart={(event) => startTaskScriptResize('instances', event)}
+              onReset={() => resetTaskScriptColumnWidth('instances')}
+              active={resizingTaskScriptColumn === 'instances'}
+              gap={10}
+            >
+              {t('plugins.tasks.table.instances')}
+            </ResizableGridHeaderCell>
+            <ResizableGridHeaderCell
+              onResizeStart={(event) => startTaskScriptResize('enabled', event)}
+              onReset={() => resetTaskScriptColumnWidth('enabled')}
+              active={resizingTaskScriptColumn === 'enabled'}
+              gap={10}
+            >
+              {t('plugins.tasks.table.enabled')}
+            </ResizableGridHeaderCell>
+            <ResizableGridHeaderCell
+              onResizeStart={(event) => startTaskScriptResize('notify', event)}
+              onReset={() => resetTaskScriptColumnWidth('notify')}
+              active={resizingTaskScriptColumn === 'notify'}
+              gap={10}
+            >
+              {t('plugins.tasks.table.notify')}
+            </ResizableGridHeaderCell>
+            <ResizableGridHeaderCell
+              onResizeStart={(event) => startTaskScriptResize('actions', event)}
+              onReset={() => resetTaskScriptColumnWidth('actions')}
+              active={resizingTaskScriptColumn === 'actions'}
+              placement="edge"
+              align="right"
+            >
+              {t('plugins.tasks.table.actions')}
+            </ResizableGridHeaderCell>
           </div>
           {filteredManifestTemplates.length === 0 && filteredScripts.length === 0 ? (
             <div className={styles.inlineEmpty}>{t('plugins.tasks.empty.filteredScripts')}</div>

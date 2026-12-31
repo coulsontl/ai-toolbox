@@ -27,8 +27,10 @@ pub mod routes_plugins_search;
 pub mod routes_plugins_tasks;
 pub mod routes_settings;
 pub mod routes_skills;
+pub mod routes_ui_storage;
 pub mod server;
 pub mod settings;
+pub mod ui_storage;
 
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -41,6 +43,7 @@ use crate::db::SqliteDbState;
 
 use approval::ApprovalHub;
 use settings::ControlApiSettings;
+use ui_storage::UiStorageHub;
 
 /// Shared data every HTTP request needs. Held in an `Arc` so connection tasks
 /// do not borrow Tauri managed state.
@@ -49,6 +52,7 @@ pub struct ServerContext {
     pub db: SqliteDbState,
     pub settings: RwLock<ControlApiSettings>,
     pub approval: ApprovalHub,
+    pub ui_storage: UiStorageHub,
     pub port: AtomicU16,
     pub started_at: String,
 }
@@ -96,6 +100,7 @@ impl ControlApiState {
             db,
             settings: RwLock::new(settings),
             approval: ApprovalHub::new(),
+            ui_storage: UiStorageHub::new(),
             port: AtomicU16::new(0),
             started_at: chrono::Local::now().to_rfc3339(),
         });
@@ -168,6 +173,7 @@ pub async fn start_if_enabled(state: &ControlApiState) -> Result<bool, String> {
 /// exists, and the desktop modal would keep offering a dead request.
 pub async fn stop(state: &ControlApiState) -> Result<(), String> {
     cancel_pending_approvals(&state.context, "control_api_stopped");
+    state.context.ui_storage.cancel_all();
     server::stop(state).await
 }
 
@@ -214,6 +220,7 @@ pub fn invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
         commands::control_api_save_settings,
         commands::control_api_status,
         commands::control_api_resolve_approval,
+        commands::control_api_resolve_ui_storage,
         commands::control_api_list_pending_approvals,
         commands::control_api_cli_status,
         commands::control_api_install_cli,

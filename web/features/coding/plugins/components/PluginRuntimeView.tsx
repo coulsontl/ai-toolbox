@@ -18,6 +18,14 @@ import { useTranslation } from 'react-i18next';
 import { useKeepAlive } from '@/components/layout/KeepAliveOutlet';
 import { AppSwitch } from '@/components/common/AppSwitch';
 import {
+  computeResizableTableScrollX,
+  ResizableTableHeaderCell,
+  useResizableColumns,
+  type ColumnWidthSpecs,
+  type ColumnWidthsMap,
+  type UseResizableColumnsResult,
+} from '@/components/common/TableColumnResize';
+import {
   ensurePluginBun,
   getPluginBunStatus,
   getPluginGatewayHookStates,
@@ -56,6 +64,118 @@ import PluginPanelSlot from './PluginPanelSlot';
 import styles from './PluginRuntimeView.module.less';
 
 type ReorderDirection = 'up' | 'down';
+
+type RuntimeMiddlewareColumnKey =
+  | 'order'
+  | 'name'
+  | 'hooks'
+  | 'calls'
+  | 'avg'
+  | 'failures'
+  | 'dropped'
+  | 'lastError';
+
+type RuntimeHookColumnKey =
+  | 'order'
+  | 'name'
+  | 'calls'
+  | 'failures'
+  | 'avg'
+  | 'lastOutcome';
+
+type RuntimeReaderColumnKey =
+  | 'reader'
+  | 'plugin'
+  | 'runtime'
+  | 'targets'
+  | 'actions';
+
+interface RuntimeTableColumn<K extends string> {
+  key: K;
+  header: React.ReactNode;
+  defaultWidth: number;
+  className?: string;
+  /** Keep the column flexible until the user drags it. */
+  flexible?: boolean;
+}
+
+const RUNTIME_MIDDLEWARE_COLUMN_WIDTHS_STORAGE_KEY =
+  'ai-toolbox:plugin-runtime-middlewares:column-widths';
+const RUNTIME_MIDDLEWARE_TABLE_MIN_SCROLL_X = 760;
+const RUNTIME_MIDDLEWARE_COLUMN_WIDTH_SPECS: ColumnWidthSpecs<RuntimeMiddlewareColumnKey> = {
+  order: { minWidth: 48 },
+  name: { minWidth: 100 },
+  hooks: { minWidth: 84 },
+  calls: { minWidth: 52 },
+  avg: { minWidth: 56 },
+  failures: { minWidth: 52 },
+  dropped: { minWidth: 52 },
+  lastError: { minWidth: 96 },
+};
+
+const RUNTIME_HOOK_COLUMN_WIDTHS_STORAGE_KEY =
+  'ai-toolbox:plugin-runtime-hooks:column-widths';
+const RUNTIME_HOOK_TABLE_MIN_SCROLL_X = 640;
+const RUNTIME_HOOK_COLUMN_WIDTH_SPECS: ColumnWidthSpecs<RuntimeHookColumnKey> = {
+  order: { minWidth: 48 },
+  name: { minWidth: 100 },
+  calls: { minWidth: 56 },
+  failures: { minWidth: 56 },
+  avg: { minWidth: 60 },
+  lastOutcome: { minWidth: 88 },
+};
+
+const RUNTIME_READER_COLUMN_WIDTHS_STORAGE_KEY =
+  'ai-toolbox:plugin-runtime-readers:column-widths';
+const RUNTIME_READER_TABLE_MIN_SCROLL_X = 680;
+const RUNTIME_READER_COLUMN_WIDTH_SPECS: ColumnWidthSpecs<RuntimeReaderColumnKey> = {
+  reader: { minWidth: 100 },
+  plugin: { minWidth: 80 },
+  runtime: { minWidth: 80 },
+  targets: { minWidth: 84 },
+  actions: { minWidth: 72 },
+};
+
+function renderResizableRuntimeTableChrome<K extends string>(
+  columns: readonly RuntimeTableColumn<K>[],
+  widths: ColumnWidthsMap<K>,
+  resizingKey: K | null,
+  startResize: UseResizableColumnsResult<K>['startResize'],
+  resetColumnWidth: UseResizableColumnsResult<K>['resetColumnWidth'],
+) {
+  return (
+    <>
+      <colgroup>
+        {columns.map((column) => {
+          const customWidth = widths[column.key];
+          const colWidth = customWidth ?? (column.flexible ? undefined : column.defaultWidth);
+          return (
+            <col
+              key={column.key}
+              style={colWidth ? { width: colWidth } : undefined}
+            />
+          );
+        })}
+      </colgroup>
+      <thead>
+        <tr>
+          {columns.map((column) => (
+            <ResizableTableHeaderCell
+              key={column.key}
+              className={column.className}
+              resizable
+              resizing={resizingKey === column.key}
+              onResizeStart={(event) => startResize(column.key, event, column.defaultWidth)}
+              onResizeReset={() => resetColumnWidth(column.key)}
+            >
+              {column.header}
+            </ResizableTableHeaderCell>
+          ))}
+        </tr>
+      </thead>
+    </>
+  );
+}
 
 interface PluginRuntimeViewProps {
   active: boolean;
@@ -192,6 +312,33 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
   const settingsDirtyRef = React.useRef(false);
   // Read by the polling tick, which must not race an in-flight reorder.
   const reorderBusyRef = React.useRef(false);
+  const {
+    columnWidths: middlewareColumnWidths,
+    resizingKey: middlewareResizingKey,
+    startResize: startMiddlewareResize,
+    resetColumnWidth: resetMiddlewareColumnWidth,
+  } = useResizableColumns<RuntimeMiddlewareColumnKey>({
+    storageKey: RUNTIME_MIDDLEWARE_COLUMN_WIDTHS_STORAGE_KEY,
+    specs: RUNTIME_MIDDLEWARE_COLUMN_WIDTH_SPECS,
+  });
+  const {
+    columnWidths: hookColumnWidths,
+    resizingKey: hookResizingKey,
+    startResize: startHookResize,
+    resetColumnWidth: resetHookColumnWidth,
+  } = useResizableColumns<RuntimeHookColumnKey>({
+    storageKey: RUNTIME_HOOK_COLUMN_WIDTHS_STORAGE_KEY,
+    specs: RUNTIME_HOOK_COLUMN_WIDTH_SPECS,
+  });
+  const {
+    columnWidths: readerColumnWidths,
+    resizingKey: readerResizingKey,
+    startResize: startReaderResize,
+    resetColumnWidth: resetReaderColumnWidth,
+  } = useResizableColumns<RuntimeReaderColumnKey>({
+    storageKey: RUNTIME_READER_COLUMN_WIDTHS_STORAGE_KEY,
+    specs: RUNTIME_READER_COLUMN_WIDTH_SPECS,
+  });
 
   const loadAll = React.useCallback(async (): Promise<boolean> => {
     setLoading(true);
@@ -923,6 +1070,143 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
     </td>
   );
 
+  const middlewareColumns: readonly RuntimeTableColumn<RuntimeMiddlewareColumnKey>[] = [
+    {
+      key: 'order',
+      header: t('plugins.runtime.columns.order'),
+      defaultWidth: 76,
+      className: styles.orderCell,
+    },
+    {
+      key: 'name',
+      header: t('plugins.runtime.columns.name'),
+      defaultWidth: 200,
+      flexible: true,
+    },
+    {
+      key: 'hooks',
+      header: t('plugins.runtime.columns.hooks'),
+      defaultWidth: 180,
+    },
+    {
+      key: 'calls',
+      header: t('plugins.runtime.columns.calls'),
+      defaultWidth: 80,
+      className: styles.numeric,
+    },
+    {
+      key: 'avg',
+      header: t('plugins.runtime.columns.avg'),
+      defaultWidth: 92,
+      className: styles.numeric,
+    },
+    {
+      key: 'failures',
+      header: t('plugins.runtime.columns.failures'),
+      defaultWidth: 80,
+      className: styles.numeric,
+    },
+    {
+      key: 'dropped',
+      header: t('plugins.runtime.columns.dropped'),
+      defaultWidth: 80,
+      className: styles.numeric,
+    },
+    {
+      key: 'lastError',
+      header: t('plugins.runtime.columns.lastError'),
+      defaultWidth: 180,
+      flexible: true,
+    },
+  ];
+
+  const hookColumns: readonly RuntimeTableColumn<RuntimeHookColumnKey>[] = [
+    {
+      key: 'order',
+      header: t('plugins.runtime.columns.order'),
+      defaultWidth: 76,
+      className: styles.orderCell,
+    },
+    {
+      key: 'name',
+      header: t('plugins.runtime.hookColumns.name'),
+      defaultWidth: 220,
+      flexible: true,
+    },
+    {
+      key: 'calls',
+      header: t('plugins.runtime.hookColumns.calls'),
+      defaultWidth: 90,
+      className: styles.numeric,
+    },
+    {
+      key: 'failures',
+      header: t('plugins.runtime.hookColumns.failures'),
+      defaultWidth: 90,
+      className: styles.numeric,
+    },
+    {
+      key: 'avg',
+      header: t('plugins.runtime.hookColumns.avg'),
+      defaultWidth: 100,
+      className: styles.numeric,
+    },
+    {
+      key: 'lastOutcome',
+      header: t('plugins.runtime.hookColumns.lastOutcome'),
+      defaultWidth: 160,
+    },
+  ];
+
+  const readerColumns: readonly RuntimeTableColumn<RuntimeReaderColumnKey>[] = [
+    {
+      key: 'reader',
+      header: t('plugins.runtime.readerColumns.reader'),
+      defaultWidth: 200,
+      flexible: true,
+    },
+    {
+      key: 'plugin',
+      header: t('plugins.runtime.readerColumns.plugin'),
+      defaultWidth: 140,
+    },
+    {
+      key: 'runtime',
+      header: t('plugins.runtime.readerColumns.runtime'),
+      defaultWidth: 140,
+    },
+    {
+      key: 'targets',
+      header: t('plugins.runtime.readerColumns.targets'),
+      defaultWidth: 160,
+    },
+    {
+      key: 'actions',
+      header: t('plugins.runtime.readerColumns.actions'),
+      defaultWidth: 120,
+      className: styles.numeric,
+    },
+  ];
+
+  const middlewareScrollX = computeResizableTableScrollX<RuntimeMiddlewareColumnKey>(
+    middlewareColumns,
+    middlewareColumnWidths,
+    RUNTIME_MIDDLEWARE_COLUMN_WIDTH_SPECS,
+    RUNTIME_MIDDLEWARE_TABLE_MIN_SCROLL_X,
+  );
+  const hookScrollX = computeResizableTableScrollX<RuntimeHookColumnKey>(
+    hookColumns,
+    hookColumnWidths,
+    RUNTIME_HOOK_COLUMN_WIDTH_SPECS,
+    RUNTIME_HOOK_TABLE_MIN_SCROLL_X,
+  );
+  const readerScrollX = computeResizableTableScrollX<RuntimeReaderColumnKey>(
+    readerColumns,
+    readerColumnWidths,
+    RUNTIME_READER_COLUMN_WIDTH_SPECS,
+    RUNTIME_READER_TABLE_MIN_SCROLL_X,
+  );
+
   if (loading && !bunStatus && !hostStatus) {
     return (
       <div className={styles.loading}>
@@ -1403,21 +1687,17 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
           </div>
         ) : (
           <div className={styles.tableCard}>
-            <table className={styles.statsTable}>
-              <thead>
-                <tr>
-                  <th className={styles.orderHeader}>
-                    {t('plugins.runtime.columns.order')}
-                  </th>
-                  <th>{t('plugins.runtime.columns.name')}</th>
-                  <th>{t('plugins.runtime.columns.hooks')}</th>
-                  <th className={styles.numeric}>{t('plugins.runtime.columns.calls')}</th>
-                  <th className={styles.numeric}>{t('plugins.runtime.columns.avg')}</th>
-                  <th className={styles.numeric}>{t('plugins.runtime.columns.failures')}</th>
-                  <th className={styles.numeric}>{t('plugins.runtime.columns.dropped')}</th>
-                  <th>{t('plugins.runtime.columns.lastError')}</th>
-                </tr>
-              </thead>
+            <table
+              className={styles.statsTable}
+              style={{ minWidth: middlewareScrollX }}
+            >
+              {renderResizableRuntimeTableChrome(
+                middlewareColumns,
+                middlewareColumnWidths,
+                middlewareResizingKey,
+                startMiddlewareResize,
+                resetMiddlewareColumnWidth,
+              )}
               <tbody>
                 {middlewareStates.map((state, index) => {
                   const lastError = state.lastError || state.loadError || '';
@@ -1477,19 +1757,17 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
             </span>
           </div>
           <div className={styles.tableCard}>
-            <table className={styles.statsTable}>
-              <thead>
-                <tr>
-                  <th className={styles.orderHeader}>
-                    {t('plugins.runtime.columns.order')}
-                  </th>
-                  <th>{t('plugins.runtime.hookColumns.name')}</th>
-                  <th className={styles.numeric}>{t('plugins.runtime.hookColumns.calls')}</th>
-                  <th className={styles.numeric}>{t('plugins.runtime.hookColumns.failures')}</th>
-                  <th className={styles.numeric}>{t('plugins.runtime.hookColumns.avg')}</th>
-                  <th>{t('plugins.runtime.hookColumns.lastOutcome')}</th>
-                </tr>
-              </thead>
+            <table
+              className={styles.statsTable}
+              style={{ minWidth: hookScrollX }}
+            >
+              {renderResizableRuntimeTableChrome(
+                hookColumns,
+                hookColumnWidths,
+                hookResizingKey,
+                startHookResize,
+                resetHookColumnWidth,
+              )}
               <tbody>
                 {gatewayHookStates.map((state, index) => (
                   <tr key={`${state.pluginId}:${state.pluginSpec}`}>
@@ -1548,16 +1826,17 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
 
           {registeredReaders.length > 0 ? (
             <div className={styles.tableCard}>
-              <table className={styles.statsTable}>
-                <thead>
-                  <tr>
-                    <th>{t('plugins.runtime.readerColumns.reader')}</th>
-                    <th>{t('plugins.runtime.readerColumns.plugin')}</th>
-                    <th>{t('plugins.runtime.readerColumns.runtime')}</th>
-                    <th>{t('plugins.runtime.readerColumns.targets')}</th>
-                    <th className={styles.numeric}>{t('plugins.runtime.readerColumns.actions')}</th>
-                  </tr>
-                </thead>
+              <table
+                className={styles.statsTable}
+                style={{ minWidth: readerScrollX }}
+              >
+                {renderResizableRuntimeTableChrome(
+                  readerColumns,
+                  readerColumnWidths,
+                  readerResizingKey,
+                  startReaderResize,
+                  resetReaderColumnWidth,
+                )}
                 <tbody>
                   {registeredReaders.map((reader) => {
                     const key = readerOptionKey(reader.pluginId, reader.readerId);

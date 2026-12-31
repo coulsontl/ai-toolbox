@@ -17,7 +17,7 @@ use args::{
     PluginTaskScriptsCommand, PluginTasksCommand, PricingCommand, PrivacyCommand, PromptCommand,
     TaskCaptchaPreset, TaskCaptchaProxyMode,
     ProviderCommand, ProviderFields, ReaderCommand, RouteCommand, RouteFields, SkillsCommand,
-    TaskCreateFields, TaskUpdateFields, TakeoverMode,
+    TaskCreateFields, TaskUpdateFields, TakeoverMode, UiStorageCommand,
 };
 use http_client::{encode_query, encode_segment, Client, Method, RemoteError, TransportError};
 use serde_json::{json, Map, Value};
@@ -157,6 +157,7 @@ fn run(cli: &Cli) -> Result<Value, Failure> {
         Command::Catalog { command } => run_catalog(cli, command),
         Command::Skills { command } => run_skills(cli, command),
         Command::Mcp { command, .. } => run_mcp(cli, command),
+        Command::UiStorage { command } => run_ui_storage(cli, command),
     }
 }
 
@@ -4870,6 +4871,194 @@ fn run_catalog(cli: &Cli, command: &CatalogCommand) -> Result<Value, Failure> {
     }
 }
 
+const UI_STORAGE_ITEM_PATH: &str = "/v1/ui/storage/item";
+const UI_STORAGE_CLEAR_PATH: &str = "/v1/ui/storage/clear";
+const UI_STORAGE_PREVIEW_MAX_CHARS: usize = 80;
+
+/// One control API request for the frontend `window.localStorage` namespace.
+/// Built before the discovery file is read so flag, JSON and stdin usage errors
+/// stay local (exit code 2) even when the desktop app is not running.
+#[derive(Debug, PartialEq)]
+struct UiStorageRequest {
+    method: Method,
+    path: String,
+    body: Option<Value>,
+}
+
+fn ui_storage_list_path(prefix: Option<&str>, keys_only: bool) -> String {
+    let mut query = Vec::new();
+    if let Some(prefix) = prefix.filter(|prefix| !prefix.is_empty()) {
+        query.push(format!("prefix={}", encode_query(prefix)));
+    }
+    if keys_only {
+        query.push("keysOnly=true".to_string());
+    }
+    if query.is_empty() {
+        "/v1/ui/storage".to_string()
+    } else {
+        format!("/v1/ui/storage?{}", query.join("&"))
+    }
+}
+
+fn ui_storage_item_path(key: &str) -> String {
+    format!("{UI_STORAGE_ITEM_PATH}?key={}", encode_query(key))
+}
+
+/// Keys are opaque localStorage strings: only an empty key is rejected, and
+/// surrounding whitespace is preserved (matching the backend route).
+fn validate_ui_storage_key(key: &str) -> Result<(), Failure> {
+    if key.is_empty() {
+        return Err(Failure::Usage("ui-storage key cannot be empty".to_string()));
+    }
+    Ok(())
+}
+
+fn validate_ui_storage_value_source(
+    value: Option<&str>,
+    value_stdin: bool,
+    json_value: Option<&str>,
+) -> Result<(), Failure> {
+    let sources =
+        usize::from(value.is_some()) + usize::from(value_stdin) + usize::from(json_value.is_some());
+    if sources != 1 {
+        return Err(Failure::Usage(
+            "ui-storage set needs exactly one of --value, --value-stdin or --json-value"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Parses `--json-value` and stores it as a compact JSON string, matching the
+/// string-only `localStorage.setItem` contract.
+fn resolve_ui_storage_json_value(raw: &str) -> Result<String, Failure> {
+    let parsed: Value = serde_json::from_str(raw)
+        .map_err(|error| Failure::Usage(format!("--json-value is not valid JSON: {error}")))?;
+    serde_json::to_string(&parsed)
+        .map_err(|error| Failure::Usage(format!("Cannot encode --json-value: {error}")))
+}
+
+fn resolve_ui_storage_value(
+    value: Option<&str>,
+    value_stdin: bool,
+    json_value: Option<&str>,
+    stdin_value: Option<&str>,
+) -> Result<String, Failure> {
+    validate_ui_storage_value_source(value, value_stdin, json_value)?;
+    if let Some(value) = value {
+        return Ok(value.to_string());
+    }
+    if value_stdin {
+        return stdin_value
+            .map(str::to_string)
+            .ok_or_else(|| Failure::Usage("--value-stdin requires a value on stdin".to_string()));
+    }
+    resolve_ui_storage_json_value(json_value.unwrap_or_default())
+}
+
+fn ui_storage_clear_body(prefix: Option<&str>, all: bool) -> Result<Value, Failure> {
+    match (prefix, all) {
+        (Some(prefix), false) if !prefix.is_empty() => Ok(json!({ "prefix": prefix })),
+        (Some(_), false) => Err(Failure::Usage(
+            "ui-storage clear --prefix cannot be empty".to_string(),
+        )),
+        (None, true) => Ok(json!({ "all": true })),
+        _ => Err(Failure::Usage(
+            "ui-storage clear needs exactly one of --prefix or --all".to_string(),
+        )),
+    }
+}
+
+fn build_ui_storage_request(
+    command: &UiStorageCommand,
+    stdin_value: Option<&str>,
+) -> Result<UiStorageRequest, Failure> {
+    match command {
+        UiStorageCommand::List { prefix, keys_only } => Ok(UiStorageRequest {
+            method: Method::Get,
+            path: ui_storage_list_path(prefix.as_deref(), *keys_only),
+            body: None,
+        }),
+        UiStorageCommand::Get { key } => {
+            validate_ui_storage_key(key)?;
+            Ok(UiStorageRequest {
+                method: Method::Get,
+                path: ui_storage_item_path(key),
+                body: None,
+            })
+        }
+        UiStorageCommand::Set {
+            key,
+            value,
+            value_stdin,
+            json_value,
+        } => {
+            validate_ui_storage_key(key)?;
+            let resolved = resolve_ui_storage_value(
+                value.as_deref(),
+                *value_stdin,
+                json_value.as_deref(),
+                stdin_value,
+            )?;
+            Ok(UiStorageRequest {
+                method: Method::Put,
+                path: UI_STORAGE_ITEM_PATH.to_string(),
+                body: Some(json!({ "key": key, "value": resolved })),
+            })
+        }
+        UiStorageCommand::Delete { key } => {
+            validate_ui_storage_key(key)?;
+            Ok(UiStorageRequest {
+                method: Method::Delete,
+                path: ui_storage_item_path(key),
+                body: None,
+            })
+        }
+        UiStorageCommand::Clear { prefix, all } => Ok(UiStorageRequest {
+            method: Method::Post,
+            path: UI_STORAGE_CLEAR_PATH.to_string(),
+            body: Some(ui_storage_clear_body(prefix.as_deref(), *all)?),
+        }),
+    }
+}
+
+/// Trims trailing CR/LF from a value read from stdin while keeping internal
+/// line breaks intact (same contract as `plugin tasks notify send --body-stdin`).
+fn normalize_ui_storage_stdin(raw: &str) -> String {
+    raw.trim_end_matches(['\r', '\n']).to_string()
+}
+
+fn run_ui_storage(cli: &Cli, command: &UiStorageCommand) -> Result<Value, Failure> {
+    // Validate before reading stdin or the discovery file: an empty key or a
+    // bad flag combination is a usage error even when the app is not running.
+    let stdin_value = match command {
+        UiStorageCommand::Set {
+            key,
+            value,
+            value_stdin,
+            json_value,
+        } => {
+            validate_ui_storage_key(key)?;
+            validate_ui_storage_value_source(
+                value.as_deref(),
+                *value_stdin,
+                json_value.as_deref(),
+            )?;
+            if *value_stdin {
+                Some(normalize_ui_storage_stdin(&read_stdin()?))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    let request = build_ui_storage_request(command, stdin_value.as_deref())?;
+    let client = connect(cli)?;
+    Ok(client
+        .request(request.method, &request.path, request.body.as_ref())?
+        .body)
+}
+
 /// Updating a Skill can block on a git fetch (and on desktop approval), so the
 /// update subcommand keeps the same 600s floor as single plugin updates.
 fn skills_command_timeout(command: &SkillsCommand, base: u64) -> u64 {
@@ -7477,6 +7666,43 @@ fn print_human(value: &Value) {
             && object.contains_key("enabled_tools")
         {
             for line in format_mcp_server_detail(object) {
+                println!("{line}");
+            }
+            return;
+        }
+        // Frontend window.localStorage operations (`ui-storage`): list
+        // (`{ count, items }`), get (`{ key, exists, value, sizeBytes }`), set
+        // (`{ key, sizeBytes, previousExists }`), delete (`{ key, removed }`)
+        // and clear (`{ removedCount, removedKeys }`).
+        if object.contains_key("count") && object.get("items").is_some_and(Value::is_array) {
+            for line in format_ui_storage_list(object) {
+                println!("{line}");
+            }
+            return;
+        }
+        if object.contains_key("key")
+            && object.contains_key("exists")
+            && object.contains_key("sizeBytes")
+        {
+            for line in format_ui_storage_item(object) {
+                println!("{line}");
+            }
+            return;
+        }
+        if object.contains_key("key") && object.contains_key("previousExists") {
+            for line in format_ui_storage_set_result(object) {
+                println!("{line}");
+            }
+            return;
+        }
+        if object.contains_key("key") && object.get("removed").is_some_and(Value::is_boolean) {
+            for line in format_ui_storage_delete_result(object) {
+                println!("{line}");
+            }
+            return;
+        }
+        if object.contains_key("removedCount") {
+            for line in format_ui_storage_clear_result(object) {
                 println!("{line}");
             }
             return;
@@ -10979,6 +11205,96 @@ fn format_catalog_status(object: &Map<String, Value>) -> Vec<String> {
         format!("models:         {}", count_text(object.get("modelCount"))),
         format!("updated at:     {updated_at}"),
     ]
+}
+
+/// Single-line preview for `ui-storage list`: control whitespace is escaped and
+/// long values are cut to keep a large localStorage from flooding the terminal.
+fn ui_storage_value_preview(value: &str) -> String {
+    let single_line = value
+        .replace('\r', "\\r")
+        .replace('\n', "\\n")
+        .replace('\t', "\\t");
+    if single_line.chars().count() <= UI_STORAGE_PREVIEW_MAX_CHARS {
+        return single_line;
+    }
+    let mut truncated: String = single_line
+        .chars()
+        .take(UI_STORAGE_PREVIEW_MAX_CHARS)
+        .collect();
+    truncated.push_str("...");
+    truncated
+}
+
+fn format_ui_storage_list(object: &Map<String, Value>) -> Vec<String> {
+    let items = object
+        .get("items")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if items.is_empty() {
+        return vec!["(no localStorage keys)".to_string()];
+    }
+    items
+        .iter()
+        .filter_map(Value::as_object)
+        .map(|item| {
+            let key = text(item.get("key"));
+            let size = count_text(item.get("sizeBytes"));
+            match item.get("value").and_then(Value::as_str) {
+                Some(value) => format!("{key}  {size} B  {}", ui_storage_value_preview(value)),
+                None => format!("{key}  {size} B"),
+            }
+        })
+        .collect()
+}
+
+fn format_ui_storage_item(object: &Map<String, Value>) -> Vec<String> {
+    let mut lines = vec![
+        format!("key:            {}", text(object.get("key"))),
+        format!("exists:         {}", bool_text(object.get("exists"))),
+        format!("size bytes:     {}", count_text(object.get("sizeBytes"))),
+    ];
+    match object.get("value").and_then(Value::as_str) {
+        Some(value) => lines.push(format!("value:          {value}")),
+        None => lines.push("value:          (none)".to_string()),
+    }
+    lines
+}
+
+fn format_ui_storage_set_result(object: &Map<String, Value>) -> Vec<String> {
+    let previous = match object.get("previousExists").and_then(Value::as_bool) {
+        Some(true) => "existed",
+        Some(false) => "not set",
+        None => "-",
+    };
+    vec![
+        format!("key:            {}", text(object.get("key"))),
+        format!("size bytes:     {}", count_text(object.get("sizeBytes"))),
+        format!("previous:       {previous}"),
+    ]
+}
+
+fn format_ui_storage_delete_result(object: &Map<String, Value>) -> Vec<String> {
+    vec![
+        format!("key:            {}", text(object.get("key"))),
+        format!("removed:        {}", bool_text(object.get("removed"))),
+    ]
+}
+
+fn format_ui_storage_clear_result(object: &Map<String, Value>) -> Vec<String> {
+    let count = count_text(object.get("removedCount"));
+    let mut lines = vec![format!("removed:        {count} key(s)")];
+    for key in object
+        .get("removedKeys")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+    {
+        if let Some(key) = key.as_str() {
+            lines.push(format!("  {key}"));
+        }
+    }
+    lines
 }
 
 /// `<at>  <kind>  <target>  <model>  [ok|failed]  <status>  <latency>  <error>`
@@ -21699,5 +22015,561 @@ mod tests {
             &["gpt-4o".to_string()]
         )
         .is_ok());
+    }
+
+    #[test]
+    fn ui_storage_commands_parse_with_alias_and_flags() {
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "ui-storage",
+            "list",
+            "--prefix",
+            "aitoolbox:table",
+            "--keys-only",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::UiStorage {
+                command: UiStorageCommand::List {
+                    prefix: Some(ref prefix),
+                    keys_only: true,
+                }
+            } if prefix == "aitoolbox:table"
+        ));
+
+        // The `local-storage` alias resolves to the same command tree.
+        let parsed =
+            Cli::try_parse_from(["aitoolbox", "local-storage", "get", "table:widths"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::UiStorage {
+                command: UiStorageCommand::Get { ref key }
+            } if key == "table:widths"
+        ));
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "ui-storage",
+            "set",
+            "k",
+            "--json-value",
+            "{\"a\":1}",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::UiStorage {
+                command: UiStorageCommand::Set {
+                    ref key,
+                    value: None,
+                    value_stdin: false,
+                    json_value: Some(ref json_value),
+                }
+            } if key == "k" && json_value == "{\"a\":1}"
+        ));
+
+        // Values that start with `-` are accepted after `allow_hyphen_values`.
+        let parsed =
+            Cli::try_parse_from(["aitoolbox", "ui-storage", "set", "k", "--value", "-1"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::UiStorage {
+                command: UiStorageCommand::Set {
+                    value: Some(ref value),
+                    ..
+                }
+            } if value == "-1"
+        ));
+
+        let parsed =
+            Cli::try_parse_from(["aitoolbox", "ui-storage", "set", "k", "--value-stdin"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::UiStorage {
+                command: UiStorageCommand::Set {
+                    value_stdin: true,
+                    ..
+                }
+            }
+        ));
+
+        let parsed = Cli::try_parse_from(["aitoolbox", "ui-storage", "delete", "k"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::UiStorage {
+                command: UiStorageCommand::Delete { .. }
+            }
+        ));
+
+        let parsed = Cli::try_parse_from(["aitoolbox", "ui-storage", "clear", "--all"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::UiStorage {
+                command: UiStorageCommand::Clear {
+                    prefix: None,
+                    all: true,
+                }
+            }
+        ));
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "ui-storage",
+            "clear",
+            "--prefix",
+            "aitoolbox:table:",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::UiStorage {
+                command: UiStorageCommand::Clear {
+                    prefix: Some(ref prefix),
+                    all: false,
+                }
+            } if prefix == "aitoolbox:table:"
+        ));
+
+        // Value sources and clear targets are mutually exclusive at parse time.
+        for args in [
+            vec![
+                "aitoolbox",
+                "ui-storage",
+                "set",
+                "k",
+                "--value",
+                "a",
+                "--value-stdin",
+            ],
+            vec![
+                "aitoolbox",
+                "ui-storage",
+                "set",
+                "k",
+                "--value",
+                "a",
+                "--json-value",
+                "1",
+            ],
+            vec![
+                "aitoolbox",
+                "ui-storage",
+                "set",
+                "k",
+                "--value-stdin",
+                "--json-value",
+                "1",
+            ],
+            vec!["aitoolbox", "ui-storage", "clear", "--prefix", "a", "--all"],
+        ] {
+            assert!(Cli::try_parse_from(args).is_err());
+        }
+    }
+
+    #[test]
+    fn ui_storage_request_paths_encode_queries() {
+        assert_eq!(ui_storage_list_path(None, false), "/v1/ui/storage");
+        assert_eq!(ui_storage_list_path(Some(""), false), "/v1/ui/storage");
+        assert_eq!(
+            ui_storage_list_path(Some("aitoolbox:table"), false),
+            "/v1/ui/storage?prefix=aitoolbox%3Atable"
+        );
+        assert_eq!(
+            ui_storage_list_path(None, true),
+            "/v1/ui/storage?keysOnly=true"
+        );
+        assert_eq!(
+            ui_storage_list_path(Some("a b/c"), true),
+            "/v1/ui/storage?prefix=a%20b%2Fc&keysOnly=true"
+        );
+        assert_eq!(
+            ui_storage_item_path("a b&c=d"),
+            "/v1/ui/storage/item?key=a%20b%26c%3Dd"
+        );
+    }
+
+    #[test]
+    fn ui_storage_builds_requests_for_every_subcommand() {
+        assert_eq!(
+            build_ui_storage_request(
+                &UiStorageCommand::List {
+                    prefix: Some("aitoolbox:".to_string()),
+                    keys_only: true,
+                },
+                None,
+            )
+            .unwrap(),
+            UiStorageRequest {
+                method: Method::Get,
+                path: "/v1/ui/storage?prefix=aitoolbox%3A&keysOnly=true".to_string(),
+                body: None,
+            }
+        );
+        assert_eq!(
+            build_ui_storage_request(
+                &UiStorageCommand::Get {
+                    key: "table widths".to_string(),
+                },
+                None,
+            )
+            .unwrap(),
+            UiStorageRequest {
+                method: Method::Get,
+                path: "/v1/ui/storage/item?key=table%20widths".to_string(),
+                body: None,
+            }
+        );
+        assert_eq!(
+            build_ui_storage_request(
+                &UiStorageCommand::Delete {
+                    key: "table widths".to_string(),
+                },
+                None,
+            )
+            .unwrap(),
+            UiStorageRequest {
+                method: Method::Delete,
+                path: "/v1/ui/storage/item?key=table%20widths".to_string(),
+                body: None,
+            }
+        );
+        assert_eq!(
+            build_ui_storage_request(
+                &UiStorageCommand::Set {
+                    key: "layout".to_string(),
+                    value: Some("{}".to_string()),
+                    value_stdin: false,
+                    json_value: None,
+                },
+                None,
+            )
+            .unwrap(),
+            UiStorageRequest {
+                method: Method::Put,
+                path: "/v1/ui/storage/item".to_string(),
+                body: Some(json!({ "key": "layout", "value": "{}" })),
+            }
+        );
+        assert_eq!(
+            build_ui_storage_request(
+                &UiStorageCommand::Clear {
+                    prefix: Some("aitoolbox:table:".to_string()),
+                    all: false,
+                },
+                None,
+            )
+            .unwrap(),
+            UiStorageRequest {
+                method: Method::Post,
+                path: "/v1/ui/storage/clear".to_string(),
+                body: Some(json!({ "prefix": "aitoolbox:table:" })),
+            }
+        );
+        assert_eq!(
+            build_ui_storage_request(
+                &UiStorageCommand::Clear {
+                    prefix: None,
+                    all: true,
+                },
+                None,
+            )
+            .unwrap(),
+            UiStorageRequest {
+                method: Method::Post,
+                path: "/v1/ui/storage/clear".to_string(),
+                body: Some(json!({ "all": true })),
+            }
+        );
+    }
+
+    #[test]
+    fn ui_storage_set_requires_exactly_one_value_source() {
+        let missing = UiStorageCommand::Set {
+            key: "k".to_string(),
+            value: None,
+            value_stdin: false,
+            json_value: None,
+        };
+        let error = build_ui_storage_request(&missing, None).unwrap_err();
+        assert_eq!(error.exit_code(), 2);
+        let Failure::Usage(message) = error else {
+            panic!("expected usage error");
+        };
+        assert!(message.contains("--value"), "{message}");
+        assert!(message.contains("--value-stdin"), "{message}");
+        assert!(message.contains("--json-value"), "{message}");
+
+        let multiple = UiStorageCommand::Set {
+            key: "k".to_string(),
+            value: Some("a".to_string()),
+            value_stdin: false,
+            json_value: Some("1".to_string()),
+        };
+        assert_eq!(
+            build_ui_storage_request(&multiple, None)
+                .unwrap_err()
+                .exit_code(),
+            2
+        );
+
+        // --value-stdin resolves the already-normalized stdin value.
+        let stdin = UiStorageCommand::Set {
+            key: "k".to_string(),
+            value: None,
+            value_stdin: true,
+            json_value: None,
+        };
+        let request = build_ui_storage_request(&stdin, Some("line1\nline2")).unwrap();
+        assert_eq!(
+            request.body,
+            Some(json!({ "key": "k", "value": "line1\nline2" }))
+        );
+        assert_eq!(
+            build_ui_storage_request(&stdin, None)
+                .unwrap_err()
+                .exit_code(),
+            2
+        );
+
+        assert_eq!(normalize_ui_storage_stdin("value\r\n"), "value");
+        assert_eq!(
+            normalize_ui_storage_stdin("line1\nline2\n\n"),
+            "line1\nline2"
+        );
+        assert_eq!(
+            normalize_ui_storage_stdin("no trailing newline"),
+            "no trailing newline"
+        );
+        assert_eq!(normalize_ui_storage_stdin(""), "");
+    }
+
+    #[test]
+    fn ui_storage_json_value_is_validated_and_compacted() {
+        assert_eq!(
+            resolve_ui_storage_json_value(" { \"b\" : 2, \"a\" : [1, 2] } ").unwrap(),
+            "{\"a\":[1,2],\"b\":2}"
+        );
+        assert_eq!(
+            resolve_ui_storage_json_value("\"hello\"").unwrap(),
+            "\"hello\""
+        );
+        assert_eq!(resolve_ui_storage_json_value("true").unwrap(), "true");
+        assert_eq!(resolve_ui_storage_json_value("null").unwrap(), "null");
+
+        for invalid in ["{bad", "", "1 2"] {
+            let error = resolve_ui_storage_json_value(invalid).unwrap_err();
+            assert_eq!(error.exit_code(), 2, "{invalid}");
+            let Failure::Usage(message) = error else {
+                panic!("expected usage error");
+            };
+            assert!(message.contains("--json-value"), "{message}");
+        }
+
+        let command = UiStorageCommand::Set {
+            key: "layout".to_string(),
+            value: None,
+            value_stdin: false,
+            json_value: Some("{\"cols\":[200,120]}".to_string()),
+        };
+        let request = build_ui_storage_request(&command, None).unwrap();
+        assert_eq!(
+            request.body,
+            Some(json!({ "key": "layout", "value": "{\"cols\":[200,120]}" }))
+        );
+    }
+
+    #[test]
+    fn ui_storage_rejects_empty_keys_and_ambiguous_clear_targets() {
+        for command in [
+            UiStorageCommand::Get { key: String::new() },
+            UiStorageCommand::Delete { key: String::new() },
+            UiStorageCommand::Set {
+                key: String::new(),
+                value: Some("x".to_string()),
+                value_stdin: false,
+                json_value: None,
+            },
+        ] {
+            assert_eq!(
+                build_ui_storage_request(&command, None)
+                    .unwrap_err()
+                    .exit_code(),
+                2,
+                "{command:?}"
+            );
+        }
+
+        for command in [
+            UiStorageCommand::Clear {
+                prefix: None,
+                all: false,
+            },
+            UiStorageCommand::Clear {
+                prefix: Some("x".to_string()),
+                all: true,
+            },
+            UiStorageCommand::Clear {
+                prefix: Some(String::new()),
+                all: false,
+            },
+        ] {
+            assert_eq!(
+                build_ui_storage_request(&command, None)
+                    .unwrap_err()
+                    .exit_code(),
+                2,
+                "{command:?}"
+            );
+        }
+
+        // Keys and prefixes are opaque: surrounding whitespace is preserved.
+        let request = build_ui_storage_request(
+            &UiStorageCommand::Get {
+                key: " my key ".to_string(),
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(request.path, "/v1/ui/storage/item?key=%20my%20key%20");
+        let request = build_ui_storage_request(
+            &UiStorageCommand::Clear {
+                prefix: Some("   ".to_string()),
+                all: false,
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(request.body, Some(json!({ "prefix": "   " })));
+    }
+
+    #[test]
+    fn ui_storage_rejects_invalid_input_before_connecting() {
+        let cli = Cli {
+            json: false,
+            timeout: 120,
+            control_file: Some(std::path::PathBuf::from("/nonexistent/control.json")),
+            command: Command::UiStorage {
+                command: UiStorageCommand::List {
+                    prefix: None,
+                    keys_only: false,
+                },
+            },
+        };
+        let error = run_ui_storage(
+            &cli,
+            &UiStorageCommand::Set {
+                key: "k".to_string(),
+                value: None,
+                value_stdin: false,
+                json_value: Some("{bad".to_string()),
+            },
+        )
+        .expect_err("invalid JSON must be rejected locally");
+        assert_eq!(error.exit_code(), 2);
+        assert_eq!(error.code(), "usage_error");
+    }
+
+    #[test]
+    fn ui_storage_formats_human_output_for_every_subcommand() {
+        let empty = json!({ "count": 0, "items": [] });
+        assert_eq!(
+            format_ui_storage_list(empty.as_object().unwrap()),
+            vec!["(no localStorage keys)".to_string()]
+        );
+
+        let long_value = "x".repeat(UI_STORAGE_PREVIEW_MAX_CHARS + 5);
+        let list = json!({
+            "count": 3,
+            "items": [
+                { "key": "a", "sizeBytes": 5, "value": "hello" },
+                { "key": "b", "sizeBytes": 7, "value": "one\ntwo" },
+                { "key": "c", "sizeBytes": long_value.len(), "value": long_value },
+            ]
+        });
+        let lines = format_ui_storage_list(list.as_object().unwrap());
+        assert_eq!(lines[0], "a  5 B  hello");
+        assert_eq!(lines[1], "b  7 B  one\\ntwo");
+        assert_eq!(
+            lines[2],
+            format!(
+                "c  {} B  {}...",
+                long_value.len(),
+                "x".repeat(UI_STORAGE_PREVIEW_MAX_CHARS)
+            )
+        );
+
+        let keys_only = json!({
+            "count": 1,
+            "items": [{ "key": "a", "sizeBytes": 5 }]
+        });
+        assert_eq!(
+            format_ui_storage_list(keys_only.as_object().unwrap()),
+            vec!["a  5 B".to_string()]
+        );
+
+        let item = json!({
+            "key": "layout",
+            "exists": true,
+            "value": "{\"cols\":[200,120]}",
+            "sizeBytes": 17
+        });
+        assert_eq!(
+            format_ui_storage_item(item.as_object().unwrap()),
+            vec![
+                "key:            layout".to_string(),
+                "exists:         yes".to_string(),
+                "size bytes:     17".to_string(),
+                "value:          {\"cols\":[200,120]}".to_string(),
+            ]
+        );
+
+        let missing = json!({ "key": "layout", "exists": false, "value": null, "sizeBytes": 0 });
+        assert_eq!(
+            format_ui_storage_item(missing.as_object().unwrap())[3],
+            "value:          (none)"
+        );
+
+        let set = json!({ "key": "layout", "sizeBytes": 2, "previousExists": true });
+        assert_eq!(
+            format_ui_storage_set_result(set.as_object().unwrap()),
+            vec![
+                "key:            layout".to_string(),
+                "size bytes:     2".to_string(),
+                "previous:       existed".to_string(),
+            ]
+        );
+
+        let deleted = json!({ "key": "layout", "removed": true });
+        assert_eq!(
+            format_ui_storage_delete_result(deleted.as_object().unwrap()),
+            vec![
+                "key:            layout".to_string(),
+                "removed:        yes".to_string(),
+            ]
+        );
+
+        let cleared = json!({ "removedCount": 2, "removedKeys": ["a", "b"] });
+        assert_eq!(
+            format_ui_storage_clear_result(cleared.as_object().unwrap()),
+            vec![
+                "removed:        2 key(s)".to_string(),
+                "  a".to_string(),
+                "  b".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn ui_storage_unavailable_is_an_execution_error_with_its_server_code() {
+        let failure = Failure::from(TransportError::Failed(RemoteError {
+            code: "ui_unavailable".to_string(),
+            message: "No active UI window is available".to_string(),
+            details: None,
+        }));
+        assert_eq!(failure.exit_code(), 5);
+        assert_eq!(failure.code(), "ui_unavailable");
+        let payload = failure_json(&failure);
+        assert_eq!(payload["error"]["code"], "ui_unavailable");
     }
 }

@@ -199,6 +199,19 @@
 /* Light preview: the borderless data panel still frames its embedded request
    table with a hairline outline so the record grid stays bounded. */
 .tableFrame {
+  /* Resizable header cells draw their own resting hairline via
+     ColumnResizeHandle; hide AntD's built-in th::before divider so the two
+     never render as a double line. */
+  :global(.ant-table-thead > tr > th[data-resizable-col='true']::before) {
+    display: none !important;
+  }
+
+  /* Keep the right-aligned header labels clear of the resize handle that sits
+     on the cell's right edge. */
+  :global(.ant-table-thead > tr > th[data-resizable-col='true']) {
+    padding-inline-end: 14px !important;
+  }
+
   :global([data-theme='light']) & {
     margin: 2px 12px 12px;
     border: 1px solid var(--color-border);
@@ -383,6 +396,7 @@
 .modelTitle {
   display: flex;
   min-width: 0;
+  overflow: hidden;
   align-items: baseline;
   gap: 4px;
 }

@@ -2849,7 +2849,10 @@
     "configDir": "Config Directory",
     "retry": "Retry",
     "availableModelsFree": "No model restriction: the product shows its built-in models plus everything in this file.",
-    "availableModelsRestricted": "This file restricts the available models via availableModels ({{count}}). AI Toolbox never changes that list."
+    "availableModelsRestricted": "This file restricts the available models via availableModels ({{count}}). AI Toolbox never changes that list.",
+    "table": {
+      "resizeColumnHint": "Drag to resize column (double-click to reset)"
+    }
   },
   "sessionManager": {
     "title": "Session Manager",

@@ -635,12 +635,6 @@
   }
 }
 
-.tableHeaderChannel {
-  display: flex;
-  min-width: 0;
-  align-items: center;
-}
-
 .channelSortHeaderButton {
   display: inline-flex;
   max-width: 100%;
@@ -681,10 +675,6 @@
 
 .channelSortHeaderIconActive {
   color: var(--pl-accent-text);
-}
-
-.tableHeaderActions {
-  text-align: right;
 }
 
 .tableRow {
@@ -752,6 +742,7 @@
 .channelCell {
   display: flex;
   min-width: 0;
+  overflow: hidden;
   flex-direction: column;
   align-items: stretch;
   gap: 4px;
@@ -881,10 +872,12 @@
 
 .sourceCell {
   min-width: 0;
+  overflow: hidden;
 }
 
 .tagsCell {
   min-width: 0;
+  overflow: hidden;
 }
 
 .tagChipList {
@@ -960,6 +953,7 @@
 
 .endpointCell {
   min-width: 0;
+  overflow: hidden;
 }
 
 .sourceBadge {
@@ -983,6 +977,7 @@
 
 .proxyCell {
   min-width: 0;
+  overflow: hidden;
 }
 
 .proxyInheritText {
@@ -1028,6 +1023,7 @@
 
 .accountCell {
   min-width: 0;
+  overflow: hidden;
 }
 
 .cellStack {
@@ -1082,6 +1078,8 @@
 
 .statusCell {
   display: flex;
+  min-width: 0;
+  overflow: hidden;
   align-items: center;
 }
 
@@ -1106,6 +1104,8 @@
 
 .actionsCell {
   display: flex;
+  min-width: 0;
+  overflow: hidden;
   align-items: center;
   justify-content: flex-end;
   gap: 2px;
@@ -2134,6 +2134,7 @@
 .quotaCell {
   display: flex;
   min-width: 0;
+  overflow: hidden;
   flex-direction: column;
   align-items: flex-start;
   gap: 2px;

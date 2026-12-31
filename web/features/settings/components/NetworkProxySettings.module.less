@@ -152,6 +152,7 @@
   align-items: center;
   flex-wrap: wrap;
   gap: 4px 6px;
+  overflow: hidden;
 }
 
 .profileName {
@@ -206,6 +207,7 @@
   align-items: center;
   flex-wrap: wrap;
   gap: 6px;
+  overflow: hidden;
 }
 
 .addressText {
@@ -236,9 +238,11 @@
 
 .statusCell {
   display: flex;
+  min-width: 0;
   align-items: center;
   flex-wrap: wrap;
   gap: 5px;
+  overflow: hidden;
   font-size: 12px;
   line-height: 1.4;
 }
@@ -289,8 +293,10 @@
 
 .actionButtons {
   display: inline-flex;
+  min-width: 0;
   align-items: center;
   gap: 4px;
+  overflow: hidden;
 }
 
 .iconActionButton {
@@ -352,6 +358,14 @@
 /* Light preview: the borderless settings card still frames its embedded proxy
    table with a hairline outline so the list reads as one grouped surface. */
 .proxyTableWrap {
+  :global(.ant-table-thead > tr > th[data-resizable-col='true']::before) {
+    display: none !important;
+  }
+
+  :global(.ant-table-thead > tr > th[data-resizable-col='true']) {
+    padding-inline-end: 14px !important;
+  }
+
   :global([data-theme='light']) & {
     border: 1px solid var(--color-border);
     border-radius: 8px;

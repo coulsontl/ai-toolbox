@@ -9,9 +9,47 @@ import type {
   PluginApiKeyAccessScope,
   PluginApiKeyView,
 } from '@/services/pluginsApi';
+import {
+  buildColumnWidthSpecs,
+  buildResizableGridLayout,
+  type ColumnWidthsMap,
+  type ResizableGridColumnDef,
+} from '../../../../components/common/TableColumnResize/columnWidths';
 
 /** Status segmented control value for the API key table. */
 export type ApiKeyStatusFilter = 'all' | 'enabled' | 'disabled';
+
+/** Column keys of the gateway API key table. */
+export type ApiKeyTableColumnKey =
+  | 'name'
+  | 'key'
+  | 'scope'
+  | 'usage'
+  | 'status'
+  | 'lastUsed'
+  | 'actions';
+
+export const API_KEY_TABLE_COLUMN_DEFS: readonly ResizableGridColumnDef<ApiKeyTableColumnKey>[] = [
+  { key: 'name', track: 'minmax(118px, 1.2fr)', minWidth: 72, defaultMinWidth: 118 },
+  { key: 'key', track: 'minmax(180px, 1.5fr)', minWidth: 96, defaultMinWidth: 180 },
+  { key: 'scope', track: 'minmax(140px, 1.25fr)', minWidth: 84, defaultMinWidth: 140 },
+  { key: 'usage', track: 'minmax(100px, 1fr)', minWidth: 64, defaultMinWidth: 100 },
+  { key: 'status', track: '100px', minWidth: 56, defaultMinWidth: 100 },
+  { key: 'lastUsed', track: 'minmax(92px, 0.8fr)', minWidth: 60, defaultMinWidth: 92 },
+  { key: 'actions', track: '96px', minWidth: 72, defaultMinWidth: 96 },
+];
+
+export const API_KEY_TABLE_COLUMN_SPECS = buildColumnWidthSpecs(API_KEY_TABLE_COLUMN_DEFS);
+
+/** Grid template and minimum width of the API key table. */
+export const buildApiKeyTableGridLayout = (
+  columnWidths: ColumnWidthsMap<ApiKeyTableColumnKey> = {},
+): { gridTemplateColumns: string; minWidth: number } => buildResizableGridLayout({
+  columns: API_KEY_TABLE_COLUMN_DEFS,
+  widths: columnWidths,
+  gap: 8,
+  horizontalPadding: 24,
+});
 
 /** Built-in MCP tools the gateway always exposes for web search / fetch. */
 export const BUILTIN_SEARCH_MCP_TOOLS = ['web_search', 'web_fetch'] as const;

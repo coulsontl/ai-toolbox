@@ -447,17 +447,6 @@
 .tableHeader,
 .tableRow {
   display: grid;
-  /* Seven columns fit a 1200px window without horizontal scrolling; the
-     actions column stays visible when they do not. */
-  min-width: 880px;
-  grid-template-columns:
-    minmax(118px, 1.2fr)
-    minmax(180px, 1.5fr)
-    minmax(140px, 1.25fr)
-    minmax(100px, 1fr)
-    100px
-    minmax(92px, 0.8fr)
-    96px;
   align-items: center;
   gap: 8px;
 }
@@ -488,8 +477,15 @@
   box-shadow: -1px 0 0 var(--pl-divider);
 }
 
-.tableHeaderActions {
+/* The shared `.gridHeaderCell` sets `position: relative`; this two-class
+   selector keeps the header actions cell sticky regardless of stylesheet order
+   and stacks above sibling column resize handles (`z-index: 2`) while scrolling. */
+.tableHeader .tableHeaderActions {
+  position: sticky;
+  right: 0;
+  z-index: 3;
   background: var(--pl-surface-raised);
+  box-shadow: none;
   text-align: right;
 }
 
@@ -513,6 +509,7 @@
   min-width: 0;
   flex-direction: column;
   gap: 1px;
+  overflow: hidden;
 }
 
 .nameText {
@@ -606,6 +603,7 @@
   min-width: 0;
   align-items: center;
   gap: 4px;
+  overflow: hidden;
 }
 
 .keyPreview {
@@ -630,6 +628,7 @@
   flex-direction: column;
   align-items: flex-start;
   gap: 4px;
+  overflow: hidden;
 }
 
 .scopeRow {
@@ -705,6 +704,7 @@
   display: flex;
   min-width: 0;
   align-items: center;
+  overflow: hidden;
 }
 
 .usageButton {
@@ -791,7 +791,9 @@
 
 .statusCell {
   display: flex;
+  min-width: 0;
   align-items: center;
+  overflow: hidden;
 }
 
 .statusControls {
@@ -823,6 +825,7 @@
   display: flex;
   min-width: 0;
   align-items: center;
+  overflow: hidden;
 }
 
 .lastUsedText {
@@ -836,9 +839,11 @@
 
 .actionsCell {
   display: flex;
+  min-width: 0;
   align-items: center;
   justify-content: flex-end;
   gap: 2px;
+  overflow: hidden;
   background: var(--pl-surface);
 }
 

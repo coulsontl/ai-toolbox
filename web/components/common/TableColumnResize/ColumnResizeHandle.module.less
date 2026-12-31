@@ -1,0 +1,69 @@
+/* Shared column resize handle: a 1px resting hairline that widens to a
+   brand-primary 2px bar on hover or while dragging. */
+.handle {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  z-index: 2;
+  cursor: col-resize;
+  touch-action: none;
+  user-select: none;
+
+  &::after {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: 1px;
+    height: 14px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--color-border) 85%, transparent);
+    content: '';
+    transform: translate(-50%, -50%);
+    transition:
+      width 0.16s ease,
+      height 0.16s ease,
+      background 0.16s ease;
+  }
+
+  &:hover::after,
+  &.active::after {
+    width: 2px;
+    height: max(18px, calc(100% - 4px));
+    background: var(--ant-color-primary, var(--color-primary));
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--ant-color-primary, var(--color-primary));
+    outline-offset: -2px;
+  }
+}
+
+.edge {
+  right: 0;
+  width: 8px;
+
+  &::after {
+    right: 2px;
+    left: auto;
+    transform: translateY(-50%);
+  }
+}
+
+.between {
+  right: calc(var(--col-resize-gap, 10px) * -1);
+  width: var(--col-resize-gap, 10px);
+
+  &::after {
+    left: 42%;
+  }
+}
+
+.resizableTh {
+  position: relative;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .handle::after {
+    transition: none;
+  }
+}

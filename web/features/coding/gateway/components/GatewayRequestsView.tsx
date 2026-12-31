@@ -2,7 +2,7 @@ import React from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { Checkbox, DatePicker, Drawer, Dropdown, Empty, Input, Modal, Pagination, Select, Table } from '@/ui';
 import type { MenuProps } from '@/ui';
-import type { ColumnsType } from '@/ui';
+import type { ColumnsType, ColumnType } from '@/ui';
 import { save } from '@tauri-apps/plugin-dialog';
 import {
   AlertCircle,
@@ -23,6 +23,13 @@ import {
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { SegmentedTabs } from '@/components/common/SegmentedTabs';
+import {
+  computeResizableTableScrollX,
+  ResizableTableHeaderCell,
+  useResizableColumns,
+  type ColumnWidthSpecs,
+  type ResizableTableHeaderCellProps,
+} from '@/components/common/TableColumnResize';
 import {
   exportProxyGatewayRequestLogDetail,
   getProxyGatewayLiveRequests,
@@ -103,6 +110,50 @@ const REQUEST_DETAIL_TABS: RequestDetailTabKey[] = ['record', 'body', 'headers',
 const COLLAPSED_LINE_LIMIT = 10;
 const COLLAPSED_CHARACTER_LIMIT = 8_000;
 const PAGE_SIZE = 20;
+const COLUMN_WIDTHS_STORAGE_KEY = 'ai-toolbox:gateway-requests:column-widths';
+const REQUEST_TABLE_MIN_SCROLL_X = 960;
+
+type RequestColumnKey =
+  | 'created_at'
+  | 'provider_name'
+  | 'requested_model'
+  | 'total_tokens'
+  | 'duration_ms'
+  | 'tps'
+  | 'total_cost_usd'
+  | 'status_code';
+
+const REQUEST_COLUMN_WIDTH_SPECS: ColumnWidthSpecs<RequestColumnKey> = {
+  created_at: { minWidth: 96 },
+  provider_name: { minWidth: 80 },
+  requested_model: { minWidth: 96 },
+  total_tokens: { minWidth: 72 },
+  duration_ms: { minWidth: 84 },
+  tps: { minWidth: 60 },
+  total_cost_usd: { minWidth: 72 },
+  status_code: { minWidth: 68 },
+};
+
+// Scroll-x estimates before any column is resized (sum 958, below the 960
+// floor, so the default layout is unchanged) and the drag fallback width when
+// a header cell cannot be measured. `provider_name` / `requested_model` stay
+// flexible until the user drags them.
+const REQUEST_COLUMN_DEFAULT_WIDTHS: Record<RequestColumnKey, number> = {
+  created_at: 170,
+  provider_name: 100,
+  requested_model: 100,
+  total_tokens: 120,
+  duration_ms: 148,
+  tps: 100,
+  total_cost_usd: 110,
+  status_code: 110,
+};
+
+const REQUEST_COLUMN_SCROLL_COLUMNS: readonly { key: RequestColumnKey; defaultWidth: number }[] =
+  (Object.keys(REQUEST_COLUMN_DEFAULT_WIDTHS) as RequestColumnKey[]).map((key) => ({
+    key,
+    defaultWidth: REQUEST_COLUMN_DEFAULT_WIDTHS[key],
+  }));
 
 const AUX_TASK_LABEL_KEYS: Record<GatewayAuxTaskKind, string> = {
   title: 'gateway.page.requests.auxTask.title',
@@ -434,6 +485,14 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
   const detailRevisionRef = React.useRef(0);
   const selectedTraceIdRef = React.useRef<string | null>(null);
   const exportNoticeTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  const { columnWidths, resizingKey, startResize, resetColumnWidth } = useResizableColumns({
+    storageKey: COLUMN_WIDTHS_STORAGE_KEY,
+    specs: REQUEST_COLUMN_WIDTH_SPECS,
+  });
+  const tableComponents = React.useMemo(
+    () => ({ header: { cell: ResizableTableHeaderCell } }),
+    [],
+  );
 
   const dynamicToolsByKey = React.useMemo(
     () => new Map(dynamicTools.map((tool) => [tool.key, tool])),
@@ -1521,11 +1580,25 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
     );
   };
 
+  const resizableColumnProps = (
+    columnKey: RequestColumnKey,
+    defaultFixedWidth?: number,
+  ): Pick<ColumnType<GatewayRequestTableRow>, 'width' | 'onHeaderCell'> => ({
+    width: columnWidths[columnKey] ?? defaultFixedWidth,
+    onHeaderCell: () => ({
+      resizable: true,
+      resizing: resizingKey === columnKey,
+      onResizeStart: (event: React.PointerEvent<HTMLSpanElement>) =>
+        startResize(columnKey, event, REQUEST_COLUMN_DEFAULT_WIDTHS[columnKey]),
+      onResizeReset: () => resetColumnWidth(columnKey),
+    } as ResizableTableHeaderCellProps),
+  });
+
   const columns: ColumnsType<GatewayRequestTableRow> = [
     {
       title: t('gateway.page.requests.columns.time'),
       dataIndex: 'created_at',
-      width: 170,
+      ...resizableColumnProps('created_at', 170),
       render: (_, row) => row.kind === 'live'
         ? formatDateTime(new Date(row.live.started_at_ms).toISOString())
         : formatDateTime(row.logged.created_at),
@@ -1533,6 +1606,7 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
     {
       title: t('gateway.page.requests.columns.provider'),
       dataIndex: 'provider_name',
+      ...resizableColumnProps('provider_name'),
       render: (_, row) => {
         if (row.kind === 'live') {
           const live = row.live;
@@ -1598,6 +1672,7 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
     {
       title: t('gateway.page.requests.columns.request'),
       dataIndex: 'requested_model',
+      ...resizableColumnProps('requested_model'),
       render: (_, row) => {
         if (row.kind === 'live') {
           const live = row.live;
@@ -1766,7 +1841,7 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
     {
       title: t('gateway.page.requests.columns.tokens'),
       dataIndex: 'total_tokens',
-      width: 120,
+      ...resizableColumnProps('total_tokens', 120),
       align: 'right',
       render: (_, row) => {
         if (row.kind === 'live') {
@@ -1794,7 +1869,7 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
     {
       title: <span title={t('gateway.page.requests.durationHint')}>{t('gateway.page.requests.columns.duration')}</span>,
       dataIndex: 'duration_ms',
-      width: 148,
+      ...resizableColumnProps('duration_ms', 148),
       align: 'right',
       render: (_, row) => {
         if (row.kind === 'live') {
@@ -1837,7 +1912,7 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
     {
       title: <span title={t('gateway.page.requests.tpsHint')}>{t('gateway.page.requests.columns.tps')}</span>,
       dataIndex: 'tps',
-      width: 100,
+      ...resizableColumnProps('tps', 100),
       align: 'right',
       render: (_, row) => {
         if (row.kind === 'live') {
@@ -1857,7 +1932,7 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
     {
       title: t('gateway.page.requests.columns.cost'),
       dataIndex: 'total_cost_usd',
-      width: 110,
+      ...resizableColumnProps('total_cost_usd', 110),
       align: 'right',
       render: (_, row) => row.kind === 'live'
         ? '-'
@@ -1868,7 +1943,7 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
       dataIndex: 'status_code',
       // Wide enough for the live phase badge ("Connecting" + dot) without
       // clipping; final status codes stay right-aligned in the same column.
-      width: 110,
+      ...resizableColumnProps('status_code', 110),
       align: 'right',
       ellipsis: true,
       render: (_, row) => {
@@ -1893,6 +1968,13 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
       },
     },
   ];
+
+  const scrollX = computeResizableTableScrollX(
+    REQUEST_COLUMN_SCROLL_COLUMNS,
+    columnWidths,
+    REQUEST_COLUMN_WIDTH_SPECS,
+    REQUEST_TABLE_MIN_SCROLL_X,
+  );
 
   // The import loop is the only long phase; the closing reconcilers carry no
   // per-unit counter, so they keep the bar at its last value instead of
@@ -2169,11 +2251,12 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
             rowKey="trace_id"
             size="small"
             tableLayout="fixed"
+            components={tableComponents}
             columns={columns}
             dataSource={tableRows}
             loading={loading}
             pagination={false}
-            scroll={{ x: 960 }}
+            scroll={{ x: scrollX }}
             locale={{
               emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={t('gateway.page.requests.empty')} />,
             }}

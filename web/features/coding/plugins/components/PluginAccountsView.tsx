@@ -61,6 +61,10 @@ import { CSS } from '@dnd-kit/utilities';
 import { useProxyProfiles } from '@/features/settings/hooks/useProxyProfiles';
 import { AppSwitch } from '@/components/common/AppSwitch';
 import {
+  ResizableGridHeaderCell,
+  useResizableColumns,
+} from '@/components/common/TableColumnResize';
+import {
   formatProxyAddress,
   formatProxySelectionBadge,
   type ProxySelectionBadgeLabels,
@@ -97,6 +101,7 @@ import {
 } from '@/services';
 import {
   buildChannelTableGridLayout,
+  CHANNEL_TABLE_COLUMN_SPECS,
   collectAllChannelTags,
   collectChannelModelOptions,
   collectChannelStatusCounts,
@@ -124,6 +129,7 @@ import {
   type ChannelListRow,
   type ChannelOptionalColumnKey,
   type ChannelQuotaSummary,
+  type ChannelResizableColumnKey,
   type ChannelSourceFilter,
   type ChannelStatusFilterValue,
 } from '../utils/customChannelHelpers';
@@ -310,6 +316,7 @@ function renderSortMenuCheck(active: boolean): React.ReactNode {
 
 const SEARCH_DEBOUNCE_MS = 150;
 const COLUMN_VISIBILITY_STORAGE_KEY = 'ai-toolbox:plugin-accounts:column-visibility';
+const COLUMN_WIDTHS_STORAGE_KEY = 'ai-toolbox:plugin-accounts:column-widths';
 const PAGE_SIZE_STORAGE_KEY = 'ai-toolbox:plugin-accounts:page-size';
 
 function loadStoredColumnVisibility(): ChannelColumnVisibility {
@@ -382,6 +389,15 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
   const [columnVisibility, setColumnVisibility] = React.useState<ChannelColumnVisibility>(
     () => loadStoredColumnVisibility(),
   );
+  const {
+    columnWidths,
+    resizingKey,
+    startResize,
+    resetColumnWidth,
+  } = useResizableColumns<ChannelResizableColumnKey>({
+    storageKey: COLUMN_WIDTHS_STORAGE_KEY,
+    specs: CHANNEL_TABLE_COLUMN_SPECS,
+  });
   const [page, setPage] = React.useState(1);
   const [pageSize, setPageSize] = React.useState<PluginTablePageSize>(
     () => loadStoredPageSize(),
@@ -1307,8 +1323,13 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
   );
 
   const tableGridLayout = React.useMemo(
-    () => buildChannelTableGridLayout(columnVisibility, bulkMode, showDragColumn),
-    [bulkMode, columnVisibility, showDragColumn],
+    () => buildChannelTableGridLayout(
+      columnVisibility,
+      bulkMode,
+      showDragColumn,
+      columnWidths,
+    ),
+    [bulkMode, columnVisibility, columnWidths, showDragColumn],
   );
   const tableGridStyle = React.useMemo<React.CSSProperties>(() => ({
     gridTemplateColumns: tableGridLayout.gridTemplateColumns,
@@ -3356,6 +3377,20 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
     );
   }
 
+  const renderResizableColumnHeader = (
+    columnKey: ChannelResizableColumnKey,
+    label: React.ReactNode,
+  ) => (
+    <ResizableGridHeaderCell
+      placement="between"
+      active={resizingKey === columnKey}
+      onResizeStart={(event) => startResize(columnKey, event)}
+      onReset={() => resetColumnWidth(columnKey)}
+    >
+      {label}
+    </ResizableGridHeaderCell>
+  );
+
   return (
     <div className={styles.view}>
       <div className={styles.pageHeader}>
@@ -3683,7 +3718,12 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
               {showDragColumn ? (
                 <span className={styles.dragHandleCell} aria-hidden="true" />
               ) : null}
-              <span className={styles.tableHeaderChannel}>
+              <ResizableGridHeaderCell
+                placement="between"
+                active={resizingKey === 'channel'}
+                onResizeStart={(event) => startResize('channel', event)}
+                onReset={() => resetColumnWidth('channel')}
+              >
                 <Tooltip
                   title={t('plugins.accounts.sort.headerTooltip', {
                     mode: channelSortLabel,
@@ -3719,31 +3759,37 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
                     )}
                   </button>
                 </Tooltip>
-              </span>
-              {columnVisibility.source ? (
-                <span>{t('plugins.accounts.table.source')}</span>
-              ) : null}
-              {columnVisibility.tags ? (
-                <span>{t('plugins.accounts.table.tags')}</span>
-              ) : null}
-              {columnVisibility.endpoints ? (
-                <span>{t('plugins.accounts.table.endpoints')}</span>
-              ) : null}
-              {columnVisibility.account ? (
-                <span>{t('plugins.accounts.table.account')}</span>
-              ) : null}
-              {columnVisibility.quota ? (
-                <span>{t('plugins.accounts.table.quota')}</span>
-              ) : null}
-              {columnVisibility.proxy ? (
-                <span>{t('plugins.accounts.table.proxy')}</span>
-              ) : null}
-              {columnVisibility.status ? (
-                <span>{t('plugins.accounts.table.status')}</span>
-              ) : null}
-              <span className={styles.tableHeaderActions}>
+              </ResizableGridHeaderCell>
+              {columnVisibility.source
+                ? renderResizableColumnHeader('source', t('plugins.accounts.table.source'))
+                : null}
+              {columnVisibility.tags
+                ? renderResizableColumnHeader('tags', t('plugins.accounts.table.tags'))
+                : null}
+              {columnVisibility.endpoints
+                ? renderResizableColumnHeader('endpoints', t('plugins.accounts.table.endpoints'))
+                : null}
+              {columnVisibility.account
+                ? renderResizableColumnHeader('account', t('plugins.accounts.table.account'))
+                : null}
+              {columnVisibility.quota
+                ? renderResizableColumnHeader('quota', t('plugins.accounts.table.quota'))
+                : null}
+              {columnVisibility.proxy
+                ? renderResizableColumnHeader('proxy', t('plugins.accounts.table.proxy'))
+                : null}
+              {columnVisibility.status
+                ? renderResizableColumnHeader('status', t('plugins.accounts.table.status'))
+                : null}
+              <ResizableGridHeaderCell
+                placement="edge"
+                align="right"
+                active={resizingKey === 'actions'}
+                onResizeStart={(event) => startResize('actions', event)}
+                onReset={() => resetColumnWidth('actions')}
+              >
                 {t('plugins.accounts.table.actions')}
-              </span>
+              </ResizableGridHeaderCell>
             </div>
             {showDragColumn ? (
               <DndContext

@@ -1,18 +1,5 @@
 @import '../styles/pluginTheme.less';
 
-.sourceTableGrid {
-  grid-template-columns:
-    minmax(200px, 1.6fr)
-    108px
-    168px
-    72px
-    72px
-    88px
-    60px
-    84px;
-  min-width: 960px;
-}
-
 .headerHelpTrigger {
   justify-self: start;
   padding-bottom: 1px;
@@ -32,13 +19,16 @@
   align-items: center;
   flex-wrap: wrap;
   gap: 4px;
+  overflow: hidden;
 }
 
 .modeGroup {
   display: inline-flex;
+  min-width: 0;
   align-items: center;
   flex-wrap: wrap;
   gap: 3px;
+  overflow: hidden;
 }
 
 .modeButton {
@@ -79,13 +69,17 @@
 
 .switchCell {
   display: inline-flex;
+  min-width: 0;
   align-items: center;
+  overflow: hidden;
 }
 
 .orderButtons {
   display: inline-flex;
+  min-width: 0;
   align-items: center;
   gap: 2px;
+  overflow: hidden;
 }
 
 .miniIconButton {
@@ -123,6 +117,8 @@
 
 .timeoutInput {
   width: 100%;
+  max-width: 100%;
+  min-width: 0;
 
   :global(.ant-input-number) {
     width: 100%;
@@ -131,8 +127,10 @@
 
 .rowActions {
   display: inline-flex;
+  min-width: 0;
   align-items: center;
   gap: 2px;
+  overflow: hidden;
 }
 
 .sourceMetaRow {

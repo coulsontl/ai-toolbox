@@ -13,6 +13,12 @@
 
 import type { TFunction } from 'i18next';
 import type { PresetModel } from '@/constants/presetModels';
+import {
+  buildColumnWidthSpecs,
+  buildResizableGridLayout,
+  type ColumnWidthsMap,
+  type ResizableGridColumnDef,
+} from '../../../../components/common/TableColumnResize/columnWidths';
 import { NON_CHAT_PRESET_MODELS } from './nonChatPresetModels';
 import type {
   ChannelKeyQuotaSnapshot,
@@ -1297,69 +1303,87 @@ export function normalizeChannelColumnVisibility(raw: unknown): ChannelColumnVis
   return visibility;
 }
 
+/** Columns the accounts table lets the user resize; bulk/drag handles stay fixed. */
+export type ChannelResizableColumnKey = 'channel' | ChannelOptionalColumnKey | 'actions';
+
 const CHANNEL_TABLE_COLUMN_GAP = 10;
 const CHANNEL_TABLE_HORIZONTAL_PADDING = 28;
-const CHANNEL_TABLE_CHANNEL_MIN_WIDTH = 200;
-const CHANNEL_TABLE_ACTIONS_MIN_WIDTH = 196;
 const CHANNEL_TABLE_BULK_CHECKBOX_WIDTH = 28;
 const CHANNEL_TABLE_DRAG_HANDLE_WIDTH = 28;
 
-const CHANNEL_TABLE_FIXED_CHANNEL_TRACK = `minmax(${CHANNEL_TABLE_CHANNEL_MIN_WIDTH}px, 1.8fr)`;
-const CHANNEL_TABLE_FIXED_ACTIONS_TRACK = 'minmax(196px, auto)';
-
-const CHANNEL_OPTIONAL_COLUMN_LAYOUT: Readonly<
-  Record<ChannelOptionalColumnKey, { track: string; minWidth: number }>
+const CHANNEL_TABLE_COLUMN_DEFS: Readonly<
+  Record<ChannelResizableColumnKey, ResizableGridColumnDef<ChannelResizableColumnKey>>
 > = {
-  source: { track: '68px', minWidth: 68 },
-  tags: { track: 'minmax(124px, 1.05fr)', minWidth: 124 },
-  endpoints: { track: '120px', minWidth: 120 },
-  account: { track: 'minmax(144px, 1.15fr)', minWidth: 144 },
-  quota: { track: 'minmax(132px, 1fr)', minWidth: 132 },
-  proxy: { track: 'minmax(132px, 1fr)', minWidth: 132 },
-  status: { track: '68px', minWidth: 68 },
+  channel: { key: 'channel', track: 'minmax(200px, 1.8fr)', defaultMinWidth: 200, minWidth: 110 },
+  source: { key: 'source', track: '68px', defaultMinWidth: 68, minWidth: 48 },
+  tags: { key: 'tags', track: 'minmax(124px, 1.05fr)', defaultMinWidth: 124, minWidth: 64 },
+  endpoints: { key: 'endpoints', track: '120px', defaultMinWidth: 120, minWidth: 56 },
+  account: { key: 'account', track: 'minmax(144px, 1.15fr)', defaultMinWidth: 144, minWidth: 80 },
+  quota: { key: 'quota', track: 'minmax(132px, 1fr)', defaultMinWidth: 132, minWidth: 72 },
+  proxy: { key: 'proxy', track: 'minmax(132px, 1fr)', defaultMinWidth: 132, minWidth: 72 },
+  status: { key: 'status', track: '68px', defaultMinWidth: 68, minWidth: 48 },
+  actions: { key: 'actions', track: 'minmax(196px, auto)', defaultMinWidth: 196, minWidth: 84 },
 };
+
+const CHANNEL_TABLE_RESIZABLE_COLUMN_DEFS: readonly ResizableGridColumnDef<ChannelResizableColumnKey>[] = [
+  CHANNEL_TABLE_COLUMN_DEFS.channel,
+  ...CHANNEL_OPTIONAL_COLUMNS.map((column) => CHANNEL_TABLE_COLUMN_DEFS[column]),
+  CHANNEL_TABLE_COLUMN_DEFS.actions,
+];
+
+/** Default width specs for the resizable accounts-table columns. */
+export const CHANNEL_TABLE_COLUMN_SPECS = buildColumnWidthSpecs(
+  CHANNEL_TABLE_RESIZABLE_COLUMN_DEFS,
+);
+
+type ChannelGridColumnKey = ChannelResizableColumnKey | 'bulk' | 'drag';
 
 /**
  * Build the accounts table grid template for the currently visible columns.
  *
  * Hidden columns drop out of both the track list and the minimum width, so
  * hiding enough columns stops the table from forcing a horizontal scrollbar.
+ * Custom column widths override the default track of visible resizable columns
+ * (clamped to their spec); hidden columns keep their stored width but do not
+ * contribute to `minWidth` until they are shown again.
  */
 export function buildChannelTableGridLayout(
   visibility: ChannelColumnVisibility,
   bulkMode: boolean,
   showDragHandle = false,
+  columnWidths?: ColumnWidthsMap<ChannelResizableColumnKey>,
 ): { gridTemplateColumns: string; minWidth: number } {
   const normalized = normalizeChannelColumnVisibility(visibility);
-  const tracks: string[] = [];
-  const minWidths: number[] = [];
+  const columns: ResizableGridColumnDef<ChannelGridColumnKey>[] = [];
   if (bulkMode) {
-    tracks.push(`${CHANNEL_TABLE_BULK_CHECKBOX_WIDTH}px`);
-    minWidths.push(CHANNEL_TABLE_BULK_CHECKBOX_WIDTH);
+    columns.push({
+      key: 'bulk',
+      track: `${CHANNEL_TABLE_BULK_CHECKBOX_WIDTH}px`,
+      minWidth: CHANNEL_TABLE_BULK_CHECKBOX_WIDTH,
+      resizable: false,
+    });
   } else if (showDragHandle) {
-    tracks.push(`${CHANNEL_TABLE_DRAG_HANDLE_WIDTH}px`);
-    minWidths.push(CHANNEL_TABLE_DRAG_HANDLE_WIDTH);
+    columns.push({
+      key: 'drag',
+      track: `${CHANNEL_TABLE_DRAG_HANDLE_WIDTH}px`,
+      minWidth: CHANNEL_TABLE_DRAG_HANDLE_WIDTH,
+      resizable: false,
+    });
   }
-  tracks.push(CHANNEL_TABLE_FIXED_CHANNEL_TRACK);
-  minWidths.push(CHANNEL_TABLE_CHANNEL_MIN_WIDTH);
+  columns.push(CHANNEL_TABLE_COLUMN_DEFS.channel);
   for (const column of CHANNEL_OPTIONAL_COLUMNS) {
-    if (!normalized[column]) {
-      continue;
+    if (normalized[column]) {
+      columns.push(CHANNEL_TABLE_COLUMN_DEFS[column]);
     }
-    const layout = CHANNEL_OPTIONAL_COLUMN_LAYOUT[column];
-    tracks.push(layout.track);
-    minWidths.push(layout.minWidth);
   }
-  tracks.push(CHANNEL_TABLE_FIXED_ACTIONS_TRACK);
-  minWidths.push(CHANNEL_TABLE_ACTIONS_MIN_WIDTH);
+  columns.push(CHANNEL_TABLE_COLUMN_DEFS.actions);
 
-  const minWidth = minWidths.reduce((sum, width) => sum + width, 0)
-    + CHANNEL_TABLE_HORIZONTAL_PADDING
-    + CHANNEL_TABLE_COLUMN_GAP * Math.max(0, tracks.length - 1);
-  return {
-    gridTemplateColumns: tracks.join(' '),
-    minWidth,
-  };
+  return buildResizableGridLayout<ChannelGridColumnKey>({
+    columns,
+    widths: columnWidths,
+    gap: CHANNEL_TABLE_COLUMN_GAP,
+    horizontalPadding: CHANNEL_TABLE_HORIZONTAL_PADDING,
+  });
 }
 
 /**

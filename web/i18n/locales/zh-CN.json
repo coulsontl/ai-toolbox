@@ -2849,7 +2849,10 @@
     "configDir": "配置目录路径",
     "retry": "重试",
     "availableModelsFree": "未限制可用模型：会显示内置模型与本文件中的全部模型。",
-    "availableModelsRestricted": "该文件通过 availableModels 限制了可用模型（{{count}} 个）。AI Toolbox 不会改动这个列表。"
+    "availableModelsRestricted": "该文件通过 availableModels 限制了可用模型（{{count}} 个）。AI Toolbox 不会改动这个列表。",
+    "table": {
+      "resizeColumnHint": "拖动调整列宽（双击还原）"
+    }
   },
   "sessionManager": {
     "title": "会话管理",

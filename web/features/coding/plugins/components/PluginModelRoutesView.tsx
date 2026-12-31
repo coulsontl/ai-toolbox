@@ -25,6 +25,10 @@ import {
 import { useTranslation } from 'react-i18next';
 import { AppSwitch } from '@/components/common/AppSwitch';
 import {
+  ResizableGridHeaderCell,
+  useResizableColumns,
+} from '@/components/common/TableColumnResize';
+import {
   deletePluginModelRoute,
   getPluginModelRouterSettings,
   listCustomChannels,
@@ -61,6 +65,7 @@ import {
   MODEL_DEVELOPER_BRAND,
   modelRouteDeveloperLabel,
   modelRouteModelTypeLabel,
+  MODEL_ROUTE_TABLE_COLUMN_SPECS,
   normalizeModelRouteCard,
   normalizeModelRouteModelType,
   normalizeModelRouteColumnVisibility,
@@ -68,6 +73,7 @@ import {
   type ModelRouteChannelAvailability,
   type ModelRouteColumnVisibility,
   type ModelRouteOptionalColumnKey,
+  type ModelRouteResizableColumnKey,
   type ModelRouteStatusOption,
 } from '../utils/modelRouteHelpers';
 import AddPluginToCliModal from './AddPluginToCliModal';
@@ -107,6 +113,7 @@ const NO_ACCOUNTS: PluginAccountSummary[] = [];
 
 const SEARCH_DEBOUNCE_MS = 150;
 const COLUMN_VISIBILITY_STORAGE_KEY = 'ai-toolbox:plugin-model-routes:column-visibility';
+const COLUMN_WIDTHS_STORAGE_KEY = 'ai-toolbox:plugin-model-routes:column-widths';
 
 function loadStoredColumnVisibility(): ModelRouteColumnVisibility {
   try {
@@ -168,6 +175,15 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
   const [columnVisibility, setColumnVisibility] = React.useState<ModelRouteColumnVisibility>(
     () => loadStoredColumnVisibility(),
   );
+  const {
+    columnWidths,
+    resizingKey,
+    startResize,
+    resetColumnWidth,
+  } = useResizableColumns<ModelRouteResizableColumnKey>({
+    storageKey: COLUMN_WIDTHS_STORAGE_KEY,
+    specs: MODEL_ROUTE_TABLE_COLUMN_SPECS,
+  });
   const [collapsedDevelopers, setCollapsedDevelopers] = React.useState<Set<string>>(
     () => new Set(),
   );
@@ -792,8 +808,8 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
   );
 
   const tableGridLayout = React.useMemo(
-    () => buildModelRouteTableGridLayout(columnVisibility),
-    [columnVisibility],
+    () => buildModelRouteTableGridLayout(columnVisibility, columnWidths),
+    [columnVisibility, columnWidths],
   );
   const tableGridStyle = React.useMemo<React.CSSProperties>(() => ({
     gridTemplateColumns: tableGridLayout.gridTemplateColumns,
@@ -1344,6 +1360,20 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
     );
   };
 
+  const renderResizableColumnHeader = (
+    columnKey: ModelRouteResizableColumnKey,
+    label: React.ReactNode,
+  ) => (
+    <ResizableGridHeaderCell
+      placement="between"
+      active={resizingKey === columnKey}
+      onResizeStart={(event) => startResize(columnKey, event)}
+      onReset={() => resetColumnWidth(columnKey)}
+    >
+      {label}
+    </ResizableGridHeaderCell>
+  );
+
   return (
     <div className={styles.view}>
       <div className={styles.pageHeader}>
@@ -1671,22 +1701,38 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
                   onChange={(event) => handleToggleSelectAll(event.target.checked)}
                 />
               </span>
-              <span>{t('plugins.routes.table.name')}</span>
-              {columnVisibility.modelId ? (
-                <span>{t('plugins.routes.table.modelId')}</span>
-              ) : null}
-              {columnVisibility.strategy ? (
-                <span>{t('plugins.routes.table.strategy')}</span>
-              ) : null}
-              {columnVisibility.associatedChannels ? (
-                <span>{t('plugins.routes.table.associatedChannels')}</span>
-              ) : null}
-              {columnVisibility.enabled ? (
-                <span>{t('plugins.routes.table.enabled')}</span>
-              ) : null}
-              <span className={styles.tableHeaderActions}>
+              <ResizableGridHeaderCell
+                placement="between"
+                active={resizingKey === 'name'}
+                onResizeStart={(event) => startResize('name', event)}
+                onReset={() => resetColumnWidth('name')}
+              >
+                {t('plugins.routes.table.name')}
+              </ResizableGridHeaderCell>
+              {columnVisibility.modelId
+                ? renderResizableColumnHeader('modelId', t('plugins.routes.table.modelId'))
+                : null}
+              {columnVisibility.strategy
+                ? renderResizableColumnHeader('strategy', t('plugins.routes.table.strategy'))
+                : null}
+              {columnVisibility.associatedChannels
+                ? renderResizableColumnHeader(
+                  'associatedChannels',
+                  t('plugins.routes.table.associatedChannels'),
+                )
+                : null}
+              {columnVisibility.enabled
+                ? renderResizableColumnHeader('enabled', t('plugins.routes.table.enabled'))
+                : null}
+              <ResizableGridHeaderCell
+                placement="edge"
+                align="right"
+                active={resizingKey === 'actions'}
+                onResizeStart={(event) => startResize('actions', event)}
+                onReset={() => resetColumnWidth('actions')}
+              >
                 {t('plugins.routes.table.actions')}
-              </span>
+              </ResizableGridHeaderCell>
             </div>
             {groupedRoutes.map((group) => {
               const collapsed = collapsedDevelopers.has(group.developer);

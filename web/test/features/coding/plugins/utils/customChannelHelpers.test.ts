@@ -32,6 +32,7 @@ import {
   canDisableCustomChannelApiKey,
   CHANNEL_OPTIONAL_COLUMNS,
   CHANNEL_SCHEDULE_STRATEGIES,
+  CHANNEL_TABLE_COLUMN_SPECS,
   collectAllChannelTags,
   collectChannelModelOptions,
   collectChannelStatusCounts,
@@ -1836,6 +1837,138 @@ test('buildChannelTableGridLayout derives tracks and minWidth from visible colum
     '28px minmax(200px, 1.8fr) minmax(196px, auto)',
   );
   assert.equal(compactWithDrag.minWidth, 200 + 196 + 28 + 10 + 28 + 10);
+});
+
+test('buildChannelTableGridLayout applies and clamps custom column widths', () => {
+  assert.deepEqual(
+    Object.fromEntries(
+      Object.entries(CHANNEL_TABLE_COLUMN_SPECS).map(([key, spec]) => [key, spec.minWidth]),
+    ),
+    {
+      channel: 110,
+      source: 48,
+      tags: 64,
+      endpoints: 56,
+      account: 80,
+      quota: 72,
+      proxy: 72,
+      status: 48,
+      actions: 84,
+    },
+  );
+
+  const defaults = buildChannelTableGridLayout(DEFAULT_CHANNEL_COLUMN_VISIBILITY, false);
+  assert.deepEqual(
+    buildChannelTableGridLayout(DEFAULT_CHANNEL_COLUMN_VISIBILITY, false, false, {}),
+    defaults,
+  );
+  // Default (uncustomized) minWidth keeps the original baseline.
+  assert.equal(defaults.minWidth, 1292);
+
+  const customized = buildChannelTableGridLayout(
+    DEFAULT_CHANNEL_COLUMN_VISIBILITY,
+    false,
+    false,
+    { channel: 320, source: 10, tags: 200.4, actions: 500 },
+  );
+  assert.equal(
+    customized.gridTemplateColumns,
+    '320px 48px 200px 120px minmax(144px, 1.15fr) minmax(132px, 1fr) minmax(132px, 1fr) 68px 500px',
+  );
+  assert.equal(
+    customized.minWidth,
+    320 + 48 + 200 + 120 + 144 + 132 + 132 + 68 + 500 + 28 + 8 * 10,
+  );
+
+  const clampedToMax = buildChannelTableGridLayout(
+    DEFAULT_CHANNEL_COLUMN_VISIBILITY,
+    false,
+    false,
+    { channel: 9999 },
+  );
+  assert.equal(
+    clampedToMax.gridTemplateColumns,
+    '1200px 68px minmax(124px, 1.05fr) 120px minmax(144px, 1.15fr) minmax(132px, 1fr) minmax(132px, 1fr) 68px minmax(196px, auto)',
+  );
+  assert.equal(
+    clampedToMax.minWidth,
+    1200 + 68 + 124 + 120 + 144 + 132 + 132 + 68 + 196 + 28 + 8 * 10,
+  );
+});
+
+test('buildChannelTableGridLayout shrinks fixed and action columns down to their drag lower bounds', () => {
+  const defaults = buildChannelTableGridLayout(DEFAULT_CHANNEL_COLUMN_VISIBILITY, false);
+  const shrunk = buildChannelTableGridLayout(
+    DEFAULT_CHANNEL_COLUMN_VISIBILITY,
+    false,
+    false,
+    { channel: 110, source: 48, status: 48, actions: 84 },
+  );
+  assert.equal(
+    shrunk.gridTemplateColumns,
+    '110px 48px minmax(124px, 1.05fr) 120px minmax(144px, 1.15fr) minmax(132px, 1fr) minmax(132px, 1fr) 48px 84px',
+  );
+  assert.equal(
+    shrunk.minWidth,
+    110 + 48 + 124 + 120 + 144 + 132 + 132 + 48 + 84 + 28 + 8 * 10,
+  );
+  assert.ok(shrunk.minWidth < defaults.minWidth);
+
+  const belowLowerBound = buildChannelTableGridLayout(
+    DEFAULT_CHANNEL_COLUMN_VISIBILITY,
+    false,
+    false,
+    { channel: 10, source: 10, status: 10, actions: 10 },
+  );
+  assert.equal(belowLowerBound.gridTemplateColumns, shrunk.gridTemplateColumns);
+  assert.equal(belowLowerBound.minWidth, shrunk.minWidth);
+});
+
+test('buildChannelTableGridLayout ignores widths of hidden and fixed utility columns', () => {
+  const hiddenQuota = buildChannelTableGridLayout(
+    { ...DEFAULT_CHANNEL_COLUMN_VISIBILITY, quota: false },
+    false,
+    false,
+    { quota: 400, proxy: 200 },
+  );
+  assert.equal(
+    hiddenQuota.gridTemplateColumns,
+    'minmax(200px, 1.8fr) 68px minmax(124px, 1.05fr) 120px minmax(144px, 1.15fr) 200px 68px minmax(196px, auto)',
+  );
+  assert.equal(
+    hiddenQuota.minWidth,
+    200 + 68 + 124 + 120 + 144 + 200 + 68 + 196 + 28 + 7 * 10,
+  );
+
+  const bulkWithWidth = buildChannelTableGridLayout(
+    DEFAULT_CHANNEL_COLUMN_VISIBILITY,
+    true,
+    false,
+    { channel: 260 },
+  );
+  assert.equal(
+    bulkWithWidth.gridTemplateColumns,
+    '28px 260px 68px minmax(124px, 1.05fr) 120px minmax(144px, 1.15fr) minmax(132px, 1fr) minmax(132px, 1fr) 68px minmax(196px, auto)',
+  );
+  assert.equal(
+    bulkWithWidth.minWidth,
+    28 + 260 + 68 + 124 + 120 + 144 + 132 + 132 + 68 + 196 + 28 + 9 * 10,
+  );
+
+  const dragWithWidth = buildChannelTableGridLayout(
+    DEFAULT_CHANNEL_COLUMN_VISIBILITY,
+    false,
+    true,
+    { source: 150 },
+  );
+  assert.equal(
+    dragWithWidth.gridTemplateColumns,
+    '28px minmax(200px, 1.8fr) 150px minmax(124px, 1.05fr) 120px minmax(144px, 1.15fr) minmax(132px, 1fr) minmax(132px, 1fr) 68px minmax(196px, auto)',
+  );
+  assert.equal(
+    dragWithWidth.minWidth,
+    28 + 200 + 150 + 124 + 120 + 144 + 132 + 132 + 68 + 196 + 28 + 9 * 10,
+  );
 });
 
 const quotaT = ((key: string, options?: Record<string, unknown>) => {

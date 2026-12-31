@@ -508,22 +508,58 @@ test('drag reorder mounts dnd kit only in reorder mode and persists full-list or
 });
 
 test('sortable task tables add the drag column grid and template actions span override', () => {
-  assert.match(tasksViewSource, /styles\.taskTableHeaderSortable/);
-  assert.match(tasksViewSource, /styles\.taskTableRowSortable/);
-  assert.match(tasksViewSource, /styles\.scriptTableHeaderSortable/);
-  assert.match(tasksViewSource, /styles\.scriptTableRowSortable/);
+  assert.match(
+    tasksViewSource,
+    /buildTaskInstancesTableGridLayout\(showReorderControls, taskInstanceColumnWidths\)/,
+  );
+  assert.match(
+    tasksViewSource,
+    /buildTaskScriptsTableGridLayout\(showReorderControls, taskScriptColumnWidths\)/,
+  );
+  assert.match(
+    tasksViewSource,
+    /<div className=\{styles\.taskTableHeader\} style=\{instancesGridStyle\}>/,
+  );
+  assert.match(
+    tasksViewSource,
+    /<div className=\{styles\.scriptTableHeader\} style=\{scriptsGridStyle\}>/,
+  );
+  assert.match(
+    tasksViewSource,
+    /rowClassName=\{styles\.taskTableRow\}\s*rowStyle=\{instancesGridStyle\}/,
+  );
+  assert.match(
+    tasksViewSource,
+    /rowClassName=\{styles\.scriptTableRow\}\s*rowStyle=\{scriptsGridStyle\}/,
+  );
+  assert.match(
+    tasksViewSource,
+    /style=\{\{\s*\.\.\.rowStyle,\s*transform: CSS\.Transform\.toString\(transform\),\s*transition,\s*\}\}/,
+  );
+  assert.match(
+    tasksViewSource,
+    /<div className=\{styles\.taskTableRow\} style=\{instancesGridStyle\} key=\{task\.id\}>/,
+  );
+  assert.match(
+    tasksViewSource,
+    /<div className=\{styles\.scriptTableRow\} style=\{scriptsGridStyle\} key=\{`manifest:\$\{template\.key\}`\}>/,
+  );
+  assert.match(
+    tasksViewSource,
+    /<div className=\{styles\.scriptTableRow\} style=\{scriptsGridStyle\} key=\{script\.id\}>/,
+  );
+  assert.doesNotMatch(tasksViewSource, /styles\.taskTableHeaderSortable/);
+  assert.doesNotMatch(tasksViewSource, /styles\.taskTableRowSortable/);
+  assert.doesNotMatch(tasksViewSource, /styles\.scriptTableHeaderSortable/);
+  assert.doesNotMatch(tasksViewSource, /styles\.scriptTableRowSortable/);
+  assert.doesNotMatch(tasksStylesSource, /\.taskTableHeaderSortable/);
+  assert.doesNotMatch(tasksStylesSource, /\.taskTableRowSortable/);
+  assert.doesNotMatch(tasksStylesSource, /\.scriptTableHeaderSortable/);
+  assert.doesNotMatch(tasksStylesSource, /\.scriptTableRowSortable/);
   assert.match(tasksViewSource, /styles\.templateActionsCellSortable/);
   assert.match(tasksViewSource, /styles\.tableRowDragging/);
   assert.match(tasksViewSource, /styles\.rowDragHandle/);
 
-  assert.match(
-    tasksStylesSource,
-    /\.taskTableHeaderSortable,\s*\.taskTableRowSortable\s*\{[\s\S]*?min-width: 932px;[\s\S]*?grid-template-columns:\s*28px/,
-  );
-  assert.match(
-    tasksStylesSource,
-    /\.scriptTableHeaderSortable,\s*\.scriptTableRowSortable\s*\{[\s\S]*?min-width: 888px;[\s\S]*?grid-template-columns:\s*28px/,
-  );
   assert.match(
     tasksStylesSource,
     /\.templateActionsCellSortable\s*\{[\s\S]*?grid-column: 5 \/ -1;/,

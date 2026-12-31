@@ -118,6 +118,12 @@ pub enum Command {
         #[command(subcommand)]
         command: McpCommand,
     },
+    /// Inspect, modify or clear the frontend page's window.localStorage
+    #[command(visible_alias = "local-storage")]
+    UiStorage {
+        #[command(subcommand)]
+        command: UiStorageCommand,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -2060,6 +2066,58 @@ pub enum SkillsCommand {
     Update {
         /// Managed Skill ID (from `aitoolbox skills list`)
         id: String,
+    },
+}
+
+/// Subcommands of `aitoolbox ui-storage` (alias `local-storage`).
+#[derive(Debug, Subcommand)]
+pub enum UiStorageCommand {
+    /// List window.localStorage keys (and value previews unless --keys-only)
+    List {
+        /// Only include keys that start with this prefix
+        #[arg(long)]
+        prefix: Option<String>,
+        /// Return only key names and sizes, without values
+        #[arg(long)]
+        keys_only: bool,
+    },
+    /// Read one window.localStorage value
+    Get {
+        /// Storage key
+        key: String,
+    },
+    /// Set one window.localStorage value
+    Set {
+        /// Storage key
+        key: String,
+        /// Literal string value
+        #[arg(long, allow_hyphen_values = true)]
+        value: Option<String>,
+        /// Read the value from stdin (trailing CR/LF trimmed)
+        #[arg(long, conflicts_with = "value")]
+        value_stdin: bool,
+        /// JSON value stored as a compact JSON string
+        #[arg(
+            long,
+            value_name = "JSON",
+            allow_hyphen_values = true,
+            conflicts_with_all = ["value", "value_stdin"]
+        )]
+        json_value: Option<String>,
+    },
+    /// Delete one window.localStorage key
+    Delete {
+        /// Storage key
+        key: String,
+    },
+    /// Clear window.localStorage keys by prefix, or everything with --all
+    Clear {
+        /// Only remove keys that start with this non-empty prefix
+        #[arg(long, conflicts_with = "all")]
+        prefix: Option<String>,
+        /// Remove every key in window.localStorage
+        #[arg(long, conflicts_with = "prefix")]
+        all: bool,
     },
 }
 

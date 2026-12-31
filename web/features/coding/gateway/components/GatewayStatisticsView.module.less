@@ -419,6 +419,21 @@
   }
 }
 
+/* Resizable header cells draw their own resting hairline via
+   ColumnResizeHandle; hide AntD's built-in th::before divider so the two
+   never render as a double line. */
+.dataPanel {
+  :global(.ant-table-thead > tr > th[data-resizable-col='true']::before) {
+    display: none !important;
+  }
+
+  /* Keep the right-aligned header labels clear of the resize handle that sits
+     on the cell's right edge. */
+  :global(.ant-table-thead > tr > th[data-resizable-col='true']) {
+    padding-inline-end: 14px !important;
+  }
+}
+
 .panelHeader {
   display: flex;
   min-height: 56px;
@@ -531,6 +546,7 @@
 .tableMainCell {
   display: flex;
   min-width: 0;
+  overflow: hidden;
   flex-direction: column;
   gap: 2px;
 
@@ -567,6 +583,7 @@
 .modelSubline {
   display: flex;
   min-width: 0;
+  overflow: hidden;
   align-items: center;
   gap: 6px;
 
@@ -582,6 +599,7 @@
 .clientMeta {
   display: flex;
   min-width: 0;
+  overflow: hidden;
   flex: 0 1 auto;
   align-items: center;
   gap: 4px;

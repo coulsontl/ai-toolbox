@@ -56,6 +56,7 @@ aitoolbox cli list --json
 - MCP：`aitoolbox mcp list|get|tools|scan`（L0）查看 Server、可用工具与可导入来源；`mcp create` / `mcp update <id>` / `mcp delete <id>` / `mcp enable-tool` / `mcp disable-tool` / `mcp enable` / `mcp disable` / `mcp sync` / `mcp import` 管理 Server 与同步（除 `delete` 为 L2 外均为 L1）。`server_config` 的 env / headers / secret 只能通过 `--json-body` 传入，不要放进 argv；`create` / `update` 的 `--timeout` 是 MCP Server 自身的 OpenCode 毫秒超时（`McpServer.timeout`，单位 ms），本地请求超时写在 `mcp` 之前（例如 `aitoolbox --timeout 300 mcp create --json-body server.json --timeout 60000`）。`mcp sync` 或 `mcp enable` 的恢复同步有失败目标时退出码 5、`error.code=mcp_sync_failed`，完整详情在 `error.details`；响应里的 `***` 是掩码，`update` 省略或传 `***` 会保留旧 secret。完整参数与脱敏规则见 `references/control-cli.md` §2.16。
 - 人设：`aitoolbox persona list|get|create|update|delete|use|mode|enable|disable|settings|import|push|targets` 管理系统提示词。`persona use <id>` 切换激活人设并默认打开引擎（`--no-enable` 只切换）；`persona delete` 是 L2；`persona push <id> --cli <key>` 把正文写入各 CLI 的提示词方案。完整参数见 `references/control-cli.md` §2.10。
 - 设置：`aitoolbox settings` 读取/局部更新应用设置（GET 会把 WebDAV/S3 凭据与 URL userinfo 遮成 `***`），`aitoolbox privacy settings` 读取/局部更新网关数据脱敏配置；写操作均为 L1，未知顶层字段、类型错误或空对象返回 400。
+- 前端页面存储：`aitoolbox ui-storage list|get|set|delete|clear`（别名 `local-storage`）查看、修改、删除和清除前端页面 `window.localStorage` 中的纯前端偏好（表格列宽、列显隐、分页条数、筛选与侧栏折叠等，例如 `ai-toolbox:gateway-requests:column-widths`、`ai-toolbox:plugin-accounts:column-widths`）；`list` / `get` 为 L0，`set` / `delete` 为 L1，`clear`（`--prefix` 或 `--all` 恰好一个）为 L2。`set` 的 `--value` / `--value-stdin` / `--json-value` 恰好给一个（`--json-value` 本地校验 JSON 并紧凑序列化）；`get` 不存在的 key 返回 404 `not_found`（退出码 5）。所有子命令都依赖活跃的前端窗口/面板：未打开、5 秒内无应答或事件派发失败时返回 503 `ui_unavailable`（退出码 5，不是授权失败也不是应用未启动；无头 / Docker 部署没有可操作的前端页面）；响应经脱敏边界返回，value 中的凭据形态文本显示为 `***`。写入或清除后用 `get --json` 核对；完整参数与示例见 `references/control-cli.md` §2.17。
 - Docker / Headless 部署中，以上命令在容器内执行：`docker exec ai-toolbox aitoolbox <command> ...`；审批策略由 `AI_TOOLBOX_CONTROL_API_MODE` 控制，默认 `read_only`（写操作返回 `read_only`、退出码 4），可设为 `web_approve`（写操作在面板审批）或 `auto_approve`（仅限可信环境）。
 - 每次写操作后做一次只读核对，不要只相信退出码。
 
@@ -63,7 +64,7 @@ aitoolbox cli list --json
 
 - 默认授权模式是「每次都询问」：L1 可逆写入和 L2 高风险操作都会在桌面弹窗等待用户点击。
 - 退出码 `4` 表示用户拒绝、授权超时、本地等待超时、只读模式或能力不支持。看 `--json` 的 `error.code`：`approval_denied` / `approval_timeout` / `request_timeout` / `read_only` / `unsupported`。**不要循环重试、不要换端口/换命令绕过，也不要说“已经完成”。** 向用户说明具体原因，等待新指示。`request_timeout` 是 CLI 的 `--timeout` 先到期（常见于还在等授权），把 `--timeout` 调到 `approvalTimeoutSecs` 以上再试，不要当成应用没启动。
-- 退出码 `5` 是执行错误（`bad_request`、`not_found`、`conflict`、`method_not_allowed`、`internal_error`）：读取 stderr 或 `--json` 错误体，修正参数/目标后重试一次；仍失败就报告事实。
+- 退出码 `5` 是执行错误（`bad_request`、`not_found`、`conflict`、`method_not_allowed`、`internal_error`、`ui_unavailable`）：读取 stderr 或 `--json` 错误体，修正参数/目标后重试一次；仍失败就报告事实。`ui_unavailable`（HTTP 503，`ui-storage` 系列）表示当前没有活跃的前端窗口/面板可执行 `window.localStorage` 操作（或页面 5 秒内未应答），先打开 AI Toolbox 窗口/面板再试，不要当成应用未启动或授权失败，也不要绕过控制面直接改前端存储。
 - 写操作默认等待桌面授权，`--timeout` 默认 120 秒，必须大于设置页的 `approvalTimeoutSecs`（默认 60 秒）。
 - API Key 只通过 `--api-key-env` 或 `--api-key-stdin` 传入；不要把 Key 放进 argv、日志、聊天记录或提交。
 
@@ -95,9 +96,20 @@ aitoolbox cli list --json
 | 自定义渠道 | 直接配置 17 种协议的兼容上游：4 种对话（OpenAI Chat/Responses、Anthropic、Gemini）与 13 种非对话（OpenAI/Jina/Gemini embeddings、Jina rerank、Typesafe SystemOne、OpenAI decisions、图像生成/编辑、OpenAI/Seedance 视频、音频 speech/transcriptions/translations；SystemOne 与 Decisions 支持跨协议桥接），支持多 Key 轮换、header/body 覆盖、按协议的端点覆盖（`endpoints`）、按模型的协议收窄（`modelProtocols`）、对话端点自动探测与模型发现/测试，以及用量/余额查询模板与额度快照（`channels:quota:read` / `channels:quota:write`） | 插件中心的自定义渠道，或 `aitoolbox channel` |
 | 人设 | 保存可编辑的系统提示词，启用后在网关请求中替换/追加（replace/strict/append/off），可从 GitHub / 本地目录 / agent-purge 导入并推送到各 CLI 的提示词方案 | 插件中心的人设页面，或 `aitoolbox persona` |
 | 本地控制 API | 让本机 Agent 通过 `127.0.0.1` + Bearer Token 调用同一套配置能力，写操作默认弹窗授权 | `Settings` → Agent 集成 |
+| 前端页面存储 | 查看、修改、删除和清除前端页面 `window.localStorage` 中的纯前端偏好（表格列宽、列显隐、分页条数、筛选与侧栏折叠等）；依赖活跃前端窗口/面板，未打开或 5 秒无应答时返回 `ui_unavailable` | 直接在页面上拖拽/操作（自动保存），或 `aitoolbox ui-storage` |
 | Docker / Headless 部署 | 零 GUI 依赖的 `ai-toolbox-server` 容器形态：单容器提供浏览器面板、OpenAI 兼容代理网关、内置 Bun 与 `aitoolbox` CLI，单卷 `/data`；默认单端口 `37123`，可选分端口 | 浏览器访问面板，或 `docker exec ai-toolbox aitoolbox`；见 `references/docker.md` |
 | 系统托盘 | 不打开主窗口即可切换常用供应商、模型、提示词、MCP 和 Skills | 托盘菜单 |
 | 深链接 | 通过 `aitoolbox://` 导入或分享供应商配置 | 浏览器 / 聊天应用 |
+
+前端页面存储速览（依赖活跃的前端窗口/面板，未打开时返回 503 `ui_unavailable`；写入/清除后用 `get` 核对）：
+
+```bash
+aitoolbox ui-storage list --prefix "ai-toolbox:" --keys-only        # 前端偏好键与大小（L0）
+aitoolbox ui-storage get "ai-toolbox:gateway-requests:column-widths" --json  # 读取列宽等偏好（L0）
+aitoolbox ui-storage set "ai-toolbox:gateway-requests:column-widths" --json-value '{"time":240,"model":180}'  # 用 JSON 值改写（L1；也支持 --value / --value-stdin）
+aitoolbox ui-storage delete "ai-toolbox:gateway-requests:column-widths"  # 删除单个键，恢复默认列宽（L1）
+aitoolbox ui-storage clear --prefix "ai-toolbox:"                   # 按前缀清除（L2；--all 清空全部）
+```
 
 插件扩展命令速览：
 
@@ -478,7 +490,7 @@ Arch Linux 上可用 `debtap` 把发布页提供的 `.deb` 转换为 Arch 可安
 - `command not found`：`aitoolbox` 未安装或 PATH 未刷新；`unknown subcommand` / 参数与文档不一致：旧二进制，重新安装后重跑 `aitoolbox status --json`。
 - `aitoolbox status` 退出码 `3`：应用未启动、控制面关闭或发现文件失效。先在设置里确认「启用本地控制 API」为开，再看 `url` 是否非空。
 - 退出码 `4` 按 `--json` 的 `error.code` 处理：`approval_denied` / `approval_timeout` 等待用户，`request_timeout` 把 `--timeout` 调到 `approvalTimeoutSecs` 以上再试，`read_only` 请用户改授权模式，`unsupported` 换能力；**统一不要重试轰炸**。
-- 退出码 `5`：看 `error.code`（`bad_request`、`not_found`、`conflict`、`method_not_allowed`、`internal_error`），修正目标后重试一次；`skill_sync_failed` 看 `error.details.targets[]` 修复目标后重跑会只重试失败目标。
+- 退出码 `5`：看 `error.code`（`bad_request`、`not_found`、`conflict`、`method_not_allowed`、`internal_error`、`ui_unavailable`），修正目标后重试一次；`skill_sync_failed` 看 `error.details.targets[]` 修复目标后重跑会只重试失败目标；`ui_unavailable` 表示当前没有活跃的前端页面可执行 `localStorage` 操作（打开窗口/面板后重试）。
 - 出现 `Host` / `Origin` 403 是安全防护，不要尝试伪造请求头；用 `aitoolbox` 或本机工具访问。
 - 发现文件路径以设置页显示为准；不要 `cat` 它，也不要把内容粘到聊天里。只有 §3.9 的受限降级才在内存中读取 `url`/`token`，且不回显。
 - Docker / Headless 部署：宿主机上 `aitoolbox status` 退出码 `3` 时，改用 `docker exec ai-toolbox aitoolbox status --json`（容器内发现文件为 `/data/home/.ai-toolbox/control.json`）；写操作返回 `read_only`（退出码 4）是 `AI_TOOLBOX_CONTROL_API_MODE=read_only` 的预期行为，可改 `web_approve`（在面板审批）或 `auto_approve`（仅限可信环境）。容器启动、端口、健康检查与 Fail-Closed 401/403 排障见 `references/docker.md`。

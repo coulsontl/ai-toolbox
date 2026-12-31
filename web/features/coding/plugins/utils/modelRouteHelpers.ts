@@ -8,6 +8,12 @@
 
 import type { TFunction } from 'i18next';
 import { applyPublicUrl } from '../../../../utils/publicUrl';
+import {
+  buildColumnWidthSpecs,
+  buildResizableGridLayout,
+  type ColumnWidthsMap,
+  type ResizableGridColumnDef,
+} from '../../../../components/common/TableColumnResize/columnWidths';
 import type { CatalogPresetModel, PresetModel } from '@/constants/presetModels';
 import {
   findCuratedNonChatPresetById,
@@ -901,58 +907,80 @@ export function normalizeModelRouteColumnVisibility(
   return visibility;
 }
 
+/** Columns the route table lets the user resize; the select column stays fixed. */
+export type ModelRouteResizableColumnKey = 'name' | ModelRouteOptionalColumnKey | 'actions';
+
 const MODEL_ROUTE_TABLE_COLUMN_GAP = 10;
 const MODEL_ROUTE_TABLE_HORIZONTAL_PADDING = 24;
 const MODEL_ROUTE_TABLE_SELECT_TRACK = '24px';
 const MODEL_ROUTE_TABLE_SELECT_MIN_WIDTH = 24;
-const MODEL_ROUTE_TABLE_NAME_TRACK = 'minmax(140px, 1.15fr)';
-const MODEL_ROUTE_TABLE_NAME_MIN_WIDTH = 140;
-// Three 28px row actions (sticky sessions / edit / delete) plus gaps.
-const MODEL_ROUTE_TABLE_ACTIONS_TRACK = '104px';
-const MODEL_ROUTE_TABLE_ACTIONS_MIN_WIDTH = 104;
 
-const MODEL_ROUTE_OPTIONAL_COLUMN_LAYOUT: Readonly<
-  Record<ModelRouteOptionalColumnKey, { track: string; minWidth: number }>
+const MODEL_ROUTE_TABLE_COLUMN_DEFS: Readonly<
+  Record<ModelRouteResizableColumnKey, ResizableGridColumnDef<ModelRouteResizableColumnKey>>
 > = {
-  modelId: { track: 'minmax(160px, 1.35fr)', minWidth: 160 },
-  strategy: { track: 'minmax(120px, 0.9fr)', minWidth: 120 },
-  associatedChannels: { track: 'minmax(82px, 0.55fr)', minWidth: 82 },
-  enabled: { track: '48px', minWidth: 48 },
+  name: { key: 'name', track: 'minmax(140px, 1.15fr)', defaultMinWidth: 140, minWidth: 84 },
+  modelId: { key: 'modelId', track: 'minmax(160px, 1.35fr)', defaultMinWidth: 160, minWidth: 88 },
+  strategy: { key: 'strategy', track: 'minmax(120px, 0.9fr)', defaultMinWidth: 120, minWidth: 72 },
+  associatedChannels: {
+    key: 'associatedChannels',
+    track: 'minmax(82px, 0.55fr)',
+    defaultMinWidth: 82,
+    minWidth: 56,
+  },
+  enabled: { key: 'enabled', track: '48px', defaultMinWidth: 48, minWidth: 38 },
+  // Three 28px row actions (sticky sessions / edit / delete) plus gaps.
+  actions: { key: 'actions', track: '104px', defaultMinWidth: 104, minWidth: 72 },
 };
+
+const MODEL_ROUTE_TABLE_RESIZABLE_COLUMN_DEFS: readonly ResizableGridColumnDef<ModelRouteResizableColumnKey>[] = [
+  MODEL_ROUTE_TABLE_COLUMN_DEFS.name,
+  ...MODEL_ROUTE_OPTIONAL_COLUMNS.map((column) => MODEL_ROUTE_TABLE_COLUMN_DEFS[column]),
+  MODEL_ROUTE_TABLE_COLUMN_DEFS.actions,
+];
+
+/** Default width specs for the resizable route-table columns. */
+export const MODEL_ROUTE_TABLE_COLUMN_SPECS = buildColumnWidthSpecs(
+  MODEL_ROUTE_TABLE_RESIZABLE_COLUMN_DEFS,
+);
+
+type ModelRouteGridColumnKey = ModelRouteResizableColumnKey | 'select';
 
 /**
  * Build the route table grid template for the currently visible columns.
  *
  * Hidden columns drop out of both the track list and the minimum width so
  * hiding columns visibly shrinks the table instead of keeping a scrollbar.
+ * Custom column widths override the default track of visible resizable columns
+ * (clamped to their spec); hidden columns keep their stored width but do not
+ * contribute to `minWidth` until they are shown again.
  */
 export function buildModelRouteTableGridLayout(
   visibility: ModelRouteColumnVisibility,
+  columnWidths?: ColumnWidthsMap<ModelRouteResizableColumnKey>,
 ): { gridTemplateColumns: string; minWidth: number } {
   const normalized = normalizeModelRouteColumnVisibility(visibility);
-  const tracks: string[] = [MODEL_ROUTE_TABLE_SELECT_TRACK, MODEL_ROUTE_TABLE_NAME_TRACK];
-  const minWidths: number[] = [
-    MODEL_ROUTE_TABLE_SELECT_MIN_WIDTH,
-    MODEL_ROUTE_TABLE_NAME_MIN_WIDTH,
+  const columns: ResizableGridColumnDef<ModelRouteGridColumnKey>[] = [
+    {
+      key: 'select',
+      track: MODEL_ROUTE_TABLE_SELECT_TRACK,
+      minWidth: MODEL_ROUTE_TABLE_SELECT_MIN_WIDTH,
+      resizable: false,
+    },
+    MODEL_ROUTE_TABLE_COLUMN_DEFS.name,
   ];
   for (const column of MODEL_ROUTE_OPTIONAL_COLUMNS) {
-    if (!normalized[column]) {
-      continue;
+    if (normalized[column]) {
+      columns.push(MODEL_ROUTE_TABLE_COLUMN_DEFS[column]);
     }
-    const layout = MODEL_ROUTE_OPTIONAL_COLUMN_LAYOUT[column];
-    tracks.push(layout.track);
-    minWidths.push(layout.minWidth);
   }
-  tracks.push(MODEL_ROUTE_TABLE_ACTIONS_TRACK);
-  minWidths.push(MODEL_ROUTE_TABLE_ACTIONS_MIN_WIDTH);
+  columns.push(MODEL_ROUTE_TABLE_COLUMN_DEFS.actions);
 
-  const minWidth = minWidths.reduce((sum, width) => sum + width, 0)
-    + MODEL_ROUTE_TABLE_HORIZONTAL_PADDING
-    + MODEL_ROUTE_TABLE_COLUMN_GAP * Math.max(0, tracks.length - 1);
-  return {
-    gridTemplateColumns: tracks.join(' '),
-    minWidth,
-  };
+  return buildResizableGridLayout<ModelRouteGridColumnKey>({
+    columns,
+    widths: columnWidths,
+    gap: MODEL_ROUTE_TABLE_COLUMN_GAP,
+    horizontalPadding: MODEL_ROUTE_TABLE_HORIZONTAL_PADDING,
+  });
 }
 
 export interface ModelRouteWeightedTarget {

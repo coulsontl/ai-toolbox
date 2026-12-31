@@ -59,6 +59,16 @@ pub fn control_api_resolve_approval(
 }
 
 #[ai_toolbox_rpc_macros::command]
+pub fn control_api_resolve_ui_storage(
+    context: State<'_, ControlApiState>,
+    request_id: String,
+    reply: super::ui_storage::UiStorageReply,
+) -> Value {
+    let resolved = context.context.ui_storage.resolve(&request_id, reply);
+    json!({ "resolved": resolved })
+}
+
+#[ai_toolbox_rpc_macros::command]
 pub fn control_api_list_pending_approvals(context: State<'_, ControlApiState>) -> Value {
     json!(context.context.approval.pending_infos())
 }

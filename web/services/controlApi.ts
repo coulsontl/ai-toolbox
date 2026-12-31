@@ -58,8 +58,26 @@ export interface ControlApiCliStatus {
   version: string;
 }
 
+export type ControlApiUiStorageOp = 'list' | 'get' | 'set' | 'delete' | 'clear';
+
+export interface ControlApiUiStorageRequest {
+  requestId: string;
+  op: ControlApiUiStorageOp;
+  key?: string | null;
+  value?: string | null;
+  prefix?: string | null;
+  keysOnly?: boolean;
+}
+
+export interface ControlApiUiStorageReply {
+  ok: boolean;
+  data?: Record<string, unknown> | null;
+  error?: string | null;
+}
+
 export const CONTROL_API_APPROVAL_REQUEST_EVENT = 'control-api-approval-request';
 export const CONTROL_API_APPROVAL_EXPIRED_EVENT = 'control-api-approval-expired';
+export const CONTROL_API_UI_STORAGE_REQUEST_EVENT = 'control-api-ui-storage-request';
 
 export function getControlApiSettings(): Promise<ControlApiSettings> {
   return invoke<ControlApiSettings>('control_api_get_settings');
@@ -80,6 +98,16 @@ export function resolveControlApiApproval(
   return invoke<{ resolved: boolean }>('control_api_resolve_approval', {
     requestId,
     approved,
+  });
+}
+
+export function resolveControlApiUiStorage(
+  requestId: string,
+  reply: ControlApiUiStorageReply,
+): Promise<{ resolved: boolean }> {
+  return invoke<{ resolved: boolean }>('control_api_resolve_ui_storage', {
+    requestId,
+    reply,
   });
 }
 

@@ -673,6 +673,46 @@ aitoolbox mcp import --tool <SOURCE_TOOL> [--target-tool <TOOL>]... [--no-follow
 - CLI 的 `create` / `update` 中 `--timeout <MS>` 表示 MCP Server 自身的 OpenCode 毫秒超时（`McpServer.timeout`，单位 ms；秒级字段请写进 `--json-body` 的 `server_config.startup_timeout_sec` / `tool_timeout_sec`）；需要调整本地请求/授权等待超时时，把全局 `--timeout`（秒）写在 `mcp` 之前（例如 `aitoolbox --timeout 300 mcp create ... --timeout 60000`）。`mcp scan` / `mcp sync` / `mcp import` 的本地超时下限为 180 秒（`max(--timeout, 180)`）。
 - `read_only` 模式下所有写路由在授权弹窗前直接返回 403 `read_only`（退出码 4）；`approvalMode` 等策略与其它写域一致。
 
+### 2.17 前端页面 `window.localStorage`（`ui-storage`）
+
+`ui-storage`（别名 `local-storage`）经控制面桥接当前运行中的 AI Toolbox 前端页面，查看、修改、删除或清除页面的 `window.localStorage`。它适合管理表格列宽、列显隐、分页条数、筛选与侧栏折叠等纯前端偏好（例如 `ai-toolbox:gateway-requests:column-widths`、`ai-toolbox:plugin-accounts:column-widths`），**不读写 SQLite 或任何受管配置文件**。
+
+```bash
+aitoolbox ui-storage list [--prefix <PREFIX>] [--keys-only]
+aitoolbox ui-storage get <key>
+aitoolbox ui-storage set <key> (--value <TEXT> | --value-stdin | --json-value <JSON>)
+aitoolbox ui-storage delete <key>
+aitoolbox ui-storage clear (--prefix <PREFIX> | --all)
+```
+
+- 所有子命令都依赖活跃的前端窗口/面板：控制面把请求转发给页面，5 秒内无页面应答、事件派发失败或桥接提前关闭时返回 HTTP 503 `ui_unavailable`（CLI 退出码 5，`--json` 的 `error.code=ui_unavailable`）。这**不是授权失败，也不是应用未运行**；请确认 AI Toolbox 窗口/面板已打开且前端桥接已挂载。无头 / Docker 部署没有可操作的前端页面，同样返回 `ui_unavailable`。
+- 所有响应在控制面响应边界经 `redacted` 脱敏：`value` 中类似凭据的文本（如 `apiKey`、`token`）会显示为 `***`，不要把脱敏结果当作页面里的原始值，也不要把含敏感数据的值转发到外部或写进日志。`set` 的审批摘要只含 key 与字节数，`delete` / `clear` 只含 key 或 prefix，绝不回显 value。
+- `ui-storage list [--prefix <PREFIX>] [--keys-only]`（L0，`GET /v1/ui/storage`）：query 只接受 `prefix`（URL 编码）与 `keysOnly=true|false|1|0`；CLI 在 `--prefix` 非空时发送 `prefix=...`，`--keys-only` 发送 `keysOnly=true`。返回 `{ "count": N, "items": [{ "key", "sizeBytes", "value"? }] }`（`--keys-only` 时省略 `value`）。人类可读输出空时打印 `(no localStorage keys)`，否则逐行 `<key>  <sizeBytes> B  <preview>`：preview 把 `\r` / `\n` / `\t` 转义为 `\\r` / `\\n` / `\\t`，超过 80 字符截断并追加 `...`。`--json` 原样输出完整响应。
+- `ui-storage get <key>`（L0，`GET /v1/ui/storage/item?key=<percent_encoded_key>`）：返回 `{ "key", "exists": true, "value", "sizeBytes" }`；key 不存在返回 404 `not_found`（退出码 5）。人类可读输出 `key` / `exists` / `size bytes` 与**完整** `value`（不截断）。
+- `ui-storage set <key> (--value <TEXT> | --value-stdin | --json-value <JSON>)`（L1，`ui.storage.set`，`PUT /v1/ui/storage/item`）：`--value`、`--value-stdin`、`--json-value` 三者必须恰好提供一个（clap 冲突或本地校验失败退出码 2）。`--value` 是字面字符串（允许空串与 `-` 开头的值）；`--value-stdin` 从 stdin 读取并只裁掉末尾 CR/LF（保留内部换行）；`--json-value <JSON>` 先在本地用 `serde_json` 校验合法 JSON，再序列化为**紧凑 JSON 字符串**作为 value（非法 JSON 本地退出码 2）。body 为 `{ "key": key, "value": value }`；key 不能为空（不做 trim，首尾空白是合法 key 字符）。服务端限制单值 ≤ 1 MiB（1,048,576 字节），超限在授权前返回 400。返回 `{ "key", "sizeBytes", "previousExists" }`，人类输出 `key` / `size bytes` / `previous: existed|not set`。
+- `ui-storage delete <key>`（L1，`ui.storage.delete`，`DELETE /v1/ui/storage/item?key=<percent_encoded_key>`）：不发送请求体；返回 `{ "key", "removed": true|false }`（key 原本不存在时 `removed=false`，不报错），人类输出 `key` / `removed: yes|no`。
+- `ui-storage clear (--prefix <PREFIX> | --all)`（L2，`ui.storage.clear`，`POST /v1/ui/storage/clear`）：`--prefix` 与 `--all` 必须恰好提供一个；都省略、同时给出、或 `--prefix` 为空串时本地退出码 2（防止手滑清空）。body 为 `{ "prefix": prefix }` 或 `{ "all": true }`；返回 `{ "removedCount", "removedKeys": [...] }`，人类输出 `removed: N key(s)` 并逐行列出被删除的 key。
+- 典型用法（表格列宽等前端偏好）：
+
+  ```bash
+  # 查看前端偏好键（只看 key 与大小）
+  aitoolbox ui-storage list --prefix "ai-toolbox:" --keys-only
+  # 读取请求明细表的列宽（value 是 JSON 对象字符串，如 {"time":240,"model":180}）
+  aitoolbox ui-storage get "ai-toolbox:gateway-requests:column-widths" --json
+  # 用 JSON 值整体改写列宽（本地校验并紧凑序列化为字符串）
+  aitoolbox ui-storage set "ai-toolbox:gateway-requests:column-widths" --json-value '{"time":240,"model":180}'
+  # 从 stdin 写入
+  printf '%s' '{"time":220}' | aitoolbox ui-storage set "ai-toolbox:gateway-requests:column-widths" --value-stdin
+  # 删除单个键，让表格恢复默认列宽
+  aitoolbox ui-storage delete "ai-toolbox:gateway-requests:column-widths"
+  # 按前缀清除所有表格列宽（L2，会弹桌面确认）
+  aitoolbox ui-storage clear --prefix "ai-toolbox:"
+  # 清空全部 localStorage（L2，谨慎）
+  aitoolbox ui-storage clear --all
+  ```
+
+- 写入或清除后，已打开的页面会通过窗口事件（`ai-toolbox:ui-storage-changed`）同步刷新；修改后用 `aitoolbox ui-storage get <key> --json` 核对。已知路径上的错误方法返回 405 `method_not_allowed`，未知形状返回 404。
+
 ## 3. `cliKey`、来源类型与能力矩阵
 
 `aitoolbox cli list --json` 是能力的唯一权威来源；下表是 16 个内置 CLI 的当前矩阵，避免直接调用不支持的能力。
@@ -723,13 +763,13 @@ aitoolbox mcp import --tool <SOURCE_TOOL> [--target-tool <TOOL>]... [--no-follow
 | `read_only` | 控制面处于只读模式 | 停止写操作；请用户在设置里切换授权模式 |
 | `unsupported` | 该 CLI/能力不存在（如 WorkBuddy 的 `config`） | 换 CLI 或换能力；不要重试、不要尝试改数据库 |
 
-退出码 `5` 的常见 code：`bad_request`、`not_found`、`conflict`、`method_not_allowed`、`internal_error`、`skill_sync_failed`、`mcp_sync_failed`。`skill_sync_failed` 表示 Skill 内容已刷新但部分工具目标同步失败：按 `error.message` / `error.details.targets[]` 修复对应工具目录或权限后重试一次（重跑会只重试失败目标）。`mcp_sync_failed` 表示 MCP 同步（`mcp sync` 或 `mcp enable` 的恢复同步）至少有一个目标失败：按 `error.message` / `error.details.results[]`（`mcp enable` 为 `error.details.syncResults[]`）中的 `server_name`、`tool`、`error_message` 修复对应工具配置后重试一次。其它 code 可以修正参数/目标后重试一次。
+退出码 `5` 的常见 code：`bad_request`、`not_found`、`conflict`、`method_not_allowed`、`internal_error`、`skill_sync_failed`、`mcp_sync_failed`、`ui_unavailable`。`skill_sync_failed` 表示 Skill 内容已刷新但部分工具目标同步失败：按 `error.message` / `error.details.targets[]` 修复对应工具目录或权限后重试一次（重跑会只重试失败目标）。`mcp_sync_failed` 表示 MCP 同步（`mcp sync` 或 `mcp enable` 的恢复同步）至少有一个目标失败：按 `error.message` / `error.details.results[]`（`mcp enable` 为 `error.details.syncResults[]`）中的 `server_name`、`tool`、`error_message` 修复对应工具配置后重试一次。`ui_unavailable`（HTTP 503，`ui-storage` 系列）表示控制面无法在当前前端页面执行 `window.localStorage` 操作：没有活跃的前端窗口/面板、页面 5 秒内未应答，或事件派发失败（无头 / Docker 部署同样如此）；它属于执行错误（退出码 5），不是授权失败也不是应用未启动，先打开 AI Toolbox 窗口/面板后重试，仍失败就报告事实，不要绕过控制面直接改前端存储。其它 code 可以修正参数/目标后重试一次。
 
 授权请求会显示在桌面模态框：
 
-- L1（可逆写法）：新增/修改供应商、模型、配置、提示词、应用配置、切换网关主 Provider、调整插件/中间件执行顺序、刷新插件 Provider 模型列表、同步插件工具 MCP server、创建/更新/启停/导入模型路由、设置模型路由 target 条件、修改模型路由全局策略、创建/更新自定义渠道、修改自定义渠道用量查询配置（`channel usage-config`）、修改插件渠道标签、创建/更新/导入/重排人设、推送人设到 CLI、保存人设设置、探测数据源读取器、创建/更新/复制/立即运行/停止/执行动作插件定时任务（`plugin.task.create` / `plugin.task.patch` / `plugin.task.duplicate` / `plugin.task.run` / `plugin.task.stop` / `plugin.task.action`）、保存/导入/更新/预览任务脚本（`plugin.task_script.save` / `plugin.task_script.import` / `plugin.task_script.patch` / `plugin.task_script.preview`）、保存/测试/发送任务通知（`plugin.task_notify.save` / `plugin.task_notify.test` / `plugin.task_notify.send`）、保存/测试 CF 自动求解设置与新增/更新/重排求解服务（`plugin.task_captcha.save` / `plugin.task_captcha.test` / `plugin.task_captcha.service_add` / `plugin.task_captcha.service_update` / `plugin.task_captcha.service_reorder`）、切换自动签到总开关、创建/更新/启停签到计划、立即运行签到计划、保存签到补签设置（`plugin.checkin.set_enabled` / `plugin.checkin.upsert_plan` / `plugin.checkin.set_plan_enabled` / `plugin.checkin.run_plan` / `plugin.checkin.save_retry`）、切换插件 API 密钥验证开关、修改插件网关非本机访问与来源 IP 白名单（全局或单密钥）、创建/更新/启停插件 API 密钥、重置插件 API 密钥限流计数（`plugin.api_key.reset_rate_limit`）、配置网关 IP 封禁策略与手动封禁/解封/清空 IP（`plugin.api_key.set_ip_ban_policy` / `plugin.api_key.ban_ip` / `plugin.api_key.unban_ip` / `plugin.api_key.clear_ip_bans`）、修改应用设置、修改网关设置、修改数据脱敏设置、新增/修改全局模型定价、同步官方定价列表、更新单个已托管 Skill（`skill.update`）、创建/更新/启用/禁用 MCP Server 与工具绑定（`mcp.server.create` / `mcp.server.update` / `mcp.server.set_tool` / `mcp.server.enable` / `mcp.server.disable`）、同步 MCP（`mcp.sync`）、导入 MCP Server（`mcp.import`）、保存搜索聚合配置（`plugin.search.save_config`）、更新搜索源配置（`plugin.search.set_source`）、清空搜索缓存（`plugin.search.clear_cache`）、设置渠道账号策略（`plugin.provider.account_strategy`）、设置渠道代理（`plugin.provider.proxy`）、设置账号代理（`plugin.account.proxy`）、启用/禁用插件账号（`plugin.account.enabled`）、重排渠道账号（`plugin.account.reorder`）、更新插件渠道排序（`plugin.channel_sort`）、更新插件页面排序（`plugin.page_sort`）、更新插件页面策略（`plugin.page_policy.save`）。
-- L2（高风险）：删除供应商、停止网关、接管/恢复 CLI、卸载插件、远程安装插件、插件更新（会下载并执行新版本插件代码）、删除模型路由、删除自定义渠道、删除人设、删除插件定时任务（`plugin.task.delete`）、清空任务运行记录（`plugin.task.clear_runs`）、删除任务脚本（`plugin.task_script.delete`）、删除 CF 自动求解服务（`plugin.task_captcha.service_delete`）、删除签到计划（`plugin.checkin.delete_plan`）、清空签到记录（`plugin.checkin.clear_runs`）、轮换插件 API 密钥、删除插件 API 密钥、删除全局模型定价、删除 MCP Server（`mcp.server.delete`）。
-- L0（只读）：所有 `list` / `get`、插件诊断、`plugin market`、`plugin tasks list` / `plugin tasks get` / `plugin tasks runs` / `plugin tasks cron-preview` / `plugin tasks scripts list` / `plugin tasks scripts get` / `plugin tasks scripts parse` / `plugin tasks scripts export` / `plugin tasks notify get` / `plugin tasks captcha get` / `plugin page-policy get`、`plugin checkin status` / `plugin checkin runs`、`plugin api-keys list` / `plugin api-keys get` / `plugin api-keys usage` / `plugin api-keys limit-status` / `plugin api-keys ip-bans list`、`reader list` / `reader runtime-probe`、`route settings` 不带修改参数、`channel fetch-models` / `channel detect-endpoints` / `channel test` / `channel usage-templates` / `channel quotas` / `channel refresh-usage` / `channel detect-usage`（只使用已存凭据发起网络探测并更新本机额度缓存，不写配置）、`persona targets`、`persona settings` 不带修改参数、`pricing list` / `pricing resolve`、`skills list`、`mcp list` / `mcp get` / `mcp tools` / `mcp scan`、`POST /v1/plugins/personas/preview`、`plugin search list` / `plugin search config`（不带修改参数）/ `plugin search query` / `plugin search fetch`。
+- L1（可逆写法）：新增/修改供应商、模型、配置、提示词、应用配置、切换网关主 Provider、调整插件/中间件执行顺序、刷新插件 Provider 模型列表、同步插件工具 MCP server、创建/更新/启停/导入模型路由、设置模型路由 target 条件、修改模型路由全局策略、创建/更新自定义渠道、修改自定义渠道用量查询配置（`channel usage-config`）、修改插件渠道标签、创建/更新/导入/重排人设、推送人设到 CLI、保存人设设置、探测数据源读取器、创建/更新/复制/立即运行/停止/执行动作插件定时任务（`plugin.task.create` / `plugin.task.patch` / `plugin.task.duplicate` / `plugin.task.run` / `plugin.task.stop` / `plugin.task.action`）、保存/导入/更新/预览任务脚本（`plugin.task_script.save` / `plugin.task_script.import` / `plugin.task_script.patch` / `plugin.task_script.preview`）、保存/测试/发送任务通知（`plugin.task_notify.save` / `plugin.task_notify.test` / `plugin.task_notify.send`）、保存/测试 CF 自动求解设置与新增/更新/重排求解服务（`plugin.task_captcha.save` / `plugin.task_captcha.test` / `plugin.task_captcha.service_add` / `plugin.task_captcha.service_update` / `plugin.task_captcha.service_reorder`）、切换自动签到总开关、创建/更新/启停签到计划、立即运行签到计划、保存签到补签设置（`plugin.checkin.set_enabled` / `plugin.checkin.upsert_plan` / `plugin.checkin.set_plan_enabled` / `plugin.checkin.run_plan` / `plugin.checkin.save_retry`）、切换插件 API 密钥验证开关、修改插件网关非本机访问与来源 IP 白名单（全局或单密钥）、创建/更新/启停插件 API 密钥、重置插件 API 密钥限流计数（`plugin.api_key.reset_rate_limit`）、配置网关 IP 封禁策略与手动封禁/解封/清空 IP（`plugin.api_key.set_ip_ban_policy` / `plugin.api_key.ban_ip` / `plugin.api_key.unban_ip` / `plugin.api_key.clear_ip_bans`）、修改应用设置、修改网关设置、修改数据脱敏设置、新增/修改全局模型定价、同步官方定价列表、更新单个已托管 Skill（`skill.update`）、创建/更新/启用/禁用 MCP Server 与工具绑定（`mcp.server.create` / `mcp.server.update` / `mcp.server.set_tool` / `mcp.server.enable` / `mcp.server.disable`）、同步 MCP（`mcp.sync`）、导入 MCP Server（`mcp.import`）、保存搜索聚合配置（`plugin.search.save_config`）、更新搜索源配置（`plugin.search.set_source`）、清空搜索缓存（`plugin.search.clear_cache`）、设置渠道账号策略（`plugin.provider.account_strategy`）、设置渠道代理（`plugin.provider.proxy`）、设置账号代理（`plugin.account.proxy`）、启用/禁用插件账号（`plugin.account.enabled`）、重排渠道账号（`plugin.account.reorder`）、更新插件渠道排序（`plugin.channel_sort`）、更新插件页面排序（`plugin.page_sort`）、更新插件页面策略（`plugin.page_policy.save`）、修改/删除前端页面 localStorage 单个键（`ui.storage.set` / `ui.storage.delete`）。
+- L2（高风险）：删除供应商、停止网关、接管/恢复 CLI、卸载插件、远程安装插件、插件更新（会下载并执行新版本插件代码）、删除模型路由、删除自定义渠道、删除人设、删除插件定时任务（`plugin.task.delete`）、清空任务运行记录（`plugin.task.clear_runs`）、删除任务脚本（`plugin.task_script.delete`）、删除 CF 自动求解服务（`plugin.task_captcha.service_delete`）、删除签到计划（`plugin.checkin.delete_plan`）、清空签到记录（`plugin.checkin.clear_runs`）、轮换插件 API 密钥、删除插件 API 密钥、删除全局模型定价、删除 MCP Server（`mcp.server.delete`）、清除前端页面 localStorage 键（按前缀或全部，`ui.storage.clear`）。
+- L0（只读）：所有 `list` / `get`、插件诊断、`plugin market`、`plugin tasks list` / `plugin tasks get` / `plugin tasks runs` / `plugin tasks cron-preview` / `plugin tasks scripts list` / `plugin tasks scripts get` / `plugin tasks scripts parse` / `plugin tasks scripts export` / `plugin tasks notify get` / `plugin tasks captcha get` / `plugin page-policy get`、`plugin checkin status` / `plugin checkin runs`、`plugin api-keys list` / `plugin api-keys get` / `plugin api-keys usage` / `plugin api-keys limit-status` / `plugin api-keys ip-bans list`、`reader list` / `reader runtime-probe`、`route settings` 不带修改参数、`channel fetch-models` / `channel detect-endpoints` / `channel test` / `channel usage-templates` / `channel quotas` / `channel refresh-usage` / `channel detect-usage`（只使用已存凭据发起网络探测并更新本机额度缓存，不写配置）、`persona targets`、`persona settings` 不带修改参数、`pricing list` / `pricing resolve`、`skills list`、`mcp list` / `mcp get` / `mcp tools` / `mcp scan`、`POST /v1/plugins/personas/preview`、`plugin search list` / `plugin search config`（不带修改参数）/ `plugin search query` / `plugin search fetch`、`ui-storage list` / `ui-storage get`。
 - `read_only` 模式下所有写操作直接返回 403；停止控制面或切到 `read_only` 时挂起弹窗会立即过期，CLI 得到退出码 4。
 - 不要尝试通过直接改 SQLite、CLI 配置文件或调用内部 IPC 来绕过授权。`control.json` 只在 §1.1 的降级场景中于内存内读取 `url`/`token`，不写回、不回显。授权是用户对信任边界的决定。
 
@@ -773,6 +813,11 @@ GET    /v1/privacy/settings
 PUT    /v1/privacy/settings
 GET    /v1/catalog/status
 POST   /v1/catalog/sync
+GET    /v1/ui/storage?prefix=...&keysOnly=true
+GET    /v1/ui/storage/item?key=...
+PUT    /v1/ui/storage/item
+DELETE /v1/ui/storage/item?key=...
+POST   /v1/ui/storage/clear
 GET    /v1/skills
 POST   /v1/skills/:id/update
 GET    /v1/mcp/servers

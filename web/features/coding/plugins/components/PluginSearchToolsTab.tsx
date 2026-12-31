@@ -32,6 +32,10 @@ import InlineNotice from '@/components/common/InlineNotice';
 import { AppSwitch } from '@/components/common/AppSwitch';
 import { SegmentedTabs } from '@/components/common/SegmentedTabs';
 import {
+  ResizableGridHeaderCell,
+  useResizableColumns,
+} from '@/components/common/TableColumnResize';
+import {
   clearPluginSearchCache,
   getPluginSearchConfig,
   installPlugin,
@@ -61,7 +65,9 @@ import {
 import {
   BUILTIN_SEARCH_X_CONFIG_PAGE_ID,
   BUILTIN_SEARCH_X_SPEC,
+  SEARCH_SOURCES_TABLE_COLUMN_SPECS,
   buildSearchRoutingPreview,
+  buildSearchSourcesTableGridLayout,
   filterSourceOptions,
   findInstalledPluginForSource,
   getSourceCapabilities,
@@ -71,6 +77,7 @@ import {
   sourceCanSearch,
   sourceIsKeyless,
   type SearchRoutingSearchSource,
+  type SearchSourcesTableColumnKey,
 } from '../utils/searchToolsHelpers';
 import commonStyles from './PluginToolsCenterView.module.less';
 import styles from './PluginSearchToolsTab.module.less';
@@ -95,6 +102,7 @@ type TestMode = 'search' | 'fetch';
 const SEARCH_MODES: readonly PluginSearchMode[] = ['fast', 'balanced', 'full'];
 const MODE_OPTIONS = SEARCH_MODES.map((mode) => ({ value: mode, label: mode }));
 const DEFAULT_TEST_QUERY = 'AI Toolbox';
+const SOURCE_COLUMN_WIDTHS_STORAGE_KEY = 'ai-toolbox:plugin-tools-search-sources:column-widths';
 
 const isSearchMode = (value: string): value is PluginSearchMode =>
   value === 'fast' || value === 'balanced' || value === 'full';
@@ -187,6 +195,23 @@ const PluginSearchToolsTab: React.FC<PluginSearchToolsTabProps> = ({
   const [testError, setTestError] = React.useState<string | null>(null);
   const [searchResponse, setSearchResponse] = React.useState<PluginWebSearchResponse | null>(null);
   const [fetchResponse, setFetchResponse] = React.useState<PluginWebFetchResponse | null>(null);
+  const {
+    columnWidths: sourceColumnWidths,
+    resizingKey: resizingSourceColumn,
+    startResize: startSourceResize,
+    resetColumnWidth: resetSourceColumnWidth,
+  } = useResizableColumns<SearchSourcesTableColumnKey>({
+    storageKey: SOURCE_COLUMN_WIDTHS_STORAGE_KEY,
+    specs: SEARCH_SOURCES_TABLE_COLUMN_SPECS,
+  });
+  const sourceTableGridLayout = React.useMemo(
+    () => buildSearchSourcesTableGridLayout(sourceColumnWidths),
+    [sourceColumnWidths],
+  );
+  const sourceTableGridStyle: React.CSSProperties = {
+    gridTemplateColumns: sourceTableGridLayout.gridTemplateColumns,
+    minWidth: sourceTableGridLayout.minWidth,
+  };
 
   const load = React.useCallback(async (manual: boolean): Promise<boolean> => {
     if (manual) {
@@ -689,28 +714,85 @@ const PluginSearchToolsTab: React.FC<PluginSearchToolsTabProps> = ({
 
   const sourceTableHeader = (
     <div
-      className={`${commonStyles.tableGrid} ${styles.sourceTableGrid} ${commonStyles.tableHeader}`}
+      className={`${commonStyles.tableGrid} ${commonStyles.tableHeader}`}
+      style={sourceTableGridStyle}
     >
-      <span>{t('plugins.tools.search.columnSource')}</span>
-      <span>{t('plugins.tools.search.columnCapabilities')}</span>
-      <Tooltip title={t('plugins.tools.search.columnModesTooltip')}>
-        <span className={styles.headerHelpTrigger} tabIndex={0}>
-          {t('plugins.tools.search.columnModes')}
-        </span>
-      </Tooltip>
-      <Tooltip title={t('plugins.tools.search.columnFallbackOnlyTooltip')}>
-        <span className={styles.headerHelpTrigger} tabIndex={0}>
-          {t('plugins.tools.search.columnFallbackOnly')}
-        </span>
-      </Tooltip>
-      <Tooltip title={t('plugins.tools.search.columnOrderTooltip')}>
-        <span className={styles.headerHelpTrigger} tabIndex={0}>
-          {t('plugins.tools.search.columnOrder')}
-        </span>
-      </Tooltip>
-      <span>{t('plugins.tools.search.columnTimeout')}</span>
-      <span>{t('plugins.tools.search.columnEnabled')}</span>
-      <span>{t('plugins.tools.search.columnActions')}</span>
+      <ResizableGridHeaderCell
+        onResizeStart={(event) => startSourceResize('source', event)}
+        onReset={() => resetSourceColumnWidth('source')}
+        active={resizingSourceColumn === 'source'}
+        gap={10}
+      >
+        {t('plugins.tools.search.columnSource')}
+      </ResizableGridHeaderCell>
+      <ResizableGridHeaderCell
+        onResizeStart={(event) => startSourceResize('capabilities', event)}
+        onReset={() => resetSourceColumnWidth('capabilities')}
+        active={resizingSourceColumn === 'capabilities'}
+        gap={10}
+      >
+        {t('plugins.tools.search.columnCapabilities')}
+      </ResizableGridHeaderCell>
+      <ResizableGridHeaderCell
+        onResizeStart={(event) => startSourceResize('modes', event)}
+        onReset={() => resetSourceColumnWidth('modes')}
+        active={resizingSourceColumn === 'modes'}
+        gap={10}
+      >
+        <Tooltip title={t('plugins.tools.search.columnModesTooltip')}>
+          <span className={styles.headerHelpTrigger} tabIndex={0}>
+            {t('plugins.tools.search.columnModes')}
+          </span>
+        </Tooltip>
+      </ResizableGridHeaderCell>
+      <ResizableGridHeaderCell
+        onResizeStart={(event) => startSourceResize('fallbackOnly', event)}
+        onReset={() => resetSourceColumnWidth('fallbackOnly')}
+        active={resizingSourceColumn === 'fallbackOnly'}
+        gap={10}
+      >
+        <Tooltip title={t('plugins.tools.search.columnFallbackOnlyTooltip')}>
+          <span className={styles.headerHelpTrigger} tabIndex={0}>
+            {t('plugins.tools.search.columnFallbackOnly')}
+          </span>
+        </Tooltip>
+      </ResizableGridHeaderCell>
+      <ResizableGridHeaderCell
+        onResizeStart={(event) => startSourceResize('order', event)}
+        onReset={() => resetSourceColumnWidth('order')}
+        active={resizingSourceColumn === 'order'}
+        gap={10}
+      >
+        <Tooltip title={t('plugins.tools.search.columnOrderTooltip')}>
+          <span className={styles.headerHelpTrigger} tabIndex={0}>
+            {t('plugins.tools.search.columnOrder')}
+          </span>
+        </Tooltip>
+      </ResizableGridHeaderCell>
+      <ResizableGridHeaderCell
+        onResizeStart={(event) => startSourceResize('timeout', event)}
+        onReset={() => resetSourceColumnWidth('timeout')}
+        active={resizingSourceColumn === 'timeout'}
+        gap={10}
+      >
+        {t('plugins.tools.search.columnTimeout')}
+      </ResizableGridHeaderCell>
+      <ResizableGridHeaderCell
+        onResizeStart={(event) => startSourceResize('enabled', event)}
+        onReset={() => resetSourceColumnWidth('enabled')}
+        active={resizingSourceColumn === 'enabled'}
+        gap={10}
+      >
+        {t('plugins.tools.search.columnEnabled')}
+      </ResizableGridHeaderCell>
+      <ResizableGridHeaderCell
+        onResizeStart={(event) => startSourceResize('actions', event)}
+        onReset={() => resetSourceColumnWidth('actions')}
+        active={resizingSourceColumn === 'actions'}
+        placement="edge"
+      >
+        {t('plugins.tools.search.columnActions')}
+      </ResizableGridHeaderCell>
     </div>
   );
 
@@ -1075,7 +1157,8 @@ const PluginSearchToolsTab: React.FC<PluginSearchToolsTabProps> = ({
                     return (
                       <div
                         key={row.key}
-                        className={`${commonStyles.tableGrid} ${styles.sourceTableGrid} ${commonStyles.tableRow}`}
+                        className={`${commonStyles.tableGrid} ${commonStyles.tableRow}`}
+                        style={sourceTableGridStyle}
                       >
                         <div className={commonStyles.cellMain}>
                           <span

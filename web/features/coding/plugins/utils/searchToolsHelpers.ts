@@ -14,6 +14,12 @@ import type {
   PluginSearchSourceConfig,
   PluginSearchSourceView,
 } from '../../../../services/pluginsApi';
+import {
+  buildColumnWidthSpecs,
+  buildResizableGridLayout,
+  type ColumnWidthsMap,
+  type ResizableGridColumnDef,
+} from '../../../../components/common/TableColumnResize/columnWidths';
 
 /** Installed record id and market spec of the official built-in SearchX. */
 export const BUILTIN_SEARCH_X_SPEC = 'builtin:search-x';
@@ -279,4 +285,62 @@ export const buildSearchRoutingPreview = (
 ): SearchRoutingPreview => ({
   searchModes: ROUTING_SEARCH_MODES.map((mode) => buildModePreview(sourceRows, draft, mode)),
   fetch: buildFetchPreview(sourceRows, draft.fetchOrder),
+});
+
+/** Column keys of the Tools Center search-source table. */
+export type SearchSourcesTableColumnKey =
+  | 'source'
+  | 'capabilities'
+  | 'modes'
+  | 'fallbackOnly'
+  | 'order'
+  | 'timeout'
+  | 'enabled'
+  | 'actions';
+
+/** Column keys of the Tools Center plugin MCP tools table. */
+export type McpToolsTableColumnKey = 'tool' | 'plugin' | 'description' | 'tags';
+
+export const SEARCH_SOURCES_TABLE_COLUMN_DEFS: readonly ResizableGridColumnDef<SearchSourcesTableColumnKey>[] = [
+  { key: 'source', track: 'minmax(200px, 1.6fr)', minWidth: 100, defaultMinWidth: 200 },
+  { key: 'capabilities', track: '108px', minWidth: 56, defaultMinWidth: 108 },
+  { key: 'modes', track: '168px', minWidth: 72, defaultMinWidth: 168 },
+  { key: 'fallbackOnly', track: '72px', minWidth: 46, defaultMinWidth: 72 },
+  { key: 'order', track: '72px', minWidth: 52, defaultMinWidth: 72 },
+  { key: 'timeout', track: '88px', minWidth: 60, defaultMinWidth: 88 },
+  { key: 'enabled', track: '60px', minWidth: 44, defaultMinWidth: 60 },
+  { key: 'actions', track: '84px', minWidth: 52, defaultMinWidth: 84 },
+];
+
+export const MCP_TOOLS_TABLE_COLUMN_DEFS: readonly ResizableGridColumnDef<McpToolsTableColumnKey>[] = [
+  { key: 'tool', track: 'minmax(190px, 1.15fr)', minWidth: 96, defaultMinWidth: 190 },
+  { key: 'plugin', track: 'minmax(140px, 0.9fr)', minWidth: 80, defaultMinWidth: 140 },
+  { key: 'description', track: 'minmax(220px, 1.7fr)', minWidth: 100, defaultMinWidth: 220 },
+  { key: 'tags', track: '128px', minWidth: 64, defaultMinWidth: 128 },
+];
+
+export const SEARCH_SOURCES_TABLE_COLUMN_SPECS = buildColumnWidthSpecs(
+  SEARCH_SOURCES_TABLE_COLUMN_DEFS,
+);
+
+export const MCP_TOOLS_TABLE_COLUMN_SPECS = buildColumnWidthSpecs(MCP_TOOLS_TABLE_COLUMN_DEFS);
+
+/** Grid template and minimum width of the Tools Center search-source table. */
+export const buildSearchSourcesTableGridLayout = (
+  columnWidths: ColumnWidthsMap<SearchSourcesTableColumnKey> = {},
+): { gridTemplateColumns: string; minWidth: number } => buildResizableGridLayout({
+  columns: SEARCH_SOURCES_TABLE_COLUMN_DEFS,
+  widths: columnWidths,
+  gap: 10,
+  horizontalPadding: 24,
+});
+
+/** Grid template and minimum width of the Tools Center plugin MCP tools table. */
+export const buildMcpToolsTableGridLayout = (
+  columnWidths: ColumnWidthsMap<McpToolsTableColumnKey> = {},
+): { gridTemplateColumns: string; minWidth: number } => buildResizableGridLayout({
+  columns: MCP_TOOLS_TABLE_COLUMN_DEFS,
+  widths: columnWidths,
+  gap: 10,
+  horizontalPadding: 24,
 });

@@ -44,7 +44,7 @@ sequenceDiagram
 
 ## 易错点与历史坑（Gotchas）
 
-- 网络代理的协议支持 `http` / `https` / `socks5`（粘贴解析时 `socks5h://` 归一为 `socks5`），IPv6 地址显示时需加方括号；`formatProxySelectionBadge` 需兼容已删除、已停用的 profile 与 `profile` 模式缺失 `proxyId`，不得在界面显示原始 `undefined` 或崩溃。全局模式选择 profile 时若没有任何启用代理，前端只提示并保持原模式，不提交 `custom` 空选择。`get_proxy_profile_references` 返回扁平字符串列表（全局引用为 `Global settings`，渠道为渠道名/provider id，账户为 `provider / account`），删除确认弹窗据此区分全局、渠道与账户引用；`test_proxy_profile` 返回带 `lastTest` 的更新后 profile，`delete_proxy_profile` 返回剩余池快照，前端直接以其更新列表。
+- 网络代理的协议支持 `http` / `https` / `socks5`（粘贴解析时 `socks5h://` 归一为 `socks5`），IPv6 地址显示时需加方括号；`formatProxySelectionBadge` 需兼容已删除、已停用的 profile 与 `profile` 模式缺失 `proxyId`，不得在界面显示原始 `undefined` 或崩溃。全局模式选择 profile 时若没有任何启用代理，前端只提示并保持原模式，不提交 `custom` 空选择。`get_proxy_profile_references` 返回扁平字符串列表（全局引用为 `Global settings`，渠道为渠道名/provider id，账户为 `provider / account`），删除确认弹窗据此区分全局、渠道与账户引用；`test_proxy_profile` 返回带 `lastTest` 的更新后 profile，`delete_proxy_profile` 返回剩余池快照，前端直接以其更新列表。代理列表表格已接入共享 `web/components/common/TableColumnResize/`（`useResizableColumns` / `ResizableTableHeaderCell` / `computeResizableTableScrollX`，`localStorage` key `ai-toolbox:settings-network-proxies:column-widths`，仅存纯 UI 列宽偏好，不影响后端代理配置事实源）。
 - SSH/WSL 设置页和恢复确认弹窗中的 host-local 提示是行为契约的一部分：`settings.ssh.hostLocalFieldsHint`、`settings.wsl.hostLocalFieldsHint`、`settings.backupSettings.hostLocalFieldsRestoreHint` 必须与后端 `host_local_config.rs` 的字段清单一致。改字段范围时同步更新这三条文案和英文翻译，避免用户以为 hooks（含 Codex）/statusLine/Codex notify/projects 会随同步或跨平台恢复复制。SSH/WSL 提示必须注明只对单文件映射生效：目录/pattern 映射不参与 host-local 合并。
 - Linux 渲染偏好走独立的启动配置命令，不进入全量 `AppSettings`。界面必须区分已保存模式和当前进程模式：保存后保留“下次启动生效”和重启入口，失败不切换已保存选项；环境变量覆盖时禁用选择并说明原因，性能模式启动失败后的兼容回退也要显示。组件只在 Linux 挂载，不增加其它平台的启动读取。
 

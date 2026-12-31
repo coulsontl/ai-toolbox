@@ -1,9 +1,16 @@
 import React from 'react';
 import { Button, Input, Modal, Select, Spin, Table, Tooltip, message } from '@/ui';
-import type { ColumnsType } from '@/ui';
+import type { ColumnsType, ColumnType } from '@/ui';
 import { Pencil, Plus, RefreshCw, Search, Trash2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import InlineNotice from '@/components/common/InlineNotice';
+import {
+  computeResizableTableScrollX,
+  ResizableTableHeaderCell,
+  useResizableColumns,
+  type ColumnWidthSpecs,
+  type ResizableTableHeaderCellProps,
+} from '@/components/common/TableColumnResize';
 import {
   deleteModelPricing,
   fetchRemoteModelPricing,
@@ -49,6 +56,47 @@ const pricingCliKeys: readonly PricingCliKey[] = [
   'codebuddy_cli',
 ];
 const costPattern = /^\d+(?:\.\d+)?$/;
+
+type PricingColumnKey =
+  | 'model_id'
+  | 'display_name'
+  | 'input_cost_per_million'
+  | 'output_cost_per_million'
+  | 'cache_read_cost_per_million'
+  | 'cache_creation_cost_per_million'
+  | 'actions';
+
+const PRICING_COLUMN_WIDTHS_STORAGE_KEY = 'ai-toolbox:gateway-model-pricing:column-widths';
+const PRICING_TABLE_MIN_SCROLL_X = 840;
+
+const PRICING_COLUMN_WIDTH_SPECS: ColumnWidthSpecs<PricingColumnKey> = {
+  model_id: { minWidth: 100 },
+  display_name: { minWidth: 88 },
+  input_cost_per_million: { minWidth: 56 },
+  output_cost_per_million: { minWidth: 56 },
+  cache_read_cost_per_million: { minWidth: 64 },
+  cache_creation_cost_per_million: { minWidth: 64 },
+  actions: { minWidth: 64 },
+};
+
+// Scroll-x estimates before any column is resized (sum 832, below the 840
+// floor, so the default layout is unchanged) and the drag fallback width when
+// a header cell cannot be measured.
+const PRICING_COLUMN_DEFAULT_WIDTHS: Record<PricingColumnKey, number> = {
+  model_id: 220,
+  display_name: 180,
+  input_cost_per_million: 76,
+  output_cost_per_million: 76,
+  cache_read_cost_per_million: 96,
+  cache_creation_cost_per_million: 96,
+  actions: 88,
+};
+
+const PRICING_COLUMN_SCROLL_COLUMNS: readonly { key: PricingColumnKey; defaultWidth: number }[] =
+  (Object.keys(PRICING_COLUMN_DEFAULT_WIDTHS) as PricingColumnKey[]).map((key) => ({
+    key,
+    defaultWidth: PRICING_COLUMN_DEFAULT_WIDTHS[key],
+  }));
 
 const createDefaultPricingConfigs = (): PricingConfigState => ({
   claude: { cost_multiplier: '1.0', pricing_model_source: 'upstream' },
@@ -109,6 +157,14 @@ const ModelPricingModal: React.FC<ModelPricingModalProps> = ({ open, onClose }) 
   const [isAddingPricing, setIsAddingPricing] = React.useState(false);
   const [pricingKeyword, setPricingKeyword] = React.useState('');
   const [pricingPage, setPricingPage] = React.useState(1);
+  const { columnWidths, resizingKey, startResize, resetColumnWidth } = useResizableColumns({
+    storageKey: PRICING_COLUMN_WIDTHS_STORAGE_KEY,
+    specs: PRICING_COLUMN_WIDTH_SPECS,
+  });
+  const tableComponents = React.useMemo(
+    () => ({ header: { cell: ResizableTableHeaderCell } }),
+    [],
+  );
 
   const loadPricingList = React.useCallback(async () => {
     setPricingLoading(true);
@@ -293,11 +349,31 @@ const ModelPricingModal: React.FC<ModelPricingModalProps> = ({ open, onClose }) 
     void loadPricingList();
   }, [loadPricingList]);
 
+  const resizablePricingColumnProps = (
+    columnKey: PricingColumnKey,
+  ): Pick<ColumnType<ModelPricing>, 'width' | 'onHeaderCell'> => ({
+    width: columnWidths[columnKey] ?? PRICING_COLUMN_DEFAULT_WIDTHS[columnKey],
+    onHeaderCell: () => ({
+      resizable: true,
+      resizing: resizingKey === columnKey,
+      onResizeStart: (event: React.PointerEvent<HTMLSpanElement>) =>
+        startResize(columnKey, event, PRICING_COLUMN_DEFAULT_WIDTHS[columnKey]),
+      onResizeReset: () => resetColumnWidth(columnKey),
+    } as ResizableTableHeaderCellProps),
+  });
+
+  const pricingScrollX = computeResizableTableScrollX(
+    PRICING_COLUMN_SCROLL_COLUMNS,
+    columnWidths,
+    PRICING_COLUMN_WIDTH_SPECS,
+    PRICING_TABLE_MIN_SCROLL_X,
+  );
+
   const pricingColumns: ColumnsType<ModelPricing> = [
     {
       title: t('gateway.page.pricing.modelId'),
       dataIndex: 'model_id',
-      width: 220,
+      ...resizablePricingColumnProps('model_id'),
       render: (value: string, record) => {
         const contextTiers = [...(record.context_tiers ?? [])].sort(
           (leftTier, rightTier) => leftTier.over_tokens - rightTier.over_tokens,
@@ -341,40 +417,40 @@ const ModelPricingModal: React.FC<ModelPricingModalProps> = ({ open, onClose }) 
     {
       title: t('gateway.page.pricing.displayName'),
       dataIndex: 'display_name',
-      width: 180,
+      ...resizablePricingColumnProps('display_name'),
     },
     {
       title: t('gateway.page.pricing.tableInput'),
       dataIndex: 'input_cost_per_million',
-      width: 76,
+      ...resizablePricingColumnProps('input_cost_per_million'),
       align: 'right',
       render: formatCost,
     },
     {
       title: t('gateway.page.pricing.tableOutput'),
       dataIndex: 'output_cost_per_million',
-      width: 76,
+      ...resizablePricingColumnProps('output_cost_per_million'),
       align: 'right',
       render: formatCost,
     },
     {
       title: t('gateway.page.pricing.tableCacheRead'),
       dataIndex: 'cache_read_cost_per_million',
-      width: 96,
+      ...resizablePricingColumnProps('cache_read_cost_per_million'),
       align: 'right',
       render: formatCost,
     },
     {
       title: t('gateway.page.pricing.tableCacheCreation'),
       dataIndex: 'cache_creation_cost_per_million',
-      width: 96,
+      ...resizablePricingColumnProps('cache_creation_cost_per_million'),
       align: 'right',
       render: formatCost,
     },
     {
       title: t('gateway.page.pricing.actions'),
       key: 'actions',
-      width: 88,
+      ...resizablePricingColumnProps('actions'),
       align: 'right',
       render: (_, record) => (
         <div className={styles.rowActions}>
@@ -531,6 +607,8 @@ const ModelPricingModal: React.FC<ModelPricingModalProps> = ({ open, onClose }) 
           <Table
             rowKey="model_id"
             size="small"
+            tableLayout="fixed"
+            components={tableComponents}
             columns={pricingColumns}
             dataSource={filteredPricingList}
             loading={pricingLoading}
@@ -545,7 +623,7 @@ const ModelPricingModal: React.FC<ModelPricingModalProps> = ({ open, onClose }) 
                 ? { emptyText: t('gateway.page.pricing.noSearchResults') }
                 : undefined
             }
-            scroll={{ x: 840 }}
+            scroll={{ x: pricingScrollX }}
           />
         </section>
       </div>

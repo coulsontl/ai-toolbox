@@ -3,7 +3,7 @@ import { DatePicker, Empty, Select, Switch, Table, Tooltip } from '@/ui';
 import { listen } from '@tauri-apps/api/event';
 import { platform } from '@tauri-apps/plugin-os';
 import dayjs from 'dayjs';
-import type { ColumnsType } from '@/ui';
+import type { ColumnsType, ColumnType } from '@/ui';
 import {
   AlertCircle,
   ArrowLeftRight,
@@ -23,6 +23,14 @@ import { useTranslation } from 'react-i18next';
 import { useRuntimeStore } from '@/stores/runtimeStore';
 import { useKeepAlive } from '@/components/layout/KeepAliveOutlet';
 import InlineNotice from '@/components/common/InlineNotice';
+import {
+  computeResizableTableScrollX,
+  ResizableTableHeaderCell,
+  useResizableColumns,
+  type ColumnWidthSpecs,
+  type ResizableTableHeaderCellProps,
+  type UseResizableColumnsResult,
+} from '@/components/common/TableColumnResize';
 import { ManagementSegmented } from '../../shared/management';
 import {
   getGatewayDashboardLayout,
@@ -138,6 +146,145 @@ const restoreRangeSelection = (stored: GatewayUsageRangeValue): GatewayUsageRang
 
 type GatewayCliFilter = 'all' | GatewayUsageToolFilter;
 type StatsTabKey = 'providers' | 'models' | 'projects';
+
+type ProviderStatsColumnKey =
+  | 'provider_name'
+  | 'request_count'
+  | 'total_tokens'
+  | 'cache_hit_rate'
+  | 'success_rate'
+  | 'avg_latency_ms'
+  | 'total_cost_usd';
+
+type ModelStatsColumnKey =
+  | 'model'
+  | 'request_count'
+  | 'total_tokens'
+  | 'cache_hit_rate'
+  | 'success_rate'
+  | 'avg_latency_ms'
+  | 'total_cost_usd';
+
+type ProjectStatsColumnKey =
+  | 'project_path'
+  | 'session_count'
+  | 'request_count'
+  | 'total_tokens'
+  | 'top_model'
+  | 'last_active'
+  | 'total_cost_usd';
+
+const PROVIDER_STATS_COLUMN_WIDTHS_STORAGE_KEY = 'ai-toolbox:gateway-stats-providers:column-widths';
+const MODEL_STATS_COLUMN_WIDTHS_STORAGE_KEY = 'ai-toolbox:gateway-stats-models:column-widths';
+const PROJECT_STATS_COLUMN_WIDTHS_STORAGE_KEY = 'ai-toolbox:gateway-stats-projects:column-widths';
+
+const PROVIDER_STATS_TABLE_MIN_SCROLL_X = 880;
+const MODEL_STATS_TABLE_MIN_SCROLL_X = 880;
+const PROJECT_STATS_TABLE_MIN_SCROLL_X = 960;
+
+const PROVIDER_STATS_COLUMN_WIDTH_SPECS: ColumnWidthSpecs<ProviderStatsColumnKey> = {
+  provider_name: { minWidth: 96 },
+  request_count: { minWidth: 64 },
+  total_tokens: { minWidth: 72 },
+  cache_hit_rate: { minWidth: 72 },
+  success_rate: { minWidth: 68 },
+  avg_latency_ms: { minWidth: 68 },
+  total_cost_usd: { minWidth: 72 },
+};
+
+// Scroll-x estimates before any column is resized (sum 880, equal to the
+// table's minimum) and the drag fallback width when a header cell cannot be
+// measured. `provider_name` stays flexible until the user drags it.
+const PROVIDER_STATS_COLUMN_DEFAULT_WIDTHS: Record<ProviderStatsColumnKey, number> = {
+  provider_name: 180,
+  request_count: 110,
+  total_tokens: 130,
+  cache_hit_rate: 120,
+  success_rate: 110,
+  avg_latency_ms: 110,
+  total_cost_usd: 120,
+};
+
+const MODEL_STATS_COLUMN_WIDTH_SPECS: ColumnWidthSpecs<ModelStatsColumnKey> = {
+  model: { minWidth: 110 },
+  request_count: { minWidth: 64 },
+  total_tokens: { minWidth: 72 },
+  cache_hit_rate: { minWidth: 72 },
+  success_rate: { minWidth: 68 },
+  avg_latency_ms: { minWidth: 68 },
+  total_cost_usd: { minWidth: 72 },
+};
+
+// Sum 880, equal to the table's minimum, so the default layout is unchanged.
+// `model` stays flexible until the user drags it.
+const MODEL_STATS_COLUMN_DEFAULT_WIDTHS: Record<ModelStatsColumnKey, number> = {
+  model: 180,
+  request_count: 110,
+  total_tokens: 130,
+  cache_hit_rate: 120,
+  success_rate: 110,
+  avg_latency_ms: 110,
+  total_cost_usd: 120,
+};
+
+const PROJECT_STATS_COLUMN_WIDTH_SPECS: ColumnWidthSpecs<ProjectStatsColumnKey> = {
+  project_path: { minWidth: 110 },
+  session_count: { minWidth: 64 },
+  request_count: { minWidth: 64 },
+  total_tokens: { minWidth: 72 },
+  top_model: { minWidth: 88 },
+  last_active: { minWidth: 72 },
+  total_cost_usd: { minWidth: 72 },
+};
+
+// Sum 960, equal to the table's minimum, so the default layout is unchanged.
+// `project_path` stays flexible until the user drags it.
+const PROJECT_STATS_COLUMN_DEFAULT_WIDTHS: Record<ProjectStatsColumnKey, number> = {
+  project_path: 200,
+  session_count: 110,
+  request_count: 110,
+  total_tokens: 130,
+  top_model: 170,
+  last_active: 120,
+  total_cost_usd: 120,
+};
+
+const buildColumnScrollEstimates = <K extends string>(
+  defaultWidths: Record<K, number>,
+): readonly { key: K; defaultWidth: number }[] =>
+  (Object.keys(defaultWidths) as K[]).map((key) => ({
+    key,
+    defaultWidth: defaultWidths[key],
+  }));
+
+const PROVIDER_STATS_COLUMN_SCROLL_ESTIMATES =
+  buildColumnScrollEstimates(PROVIDER_STATS_COLUMN_DEFAULT_WIDTHS);
+const MODEL_STATS_COLUMN_SCROLL_ESTIMATES =
+  buildColumnScrollEstimates(MODEL_STATS_COLUMN_DEFAULT_WIDTHS);
+const PROJECT_STATS_COLUMN_SCROLL_ESTIMATES =
+  buildColumnScrollEstimates(PROJECT_STATS_COLUMN_DEFAULT_WIDTHS);
+
+/**
+ * Builds the AntD `width` / `onHeaderCell` pair for one resizable column.
+ * Flexible columns keep AntD's automatic width until the user drags them, so
+ * an untouched table renders exactly as it did before resize support.
+ */
+const buildResizableAntdColumnProps = <RowType, K extends string>(
+  resizer: UseResizableColumnsResult<K>,
+  columnKey: K,
+  defaultWidths: Record<K, number>,
+  options: { flexible?: boolean } = {},
+): Pick<ColumnType<RowType>, 'width' | 'onHeaderCell'> => ({
+  width: resizer.columnWidths[columnKey]
+    ?? (options.flexible ? undefined : defaultWidths[columnKey]),
+  onHeaderCell: () => ({
+    resizable: true,
+    resizing: resizer.resizingKey === columnKey,
+    onResizeStart: (event: React.PointerEvent<HTMLSpanElement>) =>
+      resizer.startResize(columnKey, event, defaultWidths[columnKey]),
+    onResizeReset: () => resizer.resetColumnWidth(columnKey),
+  } as ResizableTableHeaderCellProps),
+});
 
 interface GatewayStatisticsViewProps {
   refreshKey?: number;
@@ -307,6 +454,22 @@ const GatewayStatisticsView: React.FC<GatewayStatisticsViewProps> = ({ refreshKe
   const heatmapRequestIdRef = React.useRef(0);
   const cliSummaryRequestIdRef = React.useRef(0);
   const pluginContributionsRequestIdRef = React.useRef(0);
+  const providerColumnsResizer = useResizableColumns({
+    storageKey: PROVIDER_STATS_COLUMN_WIDTHS_STORAGE_KEY,
+    specs: PROVIDER_STATS_COLUMN_WIDTH_SPECS,
+  });
+  const modelColumnsResizer = useResizableColumns({
+    storageKey: MODEL_STATS_COLUMN_WIDTHS_STORAGE_KEY,
+    specs: MODEL_STATS_COLUMN_WIDTH_SPECS,
+  });
+  const projectColumnsResizer = useResizableColumns({
+    storageKey: PROJECT_STATS_COLUMN_WIDTHS_STORAGE_KEY,
+    specs: PROJECT_STATS_COLUMN_WIDTH_SPECS,
+  });
+  const tableComponents = React.useMemo(
+    () => ({ header: { cell: ResizableTableHeaderCell } }),
+    [],
+  );
 
   const effectiveCliKey = toCliKey(cliFilter);
   const editorOpen = editorState !== null;
@@ -846,10 +1009,60 @@ const GatewayStatisticsView: React.FC<GatewayStatisticsViewProps> = ({ refreshKe
     layoutLoaded,
   ]);
 
+  const providerColumnProps = (
+    columnKey: ProviderStatsColumnKey,
+    options?: { flexible?: boolean },
+  ) => buildResizableAntdColumnProps<GatewayProviderStats, ProviderStatsColumnKey>(
+    providerColumnsResizer,
+    columnKey,
+    PROVIDER_STATS_COLUMN_DEFAULT_WIDTHS,
+    options,
+  );
+
+  const modelColumnProps = (
+    columnKey: ModelStatsColumnKey,
+    options?: { flexible?: boolean },
+  ) => buildResizableAntdColumnProps<GatewayModelStats, ModelStatsColumnKey>(
+    modelColumnsResizer,
+    columnKey,
+    MODEL_STATS_COLUMN_DEFAULT_WIDTHS,
+    options,
+  );
+
+  const projectColumnProps = (
+    columnKey: ProjectStatsColumnKey,
+    options?: { flexible?: boolean },
+  ) => buildResizableAntdColumnProps<GatewayProjectStats, ProjectStatsColumnKey>(
+    projectColumnsResizer,
+    columnKey,
+    PROJECT_STATS_COLUMN_DEFAULT_WIDTHS,
+    options,
+  );
+
+  const providerScrollX = computeResizableTableScrollX(
+    PROVIDER_STATS_COLUMN_SCROLL_ESTIMATES,
+    providerColumnsResizer.columnWidths,
+    PROVIDER_STATS_COLUMN_WIDTH_SPECS,
+    PROVIDER_STATS_TABLE_MIN_SCROLL_X,
+  );
+  const modelScrollX = computeResizableTableScrollX(
+    MODEL_STATS_COLUMN_SCROLL_ESTIMATES,
+    modelColumnsResizer.columnWidths,
+    MODEL_STATS_COLUMN_WIDTH_SPECS,
+    MODEL_STATS_TABLE_MIN_SCROLL_X,
+  );
+  const projectScrollX = computeResizableTableScrollX(
+    PROJECT_STATS_COLUMN_SCROLL_ESTIMATES,
+    projectColumnsResizer.columnWidths,
+    PROJECT_STATS_COLUMN_WIDTH_SPECS,
+    PROJECT_STATS_TABLE_MIN_SCROLL_X,
+  );
+
   const providerColumns: ColumnsType<GatewayProviderStats> = [
     {
       title: t('gateway.page.statistics.columns.provider'),
       dataIndex: 'provider_name',
+      ...providerColumnProps('provider_name', { flexible: true }),
       render: (_, record) => {
         const displayName = providerDisplayName(t, record.provider_id, record.provider_name);
         return (
@@ -866,28 +1079,28 @@ const GatewayStatisticsView: React.FC<GatewayStatisticsViewProps> = ({ refreshKe
     {
       title: t('gateway.page.statistics.columns.requests'),
       dataIndex: 'request_count',
-      width: 110,
+      ...providerColumnProps('request_count'),
       align: 'right',
       render: (value: number) => formatInteger(value),
     },
     {
       title: t('gateway.page.statistics.columns.tokens'),
       dataIndex: 'total_tokens',
-      width: 130,
+      ...providerColumnProps('total_tokens'),
       align: 'right',
       render: (value: number) => formatCompactInteger(value),
     },
     {
       title: <span title={t('gateway.page.statistics.cacheHitRateHint')}>{t('gateway.page.statistics.columns.cacheHitRate')}</span>,
       dataIndex: 'cache_hit_rate',
-      width: 120,
+      ...providerColumnProps('cache_hit_rate'),
       align: 'right',
       render: (value: number | null) => formatCacheHitRate(value),
     },
     {
       title: t('gateway.page.statistics.columns.successRate'),
       dataIndex: 'success_rate',
-      width: 110,
+      ...providerColumnProps('success_rate'),
       align: 'right',
       render: (value: number, record) => record.provider_id === 'session' ? '-' : (
         <span style={{ color: statusColor(value) }}>{value.toFixed(1)}%</span>
@@ -896,14 +1109,14 @@ const GatewayStatisticsView: React.FC<GatewayStatisticsViewProps> = ({ refreshKe
     {
       title: <span title={t('gateway.page.statistics.avgLatencyHint')}>{t('gateway.page.statistics.columns.latency')}</span>,
       dataIndex: 'avg_latency_ms',
-      width: 110,
+      ...providerColumnProps('avg_latency_ms'),
       align: 'right',
       render: (value: number | null) => value == null ? '-' : formatDuration(value),
     },
     {
       title: t('gateway.page.statistics.columns.cost'),
       dataIndex: 'total_cost_usd',
-      width: 120,
+      ...providerColumnProps('total_cost_usd'),
       align: 'right',
       render: (value: string) => formatUsd(value, 6),
     },
@@ -913,6 +1126,7 @@ const GatewayStatisticsView: React.FC<GatewayStatisticsViewProps> = ({ refreshKe
     {
       title: t('gateway.page.statistics.columns.model'),
       dataIndex: 'model',
+      ...modelColumnProps('model', { flexible: true }),
       render: (value: string, record) => {
         const modelUnavailable = value === 'unknown';
         const displayAlias = record.model_display_name?.trim() || '';
@@ -1009,28 +1223,28 @@ const GatewayStatisticsView: React.FC<GatewayStatisticsViewProps> = ({ refreshKe
     {
       title: t('gateway.page.statistics.columns.requests'),
       dataIndex: 'request_count',
-      width: 110,
+      ...modelColumnProps('request_count'),
       align: 'right',
       render: (value: number) => formatInteger(value),
     },
     {
       title: t('gateway.page.statistics.columns.tokens'),
       dataIndex: 'total_tokens',
-      width: 130,
+      ...modelColumnProps('total_tokens'),
       align: 'right',
       render: (value: number) => formatCompactInteger(value),
     },
     {
       title: <span title={t('gateway.page.statistics.cacheHitRateHint')}>{t('gateway.page.statistics.columns.cacheHitRate')}</span>,
       dataIndex: 'cache_hit_rate',
-      width: 120,
+      ...modelColumnProps('cache_hit_rate'),
       align: 'right',
       render: (value: number | null) => formatCacheHitRate(value),
     },
     {
       title: t('gateway.page.statistics.columns.successRate'),
       dataIndex: 'success_rate',
-      width: 110,
+      ...modelColumnProps('success_rate'),
       align: 'right',
       render: (value: number | null) => value == null ? '-' : (
         <span style={{ color: statusColor(value) }}>{value.toFixed(1)}%</span>
@@ -1039,14 +1253,14 @@ const GatewayStatisticsView: React.FC<GatewayStatisticsViewProps> = ({ refreshKe
     {
       title: <span title={t('gateway.page.statistics.avgLatencyHint')}>{t('gateway.page.statistics.columns.latency')}</span>,
       dataIndex: 'avg_latency_ms',
-      width: 110,
+      ...modelColumnProps('avg_latency_ms'),
       align: 'right',
       render: (value: number | null) => value == null ? '-' : formatDuration(value),
     },
     {
       title: t('gateway.page.statistics.columns.cost'),
       dataIndex: 'total_cost_usd',
-      width: 120,
+      ...modelColumnProps('total_cost_usd'),
       align: 'right',
       render: (value: string) => formatUsd(value, 6),
     },
@@ -1056,6 +1270,7 @@ const GatewayStatisticsView: React.FC<GatewayStatisticsViewProps> = ({ refreshKe
     {
       title: t('gateway.page.statistics.columns.project'),
       dataIndex: 'project_path',
+      ...projectColumnProps('project_path', { flexible: true }),
       render: (value: string, record) => {
         const name = gatewayProjectName(value);
         // `app_types` (built-in as_str or `agent:<id>`) replaces the older
@@ -1087,41 +1302,41 @@ const GatewayStatisticsView: React.FC<GatewayStatisticsViewProps> = ({ refreshKe
     {
       title: t('gateway.page.statistics.columns.sessions'),
       dataIndex: 'session_count',
-      width: 110,
+      ...projectColumnProps('session_count'),
       align: 'right',
       render: (value: number) => formatInteger(value),
     },
     {
       title: t('gateway.page.statistics.columns.requests'),
       dataIndex: 'request_count',
-      width: 110,
+      ...projectColumnProps('request_count'),
       align: 'right',
       render: (value: number) => formatInteger(value),
     },
     {
       title: t('gateway.page.statistics.columns.tokens'),
       dataIndex: 'total_tokens',
-      width: 130,
+      ...projectColumnProps('total_tokens'),
       align: 'right',
       render: (value: number) => formatCompactInteger(value),
     },
     {
       title: t('gateway.page.statistics.columns.topModel'),
       dataIndex: 'top_model',
-      width: 170,
+      ...projectColumnProps('top_model'),
       render: (value: string | null) => value ?? '-',
     },
     {
       title: t('gateway.page.statistics.columns.lastActive'),
       dataIndex: 'last_active',
-      width: 120,
+      ...projectColumnProps('last_active'),
       align: 'right',
       render: (value: string | null) => value ?? '-',
     },
     {
       title: t('gateway.page.statistics.columns.cost'),
       dataIndex: 'total_cost_usd',
-      width: 120,
+      ...projectColumnProps('total_cost_usd'),
       align: 'right',
       render: (value: string) => formatUsd(value, 6),
     },
@@ -1214,11 +1429,12 @@ const GatewayStatisticsView: React.FC<GatewayStatisticsViewProps> = ({ refreshKe
           rowKey={(record) => `${record.app_type ?? record.cli_key}:${record.provider_id}`}
           size="small"
           tableLayout="fixed"
+          components={tableComponents}
           columns={providerColumns}
           dataSource={state.providerStats}
           loading={loading}
           pagination={false}
-          scroll={{ x: 880 }}
+          scroll={{ x: providerScrollX }}
         />
       ) : activeStatsTab === 'models' ? (
         <>
@@ -1242,11 +1458,12 @@ const GatewayStatisticsView: React.FC<GatewayStatisticsViewProps> = ({ refreshKe
             rowKey={(record) => `${record.app_type ?? record.cli_key}:${record.model}`}
             size="small"
             tableLayout="fixed"
+            components={tableComponents}
             columns={modelColumns}
             dataSource={state.modelStats}
             loading={loading || modelStatsLoading}
             pagination={false}
-            scroll={{ x: 880 }}
+            scroll={{ x: modelScrollX }}
             expandable={{
             // The prices are the ones the backend actually billed, so the
             // expanded row never disagrees with the amount beside it.
@@ -1413,11 +1630,12 @@ const GatewayStatisticsView: React.FC<GatewayStatisticsViewProps> = ({ refreshKe
           rowKey={(record) => record.project_path}
           size="small"
           tableLayout="fixed"
+          components={tableComponents}
           columns={projectColumns}
           dataSource={state.projectStats}
           loading={loading}
           pagination={false}
-          scroll={{ x: 960 }}
+          scroll={{ x: projectScrollX }}
           locale={{
             emptyText: (
               <Empty

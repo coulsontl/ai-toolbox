@@ -8,8 +8,11 @@ import type {
   PluginApiKeyView,
 } from '../../../../../services/pluginsApi.ts';
 import {
+  API_KEY_TABLE_COLUMN_DEFS,
+  API_KEY_TABLE_COLUMN_SPECS,
   BUILTIN_SEARCH_MCP_TOOLS,
   applyApiKeyPermissionPreset,
+  buildApiKeyTableGridLayout,
   detectApiKeyPermissionPreset,
   deriveLanModelRouterEndpoints,
   derivePluginToolsMcpEndpoint,
@@ -563,4 +566,84 @@ test('validateCustomApiKeyInput mirrors the backend length and charset rules', (
   assert.equal(validateCustomApiKeyInput('  my-key_123  '), null);
   assert.equal(validateCustomApiKeyInput('a'.repeat(8)), null);
   assert.equal(validateCustomApiKeyInput('a'.repeat(256)), null);
+});
+
+test('API key table column defs decouple default minimum widths from shrink limits', () => {
+  const defs = new Map(
+    API_KEY_TABLE_COLUMN_DEFS.map((column) => [column.key, column]),
+  );
+  const expected = [
+    ['name', 118, 72],
+    ['key', 180, 96],
+    ['scope', 140, 84],
+    ['usage', 100, 64],
+    ['status', 100, 56],
+    ['lastUsed', 92, 60],
+    ['actions', 96, 72],
+  ] as const;
+  for (const [key, defaultMinWidth, minWidth] of expected) {
+    assert.equal(defs.get(key)?.defaultMinWidth, defaultMinWidth, `${key} defaultMinWidth`);
+    assert.equal(defs.get(key)?.minWidth, minWidth, `${key} minWidth`);
+  }
+});
+
+test('API key table column width specs use the shrink lower bounds', () => {
+  assert.deepEqual(API_KEY_TABLE_COLUMN_SPECS.name, { minWidth: 72 });
+  assert.deepEqual(API_KEY_TABLE_COLUMN_SPECS.key, { minWidth: 96 });
+  assert.deepEqual(API_KEY_TABLE_COLUMN_SPECS.scope, { minWidth: 84 });
+  assert.deepEqual(API_KEY_TABLE_COLUMN_SPECS.usage, { minWidth: 64 });
+  assert.deepEqual(API_KEY_TABLE_COLUMN_SPECS.status, { minWidth: 56 });
+  assert.deepEqual(API_KEY_TABLE_COLUMN_SPECS.lastUsed, { minWidth: 60 });
+  assert.deepEqual(API_KEY_TABLE_COLUMN_SPECS.actions, { minWidth: 72 });
+});
+
+test('buildApiKeyTableGridLayout keeps the default baseline before customization', () => {
+  assert.deepEqual(buildApiKeyTableGridLayout(), {
+    gridTemplateColumns:
+      'minmax(118px, 1.2fr) minmax(180px, 1.5fr) minmax(140px, 1.25fr) '
+      + 'minmax(100px, 1fr) 100px minmax(92px, 0.8fr) 96px',
+    minWidth: 898,
+  });
+});
+
+test('buildApiKeyTableGridLayout shrinks every column to its lower bound', () => {
+  assert.deepEqual(
+    buildApiKeyTableGridLayout({
+      name: 72,
+      key: 96,
+      scope: 84,
+      usage: 64,
+      status: 56,
+      lastUsed: 60,
+      actions: 72,
+    }),
+    {
+      gridTemplateColumns: '72px 96px 84px 64px 56px 60px 72px',
+      minWidth: 576,
+    },
+  );
+  assert.deepEqual(buildApiKeyTableGridLayout({ actions: 72 }), {
+    gridTemplateColumns:
+      'minmax(118px, 1.2fr) minmax(180px, 1.5fr) minmax(140px, 1.25fr) '
+      + 'minmax(100px, 1fr) 100px minmax(92px, 0.8fr) 72px',
+    minWidth: 874,
+  });
+});
+
+test('buildApiKeyTableGridLayout clamps custom widths to the shrink bounds', () => {
+  assert.deepEqual(buildApiKeyTableGridLayout({ key: 10, actions: 10 }), {
+    gridTemplateColumns:
+      'minmax(118px, 1.2fr) 96px minmax(140px, 1.25fr) minmax(100px, 1fr) '
+      + '100px minmax(92px, 0.8fr) 72px',
+    minWidth: 790,
+  });
+  assert.deepEqual(
+    buildApiKeyTableGridLayout({ name: 200, key: 10, status: 150, actions: 5000 }),
+    {
+      gridTemplateColumns:
+        '200px 96px minmax(140px, 1.25fr) minmax(100px, 1fr) 150px '
+        + 'minmax(92px, 0.8fr) 1200px',
+      minWidth: 2050,
+    },
+  );
 });

@@ -58,6 +58,7 @@ import {
   MODEL_ROUTE_OPTIONAL_COLUMNS,
   MODEL_ROUTE_REASONING_EFFORTS,
   MODEL_ROUTE_REQUEST_FORMATS,
+  MODEL_ROUTE_TABLE_COLUMN_SPECS,
   modelRouteDeveloperLabel,
   modelRouteModelTypeLabel,
   normalizeModelRouteCard,
@@ -76,7 +77,11 @@ import {
   targetWhenFromDraft,
   validateModelRouteTargetWhen,
   type ModelRouteChannelAvailability,
+  type ModelRouteResizableColumnKey,
 } from '../../../../../features/coding/plugins/utils/modelRouteHelpers.ts';
+import type {
+  ColumnWidthsMap,
+} from '../../../../../components/common/TableColumnResize/columnWidths.ts';
 import {
   NON_CHAT_PRESET_MODELS,
   resetNonChatPresetModelsToDefaults,
@@ -1027,6 +1032,115 @@ test('buildModelRouteTableGridLayout includes visible tracks and shrinks minWidt
   assert.equal(minimal.gridTemplateColumns, '24px minmax(140px, 1.15fr) 104px');
   assert.equal(minimal.minWidth, 24 + 140 + 104 + 24 + 2 * 10);
   assert.ok(minimal.minWidth < compact.minWidth);
+});
+
+test('buildModelRouteTableGridLayout applies and clamps custom column widths', () => {
+  assert.deepEqual(
+    Object.fromEntries(
+      Object.entries(MODEL_ROUTE_TABLE_COLUMN_SPECS).map(([key, spec]) => [key, spec.minWidth]),
+    ),
+    {
+      name: 84,
+      modelId: 88,
+      strategy: 72,
+      associatedChannels: 56,
+      enabled: 38,
+      actions: 72,
+    },
+  );
+
+  const defaults = buildModelRouteTableGridLayout(DEFAULT_MODEL_ROUTE_COLUMN_VISIBILITY);
+  assert.deepEqual(
+    buildModelRouteTableGridLayout(DEFAULT_MODEL_ROUTE_COLUMN_VISIBILITY, {}),
+    defaults,
+  );
+  // Default (uncustomized) minWidth keeps the original baseline.
+  assert.equal(defaults.minWidth, 762);
+
+  const customized = buildModelRouteTableGridLayout(DEFAULT_MODEL_ROUTE_COLUMN_VISIBILITY, {
+    name: 240,
+    modelId: 50,
+    actions: 150,
+  });
+  assert.equal(
+    customized.gridTemplateColumns,
+    '24px 240px 88px minmax(120px, 0.9fr) minmax(82px, 0.55fr) 48px 150px',
+  );
+  assert.equal(
+    customized.minWidth,
+    24 + 240 + 88 + 120 + 82 + 48 + 150 + 24 + 6 * 10,
+  );
+
+  const clampedToMax = buildModelRouteTableGridLayout(DEFAULT_MODEL_ROUTE_COLUMN_VISIBILITY, {
+    name: 9999,
+    actions: 9999,
+  });
+  assert.equal(
+    clampedToMax.gridTemplateColumns,
+    '24px 1200px minmax(160px, 1.35fr) minmax(120px, 0.9fr) minmax(82px, 0.55fr) 48px 1200px',
+  );
+  assert.equal(
+    clampedToMax.minWidth,
+    24 + 1200 + 160 + 120 + 82 + 48 + 1200 + 24 + 6 * 10,
+  );
+});
+
+test('buildModelRouteTableGridLayout shrinks fixed and action columns down to their drag lower bounds', () => {
+  const defaults = buildModelRouteTableGridLayout(DEFAULT_MODEL_ROUTE_COLUMN_VISIBILITY);
+  const shrunk = buildModelRouteTableGridLayout(DEFAULT_MODEL_ROUTE_COLUMN_VISIBILITY, {
+    name: 84,
+    modelId: 88,
+    strategy: 72,
+    associatedChannels: 56,
+    enabled: 38,
+    actions: 72,
+  });
+  assert.equal(shrunk.gridTemplateColumns, '24px 84px 88px 72px 56px 38px 72px');
+  assert.equal(
+    shrunk.minWidth,
+    24 + 84 + 88 + 72 + 56 + 38 + 72 + 24 + 6 * 10,
+  );
+  assert.ok(shrunk.minWidth < defaults.minWidth);
+
+  const belowLowerBound = buildModelRouteTableGridLayout(DEFAULT_MODEL_ROUTE_COLUMN_VISIBILITY, {
+    name: 10,
+    modelId: 10,
+    strategy: 10,
+    associatedChannels: 10,
+    enabled: 10,
+    actions: 10,
+  });
+  assert.equal(belowLowerBound.gridTemplateColumns, shrunk.gridTemplateColumns);
+  assert.equal(belowLowerBound.minWidth, shrunk.minWidth);
+});
+
+test('buildModelRouteTableGridLayout ignores hidden and fixed-select column widths', () => {
+  const hiddenColumns = buildModelRouteTableGridLayout(
+    {
+      ...DEFAULT_MODEL_ROUTE_COLUMN_VISIBILITY,
+      modelId: false,
+      enabled: false,
+    },
+    { modelId: 500, enabled: 400, strategy: 200 },
+  );
+  assert.equal(
+    hiddenColumns.gridTemplateColumns,
+    '24px minmax(140px, 1.15fr) 200px minmax(82px, 0.55fr) 104px',
+  );
+  assert.equal(hiddenColumns.minWidth, 24 + 140 + 200 + 82 + 104 + 24 + 4 * 10);
+
+  const fixedSelect = buildModelRouteTableGridLayout(
+    DEFAULT_MODEL_ROUTE_COLUMN_VISIBILITY,
+    { select: 200, name: 300 } as unknown as ColumnWidthsMap<ModelRouteResizableColumnKey>,
+  );
+  assert.equal(
+    fixedSelect.gridTemplateColumns,
+    '24px 300px minmax(160px, 1.35fr) minmax(120px, 0.9fr) minmax(82px, 0.55fr) 48px 104px',
+  );
+  assert.equal(
+    fixedSelect.minWidth,
+    24 + 300 + 160 + 120 + 82 + 48 + 104 + 24 + 6 * 10,
+  );
 });
 
 test('sortModelRouteTargets orders by priority asc, then weight desc, keeping ties stable', () => {

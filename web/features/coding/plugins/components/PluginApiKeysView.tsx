@@ -31,6 +31,10 @@ import { AppSwitch } from '@/components/common/AppSwitch';
 import InlineNotice from '@/components/common/InlineNotice';
 import { SegmentedTabs } from '@/components/common/SegmentedTabs';
 import {
+  ResizableGridHeaderCell,
+  useResizableColumns,
+} from '@/components/common/TableColumnResize';
+import {
   deletePluginApiKey,
   listCustomChannels,
   listPluginApiKeys,
@@ -59,7 +63,9 @@ import {
   normalizeAllowedModels,
 } from '../utils/apiKeyAccessHelpers';
 import {
+  API_KEY_TABLE_COLUMN_SPECS,
   BUILTIN_SEARCH_MCP_TOOLS,
+  buildApiKeyTableGridLayout,
   filterApiKeys,
   formatCompactTokenCount,
   formatUsdCost,
@@ -69,6 +75,7 @@ import {
   resolveEffectiveChannelScope,
   resolveEffectiveToolScope,
   type ApiKeyStatusFilter,
+  type ApiKeyTableColumnKey,
   type ApiKeyToolOption,
 } from '../utils/apiKeyHelpers';
 import {
@@ -113,6 +120,7 @@ interface RevealState {
 }
 
 const SEARCH_DEBOUNCE_MS = 150;
+const COLUMN_WIDTHS_STORAGE_KEY = 'ai-toolbox:plugin-api-keys:column-widths';
 
 const PluginApiKeysView: React.FC<PluginApiKeysViewProps> = ({
   active,
@@ -155,6 +163,23 @@ const PluginApiKeysView: React.FC<PluginApiKeysViewProps> = ({
   const [ipBans, setIpBans] = React.useState<IpBanEntry[]>([]);
   const [ipBansOpen, setIpBansOpen] = React.useState(false);
   const [routeModelIds, setRouteModelIds] = React.useState<string[]>([]);
+  const {
+    columnWidths: apiKeyColumnWidths,
+    resizingKey: resizingApiKeyColumn,
+    startResize: startApiKeyResize,
+    resetColumnWidth: resetApiKeyColumnWidth,
+  } = useResizableColumns<ApiKeyTableColumnKey>({
+    storageKey: COLUMN_WIDTHS_STORAGE_KEY,
+    specs: API_KEY_TABLE_COLUMN_SPECS,
+  });
+  const apiKeyTableGridLayout = React.useMemo(
+    () => buildApiKeyTableGridLayout(apiKeyColumnWidths),
+    [apiKeyColumnWidths],
+  );
+  const apiKeyTableGridStyle: React.CSSProperties = {
+    gridTemplateColumns: apiKeyTableGridLayout.gridTemplateColumns,
+    minWidth: apiKeyTableGridLayout.minWidth,
+  };
 
   const keysRequestSeqRef = React.useRef(0);
   const channelsRequestSeqRef = React.useRef(0);
@@ -973,7 +998,7 @@ const PluginApiKeysView: React.FC<PluginApiKeysViewProps> = ({
       ? ''
       : formatIsoToLocalDisplay(item.expiresAt);
     return (
-      <div key={item.id} className={styles.tableRow}>
+      <div key={item.id} className={styles.tableRow} style={apiKeyTableGridStyle}>
         <div className={styles.nameCell}>
           <span className={styles.nameText} title={item.name}>{item.name}</span>
           {item.remark ? (
@@ -1395,16 +1420,65 @@ const PluginApiKeysView: React.FC<PluginApiKeysViewProps> = ({
             role="region"
             aria-label={t('plugins.apiKeys.title')}
           >
-            <div className={styles.tableHeader}>
-              <span>{t('plugins.apiKeys.table.name')}</span>
-              <span>{t('plugins.apiKeys.table.key')}</span>
-              <span>{t('plugins.apiKeys.table.scope')}</span>
-              <span>{t('plugins.apiKeys.table.usage')}</span>
-              <span>{t('plugins.apiKeys.table.status')}</span>
-              <span>{t('plugins.apiKeys.table.lastUsed')}</span>
-              <span className={styles.tableHeaderActions}>
+            <div className={styles.tableHeader} style={apiKeyTableGridStyle}>
+              <ResizableGridHeaderCell
+                onResizeStart={(event) => startApiKeyResize('name', event)}
+                onReset={() => resetApiKeyColumnWidth('name')}
+                active={resizingApiKeyColumn === 'name'}
+                gap={8}
+              >
+                {t('plugins.apiKeys.table.name')}
+              </ResizableGridHeaderCell>
+              <ResizableGridHeaderCell
+                onResizeStart={(event) => startApiKeyResize('key', event)}
+                onReset={() => resetApiKeyColumnWidth('key')}
+                active={resizingApiKeyColumn === 'key'}
+                gap={8}
+              >
+                {t('plugins.apiKeys.table.key')}
+              </ResizableGridHeaderCell>
+              <ResizableGridHeaderCell
+                onResizeStart={(event) => startApiKeyResize('scope', event)}
+                onReset={() => resetApiKeyColumnWidth('scope')}
+                active={resizingApiKeyColumn === 'scope'}
+                gap={8}
+              >
+                {t('plugins.apiKeys.table.scope')}
+              </ResizableGridHeaderCell>
+              <ResizableGridHeaderCell
+                onResizeStart={(event) => startApiKeyResize('usage', event)}
+                onReset={() => resetApiKeyColumnWidth('usage')}
+                active={resizingApiKeyColumn === 'usage'}
+                gap={8}
+              >
+                {t('plugins.apiKeys.table.usage')}
+              </ResizableGridHeaderCell>
+              <ResizableGridHeaderCell
+                onResizeStart={(event) => startApiKeyResize('status', event)}
+                onReset={() => resetApiKeyColumnWidth('status')}
+                active={resizingApiKeyColumn === 'status'}
+                gap={8}
+              >
+                {t('plugins.apiKeys.table.status')}
+              </ResizableGridHeaderCell>
+              <ResizableGridHeaderCell
+                onResizeStart={(event) => startApiKeyResize('lastUsed', event)}
+                onReset={() => resetApiKeyColumnWidth('lastUsed')}
+                active={resizingApiKeyColumn === 'lastUsed'}
+                gap={8}
+              >
+                {t('plugins.apiKeys.table.lastUsed')}
+              </ResizableGridHeaderCell>
+              <ResizableGridHeaderCell
+                onResizeStart={(event) => startApiKeyResize('actions', event)}
+                onReset={() => resetApiKeyColumnWidth('actions')}
+                active={resizingApiKeyColumn === 'actions'}
+                placement="edge"
+                align="right"
+                className={styles.tableHeaderActions}
+              >
                 {t('plugins.apiKeys.table.actions')}
-              </span>
+              </ResizableGridHeaderCell>
             </div>
             {filteredItems.map(renderRow)}
           </div>
