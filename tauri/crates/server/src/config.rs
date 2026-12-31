@@ -23,6 +23,10 @@ pub const ENV_TRUSTED_PROXIES: &str = "AI_TOOLBOX_TRUSTED_PROXIES";
 pub const ENV_CONTROL_API_MODE: &str = "AI_TOOLBOX_CONTROL_API_MODE";
 pub const ENV_IP_WHITELIST_DISABLE: &str = "AI_TOOLBOX_IP_WHITELIST_DISABLE";
 pub const ENV_PANEL_ENTRY_DISABLE: &str = "AI_TOOLBOX_PANEL_ENTRY_DISABLE";
+pub const ENV_IP_BAN_DISABLE: &str = "AI_TOOLBOX_IP_BAN_DISABLE";
+/// Dynamic gateway request body limit override, read by the proxy gateway
+/// runtime (`ai_toolbox_lib::coding::proxy_gateway::MAX_REQUEST_BODY_MB_ENV`).
+pub const ENV_MAX_REQUEST_BODY_MB: &str = "AI_TOOLBOX_MAX_REQUEST_BODY_MB";
 
 pub const DEFAULT_HOST: &str = "0.0.0.0";
 pub const DEFAULT_GATEWAY_PORT: u16 = 37123;
@@ -99,6 +103,9 @@ pub struct ServerConfig {
     /// Emergency switch: disables the dedicated panel entry path without
     /// touching the persisted configuration.
     pub panel_entry_disabled_by_env: bool,
+    /// Emergency switch: disables IP ban blocking (panel and gateway) without
+    /// clearing persisted bans.
+    pub ip_ban_disabled_by_env: bool,
 }
 
 impl ServerConfig {
@@ -190,6 +197,8 @@ impl ServerConfig {
             parse_bool_flag(lookup(ENV_IP_WHITELIST_DISABLE).as_deref()).unwrap_or(false);
         let panel_entry_disabled_by_env =
             parse_bool_flag(lookup(ENV_PANEL_ENTRY_DISABLE).as_deref()).unwrap_or(false);
+        let ip_ban_disabled_by_env =
+            parse_bool_flag(lookup(ENV_IP_BAN_DISABLE).as_deref()).unwrap_or(false);
 
         Ok(Self {
             data_dir,
@@ -207,6 +216,7 @@ impl ServerConfig {
             control_api_mode,
             ip_whitelist_disabled_by_env,
             panel_entry_disabled_by_env,
+            ip_ban_disabled_by_env,
         })
     }
 

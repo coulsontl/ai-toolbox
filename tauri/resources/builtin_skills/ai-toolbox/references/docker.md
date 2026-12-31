@@ -47,9 +47,9 @@ docker compose logs -f ai-toolbox
 
 - 面板：`http://<主机IP>:37123`
 - 网关：`http://<主机IP>:37123/v1`（OpenAI 兼容；其他协议与插件入口见面板展示，如 `/plugin/<id>/...`、`/anthropic`、`/v1beta`）
-- 面板与网关共用 `AI_TOOLBOX_GATEWAY_PORT`（默认 `37123`）。面板进程把网关路径（`/v1/*`、`/plugin/*`、`/anthropic`、`/openai`、`/grok`、`/kimi`、`/gemini`、`/antigravity`、`/claude-desktop`、`/workbuddy`、`/codebuddy`、`/jina`、`/typesafe`、`/doubao`、`/v1beta`、`/mcp`、`/agent`、`/chat/completions`、`/responses`、`/messages`、`/api/hello` 等）反向代理到只监听 `127.0.0.1` 随机端口的内部网关。面板监听与内部网关监听分离，热重启网关不会中断面板访问。
+- 面板与网关共用 `AI_TOOLBOX_GATEWAY_PORT`（默认 `37123`）。面板进程把网关路径（`/v1/*`、`/plugin/*`、`/anthropic`、`/openai`、`/grok`、`/kimi`、`/gemini`、`/antigravity`、`/claude-desktop`、`/workbuddy`、`/codebuddy`、`/jina`、`/typesafe`、`/doubao`、`/v1beta`、`/mcp`、`/agent`、`/dashboard`（含经典查余额路径 `/dashboard/billing/*`）、`/chat/completions`、`/responses`、`/messages`、`/api/hello` 等）反向代理到只监听 `127.0.0.1` 随机端口的内部网关。面板监听与内部网关监听分离，热重启网关不会中断面板访问。
 - **非对话接口入口**：embeddings、rerank、systemone、decisions、图像、音频与视频等非对话接口以 `/plugin/model-router/...` 与 `/plugin/<channel_id>/...` 为主入口（视频任务单条路径同样是 `/plugin/<channel_id>/v1/videos/{id}` 或 `/plugin/<channel_id>/doubao/v3/contents/generations/tasks/{id}`）。根路径 `/v1/*` 是 Magpie `<provider>/<model>` 兼容面，包含 `/v1/videos`（`model` 写 `<provider>/<model>`）与 `/v1/videos/{id}`（`GET`/`DELETE`）。`/jina`、`/typesafe`、`/doubao`、`/v1beta` 前缀供单端口反代把这类网关路径直通给内部网关路由使用，避免被面板 SPA fallback 吞掉。
-- 单端口代理在读取最大 200 MB 请求体前先执行 Fail-Closed 轻量预认证。
+- 单端口代理在读取请求体前先执行 IP 封禁预检（命中返回 429 `ip_temporarily_banned` + `Retry-After`）与 Fail-Closed 轻量预认证（白名单 + API Key）；请求体上限由 `ProxyGatewaySettings.max_request_body_mb` 控制（默认 200，范围 1..=512），环境变量 `AI_TOOLBOX_MAX_REQUEST_BODY_MB` 优先并实时生效，超限返回 413 `payload_too_large`。
 
 ### 2.2 分端口（面板与网关分开暴露）
 
@@ -121,6 +121,8 @@ services:
 | `AI_TOOLBOX_ADMIN_PASSWORD` | 空 | 首次播种的明文密码（至少 8 位，不足 8 位会被跳过并告警）；启动时自动转为 bcrypt 哈希，库中只存哈希。 |
 | `AI_TOOLBOX_ADMIN_PASSWORD_HASH` | 空 | 首次播种的 bcrypt 哈希（必须以 `$2a$` / `$2b$` / `$2y$` 开头且格式、成本合法，支持 `user:$2b$...` 前缀）；无效哈希会被跳过并告警；与明文密码二选一。 |
 | `AI_TOOLBOX_ALLOW_NO_KEY` | `0`（false） | Fail-Closed 开关。`0` 时来自非回环地址的受保护网关请求必须携带有效且已启用的 API Key 并通过全局/单 Key IP 白名单，否则 401/403；仅在完全可信内网才设 `1`。布尔值非法时按 `false`。 |
+| `AI_TOOLBOX_IP_BAN_DISABLE` | `0`（false） | 应急开关：设为 `1`/`true`/`yes`/`on` 时临时停用面板与网关的全部 IP 封禁拦截，并停止自动封禁计数（列表/手动封禁/解封仍可用，`GET /api/panel/security/bans` 返回 `disabledByEnv: true`），不改动数据库里的封禁与策略配置；移除该变量并重启即恢复。 |
+| `AI_TOOLBOX_MAX_REQUEST_BODY_MB` | 空 | 网关与单端口代理的请求体上限（MiB），优先于已保存的 `maxRequestBodyMb`（默认 200，clamp 到 1..=512），实时生效且不写库；空值或非数字忽略。 |
 | `AI_TOOLBOX_TRUSTED_PROXIES` | 空 | 可信反向代理白名单，逗号/分号/空格分隔的 IP 或 CIDR。只有来自白名单对端的 `X-Forwarded-For` / `X-Forwarded-Proto` 才会被信任；无效条目会被忽略并告警。 |
 | `AI_TOOLBOX_CONTROL_API_MODE` | `read_only` | 容器内本机 Control API 审批策略：`read_only`（也接受 `readonly`）、`web_approve`（`web-approve`，写操作在面板审批）、`auto_approve`（`auto-approve`，自动通过所有写操作，风险高）；其他值会导致启动失败。 |
 | `AI_TOOLBOX_MASTER_KEY` | 空 | 可选的无头凭据加密主密钥，64 位 hex 或 base64 编码的 32 字节。留空时自动使用/生成 `/data/plugins/keys/master.key`；填了无效值会 fail-closed 拒绝凭据读写。 |
@@ -130,7 +132,7 @@ services:
 
 - `AI_TOOLBOX_CONTROL_FILE`（默认 `$HOME/.ai-toolbox/control.json`）：`aitoolbox` CLI 读取的 Control API 发现文件路径；容器内 `HOME=/data/home`，默认即 `/data/home/.ai-toolbox/control.json`，一般无需设置。
 - `AI_TOOLBOX_PLUGINS_DATA_DIR`、`AI_TOOLBOX_GATEWAY_HOST_TOKEN`、`MAGPIE_ADDR`：由服务端启动 Bun 插件宿主时自动注入子进程，**不要**在 `.env` 中手动设置。
-- 布尔型变量（`AI_TOOLBOX_IS_DOCKER`、`AI_TOOLBOX_ALLOW_NO_KEY`）接受 `1/true/yes/on` 与 `0/false/no/off`（大小写不敏感）。
+- 布尔型变量（`AI_TOOLBOX_IS_DOCKER`、`AI_TOOLBOX_ALLOW_NO_KEY`、`AI_TOOLBOX_IP_BAN_DISABLE`）接受 `1/true/yes/on` 与 `0/false/no/off`（大小写不敏感）。
 
 ## 4. 安全边界与认证
 
@@ -151,7 +153,7 @@ services:
 
 - 登录成功后设置 `ai-toolbox-panel` Cookie：`HttpOnly; SameSite=Lax; Path=/`，有效期 30 天。只有直接绝对 URI 为 `https`，或请求来自 `AI_TOOLBOX_TRUSTED_PROXIES` 白名单且携带 `X-Forwarded-Proto: https` 时才附加 `Secure`。
 - 单 Cookie 双段轮换：Access Token 只保存在进程内存（2 小时 TTL），**重启容器后需要重新登录**；Refresh Token 在 SQLite 中只保存 SHA-256 哈希（30 天 TTL），有 60 秒轮换宽限，宽限外重放会吊销整条会话链。
-- 同一真实客户端 IP 连续 5 次登录失败会被锁定 5 分钟（HTTP 429 + `Retry-After`）；不存在的用户名也会执行等时 bcrypt 校验，避免通过响应时间枚举账号；修改密码错误同样计入该 IP 锁定；内存锁定表超过 1024 条时会自动清理过期/最旧记录。
+- 同一真实客户端 IP 默认连续 5 次登录失败会被锁定 5 分钟（HTTP 429 + `Retry-After`）；策略可在面板「IP 黑名单与防爆破」中配置（`panelLogin`：`enabled`、`progressiveEnabled`、`exemptLoopback`、`failureThreshold` 1..=100 默认 5、`baseBanMinutes` 1..=1440 默认 5、`banScope` `panel`/`all` 默认 `panel`）。开启 `progressiveEnabled` 时 24 小时内反复触发自动封禁按 3 倍递增（上限 1440 分钟），登录成功或管理员手动解封会重置递增级别与失败计数；不存在的用户名也会执行等时 bcrypt 校验，避免通过响应时间枚举账号；修改密码错误同样计入该 IP 锁定；回环地址在 `exemptLoopback` 开启时永不计数/封禁；内存跟踪表超过 1024 条时会自动清理过期/最旧记录，自动封禁与手动封禁持久化在 `panel_security.ipBans` 中，重启保留未过期条目。
 
 ### 4.3 反向代理与 `AI_TOOLBOX_TRUSTED_PROXIES`
 
@@ -167,12 +169,25 @@ services:
   - 没有任何启用的 API Key 时，非本机网关请求返回 HTTP 401（`error: invalid_api_key`），启动日志会打印 `Gateway Fail-Closed protection is active` 提示；
   - 管理员在面板的 Plugins / API 密钥页面创建并启用至少一把 Key 后，携带该有效 Key 且通过 IP 白名单的远程请求即可放行——即使桌面端的 `api_key_auth_enabled` 开关尚未手动打开（仅服务端 Fail-Closed 模式如此，桌面端行为保持不变）；
   - 缺失/无效/停用的 Key 返回 401 `invalid_api_key`；来源 IP 不在全局或该 Key 白名单返回 403 `api_key_ip_forbidden`。
-- 单端口网关代理会在读取最大 200 MB 请求体之前执行上述轻量预认证；单端口模式下 `/api/hello` 也会交给网关处理。
+- 单端口网关代理会在读取请求体之前先检查 IP 封禁（命中返回 429 `{ "error": "ip_temporarily_banned", ... }` + `Retry-After`，永久封禁不带该头，不读请求体也不转发内部网关），再执行上述轻量预认证；过期 Key 返回 401 `api_key_expired` 且**不**计入暴力枚举失败，缺失/无效/停用 Key 返回 401 `invalid_api_key` 并计入网关失败窗口（默认 15 分钟内超过 100 次封禁 60 分钟，策略可经 `/api/panel/security/bans/gateway-policy` 配置，触发新封禁时写 `security.ip_brute_force_banned` 审计并持久化到 `settings/gateway_ip_bans`）；请求体上限为动态生效值（`max_request_body_mb` 默认 200，`AI_TOOLBOX_MAX_REQUEST_BODY_MB` 优先），超限返回 413 `payload_too_large`；单端口模式下 `/api/hello` 也会交给网关处理。
 - **MCP 渠道作用域**：`/mcp/plugins`（兼容别名 `/mcp/magpie/tools`）会暴露所有渠道的插件工具。当 Fail-Closed 或 API Key 认证开启时，仅允许不限制渠道的全局 Key（`allowed_channel_ids` 为空）访问；携带渠道受限 Key 的请求返回 403 `api_key_channel_forbidden`。
+- **经典 OpenAI 查余额接口**：网关本地与单端口反代提供 `GET`/`HEAD` 的 `/v1/dashboard/billing/subscription`、`/dashboard/billing/subscription`、`/plugin/model-router/v1/dashboard/billing/subscription` 以及对应 `.../billing/usage`（忽略末尾 `/`，其它方法 405）。始终要求有效且已启用的已配置 API Key（即使全局验证开关关闭；过期 401 `api_key_expired`，封禁 429，非回环受全局与单 Key IP 白名单 403 约束），但不检查渠道范围、模型白名单、限流与配额；`subscription` 返回密钥额度上限与 `accessUntil`（密钥过期 Unix 秒，未设 0），`usage` 支持 `start_date`/`end_date`（`YYYY-MM-DD`）并按明细与日汇总合并成本返回美分 `total_usage`；这两类路由不写入请求日志/统计。
 - 客户端访问网关时使用 `Authorization: Bearer <API Key>` 或对应 provider 的认证头；不同协议入口（`/v1`、`/anthropic`、`/plugin/<id>/...`）共用同一套 Key 体系。
 - 只有确实不需要网关鉴权的纯内网环境才考虑设置 `AI_TOOLBOX_ALLOW_NO_KEY=1`。
 
-### 4.5 插件页面隔离与页面策略
+### 4.5 IP 黑名单与防爆破（面板与网关共享）
+
+面板「设置 → 安全设置 → IP 黑名单与防爆破」使用受保护接口 `/api/panel/security/bans`（以下均需管理员会话）：
+
+- `GET /api/panel/security/bans`：返回 `{ disabledByEnv, currentIp, trustedProxiesConfigured, panelLogin, gatewayApi, items }`；`items` 合并面板封禁（`panel_login`、`manual`）与网关封禁（`gateway_api_key`、`manual`），按 `(ip, source)` 去重并按 `bannedAt` 倒序。持久化位置：面板策略与封禁在 SQLite `settings/panel_security`（`antiBruteForce`、`ipBans`），网关策略与封禁在 `settings/gateway_ip_bans`，零 Schema 迁移（保持 v44）；重启保留未过期封禁。
+- `PUT /api/panel/security/bans/panel-policy`：保存面板登录防爆破策略（范围校验，越界 400 `invalid_input`），写 `security.ip_ban_policy_updated` 审计（`target=panel_login`）。`panelLogin.banScope=panel` 时自动封禁只拦截面板；`all` 时同时覆盖网关预检。
+- `PUT /api/panel/security/bans/gateway-policy`：保存网关 API 暴力枚举策略（`enabled`、`threshold` 1..=10000、`windowSecs` 10..=86400、`banMinutes` 1..=43200、`exemptLoopback`），热更新并持久化，写 `security.ip_ban_policy_updated` 审计（`target=gateway_api_key`）。
+- `POST /api/panel/security/bans`：手动封禁 `{ ip, durationMinutes?, reason? }`；`durationMinutes` 缺省、null 或 0 为永久；`source=manual`、`scope=all`（面板与网关同时生效）；目标 IP 等于当前管理员来源 IP 返回 400 `{ "error": "would_lock_out_current_ip" }` 防自锁；回环地址在豁免开启时拒绝；写 `security.ip_manual_banned` 审计（`target=规范 IP`，`detail={durationMinutes,permanent,reason}`）。
+- `DELETE /api/panel/security/bans`：请求体 `{ "all": true }` 同时清空面板与网关封禁并持久化，写 `security.ip_ban_removed`（`target=all`、`detail={count}`）；或 `{ ip, source? }` 按来源解除面板封禁（`panel_login`/`manual` 匹配）并重置该 IP 失败窗口与递增级别，`source` 为空、`manual` 或 `gateway_api_key` 时同步解除网关封禁，返回 `{ removed, items }` 并写 `security.ip_ban_removed`（`target=规范 IP`）。
+- 拦截语义：面板命中有效封禁时返回 403 `{ "error": "ip_banned", "message": "..." }`；其中 `panel_login` 自动封禁在 `/api/panel/login` 与 `/api/panel/change-password` 仍由处理器返回 429 + `Retry-After`，且**不会**拦截已携带有效管理员会话的自动封禁请求（避免管理员自锁），手动封禁则始终拦截。网关非探活请求命中任一有效封禁（含 `manual` 与 `banScope=all` 的 `panel_login` 封禁）时在读取请求体前返回 429 `ip_temporarily_banned` + `Retry-After`。
+- 应急解除：设置 `AI_TOOLBOX_IP_BAN_DISABLE=1` 后所有封禁不再拦截且停止自动封禁计数（列表、手动封禁与解封仍可用，`disabledByEnv=true`），不改数据库配置；移除该变量并重启即恢复。
+
+### 4.6 插件页面隔离与页面策略
 
 - 无头单端口/分端口默认拓扑下，插件页面 `/_plugin/*` 与主管理面板同源：iframe 固定使用 `sandbox allow-scripts`（opaque origin），`connect-src` 只放行页面自身与 token 作用域服务代理，页面无法读取面板 Cookie 或调用同源 `/_rpc`。逐插件的 `allow-same-origin` 在此形态下被前后端双重硬拒绝（服务端 `PUT page-policy` 返回 400；页面打开时 `effectiveAllowSameOrigin` 强制为 `false`），不要尝试绕过。
 - 配置 `AI_TOOLBOX_PLUGIN_PORT` 或与 `AI_TOOLBOX_PUBLIC_URL` 异源的 `AI_TOOLBOX_PLUGIN_ORIGIN` 后，插件页面由独立端口/域名提供，与主面板异源；此时用户可通过 `aitoolbox plugin page-policy set <pluginId> --allow-same-origin true`（或桌面插件详情）逐插件开启 `allow-same-origin`。开启后页面服务代理仍只接受 `Origin` 为空、`null` 或与插件页面 origin 完全一致的请求，其它来源 403；iframe 的 `frame-ancestors` 仅允许 `'self'` 与主面板 origin。
@@ -239,9 +254,9 @@ docker exec ai-toolbox aitoolbox --help
 - **面板或端口访问不通**：单端口模式确认映射了 `AI_TOOLBOX_GATEWAY_PORT`（默认 `37123`）且 `AI_TOOLBOX_HOST=0.0.0.0`；分端口模式确认同时映射了面板端口与网关端口且两者不同，查看日志是否有 `Failed to bind panel listener` 或配置校验错误；可用 `curl -fsS http://127.0.0.1:37123/health` 或 `docker exec ai-toolbox /usr/local/bin/ai-toolbox-server healthcheck; echo $?` 检查。
 - **健康检查一直 unhealthy**：`healthcheck` 按 `AI_TOOLBOX_HOST` 解析地址并访问 `${AI_TOOLBOX_GATEWAY_PORT:-37123}/health`，要求 HTTP 200 且 `gatewayRunning != false`；只改宿主端口映射而不改容器内端口会导致不一致。首次初始化或大数据量恢复可能超过 `start_period`；分端口模式下检查网关 `/health` 与 `/data/logs/server.log`。
 - **提示未初始化 / 环境变量播种没生效**：播种只在数据库不存在 `panel_admin` 记录时执行一次；已有管理员后修改环境变量不会生效。用户名超过 64 字符、密码不足 8 位、bcrypt 哈希不合法都会跳过并记录警告。公开暴露面板前先完成注册或预置管理员（见 §4.1）。
-- **登录被锁定 `too_many_attempts`**：同一真实客户端 IP 连续 5 次失败锁定 5 分钟，响应带 `Retry-After`；反代后若未配置 `AI_TOOLBOX_TRUSTED_PROXIES`，所有用户共享反代对端 IP 会互相触发锁定；重启容器后仍无法登录通常是 Access Token 内存态失效，需要重新登录（预期行为）。
+- **登录被锁定 `too_many_attempts`**：默认同一真实客户端 IP 连续 5 次失败锁定 5 分钟，响应带 `Retry-After`；可在面板「IP 黑名单与防爆破」调整阈值/基础分钟/递增/作用范围，等待到期或由管理员解除封禁；反代后若未配置 `AI_TOOLBOX_TRUSTED_PROXIES`，所有用户共享反代对端 IP 会互相触发锁定；重启容器后仍无法登录通常是 Access Token 内存态失效，需要重新登录（预期行为）；面板返回 `ip_banned` 时检查「IP 黑名单与防爆破」或临时设置 `AI_TOOLBOX_IP_BAN_DISABLE=1`。
 - **HTTPS 反代后 Cookie 没有 `Secure` 或登录态异常**：把反代对端 IP/CIDR 写入 `AI_TOOLBOX_TRUSTED_PROXIES`，让反代传递 `X-Forwarded-Proto: https`；检查 `AI_TOOLBOX_PUBLIC_URL` 与子路径反向代理是否保留路径前缀。
-- **网关请求返回 401/403**：默认 Fail-Closed，先确认面板中至少有一把**已启用**的 API Key 且请求正确携带 `Authorization: Bearer <key>`（仅非回环来源要求 Key，本机回环请求默认放行）；缺失/无效/停用返回 401 `invalid_api_key`，IP 不在全局或单 Key 白名单返回 403 `api_key_ip_forbidden`；请求 `/mcp/plugins` 或 `/mcp/magpie/tools` 返回 403 `api_key_channel_forbidden` 表示使用了渠道受限 Key，应改用不带渠道限制的全局 Key；`/health` 仅 `GET`/`HEAD` 免 Key，`POST /health` 受保护；不要在公网设置 `AI_TOOLBOX_ALLOW_NO_KEY=1`。
+- **网关请求返回 401/403/429/413**：默认 Fail-Closed，先确认面板中至少有一把**已启用**的 API Key 且请求正确携带 `Authorization: Bearer <key>`（仅非回环来源要求 Key，本机回环请求默认放行）；缺失/无效/停用返回 401 `invalid_api_key`，过期 Key 返回 401 `api_key_expired`（不计入暴力枚举），IP 不在全局或单 Key 白名单返回 403 `api_key_ip_forbidden`；429 `ip_temporarily_banned` 表示来源 IP 被封禁（面板「IP 黑名单与防爆破」或 `AI_TOOLBOX_IP_BAN_DISABLE=1`）；413 `payload_too_large` 表示超出 `max_request_body_mb` 或 `AI_TOOLBOX_MAX_REQUEST_BODY_MB`；请求 `/mcp/plugins` 或 `/mcp/magpie/tools` 返回 403 `api_key_channel_forbidden` 表示使用了渠道受限 Key，应改用不带渠道限制的全局 Key；`/health` 仅 `GET`/`HEAD` 免 Key，`POST /health` 受保护；不要在公网设置 `AI_TOOLBOX_ALLOW_NO_KEY=1`。
 - **远程 OAuth 回调失败**：确认粘贴的是完整回调 URL、来自当前仍在等待的登录流程（15 分钟有效）且主机是 `localhost` 或 `127.0.0.1`；不要粘贴 `0.0.0.0`、局域网 IP、`https://` 或带用户信息的 URL；若回调端口被保留端口（面板、网关、Control API）占用会被拒绝，需重新发起登录并使用工具给出的回调端口。
 - **Bun / 插件安装失败**：`docker exec ai-toolbox /usr/local/bin/bun --version` 应为 `1.4.2`；检查 `/data/plugins/keys/` 权限与主密钥（无效 `AI_TOOLBOX_MASTER_KEY` 会导致凭据读写失败并记录错误）；确认容器具备出站网络/代理访问 npm registry 与官方 dist 分支；插件运行态与缓存都在 `/data/plugins`，确认磁盘空间充足。
 - **Git / monorepo 插件安装或更新失败**：先执行 `docker exec ai-toolbox git --version` 与 `docker exec ai-toolbox ssh -V` 确认 `git` 与 `openssh-client` 可用；检查容器出站网络/代理与内网 Git 服务连通性；`git+http://` 仅用于可信内网，优先使用 `git+https://`；HTTP(S) URL 禁止嵌入凭据，请改用 git credential helper 或 SSH key；`git+ssh://` 失败时确认私钥和 `/data/home/.ssh/known_hosts` 已就绪（默认 `BatchMode=yes` 严格校验主机指纹且不交互询问）。Git 子目录插件物化在 `/data/plugins/git-plugins/`，确认 `/data` 归属 `65532:65532` 且磁盘空间充足。

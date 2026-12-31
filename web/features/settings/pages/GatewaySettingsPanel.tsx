@@ -170,8 +170,15 @@ const filterClaudeSafeguardsModelOption = (
 const joinClassNames = (...classNames: Array<string | false | null | undefined>) =>
   classNames.filter(Boolean).join(' ');
 
+const MAX_REQUEST_BODY_MB_DEFAULT = 200;
+const MAX_REQUEST_BODY_MB_MIN = 1;
+const MAX_REQUEST_BODY_MB_MAX = 512;
+
 const cloneGatewaySettings = (settings: ProxyGatewaySettings): ProxyGatewaySettings => ({
   ...settings,
+  max_request_body_mb: Number.isFinite(settings.max_request_body_mb)
+    ? settings.max_request_body_mb
+    : MAX_REQUEST_BODY_MB_DEFAULT,
   enabled_cli_keys: [...settings.enabled_cli_keys],
   app_configs: Object.fromEntries(
     Object.entries(settings.app_configs ?? {}).map(([cliKey, config]) => [
@@ -772,6 +779,11 @@ const GatewaySettingsPanel: React.FC<GatewaySettingsPanelProps> = ({
     );
   }
 
+  const maxRequestBodyEnvOverride =
+    typeof status?.max_request_body_mb_env_override === 'number'
+      ? status.max_request_body_mb_env_override
+      : null;
+
   const hasBannerContent =
     busyAction === 'autosave' || Boolean(status?.last_error) || Boolean(notice);
 
@@ -1160,6 +1172,43 @@ const GatewaySettingsPanel: React.FC<GatewaySettingsPanelProps> = ({
                       }
                     />
                   </FieldRow>
+                </div>
+                <div className={styles.fieldStack}>
+                  <FieldRow
+                    label={t('settings.gateway.fields.maxRequestBodyMb')}
+                    help={t('settings.gateway.fieldHelp.maxRequestBodyMb')}
+                  >
+                    <input
+                      className={styles.numberInput}
+                      type="number"
+                      min={MAX_REQUEST_BODY_MB_MIN}
+                      max={MAX_REQUEST_BODY_MB_MAX}
+                      disabled={maxRequestBodyEnvOverride !== null}
+                      value={maxRequestBodyEnvOverride
+                        ?? draftSettings.max_request_body_mb}
+                      onChange={(event) =>
+                        updateDraftSetting(
+                          'max_request_body_mb',
+                          Math.min(
+                            toInteger(
+                              event.currentTarget.value,
+                              draftSettings.max_request_body_mb,
+                              MAX_REQUEST_BODY_MB_MIN,
+                            ),
+                            MAX_REQUEST_BODY_MB_MAX,
+                          ),
+                        )
+                      }
+                    />
+                  </FieldRow>
+                  {maxRequestBodyEnvOverride !== null ? (
+                    <InlineNotice
+                      type="info"
+                      title={t('settings.gateway.hints.maxRequestBodyEnvOverride', {
+                        value: maxRequestBodyEnvOverride,
+                      })}
+                    />
+                  ) : null}
                 </div>
               </div>
 

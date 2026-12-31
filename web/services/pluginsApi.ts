@@ -1756,6 +1756,10 @@ export interface PluginApiKeyView {
   allowedToolNames: string[];
   /** Source IPs / CIDR networks this key may connect from; empty means any. */
   allowedIps: string[];
+  /** ISO RFC3339 UTC expiry timestamp; missing/null means the key never expires. */
+  expiresAt?: string | null;
+  /** Allowed model ids or `*` prefix patterns; empty means every model. */
+  allowedModels: string[];
   /** Per-key rate limit configuration; missing/null disables limiting. */
   rateLimit?: ApiKeyRateLimitConfig | null;
   /** Total cost quota in USD; missing/null/0 means unlimited. */
@@ -1827,6 +1831,10 @@ export interface CreatePluginApiKeyInput {
   allowedToolNames?: string[];
   /** Source IPs / CIDR networks; omit or pass `[]` for no extra restriction. */
   allowedIps?: string[];
+  /** ISO RFC3339 UTC expiry; omit/null means the key never expires. */
+  expiresAt?: string | null;
+  /** Allowed model ids or `*` patterns; omit or pass `[]` for every model. */
+  allowedModels?: string[];
   /** Per-key rate limits; omit/null or an all-null object means unlimited. */
   rateLimit?: ApiKeyRateLimitConfig | null;
   /** Total cost quota in USD; omit/null/empty means unlimited. */
@@ -1848,6 +1856,10 @@ export interface UpdatePluginApiKeyInput {
   allowedToolNames?: string[];
   /** `[]` clears a previously stored per-key allowlist. */
   allowedIps?: string[];
+  /** ISO RFC3339 UTC expiry; `""` clears a stored expiry, omitted keeps it. */
+  expiresAt?: string | null;
+  /** `[]` clears a stored model allowlist; omitted keeps the stored list. */
+  allowedModels?: string[];
   /**
    * Explicit all-null object (with `windowMode`) clears stored rate limits;
    * omitted/null keeps the stored configuration.
@@ -2709,6 +2721,74 @@ export const getPluginApiKeyLimitStatus = (
 /** Reset the live rate limit counters of one API key. */
 export const resetPluginApiKeyRateLimit = (id: string): Promise<void> =>
   invoke<void>('plugins_reset_api_key_rate_limit', { id });
+
+// ---- IP brute-force bans ---------------------------------------------------
+
+/** Component that recorded an IP ban. */
+export type IpBanSource = 'gateway_api_key' | 'panel_login' | 'manual';
+
+/** Scope an IP ban applies to. */
+export type IpBanScope = 'panel' | 'gateway' | 'all';
+
+/** Persisted gateway API 401 brute-force ban policy. */
+export interface GatewayBruteForceConfig {
+  enabled: boolean;
+  /** Failed-request threshold; backend range 1..=10000, default 100. */
+  threshold: number;
+  /** Sliding count window in seconds; range 10..=86400, default 900. */
+  windowSecs: number;
+  /** Ban length in minutes; range 1..=43200, default 60. */
+  banMinutes: number;
+  /** Exempt loopback addresses from automatic bans. */
+  exemptLoopback: boolean;
+}
+
+/** One active IP ban shared by the desktop and server runtimes. */
+export interface IpBanEntry {
+  ip: string;
+  source: IpBanSource;
+  scope: IpBanScope;
+  reason?: string | null;
+  failureCount: number;
+  /** Unix seconds when the ban started. */
+  bannedAt: number;
+  /** Unix seconds when the ban expires; `null`/absent means permanent. */
+  expiresAt?: number | null;
+  /** Seconds left until `expiresAt`; `null`/absent means permanent. */
+  remainingSecs?: number | null;
+  /** Whether the ban never expires. */
+  permanent: boolean;
+}
+
+/** Payload for manually banning one IP address. */
+export interface AddManualIpBanInput {
+  ip: string;
+  /** `null`/omitted means permanent. */
+  durationMinutes?: number | null;
+  reason?: string | null;
+}
+
+export const listPluginIpBans = (): Promise<IpBanEntry[]> =>
+  invoke<IpBanEntry[]>('plugins_list_ip_bans');
+
+export const unbanPluginIp = (ip: string): Promise<boolean> =>
+  invoke<boolean>('plugins_unban_ip', { ip });
+
+export const clearPluginIpBans = (): Promise<number> =>
+  invoke<number>('plugins_clear_ip_bans');
+
+export const getPluginIpBanPolicy = (): Promise<GatewayBruteForceConfig> =>
+  invoke<GatewayBruteForceConfig>('plugins_get_ip_ban_policy');
+
+export const savePluginIpBanPolicy = (
+  config: GatewayBruteForceConfig,
+): Promise<GatewayBruteForceConfig> =>
+  invoke<GatewayBruteForceConfig>('plugins_save_ip_ban_policy', { config });
+
+export const addManualPluginIpBan = (
+  input: AddManualIpBanInput,
+): Promise<IpBanEntry> =>
+  invoke<IpBanEntry>('plugins_add_manual_ip_ban', { input });
 
 // ---- custom channels -------------------------------------------------------
 

@@ -12,11 +12,16 @@ use std::time::Duration;
 use ai_toolbox_lib::coding::proxy_gateway::{
     is_unauthenticated_probe_request, server_fail_closed_enabled, ProxyGatewayState,
 };
-use ai_toolbox_lib::plugins::api_keys::is_loopback_ip;
+use ai_toolbox_lib::db::security_audit::{
+    record_security_audit_event, sanitize_user_agent, SecurityAuditEvent,
+};
+use ai_toolbox_lib::plugins::api_keys::{
+    is_loopback_ip, ApiKeyAuthError, ApiKeyRuntime, IpBanEntry,
+};
 use ai_toolbox_lib::plugins::PluginManagerState;
 use axum::body::Body;
 use axum::response::Response;
-use http::header::{CONTENT_LENGTH, HOST};
+use http::header::{CONTENT_LENGTH, HOST, RETRY_AFTER, USER_AGENT};
 use http::{HeaderMap, Request, StatusCode};
 use http_body_util::BodyExt;
 use hyper_util::rt::TokioIo;
@@ -25,7 +30,6 @@ use crate::http::{json_error, json_response};
 use crate::state::{AppState, ClientRequestContext};
 
 pub const INTERNAL_PEER_HEADER: &str = "x-ai-toolbox-internal-peer";
-const MAX_PROXY_REQUEST_BODY_BYTES: usize = 200 * 1024 * 1024;
 const GATEWAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const GATEWAY_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -51,6 +55,7 @@ pub fn is_gateway_path(path: &str) -> bool {
         || has_prefix("/v1beta")
         || has_prefix("/mcp")
         || has_prefix("/agent")
+        || has_prefix("/dashboard")
         || path == "/chat/completions"
         || path == "/responses"
         || path == "/messages"
@@ -67,6 +72,57 @@ fn gateway_auth_error(status: StatusCode, error_code: &str, message: &str) -> Re
     )
 }
 
+fn gateway_ip_ban_response(entry: &IpBanEntry) -> Response {
+    let mut response = json_response(
+        StatusCode::TOO_MANY_REQUESTS,
+        serde_json::json!({
+            "error": "ip_temporarily_banned",
+            "message": "Too many failed authentication attempts. Please try again later.",
+            "source": entry.source,
+            "scope": entry.scope,
+            "retry_after_secs": entry.remaining_secs.unwrap_or(0),
+        }),
+    );
+    if let Some(remaining_secs) = entry.remaining_secs {
+        if let Ok(value) = http::HeaderValue::from_str(&remaining_secs.max(1).to_string()) {
+            response.headers_mut().insert(RETRY_AFTER, value);
+        }
+    }
+    response
+}
+
+fn record_gateway_proxy_ban_audit(
+    state: &AppState,
+    entry: &IpBanEntry,
+    headers: &HeaderMap,
+    api_keys: &ApiKeyRuntime,
+) {
+    let user_agent = headers
+        .get(USER_AGENT)
+        .and_then(|value| value.to_str().ok());
+    let window_secs = api_keys.get_ip_ban_policy().window_secs;
+    let ban_secs = entry
+        .expires_at
+        .map(|expires_at| expires_at.saturating_sub(entry.banned_at))
+        .unwrap_or(0);
+    record_security_audit_event(
+        &state.db,
+        SecurityAuditEvent {
+            event_type: "security.ip_brute_force_banned".to_string(),
+            actor: None,
+            client_ip: Some(entry.ip.clone()),
+            user_agent: sanitize_user_agent(user_agent),
+            target: None,
+            outcome: "blocked".to_string(),
+            detail_json: Some(serde_json::json!({
+                "failureCount": entry.failure_count,
+                "banSecs": ban_secs,
+                "windowSecs": window_secs,
+            })),
+        },
+    );
+}
+
 /// Reject obviously unauthenticated non-local gateway requests before reading
 /// up to 200 MB of request body. The in-process gateway repeats the full
 /// checks; this is an early, cheap gate for server fail-closed mode.
@@ -78,6 +134,22 @@ pub(crate) fn preauthorize_gateway_proxy_request(
     client_ip: IpAddr,
 ) -> Option<Response> {
     let is_probe = is_unauthenticated_probe_request(method, request_target);
+    // Active IP bans block non-probe gateway traffic before any body is read:
+    // panel-managed manual/all-scope bans plus gateway brute-force/manual bans.
+    if !is_probe {
+        let plugin_manager = state.app.try_state::<PluginManagerState>();
+        let ban_entry = state
+            .security
+            .check_gateway_ban(client_ip)
+            .or_else(|| {
+                plugin_manager
+                    .as_ref()
+                    .and_then(|manager| manager.api_keys().check_ip_banned(client_ip))
+            });
+        if let Some(entry) = ban_entry {
+            return Some(gateway_ip_ban_response(&entry));
+        }
+    }
     // Unified global IP allowlist (gateway scope) applies before key auth and
     // honors `exempt_loopback` and `AI_TOOLBOX_IP_WHITELIST_DISABLE`.
     if !is_probe && !state.security.check_gateway_ip(client_ip) {
@@ -120,7 +192,19 @@ pub(crate) fn preauthorize_gateway_proxy_request(
         .map(|(_, query)| query);
     let key = match api_keys.authenticate_configured_key(&header_pairs, query) {
         Ok(key) => key,
-        Err(_) => {
+        Err(ApiKeyAuthError::Expired { .. }) => {
+            // Expired keys never count toward brute-force bans.
+            return Some(gateway_auth_error(
+                StatusCode::UNAUTHORIZED,
+                "api_key_expired",
+                "This API key has expired.",
+            ));
+        }
+        Err(ApiKeyAuthError::InvalidOrMissing) => {
+            if let Some(entry) = api_keys.record_auth_failure(client_ip) {
+                api_keys.persist_ip_bans_best_effort(&state.db);
+                record_gateway_proxy_ban_audit(state, &entry, headers, api_keys);
+            }
             return Some(gateway_auth_error(
                 StatusCode::UNAUTHORIZED,
                 "invalid_api_key",
@@ -209,8 +293,8 @@ pub async fn proxy_request(state: AppState, mut req: Request<Body>) -> Response 
     };
 
     let (request_parts, request_body) = req.into_parts();
-    let request_body_bytes = match axum::body::to_bytes(request_body, MAX_PROXY_REQUEST_BODY_BYTES)
-        .await
+    let max_request_body_bytes = gateway_state.effective_max_request_body_bytes();
+    let request_body_bytes = match axum::body::to_bytes(request_body, max_request_body_bytes).await
     {
         Ok(bytes) => bytes,
         Err(error) => {

@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ai_toolbox_lib::db::helpers::{db_get, db_put};
 use ai_toolbox_lib::db::schema::DbTable;
@@ -25,6 +25,11 @@ use ai_toolbox_lib::db::security_audit::{
     record_security_audit_event, sanitize_user_agent, SecurityAuditEvent,
 };
 use ai_toolbox_lib::db::SqliteDbState;
+use ai_toolbox_lib::plugins::api_keys::{
+    ip_ban_disabled_by_env, normalize_ban_reason, normalize_ip_ban_scope, IpBanEntry,
+    PersistedIpBanRecord, IP_BAN_SCOPE_ALL, IP_BAN_SCOPE_GATEWAY, IP_BAN_SCOPE_PANEL,
+    IP_BAN_SOURCE_MANUAL, IP_BAN_SOURCE_PANEL_LOGIN,
+};
 use ai_toolbox_lib::plugins::api_keys::ip_filter::{
     is_loopback_ip, normalize_and_validate_allowed_ips, IpAllowlist,
 };
@@ -45,6 +50,111 @@ pub const PANEL_ENTRY_MAX_LENGTH: usize = 64;
 pub const MAX_RULE_REMARK_CHARS: usize = 128;
 pub const DENIED_AUDIT_EVENT_IP_WHITELIST: &str = "security.ip_whitelist_denied";
 pub const DENIED_AUDIT_EVENT_PANEL_ENTRY: &str = "security.panel_entry_denied";
+
+pub const DEFAULT_PANEL_LOGIN_FAILURE_THRESHOLD: u32 = 5;
+pub const MIN_PANEL_LOGIN_FAILURE_THRESHOLD: u32 = 1;
+pub const MAX_PANEL_LOGIN_FAILURE_THRESHOLD: u32 = 100;
+pub const DEFAULT_PANEL_LOGIN_BASE_BAN_MINUTES: u32 = 5;
+pub const MIN_PANEL_LOGIN_BASE_BAN_MINUTES: u32 = 1;
+pub const MAX_PANEL_LOGIN_BASE_BAN_MINUTES: u32 = 1440;
+/// Progressive escalation cap: 24 hours.
+pub const MAX_PANEL_BAN_MINUTES: u64 = 1440;
+/// Window in seconds for progressive escalation (24 hours).
+pub const PANEL_ESCALATION_WINDOW_SECS: u64 = 24 * 60 * 60;
+pub const MAX_LOCKOUT_ENTRIES: usize = 1024;
+
+fn default_true_flag() -> bool {
+    true
+}
+
+fn default_panel_failure_threshold() -> u32 {
+    DEFAULT_PANEL_LOGIN_FAILURE_THRESHOLD
+}
+
+fn default_panel_base_ban_minutes() -> u32 {
+    DEFAULT_PANEL_LOGIN_BASE_BAN_MINUTES
+}
+
+fn default_panel_ban_scope() -> String {
+    IP_BAN_SCOPE_PANEL.to_string()
+}
+
+/// Persisted panel login / password-change brute-force policy.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PanelLoginBruteForceConfig {
+    #[serde(default = "default_true_flag")]
+    pub enabled: bool,
+    #[serde(default = "default_true_flag")]
+    pub progressive_enabled: bool,
+    #[serde(default = "default_exempt_loopback")]
+    pub exempt_loopback: bool,
+    #[serde(default = "default_panel_failure_threshold")]
+    pub failure_threshold: u32,
+    #[serde(default = "default_panel_base_ban_minutes")]
+    pub base_ban_minutes: u32,
+    #[serde(default = "default_panel_ban_scope")]
+    pub ban_scope: String,
+}
+
+impl Default for PanelLoginBruteForceConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            progressive_enabled: true,
+            exempt_loopback: true,
+            failure_threshold: DEFAULT_PANEL_LOGIN_FAILURE_THRESHOLD,
+            base_ban_minutes: DEFAULT_PANEL_LOGIN_BASE_BAN_MINUTES,
+            ban_scope: default_panel_ban_scope(),
+        }
+    }
+}
+
+/// Validate a panel login brute-force policy and return the normalized value.
+pub fn normalize_panel_login_brute_force_config(
+    config: &PanelLoginBruteForceConfig,
+) -> Result<PanelLoginBruteForceConfig, String> {
+    if !(MIN_PANEL_LOGIN_FAILURE_THRESHOLD..=MAX_PANEL_LOGIN_FAILURE_THRESHOLD)
+        .contains(&config.failure_threshold)
+    {
+        return Err(format!(
+            "failureThreshold must be between {MIN_PANEL_LOGIN_FAILURE_THRESHOLD} and {MAX_PANEL_LOGIN_FAILURE_THRESHOLD} (got {})",
+            config.failure_threshold
+        ));
+    }
+    if !(MIN_PANEL_LOGIN_BASE_BAN_MINUTES..=MAX_PANEL_LOGIN_BASE_BAN_MINUTES)
+        .contains(&config.base_ban_minutes)
+    {
+        return Err(format!(
+            "baseBanMinutes must be between {MIN_PANEL_LOGIN_BASE_BAN_MINUTES} and {MAX_PANEL_LOGIN_BASE_BAN_MINUTES} (got {})",
+            config.base_ban_minutes
+        ));
+    }
+    let ban_scope = match config.ban_scope.trim().to_ascii_lowercase().as_str() {
+        IP_BAN_SCOPE_PANEL => IP_BAN_SCOPE_PANEL.to_string(),
+        IP_BAN_SCOPE_ALL => IP_BAN_SCOPE_ALL.to_string(),
+        other => {
+            return Err(format!(
+                "banScope must be 'panel' or 'all' (got '{other}')"
+            ));
+        }
+    };
+    Ok(PanelLoginBruteForceConfig {
+        enabled: config.enabled,
+        progressive_enabled: config.progressive_enabled,
+        exempt_loopback: config.exempt_loopback,
+        failure_threshold: config.failure_threshold,
+        base_ban_minutes: config.base_ban_minutes,
+        ban_scope,
+    })
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
 
 /// Paths owned by the server; the entry path must never shadow one of them.
 pub const PANEL_ENTRY_RESERVED_PATHS: &[&str] = &[
@@ -110,6 +220,10 @@ struct StoredPanelSecurity {
     ip_whitelist: StoredIpWhitelist,
     #[serde(default)]
     panel_entry: StoredPanelEntry,
+    #[serde(default, rename = "antiBruteForce", alias = "anti_brute_force")]
+    anti_brute_force: PanelLoginBruteForceConfig,
+    #[serde(default, rename = "ipBans", alias = "ip_bans")]
+    ip_bans: Vec<PersistedIpBanRecord>,
 }
 
 impl Default for StoredPanelSecurity {
@@ -117,6 +231,8 @@ impl Default for StoredPanelSecurity {
         Self {
             ip_whitelist: StoredIpWhitelist::default(),
             panel_entry: StoredPanelEntry::default(),
+            anti_brute_force: PanelLoginBruteForceConfig::default(),
+            ip_bans: Vec::new(),
         }
     }
 }
@@ -286,6 +402,81 @@ struct CompiledPanelEntry {
 struct CompiledPanelSecurity {
     ip_whitelist: CompiledIpWhitelist,
     panel_entry: CompiledPanelEntry,
+    anti_brute_force: PanelLoginBruteForceConfig,
+}
+
+#[derive(Clone, Debug)]
+struct PanelBanRecord {
+    source: String,
+    scope: String,
+    reason: Option<String>,
+    failure_count: u32,
+    banned_at: u64,
+    expires_at: Option<u64>,
+}
+
+impl PanelBanRecord {
+    fn is_active(&self, now: u64) -> bool {
+        self.expires_at.map_or(true, |expires| now < expires)
+    }
+
+    fn covers_panel(&self) -> bool {
+        self.scope == IP_BAN_SCOPE_ALL || self.scope == IP_BAN_SCOPE_PANEL
+    }
+
+    fn covers_gateway(&self) -> bool {
+        match self.source.as_str() {
+            s if s == IP_BAN_SOURCE_MANUAL => {
+                self.scope == IP_BAN_SCOPE_ALL || self.scope == IP_BAN_SCOPE_GATEWAY
+            }
+            s if s == IP_BAN_SOURCE_PANEL_LOGIN => self.scope == IP_BAN_SCOPE_ALL,
+            _ => false,
+        }
+    }
+
+    fn to_entry(&self, ip: IpAddr, now: u64) -> IpBanEntry {
+        IpBanEntry {
+            ip: ip.to_string(),
+            source: self.source.clone(),
+            scope: self.scope.clone(),
+            reason: self.reason.clone(),
+            failure_count: self.failure_count,
+            banned_at: self.banned_at,
+            expires_at: self.expires_at,
+            remaining_secs: self
+                .expires_at
+                .map(|expires| expires.saturating_sub(now)),
+            permanent: self.expires_at.is_none(),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct PanelBanTracker {
+    failures: Vec<u64>,
+    ban: Option<PanelBanRecord>,
+    /// Exponent for the next progressive automatic ban (0 = base duration).
+    escalation_level: u32,
+    /// Timestamp of the last automatic ban, for the 24h escalation window.
+    last_auto_ban_at: u64,
+    last_seen: u64,
+}
+
+impl PanelBanTracker {
+    fn is_empty(&self) -> bool {
+        self.ban.is_none()
+            && self.failures.is_empty()
+            && self.escalation_level == 0
+            && self.last_auto_ban_at == 0
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PanelManualBanError {
+    InvalidIp(String),
+    WouldLockOutCurrentIp,
+    LoopbackExempt,
+    Internal(String),
 }
 
 /// Snapshot of the active dedicated panel entry.
@@ -318,7 +509,10 @@ pub struct PanelSecurityState {
     db: SqliteDbState,
     ip_whitelist_disabled_by_env: bool,
     panel_entry_disabled_by_env: bool,
+    ip_ban_disabled_by_env: bool,
     snapshot: RwLock<Arc<CompiledPanelSecurity>>,
+    panel_bans: Mutex<HashMap<IpAddr, PanelBanTracker>>,
+    persist_lock: Mutex<()>,
     has_persisted_record: AtomicBool,
     denied_audit_throttler: Mutex<HashMap<(String, IpAddr), Instant>>,
 }
@@ -328,13 +522,17 @@ impl PanelSecurityState {
         db: SqliteDbState,
         ip_whitelist_disabled_by_env: bool,
         panel_entry_disabled_by_env: bool,
+        ip_ban_disabled_by_env: bool,
     ) -> Self {
-        let (compiled, has_record) = load_initial_state(&db);
+        let (compiled, has_record, panel_bans) = load_initial_state(&db);
         Self {
             db,
             ip_whitelist_disabled_by_env,
             panel_entry_disabled_by_env,
+            ip_ban_disabled_by_env,
             snapshot: RwLock::new(Arc::new(compiled)),
+            panel_bans: Mutex::new(panel_bans),
+            persist_lock: Mutex::new(()),
             has_persisted_record: AtomicBool::new(has_record),
             denied_audit_throttler: Mutex::new(HashMap::new()),
         }
@@ -402,33 +600,19 @@ impl PanelSecurityState {
             }
         }
 
-        let mut guard = self
-            .snapshot
-            .write()
+        let _persist_guard = self
+            .persist_lock
+            .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let current = guard.clone();
-        let mut stored = StoredPanelSecurity {
-            ip_whitelist: StoredIpWhitelist {
-                enabled: payload.enabled,
-                exempt_loopback: payload.exempt_loopback,
-                scope: payload.scope,
-                rules: rules
-                    .iter()
-                    .map(|rule| StoredIpRule {
-                        cidr: rule.cidr.clone(),
-                        remark: rule.remark.clone().unwrap_or_default(),
-                    })
-                    .collect(),
-            },
-            panel_entry: StoredPanelEntry {
-                enabled: current.panel_entry.enabled,
-                entry_path: current.panel_entry.entry_path.clone(),
-                secret: current.panel_entry.secret.clone(),
-            },
+        let mut compiled = (*self.snapshot()).clone();
+        compiled.ip_whitelist = CompiledIpWhitelist {
+            enabled: payload.enabled,
+            exempt_loopback: payload.exempt_loopback,
+            scope: payload.scope,
+            rules,
+            allowlist,
         };
-        self.persist_stored(&mut stored)?;
-        *guard = Arc::new(compile_stored(&stored));
-        Ok(())
+        self.write_compiled_snapshot(compiled)
     }
 
     pub fn update_panel_entry(
@@ -443,46 +627,88 @@ impl PanelSecurityState {
             String::new()
         };
 
-        let mut guard = self
-            .snapshot
-            .write()
+        let _persist_guard = self
+            .persist_lock
+            .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let current = guard.clone();
-        let mut stored = StoredPanelSecurity {
-            ip_whitelist: StoredIpWhitelist {
-                enabled: current.ip_whitelist.enabled,
-                exempt_loopback: current.ip_whitelist.exempt_loopback,
-                scope: current.ip_whitelist.scope,
-                rules: current
-                    .ip_whitelist
-                    .rules
-                    .iter()
-                    .map(|rule| StoredIpRule {
-                        cidr: rule.cidr.clone(),
-                        remark: rule.remark.clone().unwrap_or_default(),
-                    })
-                    .collect(),
-            },
-            panel_entry: StoredPanelEntry {
-                enabled: payload.enabled,
-                entry_path,
-                secret: current.panel_entry.secret.clone(),
-            },
-        };
-        self.persist_stored(&mut stored)?;
-        *guard = Arc::new(compile_stored(&stored));
-        Ok(())
+        let mut compiled = (*self.snapshot()).clone();
+        compiled.panel_entry.enabled = payload.enabled;
+        compiled.panel_entry.entry_path = entry_path;
+        self.write_compiled_snapshot(compiled)
     }
 
-    fn persist_stored(
+    pub fn panel_login_brute_force_config(&self) -> PanelLoginBruteForceConfig {
+        self.snapshot().anti_brute_force.clone()
+    }
+
+    pub fn update_panel_login_brute_force_config(
         &self,
-        stored: &mut StoredPanelSecurity,
+        config: PanelLoginBruteForceConfig,
+    ) -> Result<PanelLoginBruteForceConfig, PanelSecurityUpdateError> {
+        let normalized = normalize_panel_login_brute_force_config(&config)
+            .map_err(PanelSecurityUpdateError::InvalidInput)?;
+        let _persist_guard = self
+            .persist_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut compiled = (*self.snapshot()).clone();
+        compiled.anti_brute_force = normalized.clone();
+        self.write_compiled_snapshot(compiled)?;
+        Ok(normalized)
+    }
+
+    /// Whether IP ban blocking is disabled by the emergency environment flag.
+    pub fn ip_bans_disabled(&self) -> bool {
+        self.ip_ban_disabled_by_env || ip_ban_disabled_by_env()
+    }
+
+    /// Export active panel-managed bans for SQLite persistence.
+    ///
+    /// Read-only: expired entries are skipped in the export without mutating
+    /// the in-memory tracker (tests may use a logical clock distinct from the
+    /// wall clock used for persistence timestamps).
+    fn export_stored_bans(&self) -> Vec<PersistedIpBanRecord> {
+        let now = now_unix_secs();
+        let trackers = self
+            .panel_bans
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut records = Vec::new();
+        for (ip, tracker) in trackers.iter() {
+            if let Some(ban) = tracker.ban.as_ref().filter(|ban| ban.is_active(now)) {
+                records.push(PersistedIpBanRecord {
+                    ip: ip.to_string(),
+                    source: ban.source.clone(),
+                    scope: ban.scope.clone(),
+                    reason: ban.reason.clone(),
+                    failure_count: ban.failure_count,
+                    banned_at: ban.banned_at,
+                    expires_at: ban.expires_at,
+                });
+            }
+        }
+        records.sort_by(|left, right| {
+            right
+                .banned_at
+                .cmp(&left.banned_at)
+                .then_with(|| left.ip.cmp(&right.ip))
+        });
+        records
+    }
+
+    /// Persist the full `panel_security` row from an in-memory snapshot.
+    /// Caller must hold `persist_lock`.
+    fn write_compiled_snapshot(
+        &self,
+        mut compiled: CompiledPanelSecurity,
     ) -> Result<(), PanelSecurityUpdateError> {
-        if stored.panel_entry.secret.trim().is_empty() {
-            stored.panel_entry.secret = generate_entry_secret()
+        if compiled.panel_entry.secret.trim().is_empty() {
+            compiled.panel_entry.secret = generate_entry_secret()
                 .map_err(PanelSecurityUpdateError::Internal)?;
         }
-        let value = serde_json::to_value(&*stored).map_err(|error| {
+        let bans = self.export_stored_bans();
+        let stored = stored_from_compiled(&compiled, bans);
+        let value = serde_json::to_value(&stored).map_err(|error| {
             PanelSecurityUpdateError::Internal(format!(
                 "Failed to serialize panel security settings: {error}"
             ))
@@ -491,7 +717,421 @@ impl PanelSecurityState {
             .with_conn(|conn| db_put(conn, DbTable::Settings, PANEL_SECURITY_SETTINGS_ID, &value))
             .map_err(PanelSecurityUpdateError::Internal)?;
         self.has_persisted_record.store(true, Ordering::Release);
+        let mut guard = self
+            .snapshot
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Arc::new(compiled);
         Ok(())
+    }
+
+    /// Best-effort persistence after a ban mutation (caller holds no locks).
+    fn persist_ban_state(&self) {
+        let _persist_guard = self
+            .persist_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let compiled = (*self.snapshot()).clone();
+        if let Err(error) = self.write_compiled_snapshot(compiled) {
+            log::warn!("[server-security] Failed to persist panel IP ban state: {error:?}");
+        }
+    }
+
+    /// Every active panel-managed ban (`panel_login` + `manual`), most recent first.
+    pub fn list_panel_bans(&self) -> Vec<IpBanEntry> {
+        let now = now_unix_secs();
+        let mut trackers = self
+            .panel_bans
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut entries = Vec::new();
+        for (ip, tracker) in trackers.iter_mut() {
+            let expired = tracker
+                .ban
+                .as_ref()
+                .is_some_and(|ban| !ban.is_active(now));
+            if expired {
+                tracker.ban = None;
+            }
+            if let Some(ban) = &tracker.ban {
+                if ban.is_active(now) {
+                    entries.push(ban.to_entry(*ip, now));
+                }
+            }
+        }
+        trackers.retain(|_, tracker| !tracker.is_empty());
+        entries.sort_by(|left, right| {
+            right
+                .banned_at
+                .cmp(&left.banned_at)
+                .then_with(|| left.ip.cmp(&right.ip))
+                .then_with(|| left.source.cmp(&right.source))
+        });
+        entries
+    }
+
+    /// Active ban from `panel_security` that covers the panel surface.
+    pub fn check_panel_ban(&self, client_ip: IpAddr) -> Option<IpBanEntry> {
+        if self.ip_bans_disabled() {
+            return None;
+        }
+        let ip = normalize_ip(client_ip);
+        let now = now_unix_secs();
+        let mut trackers = self
+            .panel_bans
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let tracker = trackers.get_mut(&ip)?;
+        let expired = tracker
+            .ban
+            .as_ref()
+            .is_some_and(|ban| !ban.is_active(now));
+        if expired {
+            tracker.ban = None;
+        }
+        let entry = tracker
+            .ban
+            .as_ref()
+            .filter(|ban| ban.is_active(now) && ban.covers_panel())
+            .map(|ban| ban.to_entry(ip, now));
+        if tracker.is_empty() {
+            trackers.remove(&ip);
+        }
+        entry
+    }
+
+    /// Active ban from `panel_security` that covers the gateway API surface
+    /// (`manual` bans and `panel_login` bans with scope `all`).
+    pub fn check_gateway_ban(&self, client_ip: IpAddr) -> Option<IpBanEntry> {
+        if self.ip_bans_disabled() {
+            return None;
+        }
+        let ip = normalize_ip(client_ip);
+        let now = now_unix_secs();
+        let mut trackers = self
+            .panel_bans
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let tracker = trackers.get_mut(&ip)?;
+        let expired = tracker
+            .ban
+            .as_ref()
+            .is_some_and(|ban| !ban.is_active(now));
+        if expired {
+            tracker.ban = None;
+        }
+        let entry = tracker
+            .ban
+            .as_ref()
+            .filter(|ban| ban.is_active(now) && ban.covers_gateway())
+            .map(|ban| ban.to_entry(ip, now));
+        if tracker.is_empty() {
+            trackers.remove(&ip);
+        }
+        entry
+    }
+
+    /// Remaining lockout seconds for an active panel ban covering the panel,
+    /// used by login and password-change handlers.
+    pub fn panel_login_retry_after(&self, client_ip: IpAddr, now: u64) -> Option<u64> {
+        if self.ip_bans_disabled() {
+            return None;
+        }
+        let ip = normalize_ip(client_ip);
+        let mut trackers = self
+            .panel_bans
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let tracker = trackers.get_mut(&ip)?;
+        let expired = tracker
+            .ban
+            .as_ref()
+            .is_some_and(|ban| !ban.is_active(now));
+        if expired {
+            tracker.ban = None;
+            tracker.failures.clear();
+        }
+        let retry = tracker
+            .ban
+            .as_ref()
+            .filter(|ban| ban.is_active(now) && ban.covers_panel())
+            .map(|ban| {
+                ban.expires_at
+                    .map(|expires_at| expires_at.saturating_sub(now).max(1))
+                    .unwrap_or(86_400)
+            });
+        if tracker.is_empty() {
+            trackers.remove(&ip);
+        }
+        retry
+    }
+
+    /// Record one failed panel login / password change.
+    ///
+    /// `timing_override` is `(threshold, ban_secs)` for tests using a custom
+    /// [`crate::auth::AuthTiming`]; production calls pass `None` so the
+    /// persisted policy applies. Returns the new ban entry when this failure
+    /// crosses the threshold (and persists it to SQLite).
+    pub fn record_panel_login_failure(
+        &self,
+        client_ip: IpAddr,
+        now: u64,
+        timing_override: Option<(u32, u64)>,
+    ) -> Option<IpBanEntry> {
+        let config = self.snapshot().anti_brute_force.clone();
+        if self.ip_bans_disabled() || !config.enabled {
+            return None;
+        }
+        let ip = normalize_ip(client_ip);
+        if config.exempt_loopback && is_loopback_ip(ip) {
+            return None;
+        }
+        let threshold = timing_override
+            .map(|(threshold, _)| threshold.max(1))
+            .unwrap_or(config.failure_threshold.max(1));
+        let base_ban_secs = timing_override
+            .map(|(_, ban_secs)| ban_secs.max(1))
+            .unwrap_or(
+                u64::from(config.base_ban_minutes)
+                    .saturating_mul(60)
+                    .max(1),
+            );
+        let progressive = config.progressive_enabled;
+        let ban_scope = normalize_ip_ban_scope(&config.ban_scope).to_string();
+
+        let mut trackers = self
+            .panel_bans
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let tracker = trackers.entry(ip).or_default();
+        tracker.last_seen = now;
+        if let Some(ban) = &tracker.ban {
+            if ban.is_active(now) {
+                return None;
+            }
+            tracker.ban = None;
+            tracker.failures.clear();
+        }
+        tracker.failures.push(now);
+        let failure_count = tracker.failures.len();
+        let entry = if failure_count >= threshold as usize {
+            let max_ban_secs = MAX_PANEL_BAN_MINUTES.saturating_mul(60);
+            let previous_escalation_recent = tracker.last_auto_ban_at > 0
+                && now.saturating_sub(tracker.last_auto_ban_at) <= PANEL_ESCALATION_WINDOW_SECS;
+            let exponent = if progressive && previous_escalation_recent {
+                tracker.escalation_level
+            } else {
+                0
+            };
+            let mut duration_secs = base_ban_secs.min(max_ban_secs);
+            for _ in 0..exponent {
+                duration_secs = duration_secs.saturating_mul(3).min(max_ban_secs);
+            }
+            let ban = PanelBanRecord {
+                source: IP_BAN_SOURCE_PANEL_LOGIN.to_string(),
+                scope: ban_scope,
+                reason: None,
+                failure_count: failure_count.min(u32::MAX as usize) as u32,
+                banned_at: now,
+                expires_at: Some(now.saturating_add(duration_secs)),
+            };
+            tracker.escalation_level = exponent.saturating_add(1);
+            tracker.last_auto_ban_at = now;
+            tracker.failures.clear();
+            tracker.ban = Some(ban.clone());
+            Some(ban.to_entry(ip, now))
+        } else {
+            None
+        };
+        let failure_ttl = base_ban_secs.max(1);
+        prune_panel_trackers(&mut trackers, now, failure_ttl, MAX_LOCKOUT_ENTRIES);
+        drop(trackers);
+        if entry.is_some() {
+            self.persist_ban_state();
+        }
+        entry
+    }
+
+    /// Clear the failure window and escalation level after a successful
+    /// login or password change.
+    pub fn record_panel_login_success(&self, client_ip: IpAddr) {
+        let ip = normalize_ip(client_ip);
+        let mut trackers = self
+            .panel_bans
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(tracker) = trackers.get_mut(&ip) else {
+            return;
+        };
+        tracker.failures.clear();
+        tracker.escalation_level = 0;
+        tracker.last_auto_ban_at = 0;
+        let mut removed_auto_ban = false;
+        let is_auto = tracker
+            .ban
+            .as_ref()
+            .is_some_and(|ban| ban.source == IP_BAN_SOURCE_PANEL_LOGIN);
+        if is_auto {
+            tracker.ban = None;
+            removed_auto_ban = true;
+        }
+        if tracker.is_empty() {
+            trackers.remove(&ip);
+        }
+        drop(trackers);
+        if removed_auto_ban {
+            self.persist_ban_state();
+        }
+    }
+
+    /// Manually ban an IP from the panel (`scope = all`, persisted).
+    pub fn add_panel_manual_ban(
+        &self,
+        client_ip: IpAddr,
+        raw_ip: &str,
+        duration_minutes: Option<u64>,
+        reason: Option<&str>,
+    ) -> Result<IpBanEntry, PanelManualBanError> {
+        let parsed: IpAddr = raw_ip
+            .trim()
+            .parse()
+            .map_err(|_| PanelManualBanError::InvalidIp(raw_ip.trim().to_string()))?;
+        let ip = normalize_ip(parsed);
+        if ip == normalize_ip(client_ip) {
+            return Err(PanelManualBanError::WouldLockOutCurrentIp);
+        }
+        let config = self.snapshot().anti_brute_force.clone();
+        if config.exempt_loopback && is_loopback_ip(ip) {
+            return Err(PanelManualBanError::LoopbackExempt);
+        }
+        let now = now_unix_secs();
+        let expires_at = match duration_minutes {
+            Some(minutes) if minutes > 0 => {
+                Some(now.saturating_add(minutes.saturating_mul(60)))
+            }
+            _ => None,
+        };
+        let ban = PanelBanRecord {
+            source: IP_BAN_SOURCE_MANUAL.to_string(),
+            scope: IP_BAN_SCOPE_ALL.to_string(),
+            reason: normalize_ban_reason(reason),
+            failure_count: 0,
+            banned_at: now,
+            expires_at,
+        };
+        let entry = ban.to_entry(ip, now);
+        let _persist_guard = self
+            .persist_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        {
+            let mut trackers = self
+                .panel_bans
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let tracker = trackers.entry(ip).or_default();
+            tracker.last_seen = now;
+            tracker.ban = Some(ban);
+        }
+        let compiled = (*self.snapshot()).clone();
+        if let Err(error) = self.write_compiled_snapshot(compiled) {
+            log::warn!("[server-security] Failed to persist manual IP ban: {error:?}");
+        }
+        Ok(entry)
+    }
+
+    /// Remove active panel-managed bans for `raw_ip`, optionally filtered by
+    /// `source`, and reset the IP's failure window and escalation level.
+    pub fn remove_panel_bans(
+        &self,
+        raw_ip: &str,
+        source: Option<&str>,
+    ) -> Result<usize, PanelManualBanError> {
+        let parsed: IpAddr = raw_ip
+            .trim()
+            .parse()
+            .map_err(|_| PanelManualBanError::InvalidIp(raw_ip.trim().to_string()))?;
+        let ip = normalize_ip(parsed);
+        let normalized_source = source
+            .map(|value| value.trim().to_ascii_lowercase())
+            .filter(|value| !value.is_empty());
+        let now = now_unix_secs();
+        let _persist_guard = self
+            .persist_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut removed = 0usize;
+        {
+            let mut trackers = self
+                .panel_bans
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(tracker) = trackers.get_mut(&ip) {
+                let should_remove = match tracker.ban.as_ref() {
+                    Some(ban) if ban.is_active(now) => match normalized_source.as_deref() {
+                        None => true,
+                        Some(source_value) => ban.source == source_value,
+                    },
+                    _ => false,
+                };
+                if should_remove {
+                    tracker.ban = None;
+                    removed = 1;
+                }
+                tracker.failures.clear();
+                tracker.escalation_level = 0;
+                tracker.last_auto_ban_at = 0;
+                if tracker.is_empty() {
+                    trackers.remove(&ip);
+                }
+            }
+        }
+        if removed > 0 {
+            let compiled = (*self.snapshot()).clone();
+            if let Err(error) = self.write_compiled_snapshot(compiled) {
+                log::warn!("[server-security] Failed to persist panel IP unban: {error:?}");
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Clear every panel-managed ban, failure window and escalation level.
+    pub fn clear_panel_bans(&self) -> usize {
+        let now = now_unix_secs();
+        let _persist_guard = self
+            .persist_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let removed = {
+            let mut trackers = self
+                .panel_bans
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let count = trackers
+                .values()
+                .filter(|tracker| {
+                    tracker
+                        .ban
+                        .as_ref()
+                        .is_some_and(|ban| ban.is_active(now))
+                })
+                .count();
+            trackers.clear();
+            count
+        };
+        let compiled = (*self.snapshot()).clone();
+        if let Err(error) = self.write_compiled_snapshot(compiled) {
+            log::warn!("[server-security] Failed to persist cleared panel IP bans: {error:?}");
+        }
+        removed
+    }
+
+    #[cfg(test)]
+    pub(crate) fn panel_login_tracker_count(&self) -> usize {
+        self.panel_bans
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
     }
 
     /// Whether the IP allowlist enforces on the panel surface right now.
@@ -659,16 +1299,145 @@ impl PanelSecurityState {
     }
 }
 
-fn load_initial_state(db: &SqliteDbState) -> (CompiledPanelSecurity, bool) {
+fn load_initial_state(
+    db: &SqliteDbState,
+) -> (CompiledPanelSecurity, bool, HashMap<IpAddr, PanelBanTracker>) {
     match load_persisted_record(db) {
-        Ok(Some(record)) => (compile_loaded_record(db, record), true),
-        Ok(None) => (compile_default_state(db), false),
+        Ok(Some(record)) => {
+            let trackers = build_initial_panel_trackers(&record.ip_bans, now_unix_secs());
+            (compile_loaded_record(db, record), true, trackers)
+        }
+        Ok(None) => (compile_default_state(db), false, HashMap::new()),
         Err(error) => {
             log::warn!(
                 "[server-security] Failed to load panel security settings, using defaults: {error}"
             );
-            (CompiledPanelSecurity::default(), false)
+            (CompiledPanelSecurity::default(), false, HashMap::new())
         }
+    }
+}
+
+fn build_initial_panel_trackers(
+    bans: &[PersistedIpBanRecord],
+    now: u64,
+) -> HashMap<IpAddr, PanelBanTracker> {
+    let mut trackers = HashMap::new();
+    for record in bans {
+        let Ok(parsed) = record.ip.trim().parse::<IpAddr>() else {
+            continue;
+        };
+        let ip = normalize_ip(parsed);
+        if let Some(expires_at) = record.expires_at {
+            if now >= expires_at {
+                continue;
+            }
+        }
+        let source = record.source.trim().to_string();
+        let source = if source.is_empty() {
+            IP_BAN_SOURCE_PANEL_LOGIN.to_string()
+        } else {
+            source
+        };
+        let scope = normalize_ip_ban_scope(&record.scope).to_string();
+        let ban = PanelBanRecord {
+            source,
+            scope,
+            reason: normalize_ban_reason(record.reason.as_deref()),
+            failure_count: record.failure_count,
+            banned_at: record.banned_at,
+            expires_at: record.expires_at,
+        };
+        trackers.insert(
+            ip,
+            PanelBanTracker {
+                failures: Vec::new(),
+                ban: Some(ban),
+                escalation_level: 0,
+                last_auto_ban_at: 0,
+                last_seen: record.banned_at,
+            },
+        );
+    }
+    trackers
+}
+
+fn stored_from_compiled(
+    compiled: &CompiledPanelSecurity,
+    bans: Vec<PersistedIpBanRecord>,
+) -> StoredPanelSecurity {
+    StoredPanelSecurity {
+        ip_whitelist: StoredIpWhitelist {
+            enabled: compiled.ip_whitelist.enabled,
+            exempt_loopback: compiled.ip_whitelist.exempt_loopback,
+            scope: compiled.ip_whitelist.scope,
+            rules: compiled
+                .ip_whitelist
+                .rules
+                .iter()
+                .map(|rule| StoredIpRule {
+                    cidr: rule.cidr.clone(),
+                    remark: rule.remark.clone().unwrap_or_default(),
+                })
+                .collect(),
+        },
+        panel_entry: StoredPanelEntry {
+            enabled: compiled.panel_entry.enabled,
+            entry_path: compiled.panel_entry.entry_path.clone(),
+            secret: compiled.panel_entry.secret.clone(),
+        },
+        anti_brute_force: compiled.anti_brute_force.clone(),
+        ip_bans: bans,
+    }
+}
+
+/// Drop expired bans/failures and evict the oldest entries beyond capacity.
+fn prune_panel_trackers(
+    trackers: &mut HashMap<IpAddr, PanelBanTracker>,
+    now: u64,
+    failure_ttl_secs: u64,
+    max_entries: usize,
+) {
+    let ttl = failure_ttl_secs.max(1);
+    trackers.retain(|_, tracker| {
+        let ban_expired = tracker
+            .ban
+            .as_ref()
+            .is_some_and(|ban| !ban.is_active(now));
+        if ban_expired {
+            tracker.ban = None;
+        }
+        tracker
+            .failures
+            .retain(|timestamp| now.saturating_sub(*timestamp) < ttl);
+        let escalation_active = tracker.escalation_level > 0
+            && tracker.last_auto_ban_at > 0
+            && now.saturating_sub(tracker.last_auto_ban_at) <= PANEL_ESCALATION_WINDOW_SECS;
+        if !escalation_active {
+            tracker.escalation_level = 0;
+            tracker.last_auto_ban_at = 0;
+        }
+        !tracker.is_empty()
+    });
+    if trackers.len() <= max_entries {
+        return;
+    }
+    let mut candidates: Vec<(IpAddr, u64, bool)> = trackers
+        .iter()
+        .map(|(ip, tracker)| {
+            (
+                *ip,
+                tracker.last_seen,
+                tracker
+                    .ban
+                    .as_ref()
+                    .is_some_and(|ban| ban.is_active(now)),
+            )
+        })
+        .collect();
+    candidates.sort_by_key(|(_, last_seen, banned)| (*banned, *last_seen));
+    let excess = trackers.len().saturating_sub(max_entries);
+    for (ip, _, _) in candidates.into_iter().take(excess) {
+        trackers.remove(&ip);
     }
 }
 
@@ -789,6 +1558,16 @@ fn compile_stored(record: &StoredPanelSecurity) -> CompiledPanelSecurity {
     }
     let cidrs: Vec<String> = rules.iter().map(|rule| rule.cidr.clone()).collect();
     let entry_path = normalize_panel_entry_path(&record.panel_entry.entry_path);
+    let anti_brute_force = match normalize_panel_login_brute_force_config(&record.anti_brute_force)
+    {
+        Ok(config) => config,
+        Err(error) => {
+            log::warn!(
+                "[server-security] Dropping invalid stored panel brute-force policy, using defaults: {error}"
+            );
+            PanelLoginBruteForceConfig::default()
+        }
+    };
     CompiledPanelSecurity {
         ip_whitelist: CompiledIpWhitelist {
             enabled: record.ip_whitelist.enabled,
@@ -802,6 +1581,7 @@ fn compile_stored(record: &StoredPanelSecurity) -> CompiledPanelSecurity {
             entry_path,
             secret: record.panel_entry.secret.trim().to_string(),
         },
+        anti_brute_force,
     }
 }
 

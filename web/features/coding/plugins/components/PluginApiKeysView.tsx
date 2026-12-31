@@ -7,7 +7,9 @@ import {
   type MenuProps,
 } from '@/ui';
 import {
+  Ban,
   BarChart3,
+  Boxes,
   Copy,
   Eye,
   Gauge,
@@ -32,6 +34,8 @@ import {
   deletePluginApiKey,
   listCustomChannels,
   listPluginApiKeys,
+  listPluginIpBans,
+  listPluginModelRoutes,
   listPluginTools,
   revealPluginApiKey,
   rotatePluginApiKey,
@@ -40,6 +44,7 @@ import {
   setPluginApiKeyNetworkAccess,
   type CustomChannelView,
   type InstalledPluginRecord,
+  type IpBanEntry,
   type PluginApiKeyAccessScope,
   type PluginApiKeyListResponse,
   type PluginApiKeyView,
@@ -47,6 +52,12 @@ import {
   type PluginToolDto,
 } from '@/services';
 import { copyTextToClipboard } from '@/services/clipboardApi';
+import {
+  deriveApiKeyModelOptions,
+  formatIsoToLocalDisplay,
+  getApiKeyExpiryStatus,
+  normalizeAllowedModels,
+} from '../utils/apiKeyAccessHelpers';
 import {
   BUILTIN_SEARCH_MCP_TOOLS,
   filterApiKeys,
@@ -71,6 +82,7 @@ import { formatPluginError } from '../utils/pluginFormatters';
 import { pruneDisabledApiKeyChannelOptions } from '../utils/pluginProviderSync';
 import { loadPluginProvidersShared } from '../utils/providerCache';
 import ApiKeyEditorModal, { type ApiKeyChannelOption } from './ApiKeyEditorModal';
+import ApiKeyIpBansModal from './ApiKeyIpBansModal';
 import ApiKeyNetworkAllowlistModal from './ApiKeyNetworkAllowlistModal';
 import ApiKeyRevealModal from './ApiKeyRevealModal';
 import ApiKeyUsageModal from './ApiKeyUsageModal';
@@ -140,9 +152,13 @@ const PluginApiKeysView: React.FC<PluginApiKeysViewProps> = ({
   const [editorTarget, setEditorTarget] = React.useState<PluginApiKeyView | null>(null);
   const [usageTarget, setUsageTarget] = React.useState<PluginApiKeyView | null>(null);
   const [revealState, setRevealState] = React.useState<RevealState | null>(null);
+  const [ipBans, setIpBans] = React.useState<IpBanEntry[]>([]);
+  const [ipBansOpen, setIpBansOpen] = React.useState(false);
+  const [routeModelIds, setRouteModelIds] = React.useState<string[]>([]);
 
   const keysRequestSeqRef = React.useRef(0);
   const channelsRequestSeqRef = React.useRef(0);
+  const ipBansRequestSeqRef = React.useRef(0);
   const loadSeqRef = React.useRef(0);
   const installedPluginsRef = React.useRef<InstalledPluginRecord[]>(installedPlugins ?? []);
   const installedPluginsLoadedRef = React.useRef(installedPluginsLoaded);
@@ -169,6 +185,14 @@ const PluginApiKeysView: React.FC<PluginApiKeysViewProps> = ({
   const channelNameById = React.useMemo(
     () => new Map(channelOptions.map((channel) => [channel.id, channel.name])),
     [channelOptions],
+  );
+
+  const availableModelOptions = React.useMemo(
+    () => deriveApiKeyModelOptions(
+      routeModelIds,
+      channelOptions.map((channel) => channel.models ?? []),
+    ),
+    [channelOptions, routeModelIds],
   );
 
   const limitSummaryLabels = React.useMemo(() => ({
@@ -246,6 +270,7 @@ const PluginApiKeysView: React.FC<PluginApiKeysViewProps> = ({
         source: 'custom' as const,
         enabled: channel.enabled,
         tags: channel.tags ?? [],
+        models: (channel.models ?? []).map((model) => model.id),
       })),
     [],
   );
@@ -260,6 +285,7 @@ const PluginApiKeysView: React.FC<PluginApiKeysViewProps> = ({
           source: 'plugin' as const,
           enabled: true,
           tags: provider.tags ?? [],
+          models: (provider.models ?? []).map((model) => model.id),
           pluginSpec: provider.spec,
         })),
         ...current.filter((option) => option.source === 'custom'),
@@ -331,12 +357,15 @@ const PluginApiKeysView: React.FC<PluginApiKeysViewProps> = ({
     keysRequestSeqRef.current = keysSeq;
     const channelsSeq = channelsRequestSeqRef.current + 1;
     channelsRequestSeqRef.current = channelsSeq;
+    const ipBansSeq = ipBansRequestSeqRef.current + 1;
+    ipBansRequestSeqRef.current = ipBansSeq;
 
     try {
-      const [keysResult, customResult, toolsResult] = await Promise.allSettled([
+      const [keysResult, customResult, toolsResult, bansResult] = await Promise.allSettled([
         listPluginApiKeys(),
         listCustomChannels(),
         listPluginTools(),
+        listPluginIpBans(),
       ]);
 
       let keysError: string | null = null;
@@ -368,6 +397,12 @@ const PluginApiKeysView: React.FC<PluginApiKeysViewProps> = ({
         && toolsResult.status === 'fulfilled'
       ) {
         setPluginTools(toolsResult.value.tools ?? []);
+      }
+
+      // Ban list is best-effort too: the badge simply stays at its last
+      // snapshot if the backend does not expose IP ban management yet.
+      if (bansResult.status === 'fulfilled' && ipBansSeq === ipBansRequestSeqRef.current) {
+        setIpBans(bansResult.value);
       }
 
       if (manual && keysSeq === keysRequestSeqRef.current) {
@@ -419,9 +454,10 @@ const PluginApiKeysView: React.FC<PluginApiKeysViewProps> = ({
     channelsRequestSeqRef.current = channelsSeq;
     setChannelsReloading(true);
     try {
-      const [customResult, toolsResult] = await Promise.allSettled([
+      const [customResult, toolsResult, routesResult] = await Promise.allSettled([
         listCustomChannels(),
         listPluginTools(),
+        listPluginModelRoutes(),
       ]);
       if (channelsSeq !== channelsRequestSeqRef.current) {
         return;
@@ -435,6 +471,13 @@ const PluginApiKeysView: React.FC<PluginApiKeysViewProps> = ({
       }
       if (toolsResult.status === 'fulfilled') {
         setPluginTools(toolsResult.value.tools ?? []);
+      }
+      if (routesResult.status === 'fulfilled') {
+        setRouteModelIds(
+          routesResult.value
+            .filter((route) => route.enabled)
+            .map((route) => route.modelId),
+        );
       }
     } finally {
       if (channelsSeq === channelsRequestSeqRef.current) {
@@ -478,6 +521,7 @@ const PluginApiKeysView: React.FC<PluginApiKeysViewProps> = ({
     setUsageTarget(null);
     setRevealState(null);
     setAllowlistOpen(false);
+    setIpBansOpen(false);
   }, [active]);
 
   const enabledKeyCount = items.filter((item) => item.enabled).length;
@@ -723,6 +767,7 @@ const PluginApiKeysView: React.FC<PluginApiKeysViewProps> = ({
     const toolLabels = toolScope === 'selected'
       ? resolveApiKeyToolLabels(item.allowedToolNames ?? [], toolOptionByName)
       : [];
+    const allowedModels = normalizeAllowedModels(item.allowedModels ?? []);
 
     const renderRow = (
       icon: React.ReactNode,
@@ -802,6 +847,11 @@ const PluginApiKeysView: React.FC<PluginApiKeysViewProps> = ({
               ? t('plugins.apiKeys.channelUnavailable', { name: label.label })
               : label.label))
             .join(' · ');
+    const modelDetailWithRules = allowedModels.length > 0
+      ? `${modelDetail} · ${t('plugins.apiKeys.scope.modelRuleDetail', {
+        models: allowedModels.join(' · '),
+      })}`
+      : modelDetail;
 
     const toolDetail = toolScope === 'all'
       ? t('plugins.apiKeys.scope.toolsAllTooltip')
@@ -828,7 +878,7 @@ const PluginApiKeysView: React.FC<PluginApiKeysViewProps> = ({
               <span className={styles.scopeTooltipTitle}>
                 {t('plugins.apiKeys.scope.modelRow')}
               </span>
-              {modelDetail}
+              {modelDetailWithRules}
             </div>
             <div>
               <span className={styles.scopeTooltipTitle}>
@@ -850,6 +900,17 @@ const PluginApiKeysView: React.FC<PluginApiKeysViewProps> = ({
             toolScope,
             'tool',
           )}
+          {allowedModels.length > 0 ? (
+            <span className={styles.scopeRow}>
+              <Boxes size={11} aria-hidden="true" className={styles.scopeRowIcon} />
+              <span
+                className={styles.scopePill}
+                title={allowedModels.join(' · ')}
+              >
+                {t('plugins.apiKeys.scope.modelRuleCount', { count: allowedModels.length })}
+              </span>
+            </span>
+          ) : null}
         </div>
       </Tooltip>
     );
@@ -907,6 +968,10 @@ const PluginApiKeysView: React.FC<PluginApiKeysViewProps> = ({
     const rateLimitSummary = `${visibleRateLimitChips.join(' · ')}${
       rateLimitOverflow > 0 ? ` +${rateLimitOverflow}` : ''
     }`;
+    const expiryStatus = getApiKeyExpiryStatus(item.expiresAt);
+    const expiryDisplay = expiryStatus.state === 'never'
+      ? ''
+      : formatIsoToLocalDisplay(item.expiresAt);
     return (
       <div key={item.id} className={styles.tableRow}>
         <div className={styles.nameCell}>
@@ -925,6 +990,24 @@ const PluginApiKeysView: React.FC<PluginApiKeysViewProps> = ({
                 {t('plugins.apiKeys.ipBadgeCount', { count: item.allowedIps.length })}
               </span>
             </Tooltip>
+          ) : null}
+          {expiryStatus.state !== 'never' ? (
+            <span
+              className={`${styles.expiryTag} ${
+                expiryStatus.state === 'expired'
+                  ? styles.expiryTagExpired
+                  : expiryStatus.state === 'expiring_soon'
+                    ? styles.expiryTagWarning
+                    : ''
+              }`}
+              title={expiryDisplay}
+            >
+              {expiryStatus.state === 'expired'
+                ? t('plugins.apiKeys.expiry.expired')
+                : expiryStatus.state === 'expiring_soon'
+                  ? t('plugins.apiKeys.expiry.expiringSoon')
+                  : t('plugins.apiKeys.expiry.expiresAt', { time: expiryDisplay })}
+            </span>
           ) : null}
         </div>
         <div className={styles.keyCell}>
@@ -1078,15 +1161,6 @@ const PluginApiKeysView: React.FC<PluginApiKeysViewProps> = ({
               ariaLabel={t('plugins.apiKeys.auth.label')}
               onChange={(checked) => void handleToggleAuth(checked)}
             />
-            <span
-              className={`${styles.authState} ${
-                authEnabled ? styles.authStateOn : styles.authStateOff
-              }`}
-            >
-              {authEnabled
-                ? t('plugins.apiKeys.auth.enabled')
-                : t('plugins.apiKeys.auth.disabled')}
-            </span>
           </div>
           <Tooltip
             title={!authEnabled ? t('plugins.apiKeys.network.authRequired') : undefined}
@@ -1103,15 +1177,20 @@ const PluginApiKeysView: React.FC<PluginApiKeysViewProps> = ({
                 ariaLabel={t('plugins.apiKeys.network.label')}
                 onChange={(checked) => void handleToggleNetworkAccess(checked)}
               />
-              <span
-                className={`${styles.authState} ${
-                  allowRemote ? styles.authStateOn : styles.authStateOff
-                }`}
-              >
-                {allowRemote ? '0.0.0.0' : '127.0.0.1'}
-              </span>
             </div>
           </Tooltip>
+          <button
+            type="button"
+            className={styles.actionButton}
+            title={t('plugins.apiKeys.ipBans.buttonTitle')}
+            onClick={() => setIpBansOpen(true)}
+          >
+            <Ban size={14} aria-hidden="true" />
+            <span>{t('plugins.apiKeys.ipBans.button')}</span>
+            {ipBans.length > 0 ? (
+              <span className={styles.banCountBadge}>{ipBans.length}</span>
+            ) : null}
+          </button>
           <Tooltip title={!authEnabled ? t('plugins.apiKeys.addDisabled') : undefined}>
             <span className={styles.tooltipHost}>
               <button
@@ -1337,6 +1416,7 @@ const PluginApiKeysView: React.FC<PluginApiKeysViewProps> = ({
         apiKey={editorTarget}
         channels={channelOptions}
         toolOptions={toolOptions}
+        availableModels={availableModelOptions}
         onClose={closeEditor}
         onSaved={(result) => {
           replaceItem(result.item);
@@ -1377,6 +1457,11 @@ const PluginApiKeysView: React.FC<PluginApiKeysViewProps> = ({
         lanAddresses={lanAddresses}
         onClose={() => setAllowlistOpen(false)}
         onSaved={handleAllowlistSaved}
+      />
+      <ApiKeyIpBansModal
+        open={ipBansOpen}
+        onClose={() => setIpBansOpen(false)}
+        onBansChange={setIpBans}
       />
     </div>
   );

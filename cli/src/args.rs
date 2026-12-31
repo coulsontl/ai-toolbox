@@ -1256,6 +1256,12 @@ pub enum PluginApiKeysCommand {
         /// Maximum all-time request count for this key (omit for unlimited)
         #[arg(long = "max-total-requests", value_name = "N")]
         max_total_requests: Option<u64>,
+        /// Expiration time (RFC3339, e.g. 2026-12-31T00:00:00Z; omit for never)
+        #[arg(long = "expires-at", value_name = "RFC3339")]
+        expires_at: Option<String>,
+        /// Restrict the key to these models (repeat or comma-separate; `prefix*` wildcards allowed)
+        #[arg(long = "allowed-models", value_delimiter = ',', value_name = "MODEL")]
+        allowed_models: Vec<String>,
         /// Rate limit window mode: fixed or sliding
         #[arg(long = "window-mode", value_name = "fixed|sliding")]
         window_mode: Option<String>,
@@ -1347,6 +1353,23 @@ pub enum PluginApiKeysCommand {
         /// Clear the all-time request quota
         #[arg(long = "clear-max-total-requests")]
         clear_max_total_requests: bool,
+        /// Expiration time (RFC3339; omit to keep the current value)
+        #[arg(long = "expires-at", value_name = "RFC3339", conflicts_with = "clear_expires_at")]
+        expires_at: Option<String>,
+        /// Clear the expiration (the key never expires)
+        #[arg(long = "clear-expires-at", conflicts_with = "expires_at")]
+        clear_expires_at: bool,
+        /// Replace the model allowlist (repeat or comma-separate; `prefix*` wildcards allowed)
+        #[arg(
+            long = "allowed-models",
+            value_delimiter = ',',
+            value_name = "MODEL",
+            conflicts_with = "clear_allowed_models"
+        )]
+        allowed_models: Vec<String>,
+        /// Clear the model allowlist (allow every model)
+        #[arg(long = "clear-allowed-models", conflicts_with = "allowed_models")]
+        clear_allowed_models: bool,
         /// Rate limit window mode: fixed or sliding
         #[arg(long = "window-mode", value_name = "fixed|sliding", conflicts_with = "clear_rate_limit")]
         window_mode: Option<String>,
@@ -1402,6 +1425,94 @@ pub enum PluginApiKeysCommand {
     LimitStatus { id: String },
     /// Reset one key's live rate limit counters
     ResetRateLimit { id: String },
+    /// Inspect and manage gateway IP bans (brute-force protection)
+    IpBans {
+        #[command(subcommand)]
+        command: PluginApiKeyIpBansCommand,
+    },
+}
+
+/// Subcommands of `aitoolbox plugin api-keys ip-bans`.
+#[derive(Debug, Subcommand)]
+pub enum PluginApiKeyIpBansCommand {
+    /// List active IP bans and the current brute-force policy (read-only)
+    List,
+    /// Update the gateway brute-force IP ban policy (partial patch)
+    #[command(group(
+        ArgGroup::new("ip_ban_policy_change")
+            .required(true)
+            .multiple(true)
+            .args([
+                "enabled",
+                "threshold",
+                "window_secs",
+                "ban_minutes",
+                "exempt_loopback",
+                "json_body",
+            ])
+    ))]
+    Policy {
+        /// Enable or disable brute-force IP banning
+        #[arg(long, value_name = "true|false", action = clap::ArgAction::Set)]
+        enabled: Option<bool>,
+        /// Failed authentication attempts before an IP is banned
+        #[arg(long, value_name = "N")]
+        threshold: Option<u32>,
+        /// Sliding failure-count window in seconds
+        #[arg(long = "window-secs", value_name = "SECS")]
+        window_secs: Option<u64>,
+        /// Ban duration in minutes
+        #[arg(long = "ban-minutes", value_name = "MINS")]
+        ban_minutes: Option<u64>,
+        /// Exempt loopback addresses from banning
+        #[arg(long = "exempt-loopback", value_name = "true|false", action = clap::ArgAction::Set)]
+        exempt_loopback: Option<bool>,
+        /// Policy patch JSON object (inline JSON, file path or - for stdin); mutually exclusive with the flags above
+        #[arg(
+            long,
+            value_name = "JSON|PATH|-",
+            conflicts_with_all = [
+                "enabled",
+                "threshold",
+                "window_secs",
+                "ban_minutes",
+                "exempt_loopback",
+            ]
+        )]
+        json_body: Option<String>,
+        /// Accepted for non-interactive use; desktop approval is still required
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Manually ban one IP address (default: 60 minutes)
+    Ban {
+        ip: String,
+        /// Ban duration in minutes (default: 60; 0 also means permanent)
+        #[arg(long = "duration-minutes", value_name = "MINS")]
+        duration_minutes: Option<u64>,
+        /// Ban the IP permanently (sends durationMinutes: 0)
+        #[arg(long, conflicts_with = "duration_minutes")]
+        permanent: bool,
+        /// Optional reason shown in the ban list
+        #[arg(long, value_name = "TEXT")]
+        reason: Option<String>,
+        /// Accepted for non-interactive use; desktop approval is still required
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Remove one IP ban
+    Unban {
+        ip: String,
+        /// Accepted for non-interactive use; desktop approval is still required
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Clear every active IP ban
+    Clear {
+        /// Accepted for non-interactive use; desktop approval is still required
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 /// Subcommands of `aitoolbox plugin checkin`.
@@ -6869,6 +6980,275 @@ mod tests {
             "reset-rate-limit"
         ])
         .is_err());
+    }
+
+    #[test]
+    fn parses_plugin_api_key_ip_ban_commands() {
+        let parsed =
+            Cli::try_parse_from(["aitoolbox", "plugin", "api-keys", "ip-bans", "list"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Plugin {
+                command: PluginCommand::ApiKeys {
+                    command: PluginApiKeysCommand::IpBans {
+                        command: PluginApiKeyIpBansCommand::List
+                    }
+                }
+            }
+        ));
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "api-keys",
+            "ip-bans",
+            "policy",
+            "--enabled",
+            "false",
+            "--threshold",
+            "5",
+            "--window-secs",
+            "120",
+            "--ban-minutes",
+            "30",
+            "--exempt-loopback",
+            "true",
+            "--yes",
+        ])
+        .unwrap();
+        let Command::Plugin {
+            command:
+                PluginCommand::ApiKeys {
+                    command:
+                        PluginApiKeysCommand::IpBans {
+                            command:
+                                PluginApiKeyIpBansCommand::Policy {
+                                    enabled,
+                                    threshold,
+                                    window_secs,
+                                    ban_minutes,
+                                    exempt_loopback,
+                                    json_body,
+                                    yes,
+                                },
+                        },
+                },
+        } = parsed.command
+        else {
+            panic!("expected `plugin api-keys ip-bans policy`");
+        };
+        assert_eq!(enabled, Some(false));
+        assert_eq!(threshold, Some(5));
+        assert_eq!(window_secs, Some(120));
+        assert_eq!(ban_minutes, Some(30));
+        assert_eq!(exempt_loopback, Some(true));
+        assert!(json_body.is_none());
+        assert!(yes);
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "api-keys",
+            "ip-bans",
+            "policy",
+            "--json-body",
+            "policy.json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Plugin {
+                command: PluginCommand::ApiKeys {
+                    command: PluginApiKeysCommand::IpBans {
+                        command: PluginApiKeyIpBansCommand::Policy {
+                            ref json_body,
+                            enabled: None,
+                            ..
+                        }
+                    }
+                }
+            } if json_body.as_deref() == Some("policy.json")
+        ));
+
+        // Policy requires a change flag or --json-body, and the two are exclusive.
+        assert!(Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "api-keys",
+            "ip-bans",
+            "policy"
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "api-keys",
+            "ip-bans",
+            "policy",
+            "--yes"
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "api-keys",
+            "ip-bans",
+            "policy",
+            "--threshold",
+            "5",
+            "--json-body",
+            "policy.json"
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "api-keys",
+            "ip-bans",
+            "policy",
+            "--enabled",
+            "maybe"
+        ])
+        .is_err());
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "api-keys",
+            "ip-bans",
+            "ban",
+            "203.0.113.5",
+            "--duration-minutes",
+            "45",
+            "--reason",
+            "scanner",
+        ])
+        .unwrap();
+        let Command::Plugin {
+            command:
+                PluginCommand::ApiKeys {
+                    command:
+                        PluginApiKeysCommand::IpBans {
+                            command:
+                                PluginApiKeyIpBansCommand::Ban {
+                                    ref ip,
+                                    duration_minutes,
+                                    permanent,
+                                    ref reason,
+                                    yes,
+                                },
+                        },
+                },
+        } = parsed.command
+        else {
+            panic!("expected `plugin api-keys ip-bans ban`");
+        };
+        assert_eq!(ip, "203.0.113.5");
+        assert_eq!(duration_minutes, Some(45));
+        assert!(!permanent);
+        assert_eq!(reason.as_deref(), Some("scanner"));
+        assert!(!yes);
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "api-keys",
+            "ip-bans",
+            "ban",
+            "203.0.113.5",
+            "--permanent",
+            "--yes",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Plugin {
+                command: PluginCommand::ApiKeys {
+                    command: PluginApiKeysCommand::IpBans {
+                        command: PluginApiKeyIpBansCommand::Ban {
+                            permanent: true,
+                            duration_minutes: None,
+                            yes: true,
+                            ..
+                        }
+                    }
+                }
+            }
+        ));
+
+        assert!(Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "api-keys",
+            "ip-bans",
+            "ban"
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "api-keys",
+            "ip-bans",
+            "ban",
+            "203.0.113.5",
+            "--permanent",
+            "--duration-minutes",
+            "30"
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "api-keys",
+            "ip-bans",
+            "ban",
+            "203.0.113.5",
+            "--duration-minutes",
+            "-1"
+        ])
+        .is_err());
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "api-keys",
+            "ip-bans",
+            "unban",
+            "2001:db8::1",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Plugin {
+                command: PluginCommand::ApiKeys {
+                    command: PluginApiKeysCommand::IpBans {
+                        command: PluginApiKeyIpBansCommand::Unban { ref ip, yes: false }
+                    }
+                }
+            } if ip == "2001:db8::1"
+        ));
+        assert!(Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "api-keys",
+            "ip-bans",
+            "unban"
+        ])
+        .is_err());
+
+        let parsed =
+            Cli::try_parse_from(["aitoolbox", "plugin", "api-keys", "ip-bans", "clear", "--yes"])
+                .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Plugin {
+                command: PluginCommand::ApiKeys {
+                    command: PluginApiKeysCommand::IpBans {
+                        command: PluginApiKeyIpBansCommand::Clear { yes: true }
+                    }
+                }
+            }
+        ));
     }
 
     #[test]

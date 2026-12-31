@@ -11,9 +11,10 @@ use crate::db::SqliteDbState;
 use super::ip_filter::normalize_and_validate_allowed_ips;
 use super::runtime::generate_api_key_secret;
 use super::types::{
-    normalize_allowed_channel_ids, normalize_allowed_tool_names, normalize_api_key_rate_limit_config,
-    normalize_custom_api_key, normalize_max_total_cost_usd, normalize_max_total_requests,
-    ApiKeyAccessScope, CreatePluginApiKeyInput, PluginApiKeyRecord, UpdatePluginApiKeyInput,
+    normalize_allowed_channel_ids, normalize_allowed_models, normalize_allowed_tool_names,
+    normalize_api_key_rate_limit_config, normalize_custom_api_key, normalize_expires_at,
+    normalize_max_total_cost_usd, normalize_max_total_requests, ApiKeyAccessScope,
+    CreatePluginApiKeyInput, PluginApiKeyRecord, UpdatePluginApiKeyInput,
 };
 
 fn table() -> DbTable {
@@ -316,6 +317,8 @@ pub fn create_api_key(
     let rate_limit = normalize_api_key_rate_limit_config(input.rate_limit)?;
     let max_total_cost_usd = normalize_max_total_cost_usd(input.max_total_cost_usd.as_deref())?;
     let max_total_requests = normalize_max_total_requests(input.max_total_requests);
+    let expires_at = normalize_expires_at(input.expires_at.as_deref())?;
+    let allowed_models = normalize_allowed_models(input.allowed_models.as_deref().unwrap_or_default());
     let enabled = input.enabled.unwrap_or(true);
     let secret = match requested_key {
         Some(raw) => normalize_custom_api_key(&raw)?,
@@ -336,6 +339,8 @@ pub fn create_api_key(
         rate_limit,
         max_total_cost_usd,
         max_total_requests,
+        expires_at,
+        allowed_models,
         created_at: now.clone(),
         updated_at: now,
     };
@@ -402,6 +407,12 @@ pub fn update_api_key(
         }
         if let Some(raw) = input.max_total_requests {
             record.max_total_requests = normalize_max_total_requests(Some(raw));
+        }
+        if let Some(raw) = input.expires_at.as_deref() {
+            record.expires_at = normalize_expires_at(Some(raw))?;
+        }
+        if let Some(models) = input.allowed_models.as_deref() {
+            record.allowed_models = normalize_allowed_models(models);
         }
         if let Some(enabled) = input.enabled {
             record.enabled = enabled;
@@ -1345,5 +1356,109 @@ mod tests {
         assert_eq!(stored.rate_limit, record.rate_limit);
         assert_eq!(stored.max_total_cost_usd.as_deref(), Some("5"));
         assert_eq!(stored.max_total_requests, Some(5));
+    }
+
+    #[test]
+    fn expires_at_and_allowed_models_persist_normalize_and_clear() {
+        let db = test_db();
+        let (record, _) = create_api_key(
+            &db,
+            CreatePluginApiKeyInput {
+                name: "Trial".to_string(),
+                expires_at: Some(" 2026-12-31T08:00:00+08:00 ".to_string()),
+                allowed_models: Some(vec![
+                    " GPT-4o ".to_string(),
+                    "gpt-4o".to_string(),
+                    "claude-*".to_string(),
+                    "  ".to_string(),
+                ]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(record.expires_at.as_deref(), Some("2026-12-31T00:00:00Z"));
+        assert_eq!(record.allowed_models, vec!["gpt-4o", "claude-*"]);
+
+        // Omitting both fields keeps the stored values.
+        let kept = update_api_key(
+            &db,
+            UpdatePluginApiKeyInput {
+                id: record.id.clone(),
+                remark: Some("note".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(kept.expires_at.as_deref(), Some("2026-12-31T00:00:00Z"));
+        assert_eq!(kept.allowed_models, vec!["gpt-4o", "claude-*"]);
+
+        // A replacement list replaces the old one; an empty list clears it.
+        let replaced = update_api_key(
+            &db,
+            UpdatePluginApiKeyInput {
+                id: record.id.clone(),
+                allowed_models: Some(vec!["Claude-*".to_string()]),
+                expires_at: Some("2027-01-01T00:00:00Z".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(replaced.allowed_models, vec!["claude-*"]);
+        assert_eq!(replaced.expires_at.as_deref(), Some("2027-01-01T00:00:00Z"));
+
+        let cleared = update_api_key(
+            &db,
+            UpdatePluginApiKeyInput {
+                id: record.id.clone(),
+                allowed_models: Some(Vec::new()),
+                expires_at: Some(String::new()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(cleared.allowed_models, Vec::<String>::new());
+        assert_eq!(cleared.expires_at, None);
+
+        let stored = get_api_key(&db, &record.id).unwrap().unwrap();
+        assert_eq!(stored.allowed_models, Vec::<String>::new());
+        assert_eq!(stored.expires_at, None);
+    }
+
+    #[test]
+    fn create_and_update_reject_invalid_expires_at_without_writing() {
+        let db = test_db();
+        let error = create_api_key(
+            &db,
+            CreatePluginApiKeyInput {
+                name: "Bad expiry".to_string(),
+                expires_at: Some("tomorrow".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("RFC3339"), "{error}");
+        assert!(list_api_keys(&db).unwrap().is_empty());
+
+        let (record, _) = create_api_key(
+            &db,
+            CreatePluginApiKeyInput {
+                name: "Valid".to_string(),
+                expires_at: Some("2027-01-01T00:00:00Z".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let error = update_api_key(
+            &db,
+            UpdatePluginApiKeyInput {
+                id: record.id.clone(),
+                expires_at: Some("2027-13-40T99:00:00Z".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("RFC3339"), "{error}");
+        let stored = get_api_key(&db, &record.id).unwrap().unwrap();
+        assert_eq!(stored.expires_at.as_deref(), Some("2027-01-01T00:00:00Z"));
     }
 }

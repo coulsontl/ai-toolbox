@@ -83,6 +83,7 @@ struct TestServerOptions {
     admin_seed: Option<AdminSeed>,
     ip_whitelist_disabled_by_env: bool,
     panel_entry_disabled_by_env: bool,
+    ip_ban_disabled_by_env: bool,
 }
 
 struct TestServer {
@@ -158,20 +159,24 @@ impl TestServer {
             control_api_mode: ControlApiMode::ReadOnly,
             ip_whitelist_disabled_by_env: options.ip_whitelist_disabled_by_env,
             panel_entry_disabled_by_env: options.panel_entry_disabled_by_env,
+            ip_ban_disabled_by_env: options.ip_ban_disabled_by_env,
         };
         let (trusted_proxies, _) = TrustedProxies::parse(&config.trusted_proxies_raw);
-        let auth = Arc::new(match options.auth_timing {
-            Some(timing) => AuthState::with_timing(db.clone(), timing),
-            None => AuthState::new(db.clone()),
-        });
-        if let Some(seed) = options.admin_seed.as_ref() {
-            auth.seed_admin_from_env(seed).expect("seed admin");
-        }
         let security = Arc::new(crate::security::PanelSecurityState::new(
             db.clone(),
             config.ip_whitelist_disabled_by_env,
             config.panel_entry_disabled_by_env,
+            config.ip_ban_disabled_by_env,
         ));
+        let auth_timing = options.auth_timing.unwrap_or_default();
+        let auth = Arc::new(AuthState::with_security(
+            db.clone(),
+            auth_timing,
+            security.clone(),
+        ));
+        if let Some(seed) = options.admin_seed.as_ref() {
+            auth.seed_admin_from_env(seed).expect("seed admin");
+        }
         crate::security::sync_gateway_whitelist(&db, Some(&plugin_manager), &security);
         let internal_peer_secret = if config.single_port() {
             Some(TEST_INTERNAL_PEER_SECRET.to_string())
@@ -336,6 +341,18 @@ fn with_peer(mut request: Request<Body>, peer: &str) -> Request<Body> {
     request
 }
 
+fn gateway_messages_request(auth_header: Option<&str>, body: &str) -> Request<Body> {
+    let mut builder = request_builder(Method::POST, "/anthropic/v1/messages")
+        .header(CONTENT_TYPE, "application/json")
+        .header(CONTENT_LENGTH, body.len().to_string());
+    if let Some(value) = auth_header {
+        builder = builder.header("Authorization", value);
+    }
+    builder
+        .body(Body::from(body.to_string()))
+        .expect("gateway request")
+}
+
 async fn setup_panel(server: &TestServer) -> PanelSession {
     let request = json_request(
         Method::POST,
@@ -377,6 +394,7 @@ fn config_parses_defaults_and_env_overrides() {
     assert_eq!(defaults.allow_no_key, false);
     assert_eq!(defaults.ip_whitelist_disabled_by_env, false);
     assert_eq!(defaults.panel_entry_disabled_by_env, false);
+    assert_eq!(defaults.ip_ban_disabled_by_env, false);
     assert_eq!(defaults.control_api_mode, ControlApiMode::ReadOnly);
     assert_eq!(
         defaults.control_api_mode.approval_mode(),
@@ -406,6 +424,7 @@ fn config_parses_defaults_and_env_overrides() {
         ("AI_TOOLBOX_CONTROL_API_MODE", "web_approve"),
         ("AI_TOOLBOX_IP_WHITELIST_DISABLE", "1"),
         ("AI_TOOLBOX_PANEL_ENTRY_DISABLE", "on"),
+        ("AI_TOOLBOX_IP_BAN_DISABLE", "yes"),
     ]);
     let custom = ServerConfig::from_lookup(
         |key| values.get(key).map(|value| (*value).to_string()),
@@ -439,6 +458,7 @@ fn config_parses_defaults_and_env_overrides() {
     assert_eq!(custom.control_api_mode, ControlApiMode::WebApprove);
     assert!(custom.ip_whitelist_disabled_by_env);
     assert!(custom.panel_entry_disabled_by_env);
+    assert!(custom.ip_ban_disabled_by_env);
     assert_eq!(
         custom.control_api_mode.approval_mode(),
         ai_toolbox_lib::control_api::settings::ControlApiApprovalMode::AlwaysAsk
@@ -2480,6 +2500,8 @@ fn gateway_path_classifier_matches_expected_prefixes() {
         "/chat/completions",
         "/responses",
         "/messages",
+        "/dashboard/billing/subscription",
+        "/dashboard/billing/usage",
     ] {
         assert!(is_gateway_path(path), "{path} should be a gateway path");
     }
@@ -2505,6 +2527,7 @@ fn gateway_path_classifier_matches_expected_prefixes() {
         "/doubaofoo",
         "/v1betax",
         "/v2/messages",
+        "/dashboardfoo",
     ] {
         assert!(!is_gateway_path(path), "{path} should not be a gateway path");
     }
@@ -4455,6 +4478,7 @@ async fn panel_security_emergency_env_disables_ip_whitelist_and_preserves_legacy
         legacy_server.db.clone(),
         false,
         false,
+        false,
     ));
     crate::security::sync_gateway_whitelist(
         &legacy_server.db,
@@ -4477,6 +4501,7 @@ async fn panel_security_emergency_env_disables_ip_whitelist_and_preserves_legacy
     let emergency = Arc::new(crate::security::PanelSecurityState::new(
         legacy_server.db.clone(),
         true,
+        false,
         false,
     ));
     crate::security::sync_gateway_whitelist(
@@ -5043,14 +5068,18 @@ async fn panel_auth_handlers_write_security_audit_events_without_password_values
     // the 6th attempt hits the lock; change_password also reports locked.
     let locked_server = TestServer::start(TestServerOptions::default()).await;
     let locked_session = setup_panel(&locked_server).await;
+    let lockout_peer = "203.0.113.10:5000";
     for attempt in 0..5 {
         let (status, _headers, _body) = send(
             &locked_server.router,
-            json_request(
-                Method::POST,
-                "/api/panel/login",
-                Some(&json!({"username": "admin", "password": "bad-lockout-secret"})),
-                None,
+            with_peer(
+                json_request(
+                    Method::POST,
+                    "/api/panel/login",
+                    Some(&json!({"username": "admin", "password": "bad-lockout-secret"})),
+                    None,
+                ),
+                lockout_peer,
             ),
         )
         .await;
@@ -5058,11 +5087,14 @@ async fn panel_auth_handlers_write_security_audit_events_without_password_values
     }
     let (status, headers, body) = send(
         &locked_server.router,
-        json_request(
-            Method::POST,
-            "/api/panel/login",
-            Some(&json!({"username": "admin", "password": "Passw0rd!"})),
-            None,
+        with_peer(
+            json_request(
+                Method::POST,
+                "/api/panel/login",
+                Some(&json!({"username": "admin", "password": "Passw0rd!"})),
+                None,
+            ),
+            lockout_peer,
         ),
     )
     .await;
@@ -5072,11 +5104,14 @@ async fn panel_auth_handlers_write_security_audit_events_without_password_values
 
     let (status, _headers, _body) = send(
         &locked_server.router,
-        json_request(
-            Method::POST,
-            "/api/panel/change-password",
-            Some(&json!({"currentPassword": "Passw0rd!", "newPassword": "NewPassw0rd!"})),
-            Some(&locked_session.cookie),
+        with_peer(
+            json_request(
+                Method::POST,
+                "/api/panel/change-password",
+                Some(&json!({"currentPassword": "Passw0rd!", "newPassword": "NewPassw0rd!"})),
+                Some(&locked_session.cookie),
+            ),
+            lockout_peer,
         ),
     )
     .await;
@@ -5120,4 +5155,1139 @@ async fn panel_auth_handlers_write_security_audit_events_without_password_values
     let serialized = serde_json::to_string(&events).expect("serialize audit events");
     assert!(!serialized.contains("bad-lockout-secret"));
     assert!(!serialized.contains("Passw0rd!"));
+}
+
+#[tokio::test]
+async fn panel_security_bans_management_and_persistence_chain() {
+    let server = TestServer::start(TestServerOptions::default()).await;
+
+    // Protected route requires an authenticated panel session.
+    let (status, _headers, _body) = send(
+        &server.router,
+        request_builder(Method::GET, "/api/panel/security/bans")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let session = setup_panel(&server).await;
+    let (status, _headers, body) = send(
+        &server.router,
+        json_request(
+            Method::GET,
+            "/api/panel/security/bans",
+            None,
+            Some(&session.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let payload = body_json(&body);
+    assert_eq!(payload["disabledByEnv"], json!(false));
+    assert_eq!(payload["currentIp"], json!("127.0.0.1"));
+    assert_eq!(payload["trustedProxiesConfigured"], json!(false));
+    assert_eq!(
+        payload["panelLogin"],
+        json!({
+            "enabled": true,
+            "progressiveEnabled": true,
+            "exemptLoopback": true,
+            "failureThreshold": 5,
+            "baseBanMinutes": 5,
+            "banScope": "panel",
+        })
+    );
+    assert_eq!(
+        payload["gatewayApi"],
+        json!({
+            "enabled": true,
+            "threshold": 100,
+            "windowSecs": 900,
+            "banMinutes": 60,
+            "exemptLoopback": true,
+        })
+    );
+    assert_eq!(payload["items"], json!([]));
+
+    // Panel login policy validation.
+    for invalid in [
+        json!({
+            "enabled": true,
+            "progressiveEnabled": true,
+            "exemptLoopback": true,
+            "failureThreshold": 0,
+            "baseBanMinutes": 5,
+            "banScope": "panel",
+        }),
+        json!({
+            "enabled": true,
+            "progressiveEnabled": true,
+            "exemptLoopback": true,
+            "failureThreshold": 5,
+            "baseBanMinutes": 1441,
+            "banScope": "panel",
+        }),
+        json!({
+            "enabled": true,
+            "progressiveEnabled": true,
+            "exemptLoopback": true,
+            "failureThreshold": 5,
+            "baseBanMinutes": 5,
+            "banScope": "gateway",
+        }),
+    ] {
+        let (status, _headers, body) = send(
+            &server.router,
+            json_request(
+                Method::PUT,
+                "/api/panel/security/bans/panel-policy",
+                Some(&invalid),
+                Some(&session.cookie),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body_json(&body)["error"], "invalid_input");
+    }
+
+    let (status, _headers, body) = send(
+        &server.router,
+        json_request(
+            Method::PUT,
+            "/api/panel/security/bans/panel-policy",
+            Some(&json!({
+                "enabled": true,
+                "progressiveEnabled": true,
+                "exemptLoopback": true,
+                "failureThreshold": 2,
+                "baseBanMinutes": 5,
+                "banScope": "panel",
+            })),
+            Some(&session.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body_json(&body)["panelLogin"]["failureThreshold"], json!(2));
+
+    // Gateway policy validation and persistence.
+    let (status, _headers, body) = send(
+        &server.router,
+        json_request(
+            Method::PUT,
+            "/api/panel/security/bans/gateway-policy",
+            Some(&json!({
+                "enabled": true,
+                "threshold": 0,
+                "windowSecs": 900,
+                "banMinutes": 60,
+                "exemptLoopback": true,
+            })),
+            Some(&session.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(&body)["error"], "invalid_input");
+
+    let (status, _headers, body) = send(
+        &server.router,
+        json_request(
+            Method::PUT,
+            "/api/panel/security/bans/gateway-policy",
+            Some(&json!({
+                "enabled": true,
+                "threshold": 2,
+                "windowSecs": 60,
+                "banMinutes": 1,
+                "exemptLoopback": true,
+            })),
+            Some(&session.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let payload = body_json(&body);
+    assert_eq!(
+        payload["gatewayApi"],
+        json!({
+            "enabled": true,
+            "threshold": 2,
+            "windowSecs": 60,
+            "banMinutes": 1,
+            "exemptLoopback": true,
+        })
+    );
+    let stored = server
+        .db
+        .with_conn(|conn| db_get(conn, DbTable::Settings, "gateway_ip_bans"))
+        .expect("read gateway ip bans settings")
+        .expect("gateway_ip_bans row");
+    let stored_state: ai_toolbox_lib::plugins::api_keys::PersistedGatewayIpBanState =
+        serde_json::from_value(stored).expect("parse gateway_ip_bans");
+    assert_eq!(stored_state.config.threshold, 2);
+    assert_eq!(stored_state.config.window_secs, 60);
+
+    let reloaded_panel_state =
+        crate::security::PanelSecurityState::new(server.db.clone(), false, false, false);
+    let saved_panel_policy = reloaded_panel_state.panel_login_brute_force_config();
+    assert_eq!(saved_panel_policy.failure_threshold, 2);
+    assert_eq!(saved_panel_policy.base_ban_minutes, 5);
+    assert_eq!(saved_panel_policy.ban_scope, "panel");
+
+    let events = ai_toolbox_lib::db::security_audit::list_recent_security_audit_events(
+        &server.db,
+        500,
+    )
+    .expect("audit events");
+    assert!(events.iter().any(|event| {
+        event.event_type == "security.ip_ban_policy_updated"
+            && event.actor.as_deref() == Some("admin")
+            && event.target.as_deref() == Some("panel_login")
+    }));
+    assert!(events.iter().any(|event| {
+        event.event_type == "security.ip_ban_policy_updated"
+            && event.actor.as_deref() == Some("admin")
+            && event.target.as_deref() == Some("gateway_api_key")
+    }));
+
+    // Progressive 3x escalation (5 -> 15 -> 45 -> ... capped at 1440 min)
+    // inside the 24h escalation window.
+    let security = server.state.security.clone();
+    let escalating_ip: IpAddr = "198.51.100.77".parse().unwrap();
+    let mut now = 1_000_000u64;
+    for expected_secs in [300u64, 900, 2700, 8100, 24300, 72900, 86400] {
+        assert!(security
+            .record_panel_login_failure(escalating_ip, now, None)
+            .is_none());
+        let entry = security
+            .record_panel_login_failure(escalating_ip, now, None)
+            .expect("second failure triggers automatic ban");
+        assert_eq!(entry.source.as_str(), "panel_login");
+        assert_eq!(entry.scope.as_str(), "panel");
+        assert_eq!(entry.failure_count, 2);
+        assert!(!entry.permanent);
+        assert_eq!(
+            entry.expires_at.expect("expiresAt") - entry.banned_at,
+            expected_secs
+        );
+        assert_eq!(entry.remaining_secs, Some(expected_secs));
+        now += expected_secs + 1;
+    }
+
+    // A successful login clears the failure window and escalation level.
+    let reset_ip: IpAddr = "198.51.100.78".parse().unwrap();
+    let reset_now = 2_000_000u64;
+    assert!(security
+        .record_panel_login_failure(reset_ip, reset_now, None)
+        .is_none());
+    let first = security
+        .record_panel_login_failure(reset_ip, reset_now, None)
+        .expect("first ban");
+    assert_eq!(first.expires_at.unwrap() - first.banned_at, 300);
+    assert!(security
+        .panel_login_retry_after(reset_ip, reset_now + 301)
+        .is_none());
+    match server
+        .state
+        .auth
+        .login_at(reset_ip, "admin", "Passw0rd!", reset_now + 302)
+        .unwrap()
+    {
+        LoginOutcome::Issued(_) => {}
+        other => panic!("login after ban expiry should succeed: {other:?}"),
+    }
+    assert!(security
+        .record_panel_login_failure(reset_ip, reset_now + 303, None)
+        .is_none());
+    let after_reset = security
+        .record_panel_login_failure(reset_ip, reset_now + 303, None)
+        .expect("second cycle ban");
+    assert_eq!(
+        after_reset.expires_at.unwrap() - after_reset.banned_at,
+        300,
+        "successful login must reset progressive escalation"
+    );
+
+    // HTTP auto ban from a non-loopback peer using the saved threshold=2 policy.
+    let auto_ban_peer = "203.0.113.20:5000";
+    for attempt in 0..2 {
+        let (status, _headers, body) = send(
+            &server.router,
+            with_peer(
+                json_request(
+                    Method::POST,
+                    "/api/panel/login",
+                    Some(&json!({"username": "admin", "password": "wrong-password"})),
+                    None,
+                ),
+                auto_ban_peer,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "attempt {attempt}");
+        assert_eq!(body_json(&body)["code"], "invalid_credentials");
+    }
+    let (status, headers, body) = send(
+        &server.router,
+        with_peer(
+            json_request(
+                Method::POST,
+                "/api/panel/login",
+                Some(&json!({"username": "admin", "password": "Passw0rd!"})),
+                None,
+            ),
+            auto_ban_peer,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(headers.contains_key("retry-after"));
+    assert_eq!(body_json(&body)["code"], "too_many_attempts");
+
+    let (status, _headers, body) = send(
+        &server.router,
+        json_request(
+            Method::GET,
+            "/api/panel/security/bans",
+            None,
+            Some(&session.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let payload = body_json(&body);
+    let auto_entry = payload["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| {
+            entry["ip"] == json!("203.0.113.20") && entry["source"] == json!("panel_login")
+        })
+        .expect("panel_login auto ban item");
+    assert_eq!(auto_entry["scope"], json!("panel"));
+    assert_eq!(auto_entry["permanent"], json!(false));
+    assert_eq!(auto_entry["failureCount"], json!(2));
+    assert!(auto_entry["expiresAt"].as_u64().is_some());
+    assert!(auto_entry["remainingSecs"]
+        .as_u64()
+        .is_some_and(|secs| secs <= 300 && secs > 0));
+
+    // Unauthenticated panel access from an auto-banned IP is blocked.
+    let (status, _headers, body) = send(
+        &server.router,
+        with_peer(
+            request_builder(Method::GET, "/api/panel/status")
+                .body(Body::empty())
+                .unwrap(),
+            auto_ban_peer,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body_json(&body)["error"], "ip_banned");
+
+    // An authenticated administrator session is not locked out by an
+    // automatic panel_login ban.
+    let (status, _headers, _body) = send(
+        &server.router,
+        with_peer(
+            request_builder(Method::GET, "/api/panel/status")
+                .header(COOKIE, session.cookie.clone())
+                .body(Body::empty())
+                .unwrap(),
+            auto_ban_peer,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Unban the auto ban, log in successfully, then trigger a fresh ban: the
+    // duration must return to the 5 minute base.
+    let (status, _headers, body) = send(
+        &server.router,
+        json_request(
+            Method::DELETE,
+            "/api/panel/security/bans",
+            Some(&json!({"ip": "203.0.113.20", "source": "panel_login"})),
+            Some(&session.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let payload = body_json(&body);
+    assert_eq!(payload["removed"], json!(1));
+    assert!(!payload["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|entry| entry["ip"] == json!("203.0.113.20")));
+
+    let (status, _headers, _body) = send(
+        &server.router,
+        with_peer(
+            json_request(
+                Method::POST,
+                "/api/panel/login",
+                Some(&json!({"username": "admin", "password": "Passw0rd!"})),
+                None,
+            ),
+            auto_ban_peer,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    for _ in 0..2 {
+        let (status, _headers, _body) = send(
+            &server.router,
+            with_peer(
+                json_request(
+                    Method::POST,
+                    "/api/panel/login",
+                    Some(&json!({"username": "admin", "password": "wrong-password"})),
+                    None,
+                ),
+                auto_ban_peer,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    let (status, _headers, body) = send(
+        &server.router,
+        json_request(
+            Method::GET,
+            "/api/panel/security/bans",
+            None,
+            Some(&session.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let payload = body_json(&body);
+    let auto_entry = payload["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| {
+            entry["ip"] == json!("203.0.113.20") && entry["source"] == json!("panel_login")
+        })
+        .expect("re-banned panel_login entry");
+    assert_eq!(
+        auto_entry["expiresAt"].as_u64().unwrap() - auto_entry["bannedAt"].as_u64().unwrap(),
+        300,
+        "unban + successful login must reset progressive escalation"
+    );
+
+    // Manual bans: invalid IP, self-lockout protection, loopback exemption.
+    for (peer, target, expected_code, expected_message_part) in [
+        (
+            "203.0.113.30:5000",
+            "203.0.113.30",
+            "would_lock_out_current_ip",
+            "lock out",
+        ),
+        (
+            "203.0.113.30:5000",
+            "127.0.0.1",
+            "invalid_input",
+            "Loopback",
+        ),
+        (
+            "203.0.113.30:5000",
+            "not-an-ip",
+            "invalid_input",
+            "Invalid IP",
+        ),
+    ] {
+        let (status, _headers, body) = send(
+            &server.router,
+            with_peer(
+                json_request(
+                    Method::POST,
+                    "/api/panel/security/bans",
+                    Some(&json!({"ip": target, "durationMinutes": 10, "reason": "test"})),
+                    Some(&session.cookie),
+                ),
+                peer,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "target {target}");
+        let payload = body_json(&body);
+        assert_eq!(payload["error"], json!(expected_code), "target {target}");
+        assert!(
+            payload["message"]
+                .as_str()
+                .is_some_and(|message| message.contains(expected_message_part)),
+            "unexpected message for {target}: {payload}"
+        );
+    }
+
+    let (status, _headers, body) = send(
+        &server.router,
+        json_request(
+            Method::POST,
+            "/api/panel/security/bans",
+            Some(&json!({
+                "ip": "198.51.100.40",
+                "durationMinutes": 30,
+                "reason": "  suspicious client  ",
+            })),
+            Some(&session.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let payload = body_json(&body);
+    let timed_entry = payload["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["ip"] == json!("198.51.100.40"))
+        .expect("timed manual ban");
+    assert_eq!(timed_entry["source"], json!("manual"));
+    assert_eq!(timed_entry["scope"], json!("all"));
+    assert_eq!(timed_entry["reason"], json!("suspicious client"));
+    assert_eq!(timed_entry["failureCount"], json!(0));
+    assert_eq!(timed_entry["permanent"], json!(false));
+    assert_eq!(
+        timed_entry["expiresAt"].as_u64().unwrap() - timed_entry["bannedAt"].as_u64().unwrap(),
+        1800
+    );
+
+    // Manual bans block even authenticated panel sessions from that IP.
+    let (status, _headers, body) = send(
+        &server.router,
+        with_peer(
+            request_builder(Method::GET, "/api/panel/status")
+                .header(COOKIE, session.cookie.clone())
+                .body(Body::empty())
+                .unwrap(),
+            "198.51.100.40:5000",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body_json(&body)["error"], "ip_banned");
+
+    let (status, _headers, body) = send(
+        &server.router,
+        json_request(
+            Method::POST,
+            "/api/panel/security/bans",
+            Some(&json!({"ip": "198.51.100.41"})),
+            Some(&session.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let payload = body_json(&body);
+    let permanent_entry = payload["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["ip"] == json!("198.51.100.41"))
+        .expect("permanent manual ban");
+    assert_eq!(permanent_entry["source"], json!("manual"));
+    assert_eq!(permanent_entry["scope"], json!("all"));
+    assert_eq!(permanent_entry["permanent"], json!(true));
+    assert!(permanent_entry["expiresAt"].is_null());
+    assert!(permanent_entry["remainingSecs"].is_null());
+
+    server
+        .plugin_manager
+        .api_keys()
+        .add_manual_ip_ban(
+            "198.51.100.50".parse().unwrap(),
+            Some(45),
+            Some("gateway manual".to_string()),
+            "gateway",
+        );
+    server
+        .plugin_manager
+        .api_keys()
+        .persist_ip_bans(&server.db)
+        .expect("persist gateway manual ban");
+    let (status, _headers, body) = send(
+        &server.router,
+        json_request(
+            Method::GET,
+            "/api/panel/security/bans",
+            None,
+            Some(&session.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let payload = body_json(&body);
+    let gateway_entry = payload["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["ip"] == json!("198.51.100.50"))
+        .expect("gateway manual entry");
+    assert_eq!(gateway_entry["source"], json!("manual"));
+    assert_eq!(gateway_entry["scope"], json!("gateway"));
+    assert_eq!(gateway_entry["reason"], json!("gateway manual"));
+
+    let events = ai_toolbox_lib::db::security_audit::list_recent_security_audit_events(
+        &server.db,
+        500,
+    )
+    .expect("audit events");
+    let manual_event = events
+        .iter()
+        .find(|event| {
+            event.event_type == "security.ip_manual_banned"
+                && event.target.as_deref() == Some("198.51.100.40")
+        })
+        .expect("manual ban audit");
+    assert_eq!(manual_event.actor.as_deref(), Some("admin"));
+    assert_eq!(manual_event.outcome, "success");
+    let detail = manual_event.detail_json.as_ref().expect("detail");
+    assert_eq!(detail["durationMinutes"], json!(30));
+    assert_eq!(detail["permanent"], json!(false));
+    assert_eq!(detail["reason"], json!("suspicious client"));
+
+    // Restart persistence: fresh instances restore active panel + gateway bans.
+    let reloaded_security =
+        crate::security::PanelSecurityState::new(server.db.clone(), false, false, false);
+    let reloaded_panel_bans = reloaded_security.list_panel_bans();
+    assert_eq!(
+        reloaded_security
+            .panel_login_brute_force_config()
+            .failure_threshold,
+        2
+    );
+    for expected_ip in ["203.0.113.20", "198.51.100.40", "198.51.100.41"] {
+        assert!(
+            reloaded_panel_bans
+                .iter()
+                .any(|entry| entry.ip == expected_ip),
+            "missing persisted panel ban for {expected_ip}: {reloaded_panel_bans:?}"
+        );
+    }
+    assert!(!reloaded_panel_bans
+        .iter()
+        .any(|entry| entry.ip == "198.51.100.78"));
+    let reloaded_gateway = ai_toolbox_lib::plugins::api_keys::ApiKeyRuntime::new();
+    reloaded_gateway
+        .load_ip_bans(&server.db)
+        .expect("load gateway bans");
+    assert_eq!(reloaded_gateway.get_ip_ban_policy().threshold, 2);
+    assert!(reloaded_gateway.list_ip_bans().iter().any(|entry| {
+        entry.ip == "198.51.100.50" && entry.source == "manual" && entry.scope == "gateway"
+    }));
+
+    // Single unban removes the matching panel ban and persists.
+    let (status, _headers, body) = send(
+        &server.router,
+        json_request(
+            Method::DELETE,
+            "/api/panel/security/bans",
+            Some(&json!({"ip": "198.51.100.40", "source": "manual"})),
+            Some(&session.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let payload = body_json(&body);
+    assert_eq!(payload["removed"], json!(1));
+    assert!(!payload["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|entry| entry["ip"] == json!("198.51.100.40")));
+    let after_single_unban =
+        crate::security::PanelSecurityState::new(server.db.clone(), false, false, false);
+    assert!(!after_single_unban
+        .list_panel_bans()
+        .iter()
+        .any(|entry| entry.ip == "198.51.100.40"));
+
+    // Single unban removes a gateway ban (manual source covers both scopes).
+    let (status, _headers, body) = send(
+        &server.router,
+        json_request(
+            Method::DELETE,
+            "/api/panel/security/bans",
+            Some(&json!({"ip": "198.51.100.50", "source": "manual"})),
+            Some(&session.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body_json(&body)["removed"], json!(1));
+    let reloaded_after_gateway_unban = ai_toolbox_lib::plugins::api_keys::ApiKeyRuntime::new();
+    reloaded_after_gateway_unban
+        .load_ip_bans(&server.db)
+        .expect("reload gateway bans");
+    assert!(reloaded_after_gateway_unban.list_ip_bans().is_empty());
+
+    // Clear all removes panel + gateway bans together.
+    server
+        .plugin_manager
+        .api_keys()
+        .add_manual_ip_ban(
+            "198.51.100.51".parse().unwrap(),
+            None,
+            Some("gw clear".to_string()),
+            "gateway",
+        );
+    server
+        .plugin_manager
+        .api_keys()
+        .persist_ip_bans(&server.db)
+        .expect("persist gateway clear seed");
+    let (status, _headers, body) = send(
+        &server.router,
+        json_request(
+            Method::DELETE,
+            "/api/panel/security/bans",
+            Some(&json!({"all": true})),
+            Some(&session.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let payload = body_json(&body);
+    assert_eq!(payload["removed"], json!(3));
+    assert_eq!(payload["items"], json!([]));
+    let cleared =
+        crate::security::PanelSecurityState::new(server.db.clone(), false, false, false);
+    assert!(cleared.list_panel_bans().is_empty());
+    let cleared_gateway = ai_toolbox_lib::plugins::api_keys::ApiKeyRuntime::new();
+    cleared_gateway
+        .load_ip_bans(&server.db)
+        .expect("load cleared gateway bans");
+    assert!(cleared_gateway.list_ip_bans().is_empty());
+
+    let events = ai_toolbox_lib::db::security_audit::list_recent_security_audit_events(
+        &server.db,
+        500,
+    )
+    .expect("audit events");
+    assert!(events.iter().any(|event| {
+        event.event_type == "security.ip_ban_removed"
+            && event.target.as_deref() == Some("198.51.100.40")
+    }));
+    assert!(events.iter().any(|event| {
+        event.event_type == "security.ip_ban_removed"
+            && event.target.as_deref() == Some("198.51.100.50")
+    }));
+    assert!(events.iter().any(|event| {
+        event.event_type == "security.ip_ban_removed"
+            && event.target.as_deref() == Some("all")
+            && event
+                .detail_json
+                .as_ref()
+                .and_then(|detail| detail["count"].as_u64())
+                == Some(3)
+    }));
+}
+
+#[tokio::test]
+async fn panel_security_ip_ban_disable_env_bypasses_blocking() {
+    let server = TestServer::start(TestServerOptions {
+        ip_ban_disabled_by_env: true,
+        ..Default::default()
+    })
+    .await;
+    let session = setup_panel(&server).await;
+
+    let (status, _headers, body) = send(
+        &server.router,
+        json_request(
+            Method::GET,
+            "/api/panel/security/bans",
+            None,
+            Some(&session.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let payload = body_json(&body);
+    assert_eq!(payload["disabledByEnv"], json!(true));
+    assert_eq!(payload["items"], json!([]));
+
+    let (status, _headers, _body) = send(
+        &server.router,
+        json_request(
+            Method::POST,
+            "/api/panel/security/bans",
+            Some(&json!({
+                "ip": "198.51.100.60",
+                "durationMinutes": 60,
+                "reason": "env disabled test",
+            })),
+            Some(&session.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Bans remain listed but no longer block panel or gateway traffic.
+    let (status, _headers, _body) = send(
+        &server.router,
+        with_peer(
+            request_builder(Method::GET, "/api/panel/status")
+                .body(Body::empty())
+                .unwrap(),
+            "198.51.100.60:5000",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(server
+        .state
+        .security
+        .check_panel_ban("198.51.100.60".parse().unwrap())
+        .is_none());
+    assert!(server
+        .state
+        .security
+        .check_gateway_ban("198.51.100.60".parse().unwrap())
+        .is_none());
+
+    // Automatic login bans are not recorded while ban blocking is disabled.
+    let (status, _headers, _body) = send(
+        &server.router,
+        json_request(
+            Method::PUT,
+            "/api/panel/security/bans/panel-policy",
+            Some(&json!({
+                "enabled": true,
+                "progressiveEnabled": true,
+                "exemptLoopback": true,
+                "failureThreshold": 2,
+                "baseBanMinutes": 5,
+                "banScope": "panel",
+            })),
+            Some(&session.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let peer = "203.0.113.90:5000";
+    for _ in 0..3 {
+        let (status, _headers, _body) = send(
+            &server.router,
+            with_peer(
+                json_request(
+                    Method::POST,
+                    "/api/panel/login",
+                    Some(&json!({"username": "admin", "password": "wrong-password"})),
+                    None,
+                ),
+                peer,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    let (status, _headers, _body) = send(
+        &server.router,
+        with_peer(
+            json_request(
+                Method::POST,
+                "/api/panel/login",
+                Some(&json!({"username": "admin", "password": "Passw0rd!"})),
+                None,
+            ),
+            peer,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _headers, body) = send(
+        &server.router,
+        json_request(
+            Method::GET,
+            "/api/panel/security/bans",
+            None,
+            Some(&session.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let payload = body_json(&body);
+    assert!(!payload["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|entry| entry["ip"] == json!("203.0.113.90")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gateway_proxy_preauth_ban_expired_key_and_dynamic_body_limit() {
+    let _lock = GLOBAL_STATE_LOCK.lock().await;
+    let _guard = GlobalGatewayStateGuard;
+    let server = TestServer::start(TestServerOptions::default()).await;
+    let session = setup_panel(&server).await;
+    set_internal_peer_secret(TEST_INTERNAL_PEER_SECRET.to_string());
+
+    let mut persisted = gateway_settings::load_settings_from_sqlite_state(&server.db).unwrap();
+    persisted.listen_host = "127.0.0.1".to_string();
+    persisted.listen_port = 45678;
+    gateway_settings::save_settings_to_sqlite_state(&server.db, persisted.clone()).unwrap();
+    let start_status = {
+        let gateway_state = server.app.state::<ProxyGatewayState>();
+        let mut manager = gateway_state.manager.lock().unwrap();
+        manager.set_server_listen_override("127.0.0.1", 0).unwrap();
+        manager
+            .start_with_context_and_app(
+                persisted.clone(),
+                server.db.clone(),
+                ProxyGatewayPaths::new(server.data_dir.clone()),
+                server.app.clone(),
+            )
+            .expect("start gateway with server override")
+    };
+    assert!(start_status.running);
+    set_server_fail_closed(true);
+
+    // Lower the gateway brute-force threshold through the panel API.
+    let (status, _headers, body) = send(
+        &server.router,
+        json_request(
+            Method::PUT,
+            "/api/panel/security/bans/gateway-policy",
+            Some(&json!({
+                "enabled": true,
+                "threshold": 2,
+                "windowSecs": 60,
+                "banMinutes": 1,
+                "exemptLoopback": true,
+            })),
+            Some(&session.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body_json(&body)["gatewayApi"]["threshold"], json!(2));
+
+    // An expired key is rejected with api_key_expired and never counted.
+    let (_expired_record, expired_secret) = ai_toolbox_lib::plugins::api_keys::store::create_api_key(
+        &server.db,
+        ai_toolbox_lib::plugins::api_keys::types::CreatePluginApiKeyInput {
+            name: "expired key".to_string(),
+            expires_at: Some("2020-01-01T00:00:00Z".to_string()),
+            enabled: Some(true),
+            ..Default::default()
+        },
+    )
+    .expect("create expired key");
+    server
+        .plugin_manager
+        .api_keys()
+        .refresh(&server.db)
+        .expect("refresh plugin API keys");
+
+    let request_body = r#"{"model":"m","messages":[]}"#;
+    let expired_header = format!("Bearer {expired_secret}");
+    let (status, _headers, body) = send(
+        &server.router,
+        with_peer(
+            gateway_messages_request(Some(&expired_header), request_body),
+            "203.0.113.10:5000",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body_json(&body)["error"], "api_key_expired");
+    assert!(server.plugin_manager.api_keys().list_ip_bans().is_empty());
+
+    // Invalid attempts beyond threshold=2 trigger a gateway ban; the expired
+    // key above must not contribute a failure to this count.
+    for attempt in 0..3 {
+        let (status, _headers, body) = send(
+            &server.router,
+            with_peer(
+                gateway_messages_request(
+                    Some("Bearer sk-atb-not-a-real-key"),
+                    request_body,
+                ),
+                "203.0.113.10:5000",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "attempt {attempt}");
+        assert_eq!(body_json(&body)["error"], "invalid_api_key");
+        let bans = server.plugin_manager.api_keys().list_ip_bans();
+        if attempt < 2 {
+            assert!(bans.is_empty(), "attempt {attempt} must not ban yet");
+        } else {
+            assert_eq!(bans.len(), 1, "third invalid attempt triggers ban");
+        }
+    }
+    let bans = server.plugin_manager.api_keys().list_ip_bans();
+    assert_eq!(bans.len(), 1);
+    assert_eq!(bans[0].ip, "203.0.113.10");
+    assert_eq!(bans[0].source.as_str(), "gateway_api_key");
+    assert_eq!(bans[0].scope.as_str(), "gateway");
+    assert_eq!(bans[0].failure_count, 3);
+
+    // Subsequent requests hit the pre-auth ban check and answer 429 without
+    // reading the body or forwarding to the internal gateway.
+    let (status, headers, body) = send(
+        &server.router,
+        with_peer(
+            gateway_messages_request(Some("Bearer sk-atb-not-a-real-key"), request_body),
+            "203.0.113.10:5000",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(headers.contains_key("retry-after"));
+    let payload = body_json(&body);
+    assert_eq!(payload["error"], "ip_temporarily_banned");
+    assert_eq!(payload["source"], "gateway_api_key");
+    assert_eq!(payload["scope"], "gateway");
+    assert!(payload["retry_after_secs"]
+        .as_u64()
+        .is_some_and(|secs| secs > 0 && secs <= 60));
+
+    let events = ai_toolbox_lib::db::security_audit::list_recent_security_audit_events(
+        &server.db,
+        200,
+    )
+    .expect("audit events");
+    let ban_event = events
+        .iter()
+        .find(|event| event.event_type == "security.ip_brute_force_banned")
+        .expect("brute force ban audit");
+    assert_eq!(ban_event.client_ip.as_deref(), Some("203.0.113.10"));
+    assert_eq!(ban_event.outcome, "blocked");
+    let detail = ban_event.detail_json.as_ref().expect("detail");
+    assert_eq!(detail["failureCount"], json!(3));
+    assert_eq!(detail["banSecs"], json!(60));
+    assert_eq!(detail["windowSecs"], json!(60));
+
+    // Ban + policy were persisted to SQLite for restart recovery.
+    let reloaded_gateway = ai_toolbox_lib::plugins::api_keys::ApiKeyRuntime::new();
+    reloaded_gateway
+        .load_ip_bans(&server.db)
+        .expect("load gateway bans");
+    assert_eq!(reloaded_gateway.get_ip_ban_policy().threshold, 2);
+    assert!(reloaded_gateway.list_ip_bans().iter().any(|entry| {
+        entry.ip == "203.0.113.10" && entry.source == "gateway_api_key"
+    }));
+
+    // A panel manual ban (scope all) blocks gateway traffic in pre-auth.
+    let (status, _headers, _body) = send(
+        &server.router,
+        json_request(
+            Method::POST,
+            "/api/panel/security/bans",
+            Some(&json!({
+                "ip": "203.0.113.60",
+                "durationMinutes": 30,
+                "reason": "gateway block",
+            })),
+            Some(&session.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, headers, body) = send(
+        &server.router,
+        with_peer(
+            gateway_messages_request(None, request_body),
+            "203.0.113.60:5000",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(headers.contains_key("retry-after"));
+    let payload = body_json(&body);
+    assert_eq!(payload["error"], "ip_temporarily_banned");
+    assert_eq!(payload["source"], "manual");
+    assert_eq!(payload["scope"], "all");
+
+    // Automatic panel_login bans with banScope=all also block gateway traffic.
+    let (status, _headers, _body) = send(
+        &server.router,
+        json_request(
+            Method::PUT,
+            "/api/panel/security/bans/panel-policy",
+            Some(&json!({
+                "enabled": true,
+                "progressiveEnabled": true,
+                "exemptLoopback": true,
+                "failureThreshold": 2,
+                "baseBanMinutes": 5,
+                "banScope": "all",
+            })),
+            Some(&session.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let all_scope_peer = "203.0.113.70:5000";
+    for _ in 0..2 {
+        let (status, _headers, _body) = send(
+            &server.router,
+            with_peer(
+                json_request(
+                    Method::POST,
+                    "/api/panel/login",
+                    Some(&json!({"username": "admin", "password": "wrong-password"})),
+                    None,
+                ),
+                all_scope_peer,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    let (status, headers, body) = send(
+        &server.router,
+        with_peer(
+            gateway_messages_request(None, request_body),
+            all_scope_peer,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(headers.contains_key("retry-after"));
+    let payload = body_json(&body);
+    assert_eq!(payload["error"], "ip_temporarily_banned");
+    assert_eq!(payload["source"], "panel_login");
+    assert_eq!(payload["scope"], "all");
+
+    // Hot update of max_request_body_mb applies to the proxy body buffer.
+    let runtime_port = start_status.listen_port.expect("gateway listen port");
+    {
+        let gateway_state = server.app.state::<ProxyGatewayState>();
+        let mut manager = gateway_state.manager.lock().unwrap();
+        let mut updated = persisted.clone();
+        updated.listen_host = start_status.listen_host.clone();
+        updated.listen_port = runtime_port;
+        updated.max_request_body_mb = 1;
+        manager
+            .update_runtime_settings(updated)
+            .expect("update runtime body limit");
+    }
+    assert_eq!(
+        server
+            .app
+            .state::<ProxyGatewayState>()
+            .effective_max_request_body_bytes(),
+        1024 * 1024
+    );
+    let oversized = vec![b'a'; 1024 * 1024 + 1024];
+    let request = request_builder(Method::POST, "/anthropic/v1/messages")
+        .header(CONTENT_TYPE, "application/json")
+        .header(CONTENT_LENGTH, oversized.len().to_string())
+        .body(Body::from(oversized))
+        .unwrap();
+    let (status, _headers, body) =
+        send(&server.router, with_peer(request, "127.0.0.1:5000")).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(body_json(&body)["code"], "payload_too_large");
+
+    server.stop_gateway();
 }

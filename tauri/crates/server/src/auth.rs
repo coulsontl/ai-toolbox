@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ai_toolbox_lib::db::helpers::{db_get, db_put};
@@ -24,6 +24,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::config::AdminSeed;
+use crate::security::PanelSecurityState;
 use crate::trusted_proxies::normalize_ip;
 
 pub const PANEL_COOKIE_NAME: &str = "ai-toolbox-panel";
@@ -41,7 +42,6 @@ const REFRESH_SETTINGS_ID: &str = "panel_refresh_tokens";
 const BCRYPT_COST: u32 = 10;
 const MAX_USERNAME_CHARS: usize = 64;
 const MIN_PASSWORD_CHARS: usize = 8;
-const MAX_LOCKOUT_ENTRIES: usize = 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AuthTiming {
@@ -93,17 +93,9 @@ struct AccessRecord {
     expires_at: u64,
 }
 
-#[derive(Debug, Default, Clone)]
-struct LockoutRecord {
-    failures: u32,
-    locked_until: Option<u64>,
-    last_failure_at: u64,
-}
-
 #[derive(Default)]
 struct AuthInner {
     access_tokens: HashMap<String, AccessRecord>,
-    lockouts: HashMap<IpAddr, LockoutRecord>,
 }
 
 #[derive(Debug, Clone)]
@@ -163,19 +155,49 @@ pub enum ChangePasswordOutcome {
 pub struct AuthState {
     db: SqliteDbState,
     timing: AuthTiming,
+    security: Arc<PanelSecurityState>,
     inner: Mutex<AuthInner>,
 }
 
 impl AuthState {
     pub fn new(db: SqliteDbState) -> Self {
-        Self::with_timing(db, AuthTiming::default())
+        Self::with_internal_security(db, AuthTiming::default())
     }
 
     pub fn with_timing(db: SqliteDbState, timing: AuthTiming) -> Self {
+        Self::with_internal_security(db, timing)
+    }
+
+    fn with_internal_security(db: SqliteDbState, timing: AuthTiming) -> Self {
+        let security = Arc::new(PanelSecurityState::new(db.clone(), false, false, false));
+        Self::with_security(db, timing, security)
+    }
+
+    /// Shared-security constructor used by the server bootstrap/tests so login
+    /// lockouts and persisted panel bans live in the same state.
+    pub fn with_security(
+        db: SqliteDbState,
+        timing: AuthTiming,
+        security: Arc<PanelSecurityState>,
+    ) -> Self {
         Self {
             db,
             timing,
+            security,
             inner: Mutex::new(AuthInner::default()),
+        }
+    }
+
+    fn lockout_timing_override(&self) -> Option<(u32, u64)> {
+        if self.timing.lockout_threshold != LOCKOUT_THRESHOLD
+            || self.timing.lockout_duration_secs != LOCKOUT_DURATION_SECS
+        {
+            Some((
+                self.timing.lockout_threshold,
+                self.timing.lockout_duration_secs,
+            ))
+        } else {
+            None
         }
     }
 
@@ -369,7 +391,7 @@ impl AuthState {
         now: u64,
     ) -> Result<LoginOutcome, String> {
         let ip = normalize_ip(client_ip);
-        if let Some(retry_after_secs) = self.lockout_retry_after(ip, now) {
+        if let Some(retry_after_secs) = self.security.panel_login_retry_after(ip, now) {
             return Ok(LoginOutcome::Locked { retry_after_secs });
         }
         let Some(admin) = self.load_admin_record()? else {
@@ -389,22 +411,10 @@ impl AuthState {
             self.record_login_failure(ip, now);
             return Ok(LoginOutcome::InvalidCredentials);
         }
+        self.security.record_panel_login_success(ip);
         let mut inner = self.lock_inner();
-        inner.lockouts.remove(&ip);
         let session = self.issue_session_locked(&mut inner, &admin.username, now)?;
         Ok(LoginOutcome::Issued(session))
-    }
-
-    fn lockout_retry_after(&self, ip: IpAddr, now: u64) -> Option<u64> {
-        let mut inner = self.lock_inner();
-        let entry = inner.lockouts.get(&ip)?;
-        let locked_until = entry.locked_until?;
-        if now < locked_until {
-            Some((locked_until - now).max(1))
-        } else {
-            inner.lockouts.remove(&ip);
-            None
-        }
     }
 
     /// Remaining lockout seconds for an address that is currently locked,
@@ -412,25 +422,16 @@ impl AuthState {
     /// `panel.change_password` audit events when the failure threshold is
     /// crossed.
     pub fn active_lockout_retry_after(&self, client_ip: IpAddr) -> Option<u64> {
-        self.lockout_retry_after(normalize_ip(client_ip), now_unix_secs())
+        self.security
+            .panel_login_retry_after(normalize_ip(client_ip), now_unix_secs())
     }
 
     fn record_login_failure(&self, ip: IpAddr, now: u64) {
-        let mut inner = self.lock_inner();
-        let threshold = self.timing.lockout_threshold.max(1);
-        let duration = self.timing.lockout_duration_secs;
-        let entry = inner.lockouts.entry(ip).or_default();
-        if entry.locked_until.is_some_and(|until| until <= now) {
-            *entry = LockoutRecord::default();
-        }
-        entry.failures = entry.failures.saturating_add(1);
-        entry.last_failure_at = now;
-        if entry.failures >= threshold {
-            entry.locked_until = Some(now.saturating_add(duration));
-        }
-        if inner.lockouts.len() > MAX_LOCKOUT_ENTRIES {
-            prune_lockouts(&mut inner.lockouts, now, duration, MAX_LOCKOUT_ENTRIES);
-        }
+        let _ = self.security.record_panel_login_failure(
+            ip,
+            now,
+            self.lockout_timing_override(),
+        );
     }
 
     #[cfg(test)]
@@ -440,7 +441,7 @@ impl AuthState {
 
     #[cfg(test)]
     pub(crate) fn lockout_entry_count(&self) -> usize {
-        self.lock_inner().lockouts.len()
+        self.security.panel_login_tracker_count()
     }
 
     fn issue_session_locked(
@@ -600,7 +601,7 @@ impl AuthState {
         now: u64,
     ) -> Result<ChangePasswordOutcome, String> {
         let ip = normalize_ip(client_ip);
-        if let Some(retry_after_secs) = self.lockout_retry_after(ip, now) {
+        if let Some(retry_after_secs) = self.security.panel_login_retry_after(ip, now) {
             return Ok(ChangePasswordOutcome::Locked { retry_after_secs });
         }
         let Some(admin) = self.load_admin_record()? else {
@@ -635,8 +636,8 @@ impl AuthState {
         };
         self.save_admin_record(&updated)?;
         // Keep the caller's session chain and revoke every other chain.
+        self.security.record_panel_login_success(ip);
         let mut inner = self.lock_inner();
-        inner.lockouts.remove(&ip);
         let records = self.load_refresh_records()?;
         let retained: Vec<RefreshTokenRecord> = records
             .into_iter()
@@ -736,40 +737,6 @@ fn dummy_password_hash() -> &'static str {
             bcrypt::hash("ai-toolbox-dummy-password", BCRYPT_COST).unwrap_or_default()
         })
         .as_str()
-}
-
-/// Keep the in-memory lockout table bounded: drop expired records first, then
-/// evict the oldest unlocked entries when the table is still over capacity.
-fn prune_lockouts(
-    lockouts: &mut HashMap<IpAddr, LockoutRecord>,
-    now: u64,
-    lockout_duration_secs: u64,
-    max_entries: usize,
-) {
-    lockouts.retain(|_, record| {
-        record
-            .locked_until
-            .is_some_and(|until| until > now)
-            || now.saturating_sub(record.last_failure_at) < lockout_duration_secs
-    });
-    if lockouts.len() <= max_entries {
-        return;
-    }
-    let mut candidates: Vec<(IpAddr, u64, bool)> = lockouts
-        .iter()
-        .map(|(ip, record)| {
-            (
-                *ip,
-                record.last_failure_at,
-                record.locked_until.is_some_and(|until| until > now),
-            )
-        })
-        .collect();
-    candidates.sort_by_key(|(_, last_failure_at, locked)| (*locked, *last_failure_at));
-    let excess = lockouts.len().saturating_sub(max_entries);
-    for (ip, _, _) in candidates.into_iter().take(excess) {
-        lockouts.remove(&ip);
-    }
 }
 
 fn random_token_hex(num_bytes: usize) -> Result<String, String> {

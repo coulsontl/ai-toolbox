@@ -873,6 +873,11 @@ pub(super) fn should_skip_observability(method: &str, request_path: &str) -> boo
     if method == "GET" && request_path == "/health" {
         return true;
     }
+    // Classic OpenAI billing endpoints are API-key self-service queries, not
+    // model traffic: they must not create request rows or live entries.
+    if super::routes::match_billing_route(request_path).is_some() {
+        return true;
+    }
     // The internal Bun host notification route is local plumbing, never model
     // traffic, regardless of the method it was probed with.
     if request_path == "/v1/magpie/notify" {
@@ -2007,6 +2012,25 @@ mod tests {
                 should_skip_observability(method, "/v1/magpie/notify"),
                 "{method} /v1/magpie/notify must not create a request row"
             );
+        }
+    }
+
+    #[test]
+    fn skips_billing_route_observability() {
+        for method in ["GET", "HEAD", "POST"] {
+            for path in [
+                "/v1/dashboard/billing/subscription",
+                "/v1/dashboard/billing/usage",
+                "/dashboard/billing/subscription",
+                "/dashboard/billing/usage",
+                "/plugin/model-router/v1/dashboard/billing/subscription",
+                "/plugin/model-router/v1/dashboard/billing/usage",
+            ] {
+                assert!(
+                    should_skip_observability(method, path),
+                    "{method} {path} must not create a request row"
+                );
+            }
         }
     }
 

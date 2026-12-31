@@ -6569,6 +6569,146 @@ fn root_compat_routes_models_inference_and_attributes_api_keys() {
 }
 
 #[test]
+fn router_and_root_compat_catalogs_and_inference_respect_api_key_model_allowlist() {
+    let (_dir, db, context) = setup(vec![provider_row("channel-a")]);
+    install_route(
+        &db,
+        "smart-allowed",
+        "failover",
+        vec![target("channel-a", 100, 0)],
+    );
+    install_route(
+        &db,
+        "smart-blocked",
+        "failover",
+        vec![target("channel-a", 100, 0)],
+    );
+    let (record, secret) = create_api_key(
+        &db,
+        CreatePluginApiKeyInput {
+            name: "model allowlist key".to_string(),
+            allowed_channel_ids: Some(vec!["channel-a".to_string()]),
+            allowed_models: Some(vec!["smart-allowed".to_string()]),
+            ..CreatePluginApiKeyInput::default()
+        },
+    )
+    .expect("create model allowlist key");
+    enable_plugin_api_key_auth(&db, &context);
+    enable_root_compat(&db, &context);
+    let seen = Arc::new(AtomicUsize::new(0));
+    let seen_counter = seen.clone();
+    let _guard = install_test_sender(
+        move |provider_id, upstream_model_id, _protocol, _base_url| {
+            seen_counter.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move { Ok(ok_response(&provider_id, &upstream_model_id)) })
+        },
+    );
+
+    for path in ["/plugin/model-router/v1/models", "/v1/models"] {
+        let response = send_root_request_with_options(
+            &context,
+            &with_api_key(debug_request("GET", path, b""), &secret),
+            &GatewayRequestOptions::default(),
+        );
+        assert_eq!(response.status_code, 200, "{path}");
+        let payload: Value = serde_json::from_slice(&response.body).expect("json body");
+        let ids: Vec<&str> = payload["data"]
+            .as_array()
+            .expect("data array")
+            .iter()
+            .filter_map(|item| item["id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["smart-allowed"], "{path}");
+    }
+    for path in [
+        "/plugin/model-router/v1beta/models",
+        "/v1beta/models",
+    ] {
+        let response = send_root_request_with_options(
+            &context,
+            &with_api_key(debug_request("GET", path, b""), &secret),
+            &GatewayRequestOptions::default(),
+        );
+        assert_eq!(response.status_code, 200, "{path}");
+        let payload: Value = serde_json::from_slice(&response.body).expect("json body");
+        let names: Vec<&str> = payload["models"]
+            .as_array()
+            .expect("models array")
+            .iter()
+            .filter_map(|item| item["name"].as_str())
+            .collect();
+        assert_eq!(names, vec!["models/smart-allowed"], "{path}");
+    }
+
+    for path in [
+        "/v1/chat/completions",
+        "/plugin/model-router/v1/chat/completions",
+    ] {
+        let body = chat_body(json!({
+            "model": "smart-blocked",
+            "messages": [{"role": "user", "content": "hi"}],
+        }));
+        let response = send_root_request_with_options(
+            &context,
+            &with_api_key(debug_request("POST", path, &body), &secret),
+            &GatewayRequestOptions::default(),
+        );
+        assert_eq!(
+            response.status_code,
+            403,
+            "{path}: {:?}",
+            String::from_utf8_lossy(&response.body)
+        );
+        assert_eq!(
+            response.error_category.as_deref(),
+            Some("api_key_model_forbidden"),
+            "{path}"
+        );
+        assert_eq!(
+            response.auth_outcome.as_deref(),
+            Some("rejected_model"),
+            "{path}"
+        );
+        assert!(response.api_key_id.is_none(), "{path}");
+        assert_eq!(
+            response.requested_model.as_deref(),
+            Some("smart-blocked"),
+            "{path}"
+        );
+        let payload: Value = serde_json::from_slice(&response.body).expect("json body");
+        assert_eq!(payload["error"], "api_key_model_forbidden", "{path}");
+        assert_eq!(
+            payload["message"],
+            "This API key is not allowed to use this model.",
+            "{path}"
+        );
+    }
+    assert_eq!(
+        seen.load(Ordering::SeqCst),
+        0,
+        "forbidden models must never reach the upstream"
+    );
+
+    let allowed_body = chat_body(json!({
+        "model": "smart-allowed",
+        "messages": [{"role": "user", "content": "hi"}],
+    }));
+    let allowed = send_root_request_with_options(
+        &context,
+        &with_api_key(debug_request("POST", "/v1/chat/completions", &allowed_body), &secret),
+        &GatewayRequestOptions::default(),
+    );
+    assert_eq!(
+        allowed.status_code,
+        200,
+        "{:?}",
+        String::from_utf8_lossy(&allowed.body)
+    );
+    assert_eq!(allowed.api_key_id.as_deref(), Some(record.id.as_str()));
+    assert_eq!(seen.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn root_compat_serves_gemini_catalog_generate_and_count_tokens() {
     let mut anthropic_row = provider_row("channel-anthropic");
     anthropic_row.npm = "@ai-sdk/anthropic".to_string();

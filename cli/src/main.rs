@@ -10,7 +10,8 @@ use args::{
     ModelCommand,
     PersonaAppendPosition, PersonaCommand, PersonaCreateFields, PersonaImportFields, PersonaMode,
     PersonaScopeMode, PersonaSettingsFields, PersonaTargetKind, PersonaUpdateFields,
-    PluginApiKeysCommand, PluginCheckinCommand, PluginCommand, PluginPagePolicyCommand,
+    PluginApiKeyIpBansCommand, PluginApiKeysCommand, PluginCheckinCommand, PluginCommand,
+    PluginPagePolicyCommand,
     PluginRateLimitCommand, PluginSearchCommand, PluginSearchConfigFields, PluginSettingsFields,
     PluginTaskCaptchaCommand, PluginTaskCaptchaServiceCommand, PluginTaskNotifyCommand,
     PluginTaskScriptsCommand, PluginTasksCommand, PricingCommand, PrivacyCommand, PromptCommand,
@@ -371,10 +372,13 @@ fn validate_plugin_command(command: &PluginCommand) -> Result<(), Failure> {
                 channel_scope,
                 tools,
                 tool_scope,
+                expires_at,
+                allowed_models,
                 window_mode,
                 ..
             } => {
                 validate_api_key_scope_flags(*channel_scope, channels, *tool_scope, tools, true)?;
+                validate_api_key_access_flags(expires_at.as_deref(), allowed_models)?;
                 validate_api_key_window_mode(window_mode.as_deref())?;
             }
             PluginApiKeysCommand::Update {
@@ -382,16 +386,31 @@ fn validate_plugin_command(command: &PluginCommand) -> Result<(), Failure> {
                 channel_scope,
                 tools,
                 tool_scope,
+                expires_at,
+                allowed_models,
                 window_mode,
                 ..
             } => {
                 validate_api_key_scope_flags(*channel_scope, channels, *tool_scope, tools, false)?;
+                validate_api_key_access_flags(expires_at.as_deref(), allowed_models)?;
                 validate_api_key_window_mode(window_mode.as_deref())?;
             }
             PluginApiKeysCommand::LimitStatus { id }
             | PluginApiKeysCommand::ResetRateLimit { id } => {
                 require_non_empty(id, "API key id")?;
             }
+            PluginApiKeysCommand::IpBans { command } => match command {
+                PluginApiKeyIpBansCommand::Policy { json_body, .. } => {
+                    if let Some(json_body) = json_body {
+                        require_non_empty(json_body, "--json-body")?;
+                    }
+                }
+                PluginApiKeyIpBansCommand::Ban { ip, .. }
+                | PluginApiKeyIpBansCommand::Unban { ip, .. } => {
+                    require_non_empty(ip, "IP address")?;
+                }
+                PluginApiKeyIpBansCommand::List | PluginApiKeyIpBansCommand::Clear { .. } => {}
+            },
             _ => {}
         },
         PluginCommand::Tasks { command } => validate_plugin_tasks_command(command)?,
@@ -511,6 +530,25 @@ fn validate_api_key_scope_flags(
         return Err(Failure::Usage(
             "--tool cannot be combined with --tool-scope all or none".to_string(),
         ));
+    }
+    Ok(())
+}
+
+/// Validates the API-key expiration and model allowlist flags locally.
+fn validate_api_key_access_flags(
+    expires_at: Option<&str>,
+    allowed_models: &[String],
+) -> Result<(), Failure> {
+    if let Some(expires_at) = expires_at {
+        if expires_at.trim().is_empty() {
+            return Err(Failure::Usage(
+                "--expires-at must not be empty; use --clear-expires-at to remove an expiration"
+                    .to_string(),
+            ));
+        }
+    }
+    for model in allowed_models {
+        require_non_empty(model, "allowed model")?;
     }
     Ok(())
 }
@@ -3242,6 +3280,8 @@ fn run_plugin_api_keys(
             disabled,
             max_total_cost_usd,
             max_total_requests,
+            expires_at,
+            allowed_models,
             window_mode,
             rpm,
             rph,
@@ -3263,7 +3303,13 @@ fn run_plugin_api_keys(
                 queue_size: *queue_size,
                 queue_timeout_ms: *queue_timeout_ms,
             };
-            let body = api_key_create_body(
+            let access = ApiKeyAccessArgs {
+                expires_at: expires_at.as_deref(),
+                allowed_models,
+                clear_expires_at: false,
+                clear_allowed_models: false,
+            };
+            let body = api_key_create_body_with_access(
                 name,
                 remark.as_deref(),
                 *channel_scope,
@@ -3273,6 +3319,7 @@ fn run_plugin_api_keys(
                 allow_ips,
                 *disabled,
                 &limits,
+                &access,
             );
             let response = client
                 .request(Method::Post, "/v1/plugins/api-keys", Some(&body))?
@@ -3295,6 +3342,10 @@ fn run_plugin_api_keys(
             clear_max_total_cost_usd,
             max_total_requests,
             clear_max_total_requests,
+            expires_at,
+            clear_expires_at,
+            allowed_models,
+            clear_allowed_models,
             window_mode,
             rpm,
             rph,
@@ -3317,7 +3368,13 @@ fn run_plugin_api_keys(
                 queue_size: *queue_size,
                 queue_timeout_ms: *queue_timeout_ms,
             };
-            let body = api_key_update_body(
+            let access = ApiKeyAccessArgs {
+                expires_at: expires_at.as_deref(),
+                allowed_models,
+                clear_expires_at: *clear_expires_at,
+                clear_allowed_models: *clear_allowed_models,
+            };
+            let body = api_key_update_body_with_access(
                 name.as_deref(),
                 remark.as_deref(),
                 *channel_scope,
@@ -3332,6 +3389,7 @@ fn run_plugin_api_keys(
                 *clear_max_total_cost_usd,
                 *clear_max_total_requests,
                 *clear_rate_limit,
+                &access,
             )?;
             Ok(client
                 .request(Method::Put, &api_key_path(id), Some(&body))?
@@ -3389,6 +3447,74 @@ fn run_plugin_api_keys(
                 Some(&json!({})),
             )?
             .body),
+        PluginApiKeysCommand::IpBans { command } => match command {
+            PluginApiKeyIpBansCommand::List => Ok(client
+                .request(Method::Get, "/v1/plugins/api-keys/ip-bans", None)?
+                .body),
+            PluginApiKeyIpBansCommand::Policy {
+                enabled,
+                threshold,
+                window_secs,
+                ban_minutes,
+                exempt_loopback,
+                json_body,
+                ..
+            } => {
+                let body = api_key_ip_ban_policy_body(
+                    *enabled,
+                    *threshold,
+                    *window_secs,
+                    *ban_minutes,
+                    *exempt_loopback,
+                    json_body.as_deref(),
+                )?;
+                Ok(client
+                    .request(
+                        Method::Put,
+                        "/v1/plugins/api-keys/ip-bans/policy",
+                        Some(&body),
+                    )?
+                    .body)
+            }
+            PluginApiKeyIpBansCommand::Ban {
+                ip,
+                duration_minutes,
+                permanent,
+                reason,
+                ..
+            } => {
+                let body = api_key_ip_ban_body(
+                    ip,
+                    *duration_minutes,
+                    *permanent,
+                    reason.as_deref(),
+                )?;
+                Ok(client
+                    .request(
+                        Method::Post,
+                        "/v1/plugins/api-keys/ip-bans",
+                        Some(&body),
+                    )?
+                    .body)
+            }
+            PluginApiKeyIpBansCommand::Unban { ip, .. } => {
+                let body = api_key_ip_ban_delete_body(ip)?;
+                Ok(client
+                    .request(
+                        Method::Delete,
+                        "/v1/plugins/api-keys/ip-bans",
+                        Some(&body),
+                    )?
+                    .body)
+            }
+            PluginApiKeyIpBansCommand::Clear { .. } => Ok(client
+                .request(
+                    Method::Delete,
+                    "/v1/plugins/api-keys/ip-bans",
+                    Some(&json!({ "all": true })),
+                )?
+                .body),
+        },
     }
 }
 
@@ -3411,6 +3537,38 @@ struct ApiKeyLimitArgs<'a> {
     queue_timeout_ms: Option<u64>,
 }
 
+/// Expiration and model allowlist flags shared by `create` and `update`.
+#[derive(Default)]
+struct ApiKeyAccessArgs<'a> {
+    expires_at: Option<&'a str>,
+    allowed_models: &'a [String],
+    clear_expires_at: bool,
+    clear_allowed_models: bool,
+}
+
+/// Maps the expiration and model allowlist flags onto `expiresAt` and
+/// `allowedModels`. Clear flags send `""` and `[]`, which the backend treats
+/// as "clear"; omitted flags send nothing so updates keep the stored values.
+fn apply_api_key_access_fields(body: &mut Map<String, Value>, access: &ApiKeyAccessArgs<'_>) {
+    if access.clear_expires_at {
+        body.insert("expiresAt".to_string(), json!(""));
+    } else if let Some(expires_at) = access.expires_at {
+        body.insert("expiresAt".to_string(), json!(expires_at.trim()));
+    }
+    if access.clear_allowed_models {
+        body.insert("allowedModels".to_string(), json!([]));
+    } else if !access.allowed_models.is_empty() {
+        let models: Vec<&str> = access
+            .allowed_models
+            .iter()
+            .map(|model| model.trim())
+            .filter(|model| !model.is_empty())
+            .collect();
+        body.insert("allowedModels".to_string(), json!(models));
+    }
+}
+
+#[cfg(test)]
 fn api_key_create_body(
     name: &str,
     remark: Option<&str>,
@@ -3421,6 +3579,33 @@ fn api_key_create_body(
     allow_ips: &[String],
     disabled: bool,
     limits: &ApiKeyLimitArgs<'_>,
+) -> Value {
+    api_key_create_body_with_access(
+        name,
+        remark,
+        channel_scope,
+        channels,
+        tool_scope,
+        tools,
+        allow_ips,
+        disabled,
+        limits,
+        &ApiKeyAccessArgs::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn api_key_create_body_with_access(
+    name: &str,
+    remark: Option<&str>,
+    channel_scope: Option<ApiKeyScope>,
+    channels: &[String],
+    tool_scope: Option<ApiKeyScope>,
+    tools: &[String],
+    allow_ips: &[String],
+    disabled: bool,
+    limits: &ApiKeyLimitArgs<'_>,
+    access: &ApiKeyAccessArgs<'_>,
 ) -> Value {
     let mut body = Map::new();
     body.insert("name".to_string(), json!(name));
@@ -3434,11 +3619,13 @@ fn api_key_create_body(
     }
     body.insert("enabled".to_string(), json!(!disabled));
     apply_api_key_limit_fields(&mut body, limits, false, false, false);
+    apply_api_key_access_fields(&mut body, access);
     Value::Object(body)
 }
 
 /// Builds the partial update body. No change flag is a local usage error
 /// (exit code 2) instead of an approval dialog followed by a server 400.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn api_key_update_body(
     name: Option<&str>,
@@ -3455,6 +3642,43 @@ fn api_key_update_body(
     clear_max_total_cost_usd: bool,
     clear_max_total_requests: bool,
     clear_rate_limit: bool,
+) -> Result<Value, Failure> {
+    api_key_update_body_with_access(
+        name,
+        remark,
+        channel_scope,
+        channels,
+        clear_channels,
+        tool_scope,
+        tools,
+        clear_tools,
+        allow_ips,
+        clear_ips,
+        limits,
+        clear_max_total_cost_usd,
+        clear_max_total_requests,
+        clear_rate_limit,
+        &ApiKeyAccessArgs::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn api_key_update_body_with_access(
+    name: Option<&str>,
+    remark: Option<&str>,
+    channel_scope: Option<ApiKeyScope>,
+    channels: &[String],
+    clear_channels: bool,
+    tool_scope: Option<ApiKeyScope>,
+    tools: &[String],
+    clear_tools: bool,
+    allow_ips: &[String],
+    clear_ips: bool,
+    limits: &ApiKeyLimitArgs<'_>,
+    clear_max_total_cost_usd: bool,
+    clear_max_total_requests: bool,
+    clear_rate_limit: bool,
+    access: &ApiKeyAccessArgs<'_>,
 ) -> Result<Value, Failure> {
     let mut body = Map::new();
     if let Some(name) = name {
@@ -3477,9 +3701,10 @@ fn api_key_update_body(
         clear_max_total_requests,
         clear_rate_limit,
     );
+    apply_api_key_access_fields(&mut body, access);
     if body.is_empty() {
         return Err(Failure::Usage(
-            "plugin api-keys update needs --name, --remark, --channel, --clear-channels, --channel-scope, --tool, --tool-scope, --clear-tools, --allow-ip, --clear-ips, --max-total-cost-usd, --clear-max-total-cost-usd, --max-total-requests, --clear-max-total-requests, --window-mode, --rpm, --rph, --rpd, --tpm, --max-concurrent, --queue-size, --queue-timeout-ms or --clear-rate-limit"
+            "plugin api-keys update needs --name, --remark, --channel, --clear-channels, --channel-scope, --tool, --tool-scope, --clear-tools, --allow-ip, --clear-ips, --max-total-cost-usd, --clear-max-total-cost-usd, --max-total-requests, --clear-max-total-requests, --expires-at, --clear-expires-at, --allowed-models, --clear-allowed-models, --window-mode, --rpm, --rph, --rpd, --tpm, --max-concurrent, --queue-size, --queue-timeout-ms or --clear-rate-limit"
                 .to_string(),
         ));
     }
@@ -3641,6 +3866,90 @@ fn api_key_network_body(
         body.insert("allowedIps".to_string(), json!(allow_ips));
     }
     Ok(Value::Object(body))
+}
+
+/// Reads a JSON object from inline JSON, a file path, or `-` for stdin.
+fn read_json_body_source(source: &str, flag: &str) -> Result<Value, Failure> {
+    let trimmed = source.trim();
+    if trimmed.starts_with('{') {
+        return parse_json_object(trimmed, flag);
+    }
+    read_json_object_source(source, flag)
+}
+
+/// Builds the `PUT /v1/plugins/api-keys/ip-bans/policy` body. Explicit flags
+/// and `--json-body` are mutually exclusive (also enforced by clap).
+fn api_key_ip_ban_policy_body(
+    enabled: Option<bool>,
+    threshold: Option<u32>,
+    window_secs: Option<u64>,
+    ban_minutes: Option<u64>,
+    exempt_loopback: Option<bool>,
+    json_body: Option<&str>,
+) -> Result<Value, Failure> {
+    if let Some(json_body) = json_body {
+        return read_json_body_source(json_body, "--json-body");
+    }
+    let mut body = Map::new();
+    if let Some(enabled) = enabled {
+        body.insert("enabled".to_string(), json!(enabled));
+    }
+    if let Some(threshold) = threshold {
+        body.insert("threshold".to_string(), json!(threshold));
+    }
+    if let Some(window_secs) = window_secs {
+        body.insert("windowSecs".to_string(), json!(window_secs));
+    }
+    if let Some(ban_minutes) = ban_minutes {
+        body.insert("banMinutes".to_string(), json!(ban_minutes));
+    }
+    if let Some(exempt_loopback) = exempt_loopback {
+        body.insert("exemptLoopback".to_string(), json!(exempt_loopback));
+    }
+    if body.is_empty() {
+        return Err(Failure::Usage(
+            "plugin api-keys ip-bans policy needs at least one policy flag or --json-body"
+                .to_string(),
+        ));
+    }
+    Ok(Value::Object(body))
+}
+
+/// Builds the `POST /v1/plugins/api-keys/ip-bans` body. Omitted duration
+/// defaults to 60 minutes; `--permanent` sends `durationMinutes: 0`.
+fn api_key_ip_ban_body(
+    ip: &str,
+    duration_minutes: Option<u64>,
+    permanent: bool,
+    reason: Option<&str>,
+) -> Result<Value, Failure> {
+    let ip = require_non_empty(ip, "IP address")?;
+    if permanent && duration_minutes.is_some() {
+        return Err(Failure::Usage(
+            "--permanent and --duration-minutes cannot be used together".to_string(),
+        ));
+    }
+    let duration = if permanent {
+        0
+    } else {
+        duration_minutes.unwrap_or(60)
+    };
+    let mut body = Map::new();
+    body.insert("ip".to_string(), json!(ip));
+    body.insert("durationMinutes".to_string(), json!(duration));
+    if let Some(reason) = reason {
+        let trimmed = reason.trim();
+        if !trimmed.is_empty() {
+            body.insert("reason".to_string(), json!(trimmed));
+        }
+    }
+    Ok(Value::Object(body))
+}
+
+/// Builds the `DELETE /v1/plugins/api-keys/ip-bans` body for one IP.
+fn api_key_ip_ban_delete_body(ip: &str) -> Result<Value, Failure> {
+    let ip = require_non_empty(ip, "IP address")?;
+    Ok(json!({ "ip": ip }))
 }
 
 /// `--json` stays the raw server response. The human form marks creation and
@@ -6785,6 +7094,41 @@ fn print_human(value: &Value) {
             }
             return;
         }
+        // Gateway IP bans: list (`{ policy, items }`), policy save, manual ban
+        // entry and delete (`{ removed, ip }` / `{ removed, all }`).
+        if let Some(lines) = format_ip_ban_removal(object) {
+            for line in lines {
+                println!("{line}");
+            }
+            return;
+        }
+        if object.get("policy").is_some_and(Value::is_object)
+            && object.get("items").is_some_and(Value::is_array)
+        {
+            for line in format_ip_ban_list(object) {
+                println!("{line}");
+            }
+            return;
+        }
+        if object.contains_key("ip")
+            && object.contains_key("permanent")
+            && object.contains_key("bannedAt")
+        {
+            for line in format_ip_ban_entry(object) {
+                println!("{line}");
+            }
+            return;
+        }
+        if object.contains_key("threshold")
+            && object.contains_key("windowSecs")
+            && object.contains_key("banMinutes")
+            && object.contains_key("exemptLoopback")
+        {
+            for line in format_ip_ban_policy(object) {
+                println!("{line}");
+            }
+            return;
+        }
         if object.contains_key("keyPreview") && object.contains_key("keyPrefix") {
             for line in format_api_key_detail(object) {
                 println!("{line}");
@@ -8522,6 +8866,131 @@ fn format_api_key_reset_lines(object: &Map<String, Value>) -> Option<Vec<String>
     Some(vec![
         format!("key:            {id}"),
         "reset:          yes".to_string(),
+    ])
+}
+
+/// `plugin api-keys ip-bans list`: policy summary plus one line per active ban.
+fn format_ip_ban_list(object: &Map<String, Value>) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(policy) = object.get("policy").and_then(Value::as_object) {
+        lines.push(ip_ban_policy_line(policy));
+    }
+    let items = object
+        .get("items")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    lines.push(format!("bans:           {}", items.len()));
+    if items.is_empty() {
+        lines.push("(none)".to_string());
+        return lines;
+    }
+    for item in items {
+        if let Some(item) = item.as_object() {
+            lines.push(summarize_ip_ban(item));
+        }
+    }
+    lines
+}
+
+/// `enabled=yes threshold=100 windowSecs=900 banMinutes=60 exemptLoopback=yes`
+fn ip_ban_policy_line(policy: &Map<String, Value>) -> String {
+    format!(
+        "policy:         enabled={} threshold={} windowSecs={} banMinutes={} exemptLoopback={}",
+        bool_text(policy.get("enabled")),
+        count_text(policy.get("threshold")),
+        count_text(policy.get("windowSecs")),
+        count_text(policy.get("banMinutes")),
+        bool_text(policy.get("exemptLoopback")),
+    )
+}
+
+/// `<ip>  source=<source>  scope=<scope>  <permanent|remaining=Ns>  [failures=N]  [reason=...]`
+fn summarize_ip_ban(object: &Map<String, Value>) -> String {
+    let mut line = format!(
+        "{}  source={}  scope={}",
+        text(object.get("ip")),
+        text(object.get("source")),
+        text(object.get("scope")),
+    );
+    if object.get("permanent").and_then(Value::as_bool) == Some(true) {
+        line.push_str("  permanent");
+    } else if let Some(remaining) = object.get("remainingSecs").and_then(Value::as_u64) {
+        line.push_str(&format!("  remaining={remaining}s"));
+    }
+    let failures = count_text(object.get("failureCount"));
+    if failures > 0 {
+        line.push_str(&format!("  failures={failures}"));
+    }
+    if let Some(reason) = object
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        line.push_str(&format!("  reason={reason}"));
+    }
+    line
+}
+
+/// `PUT .../ip-bans/policy`: the saved gateway brute-force policy.
+fn format_ip_ban_policy(object: &Map<String, Value>) -> Vec<String> {
+    vec![
+        format!("enabled:        {}", bool_text(object.get("enabled"))),
+        format!("threshold:      {}", count_text(object.get("threshold"))),
+        format!("window seconds: {}", count_text(object.get("windowSecs"))),
+        format!("ban minutes:    {}", count_text(object.get("banMinutes"))),
+        format!(
+            "exempt loopback: {}",
+            bool_text(object.get("exemptLoopback"))
+        ),
+    ]
+}
+
+/// `POST .../ip-bans`: the newly created manual ban entry.
+fn format_ip_ban_entry(object: &Map<String, Value>) -> Vec<String> {
+    let permanent = object.get("permanent").and_then(Value::as_bool) == Some(true);
+    let mut lines = vec![
+        format!("ip:             {}", text(object.get("ip"))),
+        format!("source:         {}", text(object.get("source"))),
+        format!("scope:          {}", text(object.get("scope"))),
+        format!("permanent:      {}", if permanent { "yes" } else { "no" }),
+        format!("failures:       {}", count_text(object.get("failureCount"))),
+        format!("banned at:      {}", count_text(object.get("bannedAt"))),
+    ];
+    if let Some(reason) = object
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        lines.push(format!("reason:         {reason}"));
+    }
+    if !permanent {
+        if let Some(expires) = object.get("expiresAt").and_then(Value::as_u64) {
+            lines.push(format!("expires at:     {expires}"));
+        }
+        if let Some(remaining) = object.get("remainingSecs").and_then(Value::as_u64) {
+            lines.push(format!("remaining:      {remaining}s"));
+        }
+    }
+    lines
+}
+
+/// `DELETE .../ip-bans`: unban (`{ removed, ip }`) or clear (`{ removed, all: true }`).
+fn format_ip_ban_removal(object: &Map<String, Value>) -> Option<Vec<String>> {
+    if object.get("all").and_then(Value::as_bool) == Some(true) {
+        let removed = count_text(object.get("removed"));
+        return Some(vec![
+            "all:            yes".to_string(),
+            format!("removed:        {removed} ban(s)"),
+        ]);
+    }
+    let ip = object.get("ip").and_then(Value::as_str)?;
+    let removed = object.get("removed").and_then(Value::as_bool)?;
+    Some(vec![
+        format!("ip:             {ip}"),
+        format!("removed:        {}", if removed { "yes" } else { "no" }),
     ])
 }
 
@@ -14339,6 +14808,380 @@ mod tests {
         assert_eq!(method, "POST");
         assert_eq!(path, "/v1/plugins/api-keys/key-1/rate-limit/reset");
         assert_eq!(body, json!({}));
+    }
+
+    #[test]
+    fn api_key_ip_ban_bodies_map_flags_and_reject_invalid_input() {
+        assert_eq!(
+            api_key_ip_ban_policy_body(
+                Some(false),
+                Some(5),
+                Some(120),
+                Some(30),
+                Some(false),
+                None,
+            )
+            .unwrap(),
+            json!({
+                "enabled": false,
+                "threshold": 5,
+                "windowSecs": 120,
+                "banMinutes": 30,
+                "exemptLoopback": false,
+            })
+        );
+        assert_eq!(
+            api_key_ip_ban_policy_body(None, Some(8), None, None, None, None).unwrap(),
+            json!({"threshold": 8})
+        );
+        // Inline JSON is parsed directly; a file path is still supported.
+        assert_eq!(
+            api_key_ip_ban_policy_body(
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(" {\"threshold\": 7, \"banMinutes\": 15} "),
+            )
+            .unwrap(),
+            json!({"threshold": 7, "banMinutes": 15})
+        );
+        let path = write_temp_json("ip-ban-policy", &json!({"enabled": true}));
+        assert_eq!(
+            api_key_ip_ban_policy_body(
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(path.to_str().unwrap()),
+            )
+            .unwrap(),
+            json!({"enabled": true})
+        );
+        let _ = std::fs::remove_file(&path);
+        for invalid in ["not json", "[]", "{\"threshold\": 5"] {
+            assert_eq!(
+                api_key_ip_ban_policy_body(None, None, None, None, None, Some(invalid))
+                    .unwrap_err()
+                    .exit_code(),
+                2,
+                "{invalid}"
+            );
+        }
+        assert_eq!(
+            api_key_ip_ban_policy_body(None, None, None, None, None, None)
+                .unwrap_err()
+                .exit_code(),
+            2
+        );
+
+        // Ban defaults to 60 minutes; --permanent sends 0.
+        assert_eq!(
+            api_key_ip_ban_body(" 203.0.113.5 ", None, false, None).unwrap(),
+            json!({"ip": "203.0.113.5", "durationMinutes": 60})
+        );
+        assert_eq!(
+            api_key_ip_ban_body("2001:db8::1", Some(45), false, Some(" scanner ")).unwrap(),
+            json!({"ip": "2001:db8::1", "durationMinutes": 45, "reason": "scanner"})
+        );
+        assert_eq!(
+            api_key_ip_ban_body("203.0.113.5", None, true, Some("   ")).unwrap(),
+            json!({"ip": "203.0.113.5", "durationMinutes": 0})
+        );
+        assert_eq!(
+            api_key_ip_ban_body("", None, false, None)
+                .unwrap_err()
+                .exit_code(),
+            2
+        );
+        assert_eq!(
+            api_key_ip_ban_body("203.0.113.5", Some(30), true, None)
+                .unwrap_err()
+                .exit_code(),
+            2
+        );
+        assert_eq!(
+            api_key_ip_ban_delete_body("  ").unwrap_err().exit_code(),
+            2
+        );
+        assert_eq!(
+            api_key_ip_ban_delete_body(" 203.0.113.5 ").unwrap(),
+            json!({"ip": "203.0.113.5"})
+        );
+    }
+
+    #[test]
+    fn api_key_ip_ban_requests_send_expected_paths_and_bodies() {
+        let list_response = json!({
+            "policy": {
+                "enabled": true,
+                "threshold": 100,
+                "windowSecs": 900,
+                "banMinutes": 60,
+                "exemptLoopback": true,
+            },
+            "items": [],
+        });
+        let (value, request) =
+            run_plugin_mock(&["api-keys", "ip-bans", "list"], list_response.clone());
+        assert_eq!(value, list_response);
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "GET");
+        assert_eq!(path, "/v1/plugins/api-keys/ip-bans");
+        assert_eq!(body, Value::Null);
+
+        let policy_response = json!({
+            "enabled": false,
+            "threshold": 5,
+            "windowSecs": 120,
+            "banMinutes": 30,
+            "exemptLoopback": false,
+        });
+        let (value, request) = run_plugin_mock(
+            &[
+                "api-keys",
+                "ip-bans",
+                "policy",
+                "--enabled",
+                "false",
+                "--threshold",
+                "5",
+                "--window-secs",
+                "120",
+                "--ban-minutes",
+                "30",
+                "--exempt-loopback",
+                "false",
+                "--yes",
+            ],
+            policy_response.clone(),
+        );
+        assert_eq!(value, policy_response);
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "PUT");
+        assert_eq!(path, "/v1/plugins/api-keys/ip-bans/policy");
+        assert_eq!(
+            body,
+            json!({
+                "enabled": false,
+                "threshold": 5,
+                "windowSecs": 120,
+                "banMinutes": 30,
+                "exemptLoopback": false,
+            })
+        );
+
+        let (_, request) = run_plugin_mock(
+            &[
+                "api-keys",
+                "ip-bans",
+                "policy",
+                "--json-body",
+                "{\"threshold\":7}",
+            ],
+            policy_response.clone(),
+        );
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "PUT");
+        assert_eq!(path, "/v1/plugins/api-keys/ip-bans/policy");
+        assert_eq!(body, json!({"threshold": 7}));
+
+        let entry_response = json!({
+            "ip": "203.0.113.5",
+            "source": "manual",
+            "scope": "gateway",
+            "failureCount": 0,
+            "bannedAt": 1760000000,
+            "permanent": false,
+            "remainingSecs": 3600,
+        });
+        let (value, request) = run_plugin_mock(
+            &["api-keys", "ip-bans", "ban", "203.0.113.5"],
+            entry_response.clone(),
+        );
+        assert_eq!(value, entry_response);
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "POST");
+        assert_eq!(path, "/v1/plugins/api-keys/ip-bans");
+        assert_eq!(body, json!({"ip": "203.0.113.5", "durationMinutes": 60}));
+
+        let (_, request) = run_plugin_mock(
+            &[
+                "api-keys",
+                "ip-bans",
+                "ban",
+                "2001:db8::1",
+                "--permanent",
+                "--reason",
+                "scanner",
+                "--yes",
+            ],
+            entry_response.clone(),
+        );
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "POST");
+        assert_eq!(path, "/v1/plugins/api-keys/ip-bans");
+        assert_eq!(
+            body,
+            json!({"ip": "2001:db8::1", "durationMinutes": 0, "reason": "scanner"})
+        );
+
+        let (_, request) = run_plugin_mock(
+            &[
+                "api-keys",
+                "ip-bans",
+                "ban",
+                "203.0.113.5",
+                "--duration-minutes",
+                "45",
+            ],
+            entry_response,
+        );
+        let (_, _, body) = parse_mock_request(&request);
+        assert_eq!(body, json!({"ip": "203.0.113.5", "durationMinutes": 45}));
+
+        let (_, request) = run_plugin_mock(
+            &["api-keys", "ip-bans", "unban", "203.0.113.5", "--yes"],
+            json!({"removed": true, "ip": "203.0.113.5"}),
+        );
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "DELETE");
+        assert_eq!(path, "/v1/plugins/api-keys/ip-bans");
+        assert_eq!(body, json!({"ip": "203.0.113.5"}));
+
+        let (_, request) = run_plugin_mock(
+            &["api-keys", "ip-bans", "clear", "--yes"],
+            json!({"removed": 2, "all": true}),
+        );
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "DELETE");
+        assert_eq!(path, "/v1/plugins/api-keys/ip-bans");
+        assert_eq!(body, json!({"all": true}));
+    }
+
+    #[test]
+    fn api_key_ip_ban_human_output_shows_policy_bans_and_results() {
+        let list = json!({
+            "policy": {
+                "enabled": true,
+                "threshold": 100,
+                "windowSecs": 900,
+                "banMinutes": 60,
+                "exemptLoopback": true,
+            },
+            "items": [
+                {
+                    "ip": "203.0.113.5",
+                    "source": "manual",
+                    "scope": "gateway",
+                    "reason": "scanner",
+                    "failureCount": 0,
+                    "bannedAt": 1760000000,
+                    "permanent": true,
+                },
+                {
+                    "ip": "198.51.100.7",
+                    "source": "gateway_api_key",
+                    "scope": "gateway",
+                    "failureCount": 101,
+                    "bannedAt": 1760000001,
+                    "expiresAt": 1760003600,
+                    "remainingSecs": 3500,
+                    "permanent": false,
+                },
+            ],
+        });
+        let lines = format_ip_ban_list(list.as_object().unwrap());
+        assert_eq!(
+            lines[0],
+            "policy:         enabled=yes threshold=100 windowSecs=900 banMinutes=60 exemptLoopback=yes"
+        );
+        assert_eq!(lines[1], "bans:           2");
+        assert_eq!(
+            lines[2],
+            "203.0.113.5  source=manual  scope=gateway  permanent  reason=scanner"
+        );
+        assert_eq!(
+            lines[3],
+            "198.51.100.7  source=gateway_api_key  scope=gateway  remaining=3500s  failures=101"
+        );
+
+        let empty = json!({ "policy": list["policy"], "items": [] });
+        let lines = format_ip_ban_list(empty.as_object().unwrap());
+        assert_eq!(lines[1], "bans:           0");
+        assert_eq!(lines[2], "(none)");
+
+        let policy = json!({
+            "enabled": false,
+            "threshold": 5,
+            "windowSecs": 120,
+            "banMinutes": 30,
+            "exemptLoopback": false,
+        });
+        assert_eq!(
+            format_ip_ban_policy(policy.as_object().unwrap()),
+            vec![
+                "enabled:        no",
+                "threshold:      5",
+                "window seconds: 120",
+                "ban minutes:    30",
+                "exempt loopback: no",
+            ]
+        );
+
+        let entry = json!({
+            "ip": "203.0.113.5",
+            "source": "manual",
+            "scope": "gateway",
+            "reason": "scanner",
+            "failureCount": 0,
+            "bannedAt": 1760000000,
+            "expiresAt": 1760001800,
+            "remainingSecs": 1800,
+            "permanent": false,
+        });
+        assert_eq!(
+            format_ip_ban_entry(entry.as_object().unwrap()),
+            vec![
+                "ip:             203.0.113.5",
+                "source:         manual",
+                "scope:          gateway",
+                "permanent:      no",
+                "failures:       0",
+                "banned at:      1760000000",
+                "reason:         scanner",
+                "expires at:     1760001800",
+                "remaining:      1800s",
+            ]
+        );
+
+        assert_eq!(
+            format_ip_ban_removal(
+                json!({"removed": true, "ip": "203.0.113.5"})
+                    .as_object()
+                    .unwrap()
+            ),
+            Some(vec![
+                "ip:             203.0.113.5".to_string(),
+                "removed:        yes".to_string(),
+            ])
+        );
+        assert_eq!(
+            format_ip_ban_removal(json!({"removed": 2, "all": true}).as_object().unwrap()),
+            Some(vec![
+                "all:            yes".to_string(),
+                "removed:        2 ban(s)".to_string(),
+            ])
+        );
+        assert_eq!(
+            format_ip_ban_removal(json!({"removed": false, "ip": "203.0.113.5"}).as_object().unwrap()),
+            Some(vec![
+                "ip:             203.0.113.5".to_string(),
+                "removed:        no".to_string(),
+            ])
+        );
     }
 
     #[test]
@@ -20761,5 +21604,100 @@ mod tests {
             text.contains("model gpt-4: rpm=5 maxConcurrent=2 (scope=per_credential, window=sliding)"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn api_key_access_body_flags_apply_expiry_and_model_allowlist() {
+        let no_limits = ApiKeyLimitArgs::default();
+        let models = vec![" gpt-4o ".to_string(), "Claude-*".to_string()];
+        let access = ApiKeyAccessArgs {
+            expires_at: Some(" 2027-01-01T00:00:00Z "),
+            allowed_models: &models,
+            clear_expires_at: false,
+            clear_allowed_models: false,
+        };
+        let body = api_key_create_body_with_access(
+            "Trial",
+            None,
+            None,
+            &[],
+            None,
+            &[],
+            &[],
+            false,
+            &no_limits,
+            &access,
+        );
+        assert_eq!(
+            body,
+            json!({
+                "name": "Trial",
+                "enabled": true,
+                "expiresAt": "2027-01-01T00:00:00Z",
+                "allowedModels": ["gpt-4o", "Claude-*"],
+            })
+        );
+
+        // Update: omitted access flags send nothing; clear flags send "" and [].
+        let body = api_key_update_body_with_access(
+            None,
+            None,
+            None,
+            &[],
+            false,
+            None,
+            &[],
+            false,
+            &[],
+            false,
+            &no_limits,
+            false,
+            false,
+            false,
+            &ApiKeyAccessArgs::default(),
+        )
+        .unwrap_err();
+        assert_eq!(body.exit_code(), 2);
+        let Failure::Usage(message) = body else {
+            panic!("expected usage error");
+        };
+        for flag in ["--expires-at", "--clear-expires-at", "--allowed-models", "--clear-allowed-models"] {
+            assert!(message.contains(flag), "{flag}: {message}");
+        }
+
+        let clear = ApiKeyAccessArgs {
+            expires_at: None,
+            allowed_models: &[],
+            clear_expires_at: true,
+            clear_allowed_models: true,
+        };
+        let body = api_key_update_body_with_access(
+            None,
+            None,
+            None,
+            &[],
+            false,
+            None,
+            &[],
+            false,
+            &[],
+            false,
+            &no_limits,
+            false,
+            false,
+            false,
+            &clear,
+        )
+        .unwrap();
+        assert_eq!(body, json!({ "expiresAt": "", "allowedModels": [] }));
+
+        // Blank expires-at and allowed-models entries are rejected locally.
+        assert!(validate_api_key_access_flags(Some("  "), &[]).is_err());
+        assert!(validate_api_key_access_flags(None, &["".to_string()]).is_err());
+        assert!(validate_api_key_access_flags(
+            Some("2027-01-01T00:00:00Z"),
+            &["gpt-4o".to_string()]
+        )
+        .is_ok());
     }
 }

@@ -63,21 +63,6 @@
   white-space: nowrap;
 }
 
-.authState {
-  min-width: 34px;
-  font-size: 11px;
-  font-weight: 600;
-  white-space: nowrap;
-}
-
-.authStateOn {
-  color: var(--pl-success);
-}
-
-.authStateOff {
-  color: var(--pl-text-muted);
-}
-
 .tooltipHost {
   display: inline-flex;
 }
@@ -567,6 +552,53 @@
   line-height: 1.3;
   white-space: nowrap;
   cursor: default;
+}
+
+/* API key expiry state under the name column. */
+.expiryTag {
+  display: inline-flex;
+  max-width: 100%;
+  align-self: flex-start;
+  align-items: center;
+  margin-top: 1px;
+  overflow: hidden;
+  padding: 1px 6px;
+  border: 1px solid var(--pl-border);
+  border-radius: 999px;
+  background: var(--pl-surface-raised);
+  color: var(--pl-text-secondary);
+  font-size: 9.5px;
+  line-height: 16px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.expiryTagWarning {
+  border-color: var(--pl-warning-border);
+  background: var(--pl-warning-bg);
+  color: var(--pl-warning);
+}
+
+.expiryTagExpired {
+  border-color: var(--pl-error-border);
+  background: var(--pl-error-bg);
+  color: var(--pl-error);
+}
+
+.banCountBadge {
+  display: inline-flex;
+  min-width: 18px;
+  height: 18px;
+  align-items: center;
+  justify-content: center;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--pl-error-bg);
+  color: var(--pl-error);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  line-height: 16px;
 }
 
 .keyCell {

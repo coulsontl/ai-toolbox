@@ -17,21 +17,24 @@ use rust_decimal::Decimal;
 use crate::db::SqliteDbState;
 use crate::plugins::channel_rate_limit::ChannelRateLimitRuntime;
 
+use super::brute_force::{IpBanEntry, IpBruteForceGuard};
 use super::ip_filter::IpAllowlist;
 use super::store;
 use super::types::{
-    normalize_max_total_requests, parse_max_total_cost_usd, ApiKeyAccessScope,
-    ApiKeyRateLimitConfig, API_KEY_PREFIX, API_KEY_RANDOM_LENGTH,
+    normalize_allowed_models, normalize_max_total_requests, parse_max_total_cost_usd,
+    ApiKeyAccessScope, ApiKeyRateLimitConfig, API_KEY_PREFIX, API_KEY_RANDOM_LENGTH,
 };
 use super::usage;
 
 const KEY_ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
 
 /// Why a request that must present a key was rejected.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ApiKeyAuthError {
     /// No key was supplied, the key is unknown, or its record is disabled.
     InvalidOrMissing,
+    /// The key exists and is enabled, but its `expiresAt` is in the past.
+    Expired { key_id: String, key_name: String },
 }
 
 /// One key as the gateway hot path sees it.
@@ -54,6 +57,17 @@ pub struct AuthenticatedApiKey {
     pub max_total_cost_usd: Option<Decimal>,
     /// Optional all-time request quota.
     pub max_total_requests: Option<u64>,
+    /// Optional expiration time as Unix seconds. `None` never expires.
+    pub expires_at: Option<i64>,
+    /// Model allowlist (lowercased rules, `prefix*` wildcard). Empty allows all.
+    pub allowed_models: Vec<String>,
+}
+
+fn model_rule_matches(rule: &str, candidate: &str) -> bool {
+    match rule.strip_suffix('*') {
+        Some(prefix) => candidate.starts_with(prefix),
+        None => candidate == rule,
+    }
 }
 
 impl AuthenticatedApiKey {
@@ -103,6 +117,36 @@ impl AuthenticatedApiKey {
     /// Whether this key has any rate or quota limit configured.
     pub fn has_any_limits(&self) -> bool {
         self.has_quota_limits() || self.has_rate_limit()
+    }
+
+    /// Whether this key has expired at `now_ts` (Unix seconds).
+    pub fn is_expired_at(&self, now_ts: i64) -> bool {
+        self.expires_at.is_some_and(|expires| now_ts >= expires)
+    }
+
+    /// Whether this key may use `model`.
+    ///
+    /// An empty allowlist permits every model. Matching ignores case and
+    /// surrounding whitespace; rules ending with `*` match by prefix, other
+    /// rules match exactly. A request model containing `/` is also matched by
+    /// its bare model name (the segment after the first `/`).
+    pub fn allows_model(&self, model: &str) -> bool {
+        if self.allowed_models.is_empty() {
+            return true;
+        }
+        let model = model.trim().to_ascii_lowercase();
+        if model.is_empty() {
+            return false;
+        }
+        let bare = model.split_once('/').map(|(_, bare)| bare);
+        self.allowed_models.iter().any(|rule| {
+            let rule = rule.trim().to_ascii_lowercase();
+            if rule.is_empty() {
+                return false;
+            }
+            model_rule_matches(&rule, &model)
+                || bare.is_some_and(|bare| model_rule_matches(&rule, bare))
+        })
     }
 }
 
@@ -169,6 +213,8 @@ pub struct ApiKeyRuntime {
     rate_limiter: Arc<ChannelRateLimitRuntime>,
     /// Lazy per-key all-time quota counters (`request_count`, `total_cost_usd`).
     quota_usage: Mutex<HashMap<String, ApiKeyQuotaCounter>>,
+    /// In-memory per-IP brute-force failure guard.
+    brute_force: IpBruteForceGuard,
 }
 
 impl Default for ApiKeyRuntime {
@@ -198,6 +244,95 @@ impl ApiKeyRuntime {
             keys_by_secret: RwLock::new(HashMap::new()),
             rate_limiter: Arc::new(ChannelRateLimitRuntime::new(state_path)),
             quota_usage: Mutex::new(HashMap::new()),
+            brute_force: IpBruteForceGuard::new(),
+        }
+    }
+
+    /// Active ban for `ip`, if any (loopback is always exempt).
+    pub fn check_ip_banned(&self, ip: IpAddr) -> Option<IpBanEntry> {
+        self.brute_force.check_banned(ip)
+    }
+
+    /// Record one failed authentication from `ip`.
+    ///
+    /// Returns the new ban entry only when this failure triggers a ban.
+    pub fn record_auth_failure(&self, ip: IpAddr) -> Option<IpBanEntry> {
+        self.brute_force.record_auth_failure(ip)
+    }
+
+    /// Every active IP ban, most recently banned first.
+    pub fn list_ip_bans(&self) -> Vec<IpBanEntry> {
+        self.brute_force.list_active_bans()
+    }
+
+    /// Remove an IP ban and clear its failure window.
+    ///
+    /// Returns `true` when an active ban was removed.
+    pub fn unban_ip(&self, raw_ip: &str) -> Result<bool, String> {
+        let ip: IpAddr = raw_ip
+            .trim()
+            .parse()
+            .map_err(|_| format!("Invalid IP address: '{}'", raw_ip.trim()))?;
+        Ok(self.brute_force.unban_ip(ip))
+    }
+
+    /// Clear every IP ban and failure window; returns active bans removed.
+    pub fn clear_ip_bans(&self) -> usize {
+        self.brute_force.clear_all()
+    }
+
+    /// Current gateway API key brute-force policy.
+    pub fn get_ip_ban_policy(&self) -> super::brute_force::GatewayBruteForceConfig {
+        self.brute_force.get_config()
+    }
+
+    /// Replace the gateway brute-force policy in memory (validated input).
+    pub fn set_ip_ban_policy(
+        &self,
+        config: super::brute_force::GatewayBruteForceConfig,
+    ) -> Result<super::brute_force::GatewayBruteForceConfig, String> {
+        let normalized = super::brute_force::normalize_gateway_brute_force_config(&config)?;
+        self.brute_force.set_config(normalized.clone());
+        Ok(normalized)
+    }
+
+    /// Validate, apply and persist the gateway brute-force policy.
+    pub fn save_ip_ban_policy(
+        &self,
+        db: &SqliteDbState,
+        config: super::brute_force::GatewayBruteForceConfig,
+    ) -> Result<super::brute_force::GatewayBruteForceConfig, String> {
+        let normalized = self.set_ip_ban_policy(config)?;
+        self.persist_ip_bans(db)?;
+        Ok(normalized)
+    }
+
+    /// Add a manual gateway ban (privilege `scope` normalized to panel/gateway/all).
+    pub fn add_manual_ip_ban(
+        &self,
+        ip: IpAddr,
+        duration_minutes: Option<u64>,
+        reason: Option<String>,
+        scope: &str,
+    ) -> IpBanEntry {
+        self.brute_force
+            .add_manual_ban(ip, duration_minutes, reason, scope)
+    }
+
+    /// Load the persisted policy and active bans from SQLite.
+    pub fn load_ip_bans(&self, db: &SqliteDbState) -> Result<(), String> {
+        self.brute_force.load_from_db(db)
+    }
+
+    /// Persist the policy and active bans to SQLite.
+    pub fn persist_ip_bans(&self, db: &SqliteDbState) -> Result<(), String> {
+        self.brute_force.save_to_db(db)
+    }
+
+    /// Best-effort persistence helper for hot paths (logs failures).
+    pub fn persist_ip_bans_best_effort(&self, db: &SqliteDbState) {
+        if let Err(error) = self.persist_ip_bans(db) {
+            log::warn!("Failed to persist gateway IP ban state: {error}");
         }
     }
 
@@ -256,6 +391,12 @@ impl ApiKeyRuntime {
                 } else {
                     HashSet::new()
                 };
+                let expires_at = record
+                    .expires_at
+                    .as_deref()
+                    .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw.trim()).ok())
+                    .map(|parsed| parsed.timestamp());
+                let allowed_models = normalize_allowed_models(&record.allowed_models);
                 keys.insert(
                     secret.to_string(),
                     AuthenticatedApiKey {
@@ -274,6 +415,8 @@ impl ApiKeyRuntime {
                         max_total_requests: normalize_max_total_requests(
                             record.max_total_requests,
                         ),
+                        expires_at,
+                        allowed_models,
                     },
                 );
             }
@@ -545,7 +688,15 @@ impl ApiKeyRuntime {
             return Err(ApiKeyAuthError::InvalidOrMissing);
         };
         match guard.get(secret) {
-            Some(key) if key.enabled => Ok(key.clone()),
+            Some(key) if key.enabled => {
+                if key.is_expired_at(chrono::Utc::now().timestamp()) {
+                    return Err(ApiKeyAuthError::Expired {
+                        key_id: key.id.clone(),
+                        key_name: key.name.clone(),
+                    });
+                }
+                Ok(key.clone())
+            }
             _ => Err(ApiKeyAuthError::InvalidOrMissing),
         }
     }
@@ -647,6 +798,7 @@ fn strip_authorization_prefix(value: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plugins::api_keys::brute_force::DEFAULT_BRUTE_FORCE_THRESHOLD;
 
     fn headers(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         pairs
@@ -754,6 +906,8 @@ mod tests {
                 rate_limit: None,
                 max_total_cost_usd: None,
                 max_total_requests: None,
+                expires_at: None,
+                allowed_models: Vec::new(),
             },
         );
         runtime.keys_by_secret.write().unwrap().insert(
@@ -770,6 +924,8 @@ mod tests {
                 rate_limit: None,
                 max_total_cost_usd: None,
                 max_total_requests: None,
+                expires_at: None,
+                allowed_models: Vec::new(),
             },
         );
 
@@ -824,6 +980,8 @@ mod tests {
                 rate_limit: None,
                 max_total_cost_usd: None,
                 max_total_requests: None,
+                expires_at: None,
+                allowed_models: Vec::new(),
             },
         );
         runtime.keys_by_secret.write().unwrap().insert(
@@ -840,6 +998,8 @@ mod tests {
                 rate_limit: None,
                 max_total_cost_usd: None,
                 max_total_requests: None,
+                expires_at: None,
+                allowed_models: Vec::new(),
             },
         );
         assert!(runtime.has_enabled_key());
@@ -892,6 +1052,8 @@ mod tests {
                 rate_limit: None,
                 max_total_cost_usd: None,
                 max_total_requests: None,
+                expires_at: None,
+                allowed_models: Vec::new(),
             },
         );
         runtime.keys_by_secret.write().unwrap().insert(
@@ -908,6 +1070,8 @@ mod tests {
                 rate_limit: None,
                 max_total_cost_usd: None,
                 max_total_requests: None,
+                expires_at: None,
+                allowed_models: Vec::new(),
             },
         );
 
@@ -1014,6 +1178,8 @@ mod tests {
             rate_limit: None,
             max_total_cost_usd: None,
             max_total_requests: None,
+            expires_at: None,
+            allowed_models: Vec::new(),
         };
         assert!(key.allows_any_channel());
         assert!(key.allows_channel("anything"));
@@ -1121,6 +1287,8 @@ mod tests {
             rate_limit: None,
             max_total_cost_usd: parse_max_total_cost_usd(max_total_cost_usd),
             max_total_requests,
+            expires_at: None,
+            allowed_models: Vec::new(),
         }
     }
 
@@ -1510,5 +1678,170 @@ mod tests {
         runtime.flush_if_dirty().expect("flush state");
         let persisted = std::fs::read_to_string(&state_path).expect("state file");
         assert!(persisted.contains("key-flush"), "{persisted}");
+    }
+
+    #[test]
+    fn key_expiration_helpers_check_boundaries() {
+        let mut key = quota_key("expiring", None, None);
+        assert!(!key.is_expired_at(i64::MAX), "no expiry never expires");
+        assert_eq!(key.allows_model("anything"), true);
+        key.expires_at = Some(1_000);
+        assert!(!key.is_expired_at(999));
+        assert!(key.is_expired_at(1_000));
+        assert!(key.is_expired_at(1_001));
+    }
+
+    #[test]
+    fn allowed_models_match_exact_prefix_case_insensitive_and_provider_prefixed() {
+        let mut key = quota_key("models", None, None);
+        assert!(key.allows_model("anything"));
+        assert!(key.allows_model(""));
+
+        key.allowed_models = vec![
+            "gpt-4o".to_string(),
+            "claude-*".to_string(),
+            "google/gemini-2.5-pro".to_string(),
+        ];
+        assert!(key.allows_model("gpt-4o"));
+        assert!(key.allows_model(" GPT-4O "));
+        assert!(key.allows_model("gpt-4o-mini") == false);
+        assert!(key.allows_model("claude-3-7-sonnet"));
+        assert!(key.allows_model("openai/claude-3-7-sonnet"));
+        assert!(key.allows_model("CLAUDE-*"));
+        assert!(key.allows_model("google/gemini-2.5-pro"));
+        // Candidate matching splits the *request* model; a bare request does not
+        // match a provider-qualified rule.
+        assert!(!key.allows_model("gemini-2.5-pro"));
+        key.allowed_models.push("gemini-2.5-pro".to_string());
+        assert!(key.allows_model("google/gemini-2.5-pro"));
+        assert!(key.allows_model("gemini-2.5-pro"));
+        assert!(!key.allows_model("gemini-2.5-flash"));
+        assert!(!key.allows_model("openai/gpt-4o-mini"));
+        assert!(!key.allows_model(""));
+        assert!(!key.allows_model("   "));
+    }
+
+    #[test]
+    fn expired_keys_return_expired_not_invalid_or_missing() {
+        let runtime = ApiKeyRuntime::new();
+        runtime.auth_enabled.store(true, Ordering::Release);
+        let mut expired = quota_key("key-expired", None, None);
+        expired.name = "Trial".to_string();
+        expired.expires_at = Some(chrono::Utc::now().timestamp() - 60);
+        runtime
+            .keys_by_secret
+            .write()
+            .unwrap()
+            .insert("sk-atb-expired".to_string(), expired);
+        let mut disabled = quota_key("key-disabled", None, None);
+        disabled.enabled = false;
+        disabled.expires_at = Some(chrono::Utc::now().timestamp() - 60);
+        runtime
+            .keys_by_secret
+            .write()
+            .unwrap()
+            .insert("sk-atb-disabled".to_string(), disabled);
+
+        assert_eq!(
+            runtime.authenticate(
+                &headers(&[("authorization", "Bearer sk-atb-expired")]),
+                None
+            ),
+            Err(ApiKeyAuthError::Expired {
+                key_id: "key-expired".to_string(),
+                key_name: "Trial".to_string(),
+            })
+        );
+        assert_eq!(
+            runtime.authenticate_secret("sk-atb-disabled"),
+            Err(ApiKeyAuthError::InvalidOrMissing),
+            "disabled keys stay indistinguishable from unknown keys"
+        );
+        assert_eq!(
+            runtime.authenticate_secret("sk-atb-missing"),
+            Err(ApiKeyAuthError::InvalidOrMissing)
+        );
+    }
+
+    #[test]
+    fn refresh_loads_expires_at_and_allowed_models() {
+        let db = SqliteDbState::in_memory_for_test().expect("in-memory database");
+        crate::plugins::store::set_api_key_auth_enabled(&db, true).expect("enable auth");
+        let (record, secret) = store::create_api_key(
+            &db,
+            crate::plugins::api_keys::types::CreatePluginApiKeyInput {
+                name: "Trial".to_string(),
+                expires_at: Some("2099-01-02T03:04:05+08:00".to_string()),
+                allowed_models: Some(vec![" GPT-4o* ".to_string(), "Claude".to_string()]),
+                ..Default::default()
+            },
+        )
+        .expect("create key");
+
+        let runtime = ApiKeyRuntime::new();
+        runtime.refresh(&db).expect("refresh");
+        let key = runtime
+            .authenticate_secret(&secret)
+            .expect("authenticate refreshed key");
+        assert_eq!(
+            key.expires_at,
+            Some(
+                chrono::DateTime::parse_from_rfc3339("2099-01-01T19:04:05Z")
+                    .unwrap()
+                    .timestamp()
+            )
+        );
+        assert_eq!(key.allowed_models, vec!["gpt-4o*", "claude"]);
+        assert!(key.allows_model("gpt-4o-mini"));
+        assert!(key.allows_model("provider/claude"));
+        assert!(!key.allows_model("claude-opus"));
+
+        // Clearing expiresAt and allowedModels updates the runtime snapshot.
+        store::update_api_key(
+            &db,
+            crate::plugins::api_keys::types::UpdatePluginApiKeyInput {
+                id: record.id.clone(),
+                expires_at: Some(String::new()),
+                allowed_models: Some(Vec::new()),
+                ..Default::default()
+            },
+        )
+        .expect("clear fields");
+        runtime.refresh(&db).expect("refresh after clear");
+        let key = runtime.authenticate_secret(&secret).expect("key");
+        assert_eq!(key.expires_at, None);
+        assert!(key.allowed_models.is_empty());
+        assert!(key.allows_model("anything"));
+    }
+
+    #[test]
+    fn runtime_ip_ban_helpers_delegate_and_validate_input() {
+        let runtime = ApiKeyRuntime::new();
+        let remote: IpAddr = "203.0.113.55".parse().unwrap();
+        for _ in 0..DEFAULT_BRUTE_FORCE_THRESHOLD {
+            assert!(runtime.record_auth_failure(remote).is_none());
+        }
+        let entry = runtime
+            .record_auth_failure(remote)
+            .expect("101st failure bans");
+        assert_eq!(entry.ip, "203.0.113.55");
+        assert!(runtime.check_ip_banned(remote).is_some());
+        assert_eq!(runtime.list_ip_bans().len(), 1);
+
+        // Loopback is never banned.
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        assert!(runtime.check_ip_banned(loopback).is_none());
+        assert!(runtime.record_auth_failure(loopback).is_none());
+
+        assert_eq!(runtime.unban_ip("not-an-ip").unwrap_err(), "Invalid IP address: 'not-an-ip'");
+        assert_eq!(runtime.unban_ip(" 203.0.113.55 ").unwrap(), true);
+        assert!(runtime.check_ip_banned(remote).is_none());
+        assert_eq!(runtime.unban_ip("203.0.113.55").unwrap(), false);
+
+        for _ in 0..=DEFAULT_BRUTE_FORCE_THRESHOLD {
+            runtime.record_auth_failure(remote);
+        }
+        assert_eq!(runtime.clear_ip_bans(), 1);
+        assert!(runtime.list_ip_bans().is_empty());
     }
 }

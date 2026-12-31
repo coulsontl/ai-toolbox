@@ -1180,6 +1180,306 @@
   background: var(--color-status-error);
 }
 
+// ---- API key editor: expiry & model allowlist -------------------------------
+
+.expiryInputRow {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.expiryPresetSelect {
+  width: 132px;
+  flex: 0 0 auto;
+}
+
+.dateTimeInput {
+  min-width: 190px;
+  height: 28px;
+  flex: 1 1 190px;
+  max-width: 260px;
+  padding: 0 9px;
+  border: 1px solid var(--pl-border);
+  border-radius: 6px;
+  background: var(--pl-surface);
+  color: var(--pl-text-primary);
+  font: inherit;
+  font-size: 12.5px;
+  line-height: 26px;
+  outline: none;
+  transition: border-color 150ms var(--pl-ease);
+
+  &:focus-visible {
+    border-color: var(--pl-accent-border);
+    box-shadow: 0 0 0 2px var(--pl-accent-bg);
+  }
+
+  &::-webkit-calendar-picker-indicator {
+    cursor: pointer;
+    opacity: 0.7;
+  }
+}
+
+.modelPanel {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+  border: 1px solid var(--pl-border);
+  border-radius: 10px;
+  background: var(--pl-surface);
+}
+
+// ---- IP ban management modal -----------------------------------------------
+
+.banConfigPanel {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--pl-border);
+  border-radius: 10px;
+  background: var(--pl-surface);
+}
+
+.banConfigHeader {
+  display: flex;
+  min-width: 0;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.banConfigHeading {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.banConfigTitle {
+  color: var(--pl-text-primary);
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.banConfigHint {
+  color: var(--pl-text-muted);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.policyFields {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: repeat(3, minmax(0, 1fr)) auto;
+  align-items: end;
+  gap: 8px;
+}
+
+.policyField {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.policyFieldLabel {
+  color: var(--pl-text-secondary);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.policyInput {
+  width: 100%;
+}
+
+.manualFields {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: minmax(150px, 1.2fr) 128px minmax(120px, 1fr) auto;
+  align-items: center;
+  gap: 6px;
+}
+
+.manualDurationSelect {
+  width: 100%;
+}
+
+.banToolbar {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.banSummary {
+  color: var(--pl-text-secondary);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  line-height: 18px;
+}
+
+.banToolbarActions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.banLoading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 24px 12px;
+  color: var(--pl-text-muted);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.banEmpty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-direction: column;
+  gap: 6px;
+  padding: 26px 16px;
+  border: 1px dashed var(--pl-border-strong);
+  border-radius: 10px;
+  color: var(--pl-text-muted);
+  font-size: 12px;
+  line-height: 18px;
+  text-align: center;
+}
+
+.banList {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.banRow {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 4px 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--pl-border);
+  border-radius: 8px;
+  background: var(--pl-surface);
+}
+
+.banRowMain {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.banIp {
+  color: var(--pl-text-primary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 18px;
+}
+
+.banSourceTag {
+  display: inline-flex;
+  height: 18px;
+  align-items: center;
+  padding: 0 6px;
+  border: 1px solid var(--pl-border);
+  border-radius: 999px;
+  background: var(--pl-surface-raised);
+  color: var(--pl-text-secondary);
+  font-size: 10px;
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+.banSourceGateway {
+  border-color: var(--pl-error-border);
+  background: var(--pl-error-bg);
+  color: var(--pl-error);
+}
+
+.banSourcePanel {
+  border-color: var(--pl-warning-border);
+  background: var(--pl-warning-bg);
+  color: var(--pl-warning);
+}
+
+.banSourceManual {
+  border-color: var(--pl-accent-border);
+  background: var(--pl-accent-bg);
+  color: var(--pl-accent-text);
+}
+
+.banScopeTag {
+  display: inline-flex;
+  height: 18px;
+  align-items: center;
+  padding: 0 6px;
+  border: 1px solid var(--pl-border);
+  border-radius: 999px;
+  background: var(--pl-surface-raised);
+  color: var(--pl-text-muted);
+  font-size: 10px;
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+.banReason {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.banRemaining {
+  color: var(--pl-warning);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+.banRowMeta {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  color: var(--pl-text-muted);
+  font-size: 11px;
+  line-height: 16px;
+}
+
+.banUnbanButton {
+  grid-column: 2;
+  grid-row: 1 / span 2;
+  align-self: center;
+}
+
+@media (max-width: 600px) {
+  .policyFields,
+  .manualFields {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 @media (max-width: 720px) {
   .summaryGrid {
     grid-template-columns: repeat(2, minmax(0, 1fr));

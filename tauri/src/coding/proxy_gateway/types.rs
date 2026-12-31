@@ -881,10 +881,58 @@ pub struct ProxyGatewaySettings {
     pub model_base_cooldown_seconds: u64,
     pub model_max_cooldown_seconds: u64,
     pub half_open_success_required: u32,
+    /// Maximum accepted HTTP request body size in MiB, clamped to
+    /// [`MIN_MAX_REQUEST_BODY_MB`]..=[`MAX_MAX_REQUEST_BODY_MB`]. The
+    /// `AI_TOOLBOX_MAX_REQUEST_BODY_MB` environment variable overrides it.
+    #[serde(default = "default_max_request_body_mb")]
+    pub max_request_body_mb: u64,
 }
 
 const DEFAULT_GATEWAY_LISTEN_PORT: u16 = 37123;
 const GATEWAY_LISTEN_PORT_ENV: &str = "AI_TOOLBOX_GATEWAY_PORT";
+
+/// Default maximum HTTP request body size in MiB.
+pub const DEFAULT_MAX_REQUEST_BODY_MB: u64 = 200;
+/// Smallest accepted request body size in MiB.
+pub const MIN_MAX_REQUEST_BODY_MB: u64 = 1;
+/// Largest accepted request body size in MiB.
+pub const MAX_MAX_REQUEST_BODY_MB: u64 = 512;
+/// Environment variable that overrides the request body limit without saving.
+pub const MAX_REQUEST_BODY_MB_ENV: &str = "AI_TOOLBOX_MAX_REQUEST_BODY_MB";
+
+fn default_max_request_body_mb() -> u64 {
+    DEFAULT_MAX_REQUEST_BODY_MB
+}
+
+/// Valid `AI_TOOLBOX_MAX_REQUEST_BODY_MB` override, clamped to the accepted
+/// range. Unset, empty or non-numeric values yield `None`.
+pub fn max_request_body_mb_env_override() -> Option<u64> {
+    let raw = std::env::var(MAX_REQUEST_BODY_MB_ENV).ok()?;
+    let parsed = raw.trim().parse::<u64>().ok()?;
+    Some(parsed.clamp(MIN_MAX_REQUEST_BODY_MB, MAX_MAX_REQUEST_BODY_MB))
+}
+
+/// Effective request body limit in MiB: environment override first, otherwise
+/// the saved settings value clamped to the accepted range.
+pub fn effective_max_request_body_mb(settings: &ProxyGatewaySettings) -> u64 {
+    max_request_body_mb_env_override().unwrap_or_else(|| {
+        settings
+            .max_request_body_mb
+            .clamp(MIN_MAX_REQUEST_BODY_MB, MAX_MAX_REQUEST_BODY_MB)
+    })
+}
+
+/// Effective request body limit in bytes.
+pub fn effective_max_request_body_bytes(settings: &ProxyGatewaySettings) -> usize {
+    let bytes = effective_max_request_body_mb(settings).saturating_mul(1024 * 1024);
+    usize::try_from(bytes).unwrap_or(usize::MAX)
+}
+
+/// Serializes tests that mutate `AI_TOOLBOX_MAX_REQUEST_BODY_MB` with tests
+/// that assert the effective limit derived from settings.
+#[cfg(test)]
+pub(crate) static REQUEST_BODY_LIMIT_ENV_TEST_LOCK: std::sync::Mutex<()> =
+    std::sync::Mutex::new(());
 
 /// Default cadence of the local session-usage scanner.
 pub const DEFAULT_SESSION_USAGE_SYNC_INTERVAL_SECS: u64 = 30;
@@ -979,6 +1027,7 @@ impl Default for ProxyGatewaySettings {
             model_base_cooldown_seconds: 120,
             model_max_cooldown_seconds: 1800,
             half_open_success_required: 2,
+            max_request_body_mb: DEFAULT_MAX_REQUEST_BODY_MB,
         }
     }
 }
@@ -1180,6 +1229,9 @@ pub struct ProxyGatewayStatus {
     pub requests_per_minute: u64,
     pub requests_per_minute_by_cli: HashMap<GatewayCliKey, u64>,
     pub last_error: Option<String>,
+    /// Active `AI_TOOLBOX_MAX_REQUEST_BODY_MB` environment override, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_request_body_mb_env_override: Option<u64>,
 }
 
 impl ProxyGatewayStatus {
@@ -1193,6 +1245,7 @@ impl ProxyGatewayStatus {
             requests_per_minute: 0,
             requests_per_minute_by_cli: HashMap::new(),
             last_error,
+            max_request_body_mb_env_override: max_request_body_mb_env_override(),
         }
     }
 }

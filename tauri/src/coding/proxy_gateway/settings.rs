@@ -2,8 +2,9 @@ use super::listen::validate_settings;
 use super::types::{
     configured_gateway_listen_port_override, ProxyGatewaySettings,
     DEFAULT_CLAUDE_SAFEGUARDS_TIMEOUT_SECS, DEFAULT_SESSION_USAGE_SYNC_INTERVAL_SECS,
-    MAX_CLAUDE_SAFEGUARDS_TIMEOUT_SECS, MAX_SESSION_USAGE_SYNC_INTERVAL_SECS,
-    MIN_CLAUDE_SAFEGUARDS_TIMEOUT_SECS, MIN_SESSION_USAGE_SYNC_INTERVAL_SECS,
+    MAX_CLAUDE_SAFEGUARDS_TIMEOUT_SECS, MAX_MAX_REQUEST_BODY_MB, MAX_SESSION_USAGE_SYNC_INTERVAL_SECS,
+    MIN_CLAUDE_SAFEGUARDS_TIMEOUT_SECS, MIN_MAX_REQUEST_BODY_MB,
+    MIN_SESSION_USAGE_SYNC_INTERVAL_SECS,
 };
 use crate::db::helpers::{db_get, db_put};
 use crate::db::schema::DbTable;
@@ -83,6 +84,9 @@ fn normalize_common_settings(settings: &mut ProxyGatewaySettings) -> Result<(), 
         .claude_safeguards_classifier_model
         .trim()
         .to_string();
+    settings.max_request_body_mb = settings
+        .max_request_body_mb
+        .clamp(MIN_MAX_REQUEST_BODY_MB, MAX_MAX_REQUEST_BODY_MB);
     Ok(())
 }
 
@@ -755,5 +759,79 @@ mod tests {
             let error = normalize_settings(invalid).expect_err("out-of-range timeout must fail");
             assert!(error.contains("5-120"), "{error}");
         }
+    }
+
+    #[test]
+    fn max_request_body_mb_defaults_clamps_and_round_trips() {
+        let defaulted = settings_from_value(json!({})).unwrap();
+        assert_eq!(defaulted.max_request_body_mb, 200);
+        assert_eq!(ProxyGatewaySettings::default().max_request_body_mb, 200);
+
+        let too_low = settings_from_value(json!({ "max_request_body_mb": 0 })).unwrap();
+        assert_eq!(too_low.max_request_body_mb, 1);
+        let too_high = settings_from_value(json!({ "max_request_body_mb": 9999 })).unwrap();
+        assert_eq!(too_high.max_request_body_mb, 512);
+
+        let mut settings = ProxyGatewaySettings::default();
+        settings.max_request_body_mb = 0;
+        assert_eq!(normalize_settings(settings).unwrap().max_request_body_mb, 1);
+        let mut settings = ProxyGatewaySettings::default();
+        settings.max_request_body_mb = 9999;
+        assert_eq!(normalize_settings(settings).unwrap().max_request_body_mb, 512);
+
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let mut settings = ProxyGatewaySettings::default();
+        settings.max_request_body_mb = 50;
+        save_settings_to_sqlite_state(&db, settings).unwrap();
+        let loaded = load_settings_from_sqlite_state(&db).unwrap();
+        assert_eq!(loaded.max_request_body_mb, 50);
+    }
+
+    #[test]
+    fn request_body_limit_env_override_wins_and_is_clamped() {
+        use crate::coding::proxy_gateway::types::{
+            effective_max_request_body_bytes, effective_max_request_body_mb,
+            max_request_body_mb_env_override, REQUEST_BODY_LIMIT_ENV_TEST_LOCK,
+            MAX_REQUEST_BODY_MB_ENV,
+        };
+        let _env_lock = REQUEST_BODY_LIMIT_ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        struct EnvGuard;
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                std::env::remove_var(MAX_REQUEST_BODY_MB_ENV);
+            }
+        }
+
+        // Use values above the 200 MiB default so a concurrent test never sees
+        // a smaller limit than it expects.
+        let guard = EnvGuard;
+        let mut settings = ProxyGatewaySettings::default();
+        settings.max_request_body_mb = 250;
+
+        std::env::set_var(MAX_REQUEST_BODY_MB_ENV, "300");
+        assert_eq!(max_request_body_mb_env_override(), Some(300));
+        assert_eq!(effective_max_request_body_mb(&settings), 300);
+        assert_eq!(
+            effective_max_request_body_bytes(&settings),
+            300 * 1024 * 1024
+        );
+
+        std::env::set_var(MAX_REQUEST_BODY_MB_ENV, "9999");
+        assert_eq!(max_request_body_mb_env_override(), Some(512));
+
+        std::env::set_var(MAX_REQUEST_BODY_MB_ENV, "not-a-number");
+        assert_eq!(max_request_body_mb_env_override(), None);
+        assert_eq!(effective_max_request_body_mb(&settings), 250);
+        assert_eq!(
+            effective_max_request_body_bytes(&settings),
+            250 * 1024 * 1024
+        );
+
+        std::env::remove_var(MAX_REQUEST_BODY_MB_ENV);
+        assert_eq!(max_request_body_mb_env_override(), None);
+        assert_eq!(effective_max_request_body_mb(&settings), 250);
+        drop(guard);
     }
 }

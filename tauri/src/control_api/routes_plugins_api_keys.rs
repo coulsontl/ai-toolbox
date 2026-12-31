@@ -12,6 +12,7 @@
 //! The desktop workspace is the only place that shows the full secret.
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 
 use hyper::Method;
 use serde_json::{json, Map, Value};
@@ -24,18 +25,25 @@ use super::routes_plugins_rate_limits::{
     parse_optional_u32, parse_optional_u64, parse_window_mode_field,
 };
 use super::ServerContext;
+use crate::plugins::api_keys::brute_force::{
+    normalize_gateway_brute_force_config, GatewayBruteForceConfig,
+};
 use crate::plugins::api_keys::commands as api_key_commands;
-use crate::plugins::api_keys::ip_filter::normalize_and_validate_allowed_ips;
+use crate::plugins::api_keys::commands::AddManualIpBanInput;
+use crate::plugins::api_keys::ip_filter::{
+    is_loopback_ip, normalize_and_validate_allowed_ips, unmap_ip,
+};
 use crate::plugins::api_keys::store as api_key_store;
 use crate::plugins::api_keys::types::{
-    normalize_api_key_rate_limit_config, normalize_max_total_cost_usd, ApiKeyAccessScope,
-    ApiKeyRateLimitConfig, CreatePluginApiKeyInput, PluginApiKeyView,
-    SetPluginApiKeyNetworkAccessInput, UpdatePluginApiKeyInput,
+    normalize_allowed_models, normalize_api_key_rate_limit_config, normalize_expires_at,
+    normalize_max_total_cost_usd, ApiKeyAccessScope, ApiKeyRateLimitConfig,
+    CreatePluginApiKeyInput, PluginApiKeyView, SetPluginApiKeyNetworkAccessInput,
+    UpdatePluginApiKeyInput,
 };
 use crate::plugins::{store as plugin_store, PluginManagerState};
 
 /// The only writable fields on create and update.
-const API_KEY_FIELDS: [&str; 11] = [
+const API_KEY_FIELDS: [&str; 13] = [
     "name",
     "remark",
     "channelScope",
@@ -47,6 +55,8 @@ const API_KEY_FIELDS: [&str; 11] = [
     "rateLimit",
     "maxTotalCostUsd",
     "maxTotalRequests",
+    "expiresAt",
+    "allowedModels",
 ];
 /// The only writable fields inside an API key's `rateLimit` object. Unlike the
 /// channel rate limit, an API key is its own bucket, so `scope`, `rps` and
@@ -62,6 +72,16 @@ const API_KEY_RATE_LIMIT_FIELDS: [&str; 8] = [
     "queueTimeoutMs",
 ];
 const USAGE_RANGES: [&str; 4] = ["today", "last_7_days", "last_30_days", "all"];
+/// Writable fields of the gateway brute-force policy.
+const IP_BAN_POLICY_FIELDS: [&str; 5] = [
+    "enabled",
+    "threshold",
+    "windowSecs",
+    "banMinutes",
+    "exemptLoopback",
+];
+/// Writable fields of a manual IP ban.
+const IP_BAN_CREATE_FIELDS: [&str; 3] = ["ip", "durationMinutes", "reason"];
 
 /// Reserved namespace check used by `routes_plugins.rs` before its plugin-id
 /// arms. Wrong methods still count: the path must never fall through.
@@ -72,11 +92,12 @@ pub fn is_api_key_route(segments: &[String]) -> bool {
 
 /// Fixed sub-paths of the collection that must never be read as a key id.
 /// Kept separate from the `:id` arms so a wrong method still answers 405
-/// instead of probing for a key called `auth` or `network`.
+/// instead of probing for a key called `auth`, `network` or `ip-bans`.
 fn fixed_collection_sub_path(segments: &[String]) -> Option<&'static str> {
     match segments.get(2).map(String::as_str) {
         Some("auth") => Some("auth"),
         Some("network") => Some("network"),
+        Some("ip-bans") => Some("ip-bans"),
         _ => None,
     }
 }
@@ -87,6 +108,10 @@ enum ApiKeyRoute<'a> {
     Create,
     SetAuth,
     SetNetwork,
+    ListIpBans,
+    SetIpBanPolicy,
+    BanIp,
+    RemoveIpBan,
     Get(&'a str),
     Update(&'a str),
     Delete(&'a str),
@@ -109,6 +134,10 @@ pub async fn dispatch(
         ApiKeyRoute::Create => create_api_key(context, body).await,
         ApiKeyRoute::SetAuth => set_auth(context, body).await,
         ApiKeyRoute::SetNetwork => set_network(context, body).await,
+        ApiKeyRoute::ListIpBans => list_ip_bans(context),
+        ApiKeyRoute::SetIpBanPolicy => set_ip_ban_policy(context, body).await,
+        ApiKeyRoute::BanIp => ban_ip(context, body).await,
+        ApiKeyRoute::RemoveIpBan => remove_ip_ban(context, body).await,
         ApiKeyRoute::Get(id) => get_api_key(context, id),
         ApiKeyRoute::Update(id) => update_api_key(context, id, body).await,
         ApiKeyRoute::Delete(id) => delete_api_key(context, id).await,
@@ -124,11 +153,20 @@ fn resolve_api_key_route<'a>(
     method: &Method,
     segments: &'a [String],
 ) -> ApiResult<ApiKeyRoute<'a>> {
-    // `auth` and `network` are fixed sub-paths of the collection, not key ids.
+    // `auth`, `network` and `ip-bans` are fixed sub-paths of the collection,
+    // not key ids.
     if let Some(sub_path) = fixed_collection_sub_path(segments) {
         return match (sub_path, method, segments.len()) {
             ("auth", &Method::PUT, 3) => Ok(ApiKeyRoute::SetAuth),
             ("network", &Method::PUT, 3) => Ok(ApiKeyRoute::SetNetwork),
+            ("ip-bans", &Method::GET, 3) => Ok(ApiKeyRoute::ListIpBans),
+            ("ip-bans", &Method::POST, 3) => Ok(ApiKeyRoute::BanIp),
+            ("ip-bans", &Method::DELETE, 3) => Ok(ApiKeyRoute::RemoveIpBan),
+            ("ip-bans", &Method::PUT, 4)
+                if segments.get(3).map(String::as_str) == Some("policy") =>
+            {
+                Ok(ApiKeyRoute::SetIpBanPolicy)
+            }
             _ => Err(api_key_route_error(method, segments)),
         };
     }
@@ -229,6 +267,109 @@ async fn set_network(context: &ServerContext, body: &Value) -> ApiResult<Value> 
     .await
     .map_err(ApiError::from)?;
     Ok(redacted(serde_json::to_value(response)?))
+}
+
+/// `GET /v1/plugins/api-keys/ip-bans` (L0): the brute-force policy plus every
+/// active ban (automatic and manual).
+fn list_ip_bans(context: &ServerContext) -> ApiResult<Value> {
+    let policy = api_key_commands::plugins_get_ip_ban_policy(manager_state(context))
+        .map_err(ApiError::from)?;
+    let items = api_key_commands::plugins_list_ip_bans(manager_state(context))
+        .map_err(ApiError::from)?;
+    Ok(redacted(json!({ "policy": policy, "items": items })))
+}
+
+/// `PUT /v1/plugins/api-keys/ip-bans/policy` (L1): partial patch merged onto
+/// the stored policy, validated by the backend normalizer before approval.
+async fn set_ip_ban_policy(context: &ServerContext, body: &Value) -> ApiResult<Value> {
+    let patch = parse_ip_ban_policy_patch(body)?;
+    let current = api_key_commands::plugins_get_ip_ban_policy(manager_state(context))
+        .map_err(ApiError::from)?;
+    let validated = resolve_ip_ban_policy(&current, &patch)?;
+    approve_write(
+        context,
+        RiskLevel::L1,
+        "plugin.api_key.set_ip_ban_policy",
+        ip_ban_policy_summary(&validated),
+        None,
+        false,
+    )
+    .await?;
+    // Re-read after approval so a concurrent policy change is not rolled back.
+    let latest = api_key_commands::plugins_get_ip_ban_policy(manager_state(context))
+        .map_err(ApiError::from)?;
+    let merged = resolve_ip_ban_policy(&latest, &patch)?;
+    let saved = api_key_commands::plugins_save_ip_ban_policy(
+        context.app.clone(),
+        manager_state(context),
+        merged,
+    )
+    .map_err(ApiError::from)?;
+    Ok(redacted(serde_json::to_value(saved)?))
+}
+
+/// `POST /v1/plugins/api-keys/ip-bans` (L1): ban one IP manually.
+async fn ban_ip(context: &ServerContext, body: &Value) -> ApiResult<Value> {
+    let request = parse_manual_ip_ban_body(body)?;
+    approve_write(
+        context,
+        RiskLevel::L1,
+        "plugin.api_key.ban_ip",
+        manual_ip_ban_summary(&request),
+        Some(request.normalized_ip.clone()),
+        false,
+    )
+    .await?;
+    let entry = api_key_commands::plugins_add_manual_ip_ban(
+        context.app.clone(),
+        manager_state(context),
+        request.input,
+    )
+    .map_err(ApiError::from)?;
+    Ok(redacted(serde_json::to_value(entry)?))
+}
+
+/// `DELETE /v1/plugins/api-keys/ip-bans` (L1): `{ "ip": ... }` unbans one IP,
+/// `{ "all": true }` clears every active ban. The IP travels in the body so
+/// IPv6 addresses need no path escaping.
+async fn remove_ip_ban(context: &ServerContext, body: &Value) -> ApiResult<Value> {
+    match parse_ip_ban_removal_body(body)? {
+        IpBanRemovalRequest::Unban { normalized_ip } => {
+            approve_write(
+                context,
+                RiskLevel::L1,
+                "plugin.api_key.unban_ip",
+                format!("Unban IP '{normalized_ip}'"),
+                Some(normalized_ip.clone()),
+                false,
+            )
+            .await?;
+            let removed = api_key_commands::plugins_unban_ip(
+                context.app.clone(),
+                manager_state(context),
+                normalized_ip.clone(),
+            )
+            .map_err(ApiError::from)?;
+            Ok(redacted(json!({ "removed": removed, "ip": normalized_ip })))
+        }
+        IpBanRemovalRequest::Clear => {
+            approve_write(
+                context,
+                RiskLevel::L1,
+                "plugin.api_key.clear_ip_bans",
+                "Clear all gateway IP bans",
+                None,
+                false,
+            )
+            .await?;
+            let removed = api_key_commands::plugins_clear_ip_bans(
+                context.app.clone(),
+                manager_state(context),
+            )
+            .map_err(ApiError::from)?;
+            Ok(redacted(json!({ "removed": removed, "all": true })))
+        }
+    }
 }
 
 async fn create_api_key(context: &ServerContext, body: &Value) -> ApiResult<Value> {
@@ -438,6 +579,8 @@ fn parse_create_input(body: &Value) -> ApiResult<CreatePluginApiKeyInput> {
         rate_limit: parse_api_key_rate_limit_field(object)?,
         max_total_cost_usd: parse_max_total_cost_usd_field(object)?,
         max_total_requests: parse_max_total_requests_field(object)?,
+        expires_at: parse_expires_at_field(object, false)?,
+        allowed_models: parse_allowed_models_field(object)?,
         enabled: optional_bool_field(object, "enabled")?,
     })
 }
@@ -446,7 +589,7 @@ fn parse_update_input(body: &Value, id: &str) -> ApiResult<UpdatePluginApiKeyInp
     let object = require_object(body)?;
     if object.is_empty() {
         return Err(ApiError::bad_request(
-            "Provide at least one of 'name', 'remark', 'channelScope', 'allowedChannelIds', 'toolScope', 'allowedToolNames', 'allowedIps', 'enabled', 'rateLimit', 'maxTotalCostUsd' or 'maxTotalRequests'",
+            "Provide at least one of 'name', 'remark', 'channelScope', 'allowedChannelIds', 'toolScope', 'allowedToolNames', 'allowedIps', 'enabled', 'rateLimit', 'maxTotalCostUsd', 'maxTotalRequests', 'expiresAt' or 'allowedModels'",
         ));
     }
     reject_unknown_fields(object, &API_KEY_FIELDS, "plugin API key")?;
@@ -463,6 +606,8 @@ fn parse_update_input(body: &Value, id: &str) -> ApiResult<UpdatePluginApiKeyInp
         rate_limit: parse_api_key_rate_limit_field(object)?,
         max_total_cost_usd: parse_max_total_cost_usd_field(object)?,
         max_total_requests: parse_max_total_requests_field(object)?,
+        expires_at: parse_expires_at_field(object, true)?,
+        allowed_models: parse_allowed_models_field(object)?,
         enabled: optional_bool_field(object, "enabled")?,
     })
 }
@@ -536,6 +681,226 @@ fn ensure_remote_access_allowed(
         ));
     }
     Ok(())
+}
+
+// ---- IP ban request parsing -------------------------------------------------
+
+/// Partial gateway brute-force policy patch. Every field is optional; unknown
+/// fields and wrong types are rejected before the approval dialog.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct IpBanPolicyPatch {
+    enabled: Option<bool>,
+    threshold: Option<u32>,
+    window_secs: Option<u64>,
+    ban_minutes: Option<u64>,
+    exempt_loopback: Option<bool>,
+}
+
+impl IpBanPolicyPatch {
+    fn apply(&self, current: &GatewayBruteForceConfig) -> GatewayBruteForceConfig {
+        GatewayBruteForceConfig {
+            enabled: self.enabled.unwrap_or(current.enabled),
+            threshold: self.threshold.unwrap_or(current.threshold),
+            window_secs: self.window_secs.unwrap_or(current.window_secs),
+            ban_minutes: self.ban_minutes.unwrap_or(current.ban_minutes),
+            exempt_loopback: self.exempt_loopback.unwrap_or(current.exempt_loopback),
+        }
+    }
+}
+
+fn parse_ip_ban_policy_patch(body: &Value) -> ApiResult<IpBanPolicyPatch> {
+    let object = require_object(body)?;
+    if object.is_empty() {
+        return Err(ApiError::bad_request(
+            "Provide at least one of 'enabled', 'threshold', 'windowSecs', 'banMinutes' or 'exemptLoopback'",
+        ));
+    }
+    reject_unknown_fields(object, &IP_BAN_POLICY_FIELDS, "IP ban policy")?;
+    Ok(IpBanPolicyPatch {
+        enabled: strict_optional_bool_field(object, "enabled")?,
+        threshold: strict_optional_u32_field(object, "threshold")?,
+        window_secs: strict_optional_u64_field(object, "windowSecs")?,
+        ban_minutes: strict_optional_u64_field(object, "banMinutes")?,
+        exempt_loopback: strict_optional_bool_field(object, "exemptLoopback")?,
+    })
+}
+
+/// Merge a validated patch onto the current policy and run the backend
+/// normalizer so out-of-range values are a 400 before any approval dialog.
+fn resolve_ip_ban_policy(
+    current: &GatewayBruteForceConfig,
+    patch: &IpBanPolicyPatch,
+) -> ApiResult<GatewayBruteForceConfig> {
+    normalize_gateway_brute_force_config(&patch.apply(current))
+        .map_err(ApiError::bad_request)
+}
+
+fn ip_ban_policy_summary(config: &GatewayBruteForceConfig) -> String {
+    format!(
+        "Update gateway IP ban policy (enabled={}, threshold={}, windowSecs={}, banMinutes={}, exemptLoopback={})",
+        config.enabled,
+        config.threshold,
+        config.window_secs,
+        config.ban_minutes,
+        config.exempt_loopback
+    )
+}
+
+/// Parsed manual ban request: the command input plus the canonical IP used in
+/// the approval summary and response.
+#[derive(Debug)]
+struct ManualIpBanRequest {
+    input: AddManualIpBanInput,
+    normalized_ip: String,
+}
+
+fn parse_manual_ip_ban_body(body: &Value) -> ApiResult<ManualIpBanRequest> {
+    let object = require_object(body)?;
+    reject_unknown_fields(object, &IP_BAN_CREATE_FIELDS, "IP ban")?;
+    let raw_ip = match object.get("ip") {
+        Some(Value::String(value)) => value.trim(),
+        Some(_) => return Err(ApiError::bad_request("'ip' must be a string")),
+        None => return Err(ApiError::bad_request("'ip' is required")),
+    };
+    if raw_ip.is_empty() {
+        return Err(ApiError::bad_request("'ip' is required"));
+    }
+    let normalized = parse_ip_address(raw_ip)?;
+    if is_loopback_ip(normalized) {
+        return Err(ApiError::bad_request(
+            "Loopback addresses cannot be manually banned.",
+        ));
+    }
+    let duration_minutes = optional_non_negative_u64_field(object, "durationMinutes")?;
+    let reason = match object.get("reason") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => {
+            let trimmed = value.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        Some(_) => return Err(ApiError::bad_request("'reason' must be a string")),
+    };
+    let normalized_ip = normalized.to_string();
+    Ok(ManualIpBanRequest {
+        input: AddManualIpBanInput {
+            ip: normalized_ip.clone(),
+            duration_minutes,
+            reason,
+        },
+        normalized_ip,
+    })
+}
+
+fn manual_ip_ban_summary(request: &ManualIpBanRequest) -> String {
+    match request.input.duration_minutes {
+        Some(minutes) if minutes > 0 => format!(
+            "Manually ban IP '{}' for {minutes} minute(s)",
+            request.normalized_ip
+        ),
+        _ => format!("Manually ban IP '{}' permanently", request.normalized_ip),
+    }
+}
+
+/// `DELETE /v1/plugins/api-keys/ip-bans` body: exactly one of `ip` or `all`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum IpBanRemovalRequest {
+    Unban { normalized_ip: String },
+    Clear,
+}
+
+fn parse_ip_ban_removal_body(body: &Value) -> ApiResult<IpBanRemovalRequest> {
+    let object = require_object(body)?;
+    reject_unknown_fields(object, &["ip", "all"], "IP ban removal")?;
+    match (object.contains_key("ip"), object.contains_key("all")) {
+        (true, true) => Err(ApiError::bad_request(
+            "Provide either 'ip' or 'all', not both",
+        )),
+        (false, false) => Err(ApiError::bad_request("Provide 'ip' or 'all'")),
+        (true, false) => {
+            let raw_ip = match object.get("ip") {
+                Some(Value::String(value)) => value.trim(),
+                Some(_) => return Err(ApiError::bad_request("'ip' must be a string")),
+                None => return Err(ApiError::bad_request("'ip' is required")),
+            };
+            if raw_ip.is_empty() {
+                return Err(ApiError::bad_request("'ip' is required"));
+            }
+            let normalized_ip = parse_ip_address(raw_ip)?.to_string();
+            Ok(IpBanRemovalRequest::Unban { normalized_ip })
+        }
+        (false, true) => match object.get("all") {
+            Some(Value::Bool(true)) => Ok(IpBanRemovalRequest::Clear),
+            Some(Value::Bool(false)) => Err(ApiError::bad_request("'all' must be true")),
+            _ => Err(ApiError::bad_request("'all' must be a boolean")),
+        },
+    }
+}
+
+/// Parse an IP string and unwrap IPv4-mapped IPv6 addresses, matching the
+/// canonical form the plugin runtime stores.
+fn parse_ip_address(raw: &str) -> ApiResult<IpAddr> {
+    raw.trim()
+        .parse::<IpAddr>()
+        .map(unmap_ip)
+        .map_err(|_| ApiError::bad_request(format!("Invalid IP address: '{}'", raw.trim())))
+}
+
+/// Strict boolean field: absent -> None; `null` or any other type -> 400.
+fn strict_optional_bool_field(object: &Map<String, Value>, key: &str) -> ApiResult<Option<bool>> {
+    match object.get(key) {
+        None => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(_) => Err(ApiError::bad_request(format!("'{key}' must be a boolean"))),
+    }
+}
+
+/// Strict non-negative integer field within u32 range; `null`, floats,
+/// negative numbers and strings are rejected.
+fn strict_optional_u32_field(object: &Map<String, Value>, key: &str) -> ApiResult<Option<u32>> {
+    match object.get(key) {
+        None => Ok(None),
+        Some(Value::Number(value)) => match value.as_u64() {
+            Some(raw) => u32::try_from(raw).map(Some).map_err(|_| {
+                ApiError::bad_request(format!("'{key}' must be between 0 and {}", u32::MAX))
+            }),
+            None => Err(ApiError::bad_request(format!(
+                "'{key}' must be a non-negative integer"
+            ))),
+        },
+        Some(_) => Err(ApiError::bad_request(format!(
+            "'{key}' must be a non-negative integer"
+        ))),
+    }
+}
+
+/// Strict non-negative integer field (u64); `null`, floats, negative numbers
+/// and strings are rejected.
+fn strict_optional_u64_field(object: &Map<String, Value>, key: &str) -> ApiResult<Option<u64>> {
+    match object.get(key) {
+        None => Ok(None),
+        Some(Value::Number(value)) => value.as_u64().map(Some).ok_or_else(|| {
+            ApiError::bad_request(format!("'{key}' must be a non-negative integer"))
+        }),
+        Some(_) => Err(ApiError::bad_request(format!(
+            "'{key}' must be a non-negative integer"
+        ))),
+    }
+}
+
+/// Optional non-negative integer where omitted or `null` means "not set".
+fn optional_non_negative_u64_field(
+    object: &Map<String, Value>,
+    key: &str,
+) -> ApiResult<Option<u64>> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(value)) => value.as_u64().map(Some).ok_or_else(|| {
+            ApiError::bad_request(format!("'{key}' must be a non-negative integer"))
+        }),
+        Some(_) => Err(ApiError::bad_request(format!(
+            "'{key}' must be a non-negative integer"
+        ))),
+    }
 }
 
 fn parse_usage_range(query: &HashMap<String, String>) -> ApiResult<&'static str> {
@@ -769,6 +1134,39 @@ fn parse_max_total_requests_field(object: &Map<String, Value>) -> ApiResult<Opti
     }
 }
 
+/// `expiresAt`: a string or `null`. On create, omitted/null/blank means no
+/// expiration. On update, omitted keeps the stored value while `null` or a
+/// blank string clears it (`Some("")`); a non-blank string must be valid
+/// RFC3339 and is normalized to UTC before approval.
+fn parse_expires_at_field(
+    object: &Map<String, Value>,
+    clear_on_null: bool,
+) -> ApiResult<Option<String>> {
+    match object.get("expiresAt") {
+        None => Ok(None),
+        Some(Value::Null) => Ok(clear_on_null.then(|| String::new())),
+        Some(Value::String(raw)) => {
+            let normalized = normalize_expires_at(Some(raw)).map_err(ApiError::bad_request)?;
+            Ok(match normalized {
+                Some(value) => Some(value),
+                None if clear_on_null => Some(String::new()),
+                None => None,
+            })
+        }
+        Some(_) => Err(ApiError::bad_request(
+            "'expiresAt' must be an RFC3339 timestamp string or null",
+        )),
+    }
+}
+
+/// `allowedModels`: a string array; `null`/omitted keeps the stored list on
+/// update. Entries are trimmed, lowercased and de-duplicated before approval.
+/// An empty array clears the allowlist.
+fn parse_allowed_models_field(object: &Map<String, Value>) -> ApiResult<Option<Vec<String>>> {
+    parse_optional_string_list(object, "allowedModels")
+        .map(|models| models.map(|list| normalize_allowed_models(&list)))
+}
+
 /// `POST .../rate-limit/reset` accepts only an empty body, `null` or `{}`.
 fn parse_reset_rate_limit_body(body: &Value) -> ApiResult<()> {
     match body {
@@ -811,6 +1209,8 @@ fn is_known_api_key_path(segments: &[String]) -> bool {
     matches!(
         parts.as_slice(),
         ["plugins", "api-keys"]
+            | ["plugins", "api-keys", "ip-bans"]
+            | ["plugins", "api-keys", "ip-bans", "policy"]
             | ["plugins", "api-keys", _]
             | ["plugins", "api-keys", _, "enabled"]
             | ["plugins", "api-keys", _, "rotate"]
@@ -870,6 +1270,8 @@ mod tests {
             rate_limit: None,
             max_total_cost_usd: None,
             max_total_requests: None,
+            expires_at: None,
+            allowed_models: Vec::new(),
             created_at: "2026-12-13T00:00:00+08:00".to_string(),
             updated_at: "2026-12-13T00:00:00+08:00".to_string(),
             usage: PluginApiKeyUsageSummary {
@@ -1554,6 +1956,10 @@ mod tests {
                 ApiKeyRoute::Usage(id) => format!("usage:{id}"),
                 ApiKeyRoute::LimitStatus(id) => format!("limit_status:{id}"),
                 ApiKeyRoute::ResetRateLimit(id) => format!("reset_rate_limit:{id}"),
+                ApiKeyRoute::ListIpBans => "list_ip_bans".to_string(),
+                ApiKeyRoute::SetIpBanPolicy => "set_ip_ban_policy".to_string(),
+                ApiKeyRoute::BanIp => "ban_ip".to_string(),
+                ApiKeyRoute::RemoveIpBan => "remove_ip_ban".to_string(),
             };
             assert!(
                 actual.starts_with(expected),
@@ -1858,5 +2264,458 @@ mod tests {
             let error = parse_reset_rate_limit_body(&body).unwrap_err();
             assert_eq!(error.status, 400, "{body}");
         }
+    }
+
+    #[test]
+    fn expires_at_and_allowed_models_parse_and_validate() {
+        let input = parse_create_input(&json!({
+            "name": "Trial",
+            "expiresAt": " 2026-12-31T08:00:00+08:00 ",
+            "allowedModels": [" GPT-4o ", "gpt-4o", "Claude-*"],
+        }))
+        .unwrap();
+        assert_eq!(input.expires_at.as_deref(), Some("2026-12-31T00:00:00Z"));
+        assert_eq!(
+            input.allowed_models,
+            Some(vec!["gpt-4o".to_string(), "claude-*".to_string()])
+        );
+
+        // Create: omitted/null/blank all mean no expiration and no allowlist.
+        for body in [
+            json!({ "name": "x" }),
+            json!({ "name": "x", "expiresAt": null }),
+            json!({ "name": "x", "expiresAt": "  ", "allowedModels": null }),
+            json!({ "name": "x", "allowedModels": [] }),
+        ] {
+            let input = parse_create_input(&body).unwrap();
+            assert_eq!(input.expires_at, None, "{body}");
+        }
+
+        // Update: omitted keeps; null or blank clears (`Some("")`).
+        let kept = parse_update_input(&json!({ "remark": "note" }), "key-1").unwrap();
+        assert_eq!(kept.expires_at, None);
+        assert_eq!(kept.allowed_models, None);
+        let cleared = parse_update_input(
+            &json!({ "expiresAt": null, "allowedModels": [] }),
+            "key-1",
+        )
+        .unwrap();
+        assert_eq!(cleared.expires_at, Some(String::new()));
+        assert_eq!(cleared.allowed_models, Some(Vec::new()));
+        let cleared_blank =
+            parse_update_input(&json!({ "expiresAt": "   " }), "key-1").unwrap();
+        assert_eq!(cleared_blank.expires_at, Some(String::new()));
+        let updated = parse_update_input(
+            &json!({
+                "expiresAt": "2027-01-01T00:00:00Z",
+                "allowedModels": ["gpt-4o*"],
+            }),
+            "key-1",
+        )
+        .unwrap();
+        assert_eq!(updated.expires_at.as_deref(), Some("2027-01-01T00:00:00Z"));
+        assert_eq!(updated.allowed_models, Some(vec!["gpt-4o*".to_string()]));
+
+        for raw in [
+            json!("tomorrow"),
+            json!("2026-13-40T00:00:00Z"),
+            json!(1700000000),
+            json!(true),
+            json!([]),
+        ] {
+            let create_body = json!({ "name": "x", "expiresAt": raw });
+            assert_eq!(
+                parse_create_input(&create_body).unwrap_err().status,
+                400,
+                "create {create_body}"
+            );
+            let update_body = json!({ "expiresAt": raw });
+            assert_eq!(
+                parse_update_input(&update_body, "key-1")
+                    .unwrap_err()
+                    .status,
+                400,
+                "update {update_body}"
+            );
+        }
+        for raw in [json!("gpt-4o"), json!([42]), json!([""])] {
+            let create_body = json!({ "name": "x", "allowedModels": raw });
+            assert_eq!(
+                parse_create_input(&create_body).unwrap_err().status,
+                400,
+                "create {create_body}"
+            );
+            let update_body = json!({ "allowedModels": raw });
+            assert_eq!(
+                parse_update_input(&update_body, "key-1")
+                    .unwrap_err()
+                    .status,
+                400,
+                "update {update_body}"
+            );
+        }
+    }
+
+    // ---- IP bans (`/v1/plugins/api-keys/ip-bans*`) -------------------------
+
+    #[test]
+    fn ip_bans_is_a_fixed_sub_path_not_a_key_id() {
+        assert_eq!(
+            fixed_collection_sub_path(&segments(&["plugins", "api-keys", "ip-bans"])),
+            Some("ip-bans")
+        );
+        assert_eq!(
+            fixed_collection_sub_path(&segments(&["plugins", "api-keys", "ip-bans", "policy"])),
+            Some("ip-bans")
+        );
+        assert!(is_api_key_route(&segments(&[
+            "plugins",
+            "api-keys",
+            "ip-bans"
+        ])));
+        assert!(is_api_key_route(&segments(&[
+            "plugins",
+            "api-keys",
+            "ip-bans",
+            "policy"
+        ])));
+
+        assert!(matches!(
+            resolve_api_key_route(&Method::GET, &segments(&["plugins", "api-keys", "ip-bans"]))
+                .unwrap(),
+            ApiKeyRoute::ListIpBans
+        ));
+        assert!(matches!(
+            resolve_api_key_route(&Method::POST, &segments(&["plugins", "api-keys", "ip-bans"]))
+                .unwrap(),
+            ApiKeyRoute::BanIp
+        ));
+        assert!(matches!(
+            resolve_api_key_route(
+                &Method::DELETE,
+                &segments(&["plugins", "api-keys", "ip-bans"])
+            )
+            .unwrap(),
+            ApiKeyRoute::RemoveIpBan
+        ));
+        assert!(matches!(
+            resolve_api_key_route(
+                &Method::PUT,
+                &segments(&["plugins", "api-keys", "ip-bans", "policy"])
+            )
+            .unwrap(),
+            ApiKeyRoute::SetIpBanPolicy
+        ));
+
+        // The reserved literal never resolves as a key id.
+        let key_segments = segments(&["plugins", "api-keys", "key-1"]);
+        let route = resolve_api_key_route(&Method::GET, &key_segments);
+        assert!(matches!(route.unwrap(), ApiKeyRoute::Get("key-1")));
+
+        // Known ip-bans paths answer 405 on wrong methods; unknown shapes 404.
+        for (method, parts) in [
+            (Method::PATCH, vec!["plugins", "api-keys", "ip-bans"]),
+            (Method::PUT, vec!["plugins", "api-keys", "ip-bans"]),
+            (Method::GET, vec!["plugins", "api-keys", "ip-bans", "policy"]),
+            (Method::POST, vec!["plugins", "api-keys", "ip-bans", "policy"]),
+            (Method::DELETE, vec!["plugins", "api-keys", "ip-bans", "policy"]),
+        ] {
+            let error = resolve_api_key_route(&method, &segments(&parts)).unwrap_err();
+            assert_eq!(error.status, 405, "{method} {parts:?}");
+            assert_eq!(error.code, "method_not_allowed");
+        }
+        for (method, parts) in [
+            (Method::GET, vec!["plugins", "api-keys", "ip-bans", "extra"]),
+            (
+                Method::GET,
+                vec!["plugins", "api-keys", "ip-bans", "policy", "extra"],
+            ),
+        ] {
+            let error = resolve_api_key_route(&method, &segments(&parts)).unwrap_err();
+            assert_eq!(error.status, 404, "{method} {parts:?}");
+            assert_eq!(error.code, "not_found");
+        }
+    }
+
+    #[test]
+    fn ip_ban_policy_body_is_strict_and_merges_with_the_current_policy() {
+        let current = GatewayBruteForceConfig::default();
+
+        let patch = parse_ip_ban_policy_patch(&json!({
+            "enabled": false,
+            "threshold": 5,
+            "windowSecs": 120,
+            "banMinutes": 30,
+            "exemptLoopback": false,
+        }))
+        .unwrap();
+        let merged = resolve_ip_ban_policy(&current, &patch).unwrap();
+        assert_eq!(
+            merged,
+            GatewayBruteForceConfig {
+                enabled: false,
+                threshold: 5,
+                window_secs: 120,
+                ban_minutes: 30,
+                exempt_loopback: false,
+            }
+        );
+
+        // A partial patch keeps omitted fields from the current policy.
+        let patch = parse_ip_ban_policy_patch(&json!({ "threshold": 8 })).unwrap();
+        let merged = resolve_ip_ban_policy(&current, &patch).unwrap();
+        assert_eq!(merged.threshold, 8);
+        assert_eq!(merged.window_secs, current.window_secs);
+        assert_eq!(merged.ban_minutes, current.ban_minutes);
+        assert!(merged.enabled);
+        assert!(merged.exempt_loopback);
+
+        // Out-of-range values are rejected by the backend normalizer before approval.
+        for body in [
+            json!({ "threshold": 0 }),
+            json!({ "threshold": 10_001 }),
+            json!({ "windowSecs": 9 }),
+            json!({ "windowSecs": 86_401 }),
+            json!({ "banMinutes": 0 }),
+            json!({ "banMinutes": 43_201 }),
+        ] {
+            let patch = parse_ip_ban_policy_patch(&body).unwrap();
+            let error = resolve_ip_ban_policy(&current, &patch).unwrap_err();
+            assert_eq!(error.status, 400, "{body}");
+        }
+
+        // Wrong shapes, types and unknown keys are 400 during parsing.
+        for body in [
+            json!({}),
+            json!([]),
+            json!(null),
+            json!({ "unknown": true }),
+            json!({ "enabled": "true" }),
+            json!({ "enabled": null }),
+            json!({ "exemptLoopback": 1 }),
+            json!({ "threshold": "5" }),
+            json!({ "threshold": null }),
+            json!({ "threshold": -1 }),
+            json!({ "threshold": 1.5 }),
+            json!({ "threshold": 4_294_967_296_u64 }),
+            json!({ "windowSecs": -1 }),
+            json!({ "windowSecs": 1.0 }),
+            json!({ "banMinutes": "60" }),
+            json!({ "threshold": 5, "extra": true }),
+        ] {
+            let error = parse_ip_ban_policy_patch(&body).unwrap_err();
+            assert_eq!(error.status, 400, "{body}");
+        }
+    }
+
+    #[test]
+    fn manual_ip_ban_body_validates_ip_duration_and_loopback() {
+        let request = parse_manual_ip_ban_body(&json!({
+            "ip": " 203.0.113.5 ",
+            "durationMinutes": 30,
+            "reason": "  scanner  ",
+        }))
+        .unwrap();
+        assert_eq!(request.normalized_ip, "203.0.113.5");
+        assert_eq!(request.input.ip, "203.0.113.5");
+        assert_eq!(request.input.duration_minutes, Some(30));
+        assert_eq!(request.input.reason.as_deref(), Some("scanner"));
+        assert_eq!(
+            manual_ip_ban_summary(&request),
+            "Manually ban IP '203.0.113.5' for 30 minute(s)"
+        );
+
+        // IPv4-mapped IPv6 is canonicalized; null/0 duration means permanent.
+        for (body, expected_ip, expected_duration, expected_summary) in [
+            (
+                json!({ "ip": "::ffff:203.0.113.9" }),
+                "203.0.113.9",
+                None,
+                "Manually ban IP '203.0.113.9' permanently",
+            ),
+            (
+                json!({ "ip": "2001:db8::1", "durationMinutes": null }),
+                "2001:db8::1",
+                None,
+                "Manually ban IP '2001:db8::1' permanently",
+            ),
+            (
+                json!({ "ip": "198.51.100.7", "durationMinutes": 0 }),
+                "198.51.100.7",
+                Some(0),
+                "Manually ban IP '198.51.100.7' permanently",
+            ),
+        ] {
+            let request = parse_manual_ip_ban_body(&body).unwrap();
+            assert_eq!(request.normalized_ip, expected_ip, "{body}");
+            assert_eq!(
+                request.input.duration_minutes, expected_duration,
+                "{body}"
+            );
+            assert_eq!(manual_ip_ban_summary(&request), expected_summary, "{body}");
+        }
+
+        // Empty or whitespace reasons are normalized away.
+        let request =
+            parse_manual_ip_ban_body(&json!({ "ip": "203.0.113.5", "reason": "   " })).unwrap();
+        assert!(request.input.reason.is_none());
+
+        for body in [
+            json!({}),
+            json!([]),
+            json!({ "ip": "" }),
+            json!({ "ip": "   " }),
+            json!({ "ip": 42 }),
+            json!({ "ip": "not-an-ip" }),
+            json!({ "ip": "127.0.0.1" }),
+            json!({ "ip": "::1" }),
+            json!({ "ip": "::ffff:127.0.0.1" }),
+            json!({ "ip": "203.0.113.5", "durationMinutes": -1 }),
+            json!({ "ip": "203.0.113.5", "durationMinutes": 1.5 }),
+            json!({ "ip": "203.0.113.5", "durationMinutes": "30" }),
+            json!({ "ip": "203.0.113.5", "durationMinutes": true }),
+            json!({ "ip": "203.0.113.5", "reason": 42 }),
+            json!({ "ip": "203.0.113.5", "unknown": true }),
+        ] {
+            let error = parse_manual_ip_ban_body(&body).unwrap_err();
+            assert_eq!(error.status, 400, "{body}");
+        }
+    }
+
+    #[test]
+    fn ip_ban_removal_body_accepts_exactly_one_of_ip_or_all() {
+        assert_eq!(
+            parse_ip_ban_removal_body(&json!({ "ip": " 203.0.113.5 " })).unwrap(),
+            IpBanRemovalRequest::Unban {
+                normalized_ip: "203.0.113.5".to_string()
+            }
+        );
+        assert_eq!(
+            parse_ip_ban_removal_body(&json!({ "ip": "::ffff:203.0.113.9" })).unwrap(),
+            IpBanRemovalRequest::Unban {
+                normalized_ip: "203.0.113.9".to_string()
+            }
+        );
+        assert_eq!(
+            parse_ip_ban_removal_body(&json!({ "all": true })).unwrap(),
+            IpBanRemovalRequest::Clear
+        );
+
+        for body in [
+            json!({}),
+            json!([]),
+            json!(null),
+            json!({ "ip": "203.0.113.5", "all": true }),
+            json!({ "ip": "203.0.113.5", "all": false }),
+            json!({ "all": false }),
+            json!({ "all": "true" }),
+            json!({ "all": 1 }),
+            json!({ "ip": "" }),
+            json!({ "ip": "   " }),
+            json!({ "ip": 42 }),
+            json!({ "ip": "not-an-ip" }),
+            json!({ "ip": "203.0.113.5", "unknown": true }),
+        ] {
+            let error = parse_ip_ban_removal_body(&body).unwrap_err();
+            assert_eq!(error.status, 400, "{body}");
+        }
+    }
+
+    #[cfg(feature = "desktop")]
+    #[tokio::test]
+    async fn ip_ban_management_roundtrips_through_plugin_api_key_commands() {
+        use crate::db::SqliteDbState;
+        use crate::plugins::api_keys::brute_force::IP_BAN_SCOPE_GATEWAY;
+        use crate::plugins::{PluginManager, PluginManagerState};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let manager = PluginManager::new(db.clone(), dir.path().join("app-data"));
+        let app = tauri::test::mock_app();
+        app.manage(manager.clone());
+
+        assert_eq!(
+            api_key_commands::plugins_get_ip_ban_policy(app.state::<PluginManagerState>())
+                .unwrap(),
+            GatewayBruteForceConfig::default()
+        );
+        assert!(api_key_commands::plugins_list_ip_bans(app.state::<PluginManagerState>())
+            .unwrap()
+            .is_empty());
+
+        // Policy: parse patch -> merge/validate -> persist -> GET reads it back.
+        let patch =
+            parse_ip_ban_policy_patch(&json!({ "threshold": 5, "windowSecs": 120 })).unwrap();
+        let current =
+            api_key_commands::plugins_get_ip_ban_policy(app.state::<PluginManagerState>())
+                .unwrap();
+        let merged = resolve_ip_ban_policy(&current, &patch).unwrap();
+        let saved = manager.api_keys().save_ip_ban_policy(&db, merged).unwrap();
+        assert_eq!(saved.threshold, 5);
+        assert_eq!(saved.window_secs, 120);
+        assert_eq!(saved.ban_minutes, GatewayBruteForceConfig::default().ban_minutes);
+        let listed_policy =
+            api_key_commands::plugins_get_ip_ban_policy(app.state::<PluginManagerState>())
+                .unwrap();
+        assert_eq!(listed_policy, saved);
+
+        // Manual ban: parse -> runtime add -> persist -> list command returns it.
+        let request = parse_manual_ip_ban_body(&json!({
+            "ip": "::ffff:203.0.113.9",
+            "durationMinutes": 30,
+            "reason": " scanner ",
+        }))
+        .unwrap();
+        let entry = manager.api_keys().add_manual_ip_ban(
+            request.normalized_ip.parse().unwrap(),
+            request.input.duration_minutes,
+            request.input.reason.clone(),
+            IP_BAN_SCOPE_GATEWAY,
+        );
+        assert_eq!(entry.ip, "203.0.113.9");
+        assert_eq!(entry.source, "manual");
+        assert_eq!(entry.reason.as_deref(), Some("scanner"));
+        assert!(!entry.permanent);
+        manager.api_keys().persist_ip_bans(&db).unwrap();
+        let entries =
+            api_key_commands::plugins_list_ip_bans(app.state::<PluginManagerState>()).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].ip, "203.0.113.9");
+
+        // Unban removes the ban and clears its failure window.
+        assert!(manager
+            .api_keys()
+            .unban_ip(&request.normalized_ip)
+            .unwrap());
+        manager.api_keys().persist_ip_bans(&db).unwrap();
+        assert!(api_key_commands::plugins_list_ip_bans(app.state::<PluginManagerState>())
+            .unwrap()
+            .is_empty());
+
+        // Clear reports the number of active bans removed.
+        manager.api_keys().add_manual_ip_ban(
+            "198.51.100.7".parse().unwrap(),
+            Some(0),
+            None,
+            IP_BAN_SCOPE_GATEWAY,
+        );
+        manager.api_keys().persist_ip_bans(&db).unwrap();
+        assert_eq!(manager.api_keys().clear_ip_bans(), 1);
+        manager.api_keys().persist_ip_bans(&db).unwrap();
+        assert!(api_key_commands::plugins_list_ip_bans(app.state::<PluginManagerState>())
+            .unwrap()
+            .is_empty());
+
+        // Response boundary keeps policy and ban metadata readable.
+        let list = redacted(json!({
+            "policy": saved,
+            "items": [entry],
+        }));
+        assert_eq!(list["policy"]["threshold"], 5);
+        assert_eq!(list["policy"]["windowSecs"], 120);
+        assert_eq!(list["items"][0]["ip"], "203.0.113.9");
+        assert_eq!(list["items"][0]["source"], "manual");
+        assert_eq!(list["items"][0]["scope"], "gateway");
+        assert!(!list.to_string().contains("***"));
     }
 }

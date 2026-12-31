@@ -510,6 +510,38 @@ pub fn api_key_usage_detail(
     })
 }
 
+/// Total cost (USD) of one key within an optional inclusive local-date range.
+///
+/// `start_date` starts at local 00:00:00 of that day; `end_date` covers the
+/// entire local day through 23:59:59. `None` bounds are unbounded. Detail rows
+/// and daily rollups are merged with `Decimal` arithmetic.
+pub fn api_key_total_cost_usd_in_date_range(
+    db: &SqliteDbState,
+    api_key_id: &str,
+    start_date: Option<NaiveDate>,
+    end_date: Option<NaiveDate>,
+) -> Result<Decimal, String> {
+    let format = "%Y-%m-%d";
+    let bounds = RangeBounds {
+        detail_start: start_date.map(local_midnight_seconds),
+        detail_end: end_date.map(|date| {
+            local_midnight_seconds(date + Duration::days(1)).saturating_sub(1)
+        }),
+        rollup_start: start_date.map(|date| date.format(format).to_string()),
+        rollup_end: end_date.map(|date| date.format(format).to_string()),
+    };
+    db.with_conn(|conn| {
+        let merged = merge_buckets(
+            query_detail_buckets(conn, api_key_id, &bounds, "''")?,
+            query_rollup_buckets(conn, api_key_id, &bounds, "''")?,
+        );
+        Ok(merged
+            .get("")
+            .map(|accumulator| accumulator.total_cost)
+            .unwrap_or(Decimal::ZERO))
+    })
+}
+
 /// Re-exported for command-layer existence checks.
 pub(crate) fn ensure_api_key_exists(db: &SqliteDbState, id: &str) -> Result<(), String> {
     store::get_api_key(db, id)?
@@ -796,5 +828,164 @@ mod tests {
             ApiKeyUsageRange::parse(Some("last_7_days")),
             ApiKeyUsageRange::Last7Days
         );
+    }
+
+    #[test]
+    fn total_cost_in_date_range_merges_detail_and_rollups_with_filters() {
+        let db = test_db();
+        let today = today_date();
+        let start = today - Duration::days(5);
+        let end = today - Duration::days(2);
+        let day = |offset: i64| today - Duration::days(offset);
+
+        let insert_cost_detail = |request_id: &str, key_id: &str, date: NaiveDate, cost: &str| {
+            insert_detail(
+                &db,
+                request_id,
+                key_id,
+                "provider-a",
+                "model-a",
+                local_noon(date),
+                10,
+                5,
+                0,
+                0,
+                cost,
+                200,
+            );
+        };
+        insert_cost_detail("detail-in-start", "key-1", start, "0.100000");
+        insert_cost_detail("detail-in-end", "key-1", end, "0.200000");
+        insert_cost_detail("detail-before", "key-1", day(6), "1.000000");
+        insert_cost_detail("detail-after", "key-1", day(1), "2.000000");
+        insert_cost_detail("detail-other-key", "key-2", start, "9.000000");
+        insert_rollup(
+            &db,
+            &start.format("%Y-%m-%d").to_string(),
+            "key-1",
+            "provider-a",
+            "model-a",
+            1,
+            10,
+            "0.300000",
+        );
+        insert_rollup(
+            &db,
+            &end.format("%Y-%m-%d").to_string(),
+            "key-1",
+            "provider-a",
+            "model-a",
+            1,
+            10,
+            "0.400000",
+        );
+        insert_rollup(
+            &db,
+            &day(6).format("%Y-%m-%d").to_string(),
+            "key-1",
+            "provider-a",
+            "model-a",
+            1,
+            10,
+            "3.000000",
+        );
+        insert_rollup(
+            &db,
+            &day(1).format("%Y-%m-%d").to_string(),
+            "key-1",
+            "provider-a",
+            "model-a",
+            1,
+            10,
+            "4.000000",
+        );
+
+        let both = api_key_total_cost_usd_in_date_range(&db, "key-1", Some(start), Some(end))
+            .expect("range total");
+        assert_eq!(both, Decimal::from_str("1").unwrap());
+
+        let all = api_key_total_cost_usd_in_date_range(&db, "key-1", None, None)
+            .expect("all total");
+        assert_eq!(all, Decimal::from_str("11").unwrap());
+
+        let start_only =
+            api_key_total_cost_usd_in_date_range(&db, "key-1", Some(end), None).expect("start");
+        assert_eq!(start_only, Decimal::from_str("6.60").unwrap());
+
+        let end_only =
+            api_key_total_cost_usd_in_date_range(&db, "key-1", None, Some(start)).expect("end");
+        assert_eq!(end_only, Decimal::from_str("4.40").unwrap());
+
+        let other_key = api_key_total_cost_usd_in_date_range(&db, "key-2", Some(start), Some(end))
+            .expect("other key");
+        assert_eq!(other_key, Decimal::from_str("9").unwrap());
+
+        let empty = api_key_total_cost_usd_in_date_range(&db, "missing-key", None, None)
+            .expect("missing key");
+        assert_eq!(empty, Decimal::ZERO);
+    }
+
+    #[test]
+    fn total_cost_in_date_range_covers_the_whole_end_day() {
+        let db = test_db();
+        let today = today_date();
+        let day = today - Duration::days(3);
+        let next_day_start = local_midnight_seconds(day + Duration::days(1));
+        insert_detail(
+            &db,
+            "detail-last-second",
+            "key-1",
+            "provider-a",
+            "model-a",
+            next_day_start - 1,
+            10,
+            5,
+            0,
+            0,
+            "0.250000",
+            200,
+        );
+        insert_detail(
+            &db,
+            "detail-next-midnight",
+            "key-1",
+            "provider-a",
+            "model-a",
+            next_day_start,
+            10,
+            5,
+            0,
+            0,
+            "0.500000",
+            200,
+        );
+        insert_rollup(
+            &db,
+            &day.format("%Y-%m-%d").to_string(),
+            "key-1",
+            "provider-a",
+            "model-a",
+            1,
+            10,
+            "0.750000",
+        );
+        insert_rollup(
+            &db,
+            &(day + Duration::days(1)).format("%Y-%m-%d").to_string(),
+            "key-1",
+            "provider-a",
+            "model-a",
+            1,
+            10,
+            "1.500000",
+        );
+
+        let single_day = api_key_total_cost_usd_in_date_range(&db, "key-1", Some(day), Some(day))
+            .expect("single day");
+        assert_eq!(single_day, Decimal::from_str("1.00").unwrap());
+
+        let through_day =
+            api_key_total_cost_usd_in_date_range(&db, "key-1", None, Some(day)).expect("through");
+        assert_eq!(through_day, Decimal::from_str("1.00").unwrap());
     }
 }

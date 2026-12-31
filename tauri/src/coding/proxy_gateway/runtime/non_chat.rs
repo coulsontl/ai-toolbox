@@ -46,7 +46,8 @@ use super::upstream::{
     extract_attempt_error_summary, extract_model_from_json_value, filtered_response_headers,
     is_model_available, magpie_error_response, magpie_method_not_allowed, magpie_session_header,
     model_router_health_key, model_router_not_found_response, percent_decode,
-    plugin_failure_response, record_health_failure, record_health_success, refresh_health_registry,
+    plugin_failure_response, plugin_model_forbidden_response, record_health_failure,
+    record_health_success, refresh_health_registry,
     resolve_magpie_account, rewrite_magpie_model, route_plugin_request,
     sanitize_attempt_error_text, save_health_registry_if_needed, split_magpie_composite_model,
     split_magpie_model, status_text_for, strip_gateway_api_key_query, strip_one_m_context_marker,
@@ -4173,6 +4174,9 @@ fn authorize_video_task_access(
                 "This API key is not allowed to use the channel that owns this video task.",
             ));
         }
+        if !key.allows_model(&task.requested_model) {
+            return Err(plugin_model_forbidden_response(route, &task.requested_model));
+        }
     }
     Ok(())
 }
@@ -4750,6 +4754,11 @@ pub(super) async fn route_plugin_non_chat_request(
         Ok(inbound) => inbound,
         Err(message) => return bad_request_response(route, &message),
     };
+    if let Some(key) = auth_key {
+        if !key.allows_model(&inbound.requested_model) {
+            return plugin_model_forbidden_response(route, &inbound.requested_model);
+        }
+    }
     if model_router::is_model_router_provider(&plugin_route.provider_id, None) {
         return forward_non_chat_model_router(
             request, db, context, route, &inbound, auth_key, options,
@@ -5884,7 +5893,10 @@ async fn route_magpie_video_task_request(
     // Attribute the request to the key that authenticated it, matching the
     // `/plugin/*` path: a 403 channel rejection is not usage.
     if let Some(key) = auth_key.as_ref() {
-        if response.error_category.as_deref() != Some("api_key_channel_forbidden") {
+        if !matches!(
+            response.error_category.as_deref(),
+            Some("api_key_channel_forbidden" | "api_key_model_forbidden")
+        ) {
             response.api_key_id = Some(key.id.clone());
         }
         apply_plugin_api_key_auth(&mut response, Some(key), Some("api_key"));

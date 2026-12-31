@@ -8,6 +8,7 @@
 use std::str::FromStr;
 
 use rust_decimal::Decimal;
+use serde::Deserialize;
 use serde_json::json;
 use crate::host::{AppHandle, Emitter, Manager, State};
 
@@ -15,7 +16,10 @@ use crate::coding::proxy_gateway::settings as gateway_settings;
 use crate::coding::proxy_gateway::ProxyGatewayState;
 use crate::db::SqliteDbState;
 
-use super::ip_filter::{detect_local_lan_ips, normalize_and_validate_allowed_ips};
+use super::brute_force::{GatewayBruteForceConfig, IpBanEntry};
+use super::ip_filter::{
+    detect_local_lan_ips, is_loopback_ip, normalize_and_validate_allowed_ips, unmap_ip,
+};
 use super::store;
 use super::types::{
     api_key_last4, api_key_prefix, format_api_key_preview, normalize_max_total_cost_usd,
@@ -121,6 +125,8 @@ fn view_for(
         rate_limit: record.rate_limit.clone(),
         max_total_cost_usd: record.max_total_cost_usd.clone(),
         max_total_requests: record.max_total_requests,
+        expires_at: record.expires_at.clone(),
+        allowed_models: record.allowed_models.clone(),
         created_at: record.created_at.clone(),
         updated_at: record.updated_at.clone(),
         usage: usage::api_key_usage_summary(db, &record.id)?,
@@ -243,7 +249,16 @@ fn create_api_key_with_audit(
 ) -> Result<(super::types::PluginApiKeyRecord, String), String> {
     let db = manager.db();
     let (record, secret_key) = store::create_api_key(db, input)?;
-    record_api_key_audit(db, "api_key.create", &record.id, &record.name);
+    record_api_key_audit_with_detail(
+        db,
+        "api_key.create",
+        &record.id,
+        json!({
+            "name": record.name,
+            "hasExpiresAt": record.expires_at.is_some(),
+            "allowedModelCount": record.allowed_models.len(),
+        }),
+    );
     refresh_runtime(manager)?;
     Ok((record, secret_key))
 }
@@ -271,6 +286,8 @@ fn update_api_key_with_audit(
             "enabled": record.enabled,
             "channelScope": record.effective_channel_scope(),
             "toolScope": record.effective_tool_scope(),
+            "hasExpiresAt": record.expires_at.is_some(),
+            "allowedModelCount": record.allowed_models.len(),
         }),
     );
     refresh_runtime(manager)?;
@@ -569,6 +586,167 @@ pub fn plugins_reset_api_key_rate_limit(
     Ok(())
 }
 
+fn record_ip_ban_audit(
+    db: &SqliteDbState,
+    event_type: &str,
+    target: &str,
+    detail_json: Option<serde_json::Value>,
+) {
+    crate::db::security_audit::record_security_audit_event(
+        db,
+        crate::db::security_audit::SecurityAuditEvent {
+            event_type: event_type.to_string(),
+            actor: None,
+            client_ip: None,
+            user_agent: None,
+            target: Some(target.to_string()),
+            outcome: "success".to_string(),
+            detail_json,
+        },
+    );
+}
+
+/// Payload for manually banning one IP from the API key panel.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddManualIpBanInput {
+    pub ip: String,
+    /// `None` or `Some(0)` means a permanent ban.
+    #[serde(default)]
+    pub duration_minutes: Option<u64>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[ai_toolbox_rpc_macros::command]
+pub fn plugins_list_ip_bans(
+    manager: State<'_, PluginManagerState>,
+) -> Result<Vec<IpBanEntry>, String> {
+    Ok(manager.api_keys().list_ip_bans())
+}
+
+#[ai_toolbox_rpc_macros::command]
+pub fn plugins_get_ip_ban_policy(
+    manager: State<'_, PluginManagerState>,
+) -> Result<GatewayBruteForceConfig, String> {
+    Ok(manager.api_keys().get_ip_ban_policy())
+}
+
+#[ai_toolbox_rpc_macros::command]
+pub fn plugins_save_ip_ban_policy(
+    app: AppHandle,
+    manager: State<'_, PluginManagerState>,
+    config: GatewayBruteForceConfig,
+) -> Result<GatewayBruteForceConfig, String> {
+    let saved = manager
+        .api_keys()
+        .save_ip_ban_policy(manager.db(), config)?;
+    record_ip_ban_audit(
+        manager.db(),
+        "security.ip_ban_policy_updated",
+        "gateway_api_key",
+        Some(json!({
+            "enabled": saved.enabled,
+            "threshold": saved.threshold,
+            "windowSecs": saved.window_secs,
+            "banMinutes": saved.ban_minutes,
+            "exemptLoopback": saved.exempt_loopback,
+        })),
+    );
+    let _ = app.emit(
+        API_KEYS_CHANGED_EVENT,
+        json!({ "ipBanPolicyUpdated": saved }),
+    );
+    Ok(saved)
+}
+
+#[ai_toolbox_rpc_macros::command]
+pub fn plugins_add_manual_ip_ban(
+    app: AppHandle,
+    manager: State<'_, PluginManagerState>,
+    input: AddManualIpBanInput,
+) -> Result<IpBanEntry, String> {
+    let parsed: std::net::IpAddr = input
+        .ip
+        .trim()
+        .parse()
+        .map_err(|_| format!("Invalid IP address: '{}'", input.ip.trim()))?;
+    let normalized = unmap_ip(parsed);
+    if is_loopback_ip(normalized) {
+        return Err("Loopback addresses cannot be manually banned.".to_string());
+    }
+    let entry = manager.api_keys().add_manual_ip_ban(
+        normalized,
+        input.duration_minutes,
+        input.reason.clone(),
+        super::brute_force::IP_BAN_SCOPE_GATEWAY,
+    );
+    manager.api_keys().persist_ip_bans(manager.db())?;
+    let permanent = entry.permanent;
+    record_ip_ban_audit(
+        manager.db(),
+        "security.ip_manual_banned",
+        &entry.ip,
+        Some(json!({
+            "durationMinutes": input.duration_minutes,
+            "permanent": permanent,
+            "reason": entry.reason,
+        })),
+    );
+    let _ = app.emit(
+        API_KEYS_CHANGED_EVENT,
+        json!({ "ipBanAdded": entry.ip }),
+    );
+    Ok(entry)
+}
+
+#[ai_toolbox_rpc_macros::command]
+pub fn plugins_unban_ip(
+    app: AppHandle,
+    manager: State<'_, PluginManagerState>,
+    ip: String,
+) -> Result<bool, String> {
+    let normalized_ip = {
+        let parsed: std::net::IpAddr = ip
+            .trim()
+            .parse()
+            .map_err(|_| format!("Invalid IP address: '{}'", ip.trim()))?;
+        unmap_ip(parsed).to_string()
+    };
+    let removed = manager.api_keys().unban_ip(&ip)?;
+    if removed {
+        manager.api_keys().persist_ip_bans(manager.db())?;
+        record_ip_ban_audit(manager.db(), "security.ip_ban_removed", &normalized_ip, None);
+        let _ = app.emit(
+            API_KEYS_CHANGED_EVENT,
+            json!({ "ipBanRemoved": normalized_ip }),
+        );
+    }
+    Ok(removed)
+}
+
+#[ai_toolbox_rpc_macros::command]
+pub fn plugins_clear_ip_bans(
+    app: AppHandle,
+    manager: State<'_, PluginManagerState>,
+) -> Result<usize, String> {
+    let removed = manager.api_keys().clear_ip_bans();
+    manager.api_keys().persist_ip_bans(manager.db())?;
+    if removed > 0 {
+        record_ip_ban_audit(
+            manager.db(),
+            "security.ip_ban_removed",
+            "all",
+            Some(json!({ "count": removed })),
+        );
+        let _ = app.emit(
+            API_KEYS_CHANGED_EVENT,
+            json!({ "ipBansCleared": removed }),
+        );
+    }
+    Ok(removed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::ip_filter::IpAllowlist;
@@ -622,6 +800,8 @@ mod tests {
             rate_limit: None,
             max_total_cost_usd: parse_max_total_cost_usd(max_total_cost_usd),
             max_total_requests,
+            expires_at: None,
+            allowed_models: Vec::new(),
         }
     }
 
@@ -1003,10 +1183,12 @@ mod tests {
         for record in &records {
             assert_eq!(record.target.as_deref(), Some(created.id.as_str()));
             assert_eq!(record.outcome, "success");
-            assert_eq!(
-                record.detail_json,
-                Some(json!({ "name": "Audited key" }))
-            );
+            let expected = if record.event_type == "api_key.create" {
+                json!({ "name": "Audited key", "hasExpiresAt": false, "allowedModelCount": 0 })
+            } else {
+                json!({ "name": "Audited key" })
+            };
+            assert_eq!(record.detail_json, Some(expected));
         }
         let serialized = serde_json::to_string(&records).expect("serialize audit records");
         assert!(!serialized.contains(&create_secret));
@@ -1085,6 +1267,8 @@ mod tests {
                 "enabled": false,
                 "channelScope": "none",
                 "toolScope": "none",
+                "hasExpiresAt": false,
+                "allowedModelCount": 0,
             }))
         );
 

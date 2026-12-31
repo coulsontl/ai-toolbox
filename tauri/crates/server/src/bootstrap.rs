@@ -158,6 +158,7 @@ pub async fn run(config: ServerConfig) -> Result<(), String> {
         db.clone(),
         config.ip_whitelist_disabled_by_env,
         config.panel_entry_disabled_by_env,
+        config.ip_ban_disabled_by_env,
     ));
     crate::security::sync_gateway_whitelist(&db, Some(&plugin_manager), &panel_security);
 
@@ -250,7 +251,11 @@ pub async fn run(config: ServerConfig) -> Result<(), String> {
     coding::skills::auto_discover::start(app.clone());
     coding::proxy_gateway::session_import::start(app.clone());
 
-    let auth = Arc::new(AuthState::new(db.clone()));
+    let auth = Arc::new(AuthState::with_security(
+        db.clone(),
+        crate::auth::AuthTiming::default(),
+        panel_security.clone(),
+    ));
     if let Err(error) = auth.seed_admin_from_env(&config.admin_seed) {
         log::warn!("[server] Failed to seed panel admin from environment: {error}");
     }

@@ -199,6 +199,8 @@ export interface ProxyGatewaySettings {
   streaming_first_byte_timeout_secs: number;
   streaming_idle_timeout_secs: number;
   non_streaming_timeout_secs: number;
+  /** Maximum accepted request body size in MiB (1..=512, default 200). */
+  max_request_body_mb: number;
   log_retention_days: number;
   log_max_dir_size_mb: number;
   log_max_body_size_kb: number;
@@ -229,6 +231,8 @@ export interface ProxyGatewayStatus {
   requests_per_minute: number;
   requests_per_minute_by_cli: Partial<Record<GatewayCliKey, number>>;
   last_error: string | null;
+  /** Effective request body limit (MiB) when `AI_TOOLBOX_MAX_REQUEST_BODY_MB` overrides it. */
+  max_request_body_mb_env_override?: number | null;
 }
 
 export interface GatewayFailoverEvent {

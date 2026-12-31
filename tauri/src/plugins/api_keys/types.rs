@@ -147,6 +147,42 @@ pub fn parse_max_total_cost_usd(value: Option<&str>) -> Option<Decimal> {
         .filter(|value| *value > Decimal::ZERO)
 }
 
+/// Normalize an optional expiration time.
+///
+/// `None` or a blank string clears the expiration. Otherwise the value must be
+/// an RFC3339 timestamp and is stored as a UTC string with second precision.
+pub fn normalize_expires_at(raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let parsed = chrono::DateTime::parse_from_rfc3339(trimmed)
+        .map_err(|_| format!("expiresAt must be a valid RFC3339 timestamp: '{trimmed}'"))?;
+    Ok(Some(
+        parsed
+            .with_timezone(&chrono::Utc)
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+    ))
+}
+
+/// Trim, drop empty entries, lowercase and de-duplicate while keeping the
+/// first order. Model rules ending with `*` are prefix matches.
+pub fn normalize_allowed_models(models: &[String]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut normalized = Vec::new();
+    for model in models {
+        let lower = model.trim().to_ascii_lowercase();
+        if lower.is_empty() || !seen.insert(lower.clone()) {
+            continue;
+        }
+        normalized.push(lower);
+    }
+    normalized
+}
+
 /// Normalize a total request quota input: `0` clears the quota.
 pub fn normalize_max_total_requests(raw: Option<u64>) -> Option<u64> {
     raw.filter(|value| *value > 0)
@@ -191,6 +227,12 @@ pub struct PluginApiKeyRecord {
     /// Optional all-time request quota.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_total_requests: Option<u64>,
+    /// Optional expiration time (UTC RFC3339).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+    /// Model allowlist: exact model names or `prefix*` patterns. Empty allows all.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_models: Vec<String>,
     #[serde(default)]
     pub created_at: String,
     #[serde(default)]
@@ -281,6 +323,10 @@ pub struct PluginApiKeyView {
     pub max_total_cost_usd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_total_requests: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+    #[serde(default)]
+    pub allowed_models: Vec<String>,
     pub created_at: String,
     pub updated_at: String,
     pub usage: PluginApiKeyUsageSummary,
@@ -392,6 +438,10 @@ pub struct CreatePluginApiKeyInput {
     #[serde(default)]
     pub max_total_requests: Option<u64>,
     #[serde(default)]
+    pub expires_at: Option<String>,
+    #[serde(default)]
+    pub allowed_models: Option<Vec<String>>,
+    #[serde(default)]
     pub enabled: Option<bool>,
 }
 
@@ -422,6 +472,10 @@ pub struct UpdatePluginApiKeyInput {
     pub max_total_cost_usd: Option<String>,
     #[serde(default)]
     pub max_total_requests: Option<u64>,
+    #[serde(default)]
+    pub expires_at: Option<String>,
+    #[serde(default)]
+    pub allowed_models: Option<Vec<String>>,
     #[serde(default)]
     pub enabled: Option<bool>,
 }
@@ -630,6 +684,8 @@ mod tests {
             rate_limit: None,
             max_total_cost_usd: None,
             max_total_requests: None,
+            expires_at: None,
+            allowed_models: Vec::new(),
             created_at: String::new(),
             updated_at: String::new(),
         }
@@ -828,5 +884,37 @@ mod tests {
         assert_eq!(normalize_max_total_requests(Some(0)), None);
         assert_eq!(normalize_max_total_requests(Some(1)), Some(1));
         assert_eq!(normalize_max_total_requests(Some(100)), Some(100));
+    }
+
+    #[test]
+    fn expires_at_normalization_clears_blank_and_converts_to_utc() {
+        assert_eq!(normalize_expires_at(None).unwrap(), None);
+        assert_eq!(normalize_expires_at(Some("")).unwrap(), None);
+        assert_eq!(normalize_expires_at(Some("   ")).unwrap(), None);
+        assert_eq!(
+            normalize_expires_at(Some(" 2026-12-31T08:00:00+08:00 ")).unwrap(),
+            Some("2026-12-31T00:00:00Z".to_string())
+        );
+        assert_eq!(
+            normalize_expires_at(Some("2026-12-31T00:00:00.987Z")).unwrap(),
+            Some("2026-12-31T00:00:00Z".to_string())
+        );
+        let error = normalize_expires_at(Some("not-a-date")).unwrap_err();
+        assert!(error.contains("RFC3339"), "{error}");
+    }
+
+    #[test]
+    fn allowed_models_are_trimmed_lowercased_deduplicated_and_ordered() {
+        let models = vec![
+            " GPT-4o ".to_string(),
+            "gpt-4o*".to_string(),
+            "gpt-4o".to_string(),
+            "  ".to_string(),
+            "Claude-*".to_string(),
+        ];
+        assert_eq!(
+            normalize_allowed_models(&models),
+            vec!["gpt-4o", "gpt-4o*", "claude-*"]
+        );
     }
 }

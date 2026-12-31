@@ -1,10 +1,15 @@
 //! Axum router, request context middleware and panel/OAuth/plugin handlers.
 
+use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 
 use ai_toolbox_lib::coding::proxy_gateway::ProxyGatewayState;
 use ai_toolbox_lib::db::security_audit::{
     record_security_audit_event, sanitize_user_agent, SecurityAuditEvent,
+};
+use ai_toolbox_lib::plugins::api_keys::{
+    normalize_gateway_brute_force_config, GatewayBruteForceConfig, IpBanEntry,
+    IP_BAN_SOURCE_GATEWAY_API_KEY, IP_BAN_SOURCE_MANUAL, IP_BAN_SOURCE_PANEL_LOGIN,
 };
 use ai_toolbox_lib::plugins::PluginManagerState;
 use axum::body::Body;
@@ -21,6 +26,7 @@ use http::header::{
     SET_COOKIE,
 };
 use http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::auth::{
@@ -30,8 +36,9 @@ use crate::auth::{
 use crate::gateway_proxy;
 use crate::rpc_http;
 use crate::security::{
-    self, PanelEntryUpdatePayload, PanelIpWhitelistUpdatePayload, PanelSecurityUpdateError,
-    DENIED_AUDIT_EVENT_IP_WHITELIST, DENIED_AUDIT_EVENT_PANEL_ENTRY,
+    self, PanelEntryUpdatePayload, PanelIpWhitelistUpdatePayload, PanelLoginBruteForceConfig,
+    PanelManualBanError, PanelSecurityUpdateError, DENIED_AUDIT_EVENT_IP_WHITELIST,
+    DENIED_AUDIT_EVENT_PANEL_ENTRY,
 };
 use crate::static_files;
 use crate::state::{AppState, ClientRequestContext};
@@ -54,6 +61,20 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/panel/security/panel-entry",
             put(update_panel_security_panel_entry),
+        )
+        .route(
+            "/api/panel/security/bans",
+            get(get_panel_security_bans)
+                .post(add_panel_security_manual_ban)
+                .delete(remove_panel_security_bans),
+        )
+        .route(
+            "/api/panel/security/bans/panel-policy",
+            put(update_panel_security_panel_policy),
+        )
+        .route(
+            "/api/panel/security/bans/gateway-policy",
+            put(update_panel_security_gateway_policy),
         )
         .layer(DefaultBodyLimit::max(rpc_http::MAX_UPLOAD_BODY_BYTES))
         .layer(middleware::from_fn_with_state(
@@ -150,21 +171,43 @@ async fn enforce_panel_security(
     let active_entry_path = active_entry
         .as_ref()
         .map(|entry| entry.entry_path.as_str());
-    if security::is_panel_surface_path(&path, active_entry_path)
-        && !state.security.allows_panel_ip(context.client_ip)
-    {
-        state.security.record_denied_audit(
-            &state.db,
-            DENIED_AUDIT_EVENT_IP_WHITELIST,
-            context.client_ip,
-            request.headers(),
-            Some(json!({ "scope": "panel" })),
-        );
-        return security_error_json(
-            StatusCode::FORBIDDEN,
-            "ip_not_allowed",
-            "Access denied by IP whitelist.",
-        );
+    if security::is_panel_surface_path(&path, active_entry_path) {
+        if !state.security.allows_panel_ip(context.client_ip) {
+            state.security.record_denied_audit(
+                &state.db,
+                DENIED_AUDIT_EVENT_IP_WHITELIST,
+                context.client_ip,
+                request.headers(),
+                Some(json!({ "scope": "panel" })),
+            );
+            return security_error_json(
+                StatusCode::FORBIDDEN,
+                "ip_not_allowed",
+                "Access denied by IP whitelist.",
+            );
+        }
+        if let Some(ban) = state.security.check_panel_ban(context.client_ip) {
+            let blocked = if ban.source == IP_BAN_SOURCE_PANEL_LOGIN {
+                // Login and password-change handlers answer 429 + Retry-After
+                // themselves; otherwise an authenticated admin session is
+                // never locked out by an automatic login ban.
+                if path == "/api/panel/login" || path == "/api/panel/change-password" {
+                    false
+                } else {
+                    state.auth.authenticate_headers(request.headers()).is_none()
+                }
+            } else {
+                // Manual bans block every panel surface request.
+                true
+            };
+            if blocked {
+                return security_error_json(
+                    StatusCode::FORBIDDEN,
+                    "ip_banned",
+                    "This IP address has been banned.",
+                );
+            }
+        }
     }
 
     if let Some(entry) = active_entry {
@@ -236,6 +279,29 @@ fn record_panel_audit_event(
     outcome: &str,
     detail_json: Option<Value>,
 ) {
+    record_panel_audit_event_with_target(
+        state,
+        event_type,
+        actor,
+        client_ip,
+        headers,
+        outcome,
+        None,
+        detail_json,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_panel_audit_event_with_target(
+    state: &AppState,
+    event_type: &str,
+    actor: Option<&str>,
+    client_ip: IpAddr,
+    headers: &HeaderMap,
+    outcome: &str,
+    target: Option<&str>,
+    detail_json: Option<Value>,
+) {
     let user_agent = headers
         .get(http::header::USER_AGENT)
         .and_then(|value| value.to_str().ok());
@@ -246,7 +312,7 @@ fn record_panel_audit_event(
             actor: actor.map(str::to_string),
             client_ip: Some(normalize_ip(client_ip).to_string()),
             user_agent: sanitize_user_agent(user_agent),
-            target: None,
+            target: target.map(str::to_string),
             outcome: outcome.to_string(),
             detail_json,
         },
@@ -996,6 +1062,446 @@ async fn update_panel_security_panel_entry(
         .current_panel_entry_cookie(request_context.is_https)
         .unwrap_or_else(|| security::build_clear_panel_entry_cookie(request_context.is_https));
     attach_cookie(response, cookie)
+}
+
+/// Unified panel IP ban configuration and active ban list response.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PanelIpBanConfigResponse {
+    pub disabled_by_env: bool,
+    pub current_ip: String,
+    pub trusted_proxies_configured: bool,
+    pub panel_login: PanelLoginBruteForceConfig,
+    pub gateway_api: GatewayBruteForceConfig,
+    pub items: Vec<IpBanEntry>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PanelManualBanPayload {
+    #[serde(default)]
+    ip: String,
+    #[serde(default)]
+    duration_minutes: Option<u64>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct PanelUnbanPayload {
+    #[serde(default)]
+    all: bool,
+    #[serde(default)]
+    ip: Option<String>,
+    #[serde(default)]
+    source: Option<String>,
+}
+
+fn current_gateway_brute_force_config(state: &AppState) -> GatewayBruteForceConfig {
+    match state.app.try_state::<PluginManagerState>() {
+        Some(manager) => manager.api_keys().get_ip_ban_policy(),
+        None => GatewayBruteForceConfig::default(),
+    }
+}
+
+/// Merge panel-managed bans (`panel_login` + `manual`) with gateway-managed
+/// bans (`gateway_api_key` + gateway `manual`), deduplicating by `(ip, source)`
+/// and sorting by `banned_at` descending.
+fn merged_ip_ban_items(state: &AppState) -> Vec<IpBanEntry> {
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut items: Vec<IpBanEntry> = Vec::new();
+    for entry in state.security.list_panel_bans() {
+        if seen.insert((entry.ip.clone(), entry.source.clone())) {
+            items.push(entry);
+        }
+    }
+    if let Some(manager) = state.app.try_state::<PluginManagerState>() {
+        for entry in manager.api_keys().list_ip_bans() {
+            if seen.insert((entry.ip.clone(), entry.source.clone())) {
+                items.push(entry);
+            }
+        }
+    }
+    items.sort_by(|left, right| {
+        right
+            .banned_at
+            .cmp(&left.banned_at)
+            .then_with(|| left.ip.cmp(&right.ip))
+            .then_with(|| left.source.cmp(&right.source))
+    });
+    items
+}
+
+fn build_panel_ip_ban_response(
+    state: &AppState,
+    client_ip: IpAddr,
+) -> PanelIpBanConfigResponse {
+    PanelIpBanConfigResponse {
+        disabled_by_env: state.security.ip_bans_disabled(),
+        current_ip: normalize_ip(client_ip).to_string(),
+        trusted_proxies_configured: !state.trusted_proxies.is_empty(),
+        panel_login: state.security.panel_login_brute_force_config(),
+        gateway_api: current_gateway_brute_force_config(state),
+        items: merged_ip_ban_items(state),
+    }
+}
+
+async fn get_panel_security_bans(
+    State(state): State<AppState>,
+    Extension(request_context): Extension<ClientRequestContext>,
+) -> Response {
+    let response = build_panel_ip_ban_response(&state, request_context.client_ip);
+    json_response(
+        StatusCode::OK,
+        serde_json::to_value(response).unwrap_or(Value::Null),
+    )
+}
+
+async fn update_panel_security_panel_policy(
+    State(state): State<AppState>,
+    Extension(request_context): Extension<ClientRequestContext>,
+    Extension(session): Extension<AuthenticatedSession>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let payload: PanelLoginBruteForceConfig = match serde_json::from_slice(&body) {
+        Ok(payload) => payload,
+        Err(error) => {
+            return security_error_json(
+                StatusCode::BAD_REQUEST,
+                "invalid_input",
+                format!("Invalid panel brute-force policy payload: {error}"),
+            );
+        }
+    };
+    let saved = match state
+        .security
+        .update_panel_login_brute_force_config(payload)
+    {
+        Ok(saved) => saved,
+        Err(error) => {
+            return security_update_error_response(
+                "Panel brute-force policy update failed",
+                error,
+            );
+        }
+    };
+    record_panel_audit_event_with_target(
+        &state,
+        "security.ip_ban_policy_updated",
+        Some(&session.username),
+        request_context.client_ip,
+        &headers,
+        "success",
+        Some(IP_BAN_SOURCE_PANEL_LOGIN),
+        Some(json!({
+            "enabled": saved.enabled,
+            "progressiveEnabled": saved.progressive_enabled,
+            "exemptLoopback": saved.exempt_loopback,
+            "failureThreshold": saved.failure_threshold,
+            "baseBanMinutes": saved.base_ban_minutes,
+            "banScope": saved.ban_scope,
+        })),
+    );
+    let response = build_panel_ip_ban_response(&state, request_context.client_ip);
+    json_response(
+        StatusCode::OK,
+        serde_json::to_value(response).unwrap_or(Value::Null),
+    )
+}
+
+async fn update_panel_security_gateway_policy(
+    State(state): State<AppState>,
+    Extension(request_context): Extension<ClientRequestContext>,
+    Extension(session): Extension<AuthenticatedSession>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let payload: GatewayBruteForceConfig = match serde_json::from_slice(&body) {
+        Ok(payload) => payload,
+        Err(error) => {
+            return security_error_json(
+                StatusCode::BAD_REQUEST,
+                "invalid_input",
+                format!("Invalid gateway brute-force policy payload: {error}"),
+            );
+        }
+    };
+    let normalized = match normalize_gateway_brute_force_config(&payload) {
+        Ok(config) => config,
+        Err(message) => {
+            return security_error_json(StatusCode::BAD_REQUEST, "invalid_input", message);
+        }
+    };
+    let Some(manager) = state.app.try_state::<PluginManagerState>() else {
+        return security_error_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "plugin_manager_unavailable",
+            "Plugin manager is not available",
+        );
+    };
+    let api_keys = manager.api_keys();
+    if let Err(error) = api_keys.set_ip_ban_policy(normalized) {
+        return security_error_json(StatusCode::BAD_REQUEST, "invalid_input", error);
+    }
+    if let Err(error) = api_keys.persist_ip_bans(&state.db) {
+        log::error!("[server-http] Gateway brute-force policy persist failed: {error}");
+        return security_error_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "Internal server error",
+        );
+    }
+    let saved = api_keys.get_ip_ban_policy();
+    record_panel_audit_event_with_target(
+        &state,
+        "security.ip_ban_policy_updated",
+        Some(&session.username),
+        request_context.client_ip,
+        &headers,
+        "success",
+        Some(IP_BAN_SOURCE_GATEWAY_API_KEY),
+        Some(json!({
+            "enabled": saved.enabled,
+            "threshold": saved.threshold,
+            "windowSecs": saved.window_secs,
+            "banMinutes": saved.ban_minutes,
+            "exemptLoopback": saved.exempt_loopback,
+        })),
+    );
+    let response = build_panel_ip_ban_response(&state, request_context.client_ip);
+    json_response(
+        StatusCode::OK,
+        serde_json::to_value(response).unwrap_or(Value::Null),
+    )
+}
+
+async fn add_panel_security_manual_ban(
+    State(state): State<AppState>,
+    Extension(request_context): Extension<ClientRequestContext>,
+    Extension(session): Extension<AuthenticatedSession>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let payload: PanelManualBanPayload = match serde_json::from_slice(&body) {
+        Ok(payload) => payload,
+        Err(error) => {
+            return security_error_json(
+                StatusCode::BAD_REQUEST,
+                "invalid_input",
+                format!("Invalid manual IP ban payload: {error}"),
+            );
+        }
+    };
+    let entry = match state.security.add_panel_manual_ban(
+        request_context.client_ip,
+        &payload.ip,
+        payload.duration_minutes,
+        payload.reason.as_deref(),
+    ) {
+        Ok(entry) => entry,
+        Err(PanelManualBanError::InvalidIp(raw)) => {
+            return security_error_json(
+                StatusCode::BAD_REQUEST,
+                "invalid_input",
+                format!("Invalid IP address: '{raw}'"),
+            );
+        }
+        Err(PanelManualBanError::WouldLockOutCurrentIp) => {
+            return security_error_json(
+                StatusCode::BAD_REQUEST,
+                "would_lock_out_current_ip",
+                "The target IP matches the current administrator IP and would lock out this session.",
+            );
+        }
+        Err(PanelManualBanError::LoopbackExempt) => {
+            return security_error_json(
+                StatusCode::BAD_REQUEST,
+                "invalid_input",
+                "Loopback addresses cannot be banned while loopback exemption is enabled.",
+            );
+        }
+        Err(PanelManualBanError::Internal(message)) => {
+            log::error!("[server-http] Manual IP ban failed: {message}");
+            return security_error_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "Internal server error",
+            );
+        }
+    };
+    record_panel_audit_event_with_target(
+        &state,
+        "security.ip_manual_banned",
+        Some(&session.username),
+        request_context.client_ip,
+        &headers,
+        "success",
+        Some(&entry.ip),
+        Some(json!({
+            "durationMinutes": payload.duration_minutes,
+            "permanent": entry.permanent,
+            "reason": entry.reason,
+        })),
+    );
+    let response = build_panel_ip_ban_response(&state, request_context.client_ip);
+    json_response(
+        StatusCode::OK,
+        serde_json::to_value(response).unwrap_or(Value::Null),
+    )
+}
+
+async fn remove_panel_security_bans(
+    State(state): State<AppState>,
+    Extension(request_context): Extension<ClientRequestContext>,
+    Extension(session): Extension<AuthenticatedSession>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let payload: PanelUnbanPayload = if body.is_empty() {
+        PanelUnbanPayload::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(payload) => payload,
+            Err(error) => {
+                return security_error_json(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_input",
+                    format!("Invalid unban payload: {error}"),
+                );
+            }
+        }
+    };
+    if payload.all {
+        let panel_removed = state.security.clear_panel_bans();
+        let gateway_removed = match state.app.try_state::<PluginManagerState>() {
+            Some(manager) => {
+                let api_keys = manager.api_keys();
+                let removed = api_keys.clear_ip_bans();
+                if let Err(error) = api_keys.persist_ip_bans(&state.db) {
+                    log::warn!(
+                        "[server-http] Failed to persist cleared gateway IP bans: {error}"
+                    );
+                }
+                removed
+            }
+            None => 0,
+        };
+        let removed = panel_removed + gateway_removed;
+        record_panel_audit_event_with_target(
+            &state,
+            "security.ip_ban_removed",
+            Some(&session.username),
+            request_context.client_ip,
+            &headers,
+            "success",
+            Some("all"),
+            Some(json!({ "count": removed })),
+        );
+        let items = merged_ip_ban_items(&state);
+        return json_response(
+            StatusCode::OK,
+            json!({ "removed": removed, "items": items }),
+        );
+    }
+    let raw_ip = payload.ip.as_deref().map(str::trim).unwrap_or("");
+    if raw_ip.is_empty() {
+        return security_error_json(
+            StatusCode::BAD_REQUEST,
+            "invalid_input",
+            "An IP address is required unless 'all' is true.",
+        );
+    }
+    let normalized_ip = match raw_ip.parse::<IpAddr>() {
+        Ok(parsed) => normalize_ip(parsed).to_string(),
+        Err(_) => {
+            return security_error_json(
+                StatusCode::BAD_REQUEST,
+                "invalid_input",
+                format!("Invalid IP address: '{raw_ip}'"),
+            );
+        }
+    };
+    let source = payload
+        .source
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if let Some(source_value) = source {
+        if source_value != IP_BAN_SOURCE_GATEWAY_API_KEY
+            && source_value != IP_BAN_SOURCE_PANEL_LOGIN
+            && source_value != IP_BAN_SOURCE_MANUAL
+        {
+            return security_error_json(
+                StatusCode::BAD_REQUEST,
+                "invalid_input",
+                format!("Unsupported ban source: '{source_value}'"),
+            );
+        }
+    }
+    let panel_removed = match state.security.remove_panel_bans(&normalized_ip, source) {
+        Ok(removed) => removed,
+        Err(PanelManualBanError::InvalidIp(raw)) => {
+            return security_error_json(
+                StatusCode::BAD_REQUEST,
+                "invalid_input",
+                format!("Invalid IP address: '{raw}'"),
+            );
+        }
+        Err(_) => {
+            return security_error_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "Internal server error",
+            );
+        }
+    };
+    let gateway_scope = source.is_none()
+        || source == Some(IP_BAN_SOURCE_GATEWAY_API_KEY)
+        || source == Some(IP_BAN_SOURCE_MANUAL);
+    let gateway_removed = if gateway_scope {
+        match state.app.try_state::<PluginManagerState>() {
+            Some(manager) => {
+                let api_keys = manager.api_keys();
+                match api_keys.unban_ip(&normalized_ip) {
+                    Ok(removed) => {
+                        if removed {
+                            if let Err(error) = api_keys.persist_ip_bans(&state.db) {
+                                log::warn!(
+                                    "[server-http] Failed to persist gateway IP unban: {error}"
+                                );
+                            }
+                        }
+                        usize::from(removed)
+                    }
+                    Err(error) => {
+                        log::warn!("[server-http] Gateway IP unban failed: {error}");
+                        0
+                    }
+                }
+            }
+            None => 0,
+        }
+    } else {
+        0
+    };
+    let removed = panel_removed + gateway_removed;
+    record_panel_audit_event_with_target(
+        &state,
+        "security.ip_ban_removed",
+        Some(&session.username),
+        request_context.client_ip,
+        &headers,
+        "success",
+        Some(&normalized_ip),
+        Some(json!({ "removed": removed, "source": source })),
+    );
+    let items = merged_ip_ban_items(&state);
+    json_response(
+        StatusCode::OK,
+        json!({ "removed": removed, "items": items }),
+    )
 }
 
 async fn oauth_complete_url(

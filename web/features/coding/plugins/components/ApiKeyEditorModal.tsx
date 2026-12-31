@@ -14,6 +14,7 @@ import {
 } from '@/ui';
 import {
   Ban,
+  Boxes,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -60,6 +61,15 @@ import {
   type CustomApiKeyValidationError,
 } from '../utils/apiKeyHelpers';
 import {
+  computeExpiryIsoFromPreset,
+  formatIsoToLocalDateTimeInput,
+  formatIsoToLocalDisplay,
+  getApiKeyExpiryStatus,
+  normalizeAllowedModels,
+  parseLocalDateTimeInputToIso,
+  type ApiKeyExpiryPreset,
+} from '../utils/apiKeyAccessHelpers';
+import {
   apiKeyViewToLimitsDraft,
   createEmptyApiKeyLimitsDraft,
   draftToApiKeyCreateLimits,
@@ -82,6 +92,8 @@ export interface ApiKeyChannelOption {
   source: 'plugin' | 'custom';
   enabled: boolean;
   tags?: string[];
+  /** Model ids exposed by this channel, used as editor suggestions. */
+  models?: string[];
   /** Owning plugin spec for `source: 'plugin'` options; used to drop stale entries. */
   pluginSpec?: string;
 }
@@ -99,11 +111,21 @@ interface ApiKeyEditorModalProps {
   channels: ApiKeyChannelOption[];
   /** Built-in search tools plus the plugin MCP tools currently exposed. */
   toolOptions: ApiKeyToolOption[];
+  /** Suggested model ids / patterns from enabled routes and channels. */
+  availableModels?: string[];
   onClose: () => void;
   onSaved: (result: ApiKeyEditorSavedResult) => void;
 }
 
 const SCOPE_OPTIONS: PluginApiKeyAccessScope[] = ['all', 'selected', 'none'];
+const EXPIRY_PRESET_OPTIONS: readonly ApiKeyExpiryPreset[] = [
+  'never',
+  '1d',
+  '7d',
+  '30d',
+  '90d',
+  'custom',
+];
 
 const ScopeSegmented: React.FC<{
   value: PluginApiKeyAccessScope;
@@ -499,6 +521,7 @@ const ApiKeyEditorModal: React.FC<ApiKeyEditorModalProps> = ({
   apiKey,
   channels,
   toolOptions,
+  availableModels = [],
   onClose,
   onSaved,
 }) => {
@@ -518,6 +541,13 @@ const ApiKeyEditorModal: React.FC<ApiKeyEditorModalProps> = ({
   const [selectedTools, setSelectedTools] = React.useState<string[]>([]);
   const [allowedIpsText, setAllowedIpsText] = React.useState('');
   const [ipExpanded, setIpExpanded] = React.useState(false);
+  const [expiryPreset, setExpiryPreset] = React.useState<ApiKeyExpiryPreset>('never');
+  const [expiryLocalInput, setExpiryLocalInput] = React.useState('');
+  const [expiryError, setExpiryError] = React.useState<string | null>(null);
+  const [modelScope, setModelScope] = React.useState<'all' | 'selected'>('all');
+  const [selectedModels, setSelectedModels] = React.useState<string[]>([]);
+  const [modelSelectionError, setModelSelectionError] = React.useState<string | null>(null);
+  const initialExpiryRef = React.useRef<{ local: string; iso: string }>({ local: '', iso: '' });
   const [limitsDraft, setLimitsDraft] = React.useState<ApiKeyLimitsDraft>(
     () => createEmptyApiKeyLimitsDraft(),
   );
@@ -577,6 +607,27 @@ const ApiKeyEditorModal: React.FC<ApiKeyEditorModalProps> = ({
     );
     setAllowedIpsText(formatAllowedIpsInput(apiKey?.allowedIps ?? []));
     setIpExpanded(false);
+    const initialExpiryIso = apiKey?.expiresAt?.trim() ?? '';
+    const initialExpiryLocal = initialExpiryIso
+      ? formatIsoToLocalDateTimeInput(initialExpiryIso)
+      : '';
+    initialExpiryRef.current = initialExpiryLocal
+      ? { local: initialExpiryLocal, iso: initialExpiryIso }
+      : { local: '', iso: '' };
+    if (initialExpiryLocal) {
+      setExpiryPreset('custom');
+      setExpiryLocalInput(initialExpiryLocal);
+    } else {
+      setExpiryPreset('never');
+      setExpiryLocalInput('');
+    }
+    setExpiryError(null);
+    const initialAllowedModels = apiKey
+      ? normalizeAllowedModels(apiKey.allowedModels ?? [])
+      : [];
+    setModelScope(initialAllowedModels.length > 0 ? 'selected' : 'all');
+    setSelectedModels(initialAllowedModels);
+    setModelSelectionError(null);
     setLimitsDraft(
       apiKey ? apiKeyViewToLimitsDraft(apiKey) : createEmptyApiKeyLimitsDraft(),
     );
@@ -807,6 +858,70 @@ const ApiKeyEditorModal: React.FC<ApiKeyEditorModalProps> = ({
     setFormError(null);
   };
 
+  const expiryPresetLabel = (preset: ApiKeyExpiryPreset): string => {
+    switch (preset) {
+      case 'never':
+        return t('plugins.apiKeys.editor.expiryPresetNever');
+      case '1d':
+        return t('plugins.apiKeys.editor.expiryPreset1d');
+      case '7d':
+        return t('plugins.apiKeys.editor.expiryPreset7d');
+      case '30d':
+        return t('plugins.apiKeys.editor.expiryPreset30d');
+      case '90d':
+        return t('plugins.apiKeys.editor.expiryPreset90d');
+      default:
+        return t('plugins.apiKeys.editor.expiryPresetCustom');
+    }
+  };
+
+  const expiryPresetOptions = EXPIRY_PRESET_OPTIONS.map((preset) => ({
+    value: preset,
+    label: expiryPresetLabel(preset),
+  }));
+
+  const handleExpiryPresetChange = (preset: ApiKeyExpiryPreset) => {
+    setExpiryPreset(preset);
+    setExpiryError(null);
+    setFormError(null);
+  };
+
+  const handleModelScopeChange = (nextScope: 'all' | 'selected') => {
+    setModelScope(nextScope);
+    if (nextScope === 'all') {
+      setSelectedModels([]);
+    }
+    setModelSelectionError(null);
+    setFormError(null);
+  };
+
+  const modelOptions = React.useMemo(
+    () => normalizeAllowedModels(availableModels).map((model) => ({
+      value: model,
+      label: model,
+    })),
+    [availableModels],
+  );
+
+  const resolvedExpiryIso = expiryPreset === 'never'
+    ? ''
+    : expiryPreset === 'custom'
+      ? (() => {
+        const local = expiryLocalInput.trim();
+        if (!local) {
+          return '';
+        }
+        if (initialExpiryRef.current.iso && local === initialExpiryRef.current.local) {
+          return initialExpiryRef.current.iso;
+        }
+        return parseLocalDateTimeInputToIso(local);
+      })()
+      : computeExpiryIsoFromPreset(expiryPreset);
+  const expiryStatus = getApiKeyExpiryStatus(resolvedExpiryIso || null);
+  const expiryDisplayTime = resolvedExpiryIso
+    ? formatIsoToLocalDisplay(resolvedExpiryIso)
+    : '';
+
   const handleSelectSearchTools = () => {
     setSelectedTools((current) => {
       const next = [...current];
@@ -852,6 +967,19 @@ const ApiKeyEditorModal: React.FC<ApiKeyEditorModalProps> = ({
     }
     return `${selectedTools.slice(0, 3).join(', ')} +${selectedTools.length - 3}`;
   }, [selectedTools, t, toolScope]);
+
+  const summaryModelValue = React.useMemo(() => {
+    if (modelScope === 'all') {
+      return t('plugins.apiKeys.editor.summaryAll');
+    }
+    if (selectedModels.length === 0) {
+      return t('plugins.apiKeys.editor.summaryUnset');
+    }
+    if (selectedModels.length <= 2) {
+      return selectedModels.join(', ');
+    }
+    return `${selectedModels.slice(0, 2).join(', ')} +${selectedModels.length - 2}`;
+  }, [modelScope, selectedModels, t]);
 
   const handleRetryLoadSecret = () => {
     if (apiKey) {
@@ -932,6 +1060,8 @@ const ApiKeyEditorModal: React.FC<ApiKeyEditorModalProps> = ({
   };
 
   const handleSave = async () => {
+    setExpiryError(null);
+    setModelSelectionError(null);
     const trimmedName = name.trim();
     if (!trimmedName) {
       setFormError(t('plugins.apiKeys.editor.nameRequired'));
@@ -947,6 +1077,33 @@ const ApiKeyEditorModal: React.FC<ApiKeyEditorModalProps> = ({
     if (toolScope === 'selected' && selectedTools.length === 0) {
       setFormError(t('plugins.apiKeys.editor.toolsSelectionRequired'));
       return;
+    }
+    const normalizedSelectedModels = normalizeAllowedModels(selectedModels);
+    if (modelScope === 'selected' && normalizedSelectedModels.length === 0) {
+      const messageText = t('plugins.apiKeys.editor.modelsSelectionRequired');
+      setModelSelectionError(messageText);
+      setFormError(messageText);
+      return;
+    }
+    let expiresAtPayload: string | null;
+    if (expiryPreset === 'never') {
+      expiresAtPayload = apiKey ? '' : null;
+    } else if (expiryPreset === 'custom') {
+      const local = expiryLocalInput.trim();
+      if (!local) {
+        setExpiryError(t('plugins.apiKeys.editor.expiryRequired'));
+        return;
+      }
+      const iso = initialExpiryRef.current.iso && local === initialExpiryRef.current.local
+        ? initialExpiryRef.current.iso
+        : parseLocalDateTimeInputToIso(local);
+      if (!iso) {
+        setExpiryError(t('plugins.apiKeys.editor.expiryInvalid'));
+        return;
+      }
+      expiresAtPayload = iso;
+    } else {
+      expiresAtPayload = computeExpiryIsoFromPreset(expiryPreset);
     }
     const limitsIssue = validateApiKeyLimitsDraft(limitsDraft);
     if (limitsIssue) {
@@ -985,6 +1142,7 @@ const ApiKeyEditorModal: React.FC<ApiKeyEditorModalProps> = ({
       const allowedIps = parseAllowedIpsInput(allowedIpsText);
       const allowedChannelIds = channelScope === 'selected' ? selectedChannels : [];
       const allowedToolNames = toolScope === 'selected' ? selectedTools : [];
+      const allowedModels = modelScope === 'selected' ? normalizedSelectedModels : [];
       if (apiKey) {
         const item = await updatePluginApiKey({
           id: apiKey.id,
@@ -995,6 +1153,8 @@ const ApiKeyEditorModal: React.FC<ApiKeyEditorModalProps> = ({
           toolScope,
           allowedToolNames,
           allowedIps,
+          allowedModels,
+          expiresAt: expiresAtPayload,
           ...draftToApiKeyUpdateLimits(limitsDraft),
           ...(customKeyToSubmit !== undefined ? { key: customKeyToSubmit } : {}),
         });
@@ -1008,6 +1168,8 @@ const ApiKeyEditorModal: React.FC<ApiKeyEditorModalProps> = ({
           toolScope,
           allowedToolNames,
           allowedIps,
+          allowedModels,
+          expiresAt: expiresAtPayload,
           ...draftToApiKeyCreateLimits(limitsDraft),
           ...(customKeyToSubmit !== undefined ? { key: customKeyToSubmit } : {}),
         });
@@ -1179,6 +1341,57 @@ const ApiKeyEditorModal: React.FC<ApiKeyEditorModalProps> = ({
               onChange={(event) => setRemark(event.target.value)}
             />
           </label>
+
+          <div className={styles.formRow}>
+            <span className={styles.formRowLabel}>
+              {t('plugins.apiKeys.editor.expiryLabel')}
+            </span>
+            <div className={styles.formControlStack}>
+              <div className={styles.expiryInputRow}>
+                <Select<ApiKeyExpiryPreset>
+                  className={styles.expiryPresetSelect}
+                  value={expiryPreset}
+                  options={expiryPresetOptions}
+                  aria-label={t('plugins.apiKeys.editor.expiryLabel')}
+                  popupMatchSelectWidth={false}
+                  onChange={handleExpiryPresetChange}
+                />
+                {expiryPreset === 'custom' ? (
+                  <input
+                    type="datetime-local"
+                    className={styles.dateTimeInput}
+                    value={expiryLocalInput}
+                    aria-label={t('plugins.apiKeys.editor.expiryCustomAria')}
+                    onChange={(event) => {
+                      setExpiryLocalInput(event.target.value);
+                      setExpiryError(null);
+                      setFormError(null);
+                    }}
+                  />
+                ) : null}
+              </div>
+              {expiryStatus.state === 'active' || expiryStatus.state === 'expiring_soon' ? (
+                <span className={modalStyles.sectionHint}>
+                  {expiryStatus.state === 'expiring_soon'
+                    ? t('plugins.apiKeys.editor.expiryStatusExpiringSoon', {
+                      time: expiryDisplayTime,
+                    })
+                    : t('plugins.apiKeys.editor.expiryStatusActive', {
+                      time: expiryDisplayTime,
+                    })}
+                </span>
+              ) : null}
+              {expiryStatus.state === 'expired' ? (
+                <InlineNotice
+                  type="warning"
+                  title={t('plugins.apiKeys.editor.expiryStatusExpired', {
+                    time: expiryDisplayTime,
+                  })}
+                />
+              ) : null}
+              {expiryError ? <InlineNotice type="error" title={expiryError} /> : null}
+            </div>
+          </div>
         </div>
 
         <div className={styles.scopeGrid}>
@@ -1374,6 +1587,64 @@ const ApiKeyEditorModal: React.FC<ApiKeyEditorModalProps> = ({
           </section>
         </div>
 
+        <section
+          className={styles.modelPanel}
+          aria-label={t('plugins.apiKeys.editor.modelPanelTitle')}
+        >
+          <div className={styles.scopeHeader}>
+            <span className={styles.scopeTitle}>
+              <Boxes size={14} aria-hidden="true" />
+              <span>{t('plugins.apiKeys.editor.modelPanelTitle')}</span>
+            </span>
+            <SegmentedTabs<'all' | 'selected'>
+              value={modelScope}
+              ariaLabel={t('plugins.apiKeys.editor.modelScopeAria')}
+              options={[
+                { value: 'all', label: t('plugins.apiKeys.editor.modelScopeAll') },
+                {
+                  value: 'selected',
+                  label: t('plugins.apiKeys.editor.modelScopeSelected'),
+                },
+              ]}
+              onChange={handleModelScopeChange}
+            />
+          </div>
+          <div className={styles.scopeBody}>
+            {modelScope === 'all' ? (
+              <ScopeStateBox
+                tone="ok"
+                icon={<CheckCircle2 size={14} />}
+                text={t('plugins.apiKeys.editor.modelAllHint')}
+              />
+            ) : (
+              <div className={styles.formControlStack}>
+                <Select
+                  mode="tags"
+                  allowClear
+                  className={styles.selectWide}
+                  value={selectedModels}
+                  options={modelOptions}
+                  tokenSeparators={[',', ' ', '，']}
+                  status={modelSelectionError ? 'error' : undefined}
+                  placeholder={t('plugins.apiKeys.editor.modelsPlaceholder')}
+                  aria-label={t('plugins.apiKeys.editor.modelPanelTitle')}
+                  onChange={(values: string[]) => {
+                    setSelectedModels(normalizeAllowedModels(values));
+                    setModelSelectionError(null);
+                    setFormError(null);
+                  }}
+                />
+                <span className={modalStyles.sectionHint}>
+                  {t('plugins.apiKeys.editor.modelsHint')}
+                </span>
+                {modelSelectionError ? (
+                  <InlineNotice type="error" title={modelSelectionError} />
+                ) : null}
+              </div>
+            )}
+          </div>
+        </section>
+
         <div className={styles.ipPanel}>
           <button
             type="button"
@@ -1551,6 +1822,15 @@ const ApiKeyEditorModal: React.FC<ApiKeyEditorModalProps> = ({
               }`}
             >
               {t('plugins.apiKeys.editor.summaryTool', { value: summaryToolValue })}
+            </span>
+            <span
+              className={`${styles.summaryChip} ${
+                modelScope === 'selected' && selectedModels.length === 0
+                  ? styles.summaryChipOff
+                  : styles.summaryChipActive
+              }`}
+            >
+              {t('plugins.apiKeys.editor.summaryModel', { models: summaryModelValue })}
             </span>
           </div>
           <div className={modalStyles.footerActions}>

@@ -210,6 +210,9 @@ impl PluginManager {
             // plugin installs, and the next command refresh retries the read.
             log::warn!("Failed to initialize the plugin API key runtime: {error}");
         }
+        if let Err(error) = api_keys.load_ip_bans(&db) {
+            log::warn!("Failed to load persisted gateway IP ban state: {error}");
+        }
         let reader_log_host = host.clone();
         let reader_log: reader::worker::ReaderLogSink =
             Arc::new(move |source: &str, level: &str, message: &str| {
@@ -585,6 +588,12 @@ pub fn invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
         api_keys::commands::plugins_get_api_key_usage,
         api_keys::commands::plugins_get_api_key_limit_status,
         api_keys::commands::plugins_reset_api_key_rate_limit,
+        api_keys::commands::plugins_list_ip_bans,
+        api_keys::commands::plugins_unban_ip,
+        api_keys::commands::plugins_clear_ip_bans,
+        api_keys::commands::plugins_get_ip_ban_policy,
+        api_keys::commands::plugins_save_ip_ban_policy,
+        api_keys::commands::plugins_add_manual_ip_ban,
         // User-defined custom channels (direct HTTP, no Bun host)
         custom_channels::plugins_list_custom_channels,
         custom_channels::plugins_create_custom_channel,

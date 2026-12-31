@@ -50,7 +50,6 @@ use self::http_io::DebugHttpRequest;
 use self::http_io::{
     decode_inbound_request_body_with_limit, json_response, read_http_request_with_limit,
     request_body_too_large_response, write_response, InboundBodyDecodeError, ReadHttpRequestError,
-    MAX_REQUEST_BODY_BYTES,
 };
 #[cfg(test)]
 use self::http_io::{find_header_end, header_value};
@@ -301,6 +300,22 @@ impl ProxyGatewayState {
             .as_ref()
             .map(|runtime| runtime.context.self_loopback_listen_addrs())
             .unwrap_or_default()
+    }
+
+    /// Effective maximum HTTP request body size in bytes.
+    ///
+    /// An active `AI_TOOLBOX_MAX_REQUEST_BODY_MB` environment override wins;
+    /// otherwise the running (or last saved) settings value is used, falling
+    /// back to the 200 MiB default.
+    pub fn effective_max_request_body_bytes(&self) -> usize {
+        let settings = match self.manager.lock() {
+            Ok(manager) => match manager.runtime.as_ref() {
+                Some(runtime) => runtime.context.settings_snapshot(),
+                None => manager.last_settings.clone(),
+            },
+            Err(_) => ProxyGatewaySettings::default(),
+        };
+        super::types::effective_max_request_body_bytes(&settings)
     }
 
     /// Read-only check whether `provider_id` / `upstream_model` is cooling
@@ -787,6 +802,7 @@ impl ProxyGatewayManager {
                     requests_per_minute: requests_per_minute_by_cli.values().sum(),
                     requests_per_minute_by_cli,
                     last_error: None,
+                    max_request_body_mb_env_override: super::types::max_request_body_mb_env_override(),
                 }
             }
             None => ProxyGatewayStatus::stopped(&self.last_settings, self.last_error.clone()),
@@ -1559,7 +1575,9 @@ async fn handle_connection(
     stream: &mut TokioTcpStream,
     context: &GatewayRuntimeContext,
 ) -> std::io::Result<()> {
-    handle_connection_with_body_limit(stream, context, MAX_REQUEST_BODY_BYTES).await
+    let max_body_bytes =
+        super::types::effective_max_request_body_bytes(&context.settings_snapshot());
+    handle_connection_with_body_limit(stream, context, max_body_bytes).await
 }
 
 /// Read the peer address of one gateway connection.
@@ -2777,6 +2795,88 @@ data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"hi"}}
 
         assert!(headers.contains(&format!("Content-Length: {}", BUSY_RESPONSE_BODY.len())));
         assert!(headers.ends_with("\r\n\r\n"));
+    }
+
+    fn assert_gateway_rejects_declared_oversized_body(
+        settings: ProxyGatewaySettings,
+        declared_bytes: u64,
+        expected_max_bytes: usize,
+    ) {
+        let port = next_available_port();
+        let mut manager = ProxyGatewayManager::default();
+        manager
+            .start(ProxyGatewaySettings {
+                listen_port: port,
+                request_log_enabled: false,
+                metrics_enabled: false,
+                ..settings
+            })
+            .expect("start gateway");
+
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect gateway");
+        let request = format!(
+            "POST /anthropic/v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {declared_bytes}\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).expect("write request");
+
+        let mut response = String::new();
+        stream.read_to_string(&mut response).expect("read response");
+
+        assert!(
+            response.starts_with("HTTP/1.1 413 Content Too Large"),
+            "{response}"
+        );
+        assert!(response.contains("request_body_too_large"), "{response}");
+        assert!(
+            response.contains(&format!("\"max_bytes\":{expected_max_bytes}")),
+            "expected {expected_max_bytes} bytes limit: {response}"
+        );
+        manager.stop().expect("stop gateway");
+    }
+
+    #[test]
+    fn configured_max_request_body_mb_rejects_oversized_body_with_413() {
+        let _env_lock = crate::coding::proxy_gateway::types::REQUEST_BODY_LIMIT_ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Declare more than the maximum configurable limit (512 MiB) so the
+        // rejection is deterministic and never waits for body bytes.
+        assert_gateway_rejects_declared_oversized_body(
+            ProxyGatewaySettings {
+                max_request_body_mb: 1,
+                ..ProxyGatewaySettings::default()
+            },
+            513_u64 * 1024 * 1024,
+            1024 * 1024,
+        );
+    }
+
+    #[test]
+    fn env_max_request_body_mb_override_wins_over_settings_with_413() {
+        use crate::coding::proxy_gateway::types::{
+            REQUEST_BODY_LIMIT_ENV_TEST_LOCK, MAX_REQUEST_BODY_MB_ENV,
+        };
+        let _env_lock = REQUEST_BODY_LIMIT_ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        struct EnvGuard;
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                std::env::remove_var(MAX_REQUEST_BODY_MB_ENV);
+            }
+        }
+        let _guard = EnvGuard;
+        // Settings say 1 MiB, but the environment override raises the limit to
+        // the 512 MiB cap; the 413 response must report the override value.
+        std::env::set_var(MAX_REQUEST_BODY_MB_ENV, "512");
+        assert_gateway_rejects_declared_oversized_body(
+            ProxyGatewaySettings {
+                max_request_body_mb: 1,
+                ..ProxyGatewaySettings::default()
+            },
+            513_u64 * 1024 * 1024,
+            512 * 1024 * 1024,
+        );
     }
 
     #[test]
@@ -5612,6 +5712,21 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
         assert_eq!(live.app_type, "agent:my-cli");
         assert_eq!(live.cli_key, Some(GatewayUsageTool::Agent));
         drop(guard);
+
+        // Classic OpenAI billing routes are self-service reads and never create
+        // in-flight live rows.
+        for path in [
+            "/v1/dashboard/billing/subscription",
+            "/v1/dashboard/billing/usage",
+            "/plugin/model-router/v1/dashboard/billing/subscription",
+        ] {
+            let request = debug_request("GET", path, b"");
+            assert!(
+                begin_live_request(&request, &context, &settings, None).is_none(),
+                "{path} must not create a live row"
+            );
+        }
+        assert!(context.live_requests.snapshot().is_empty());
     }
 }
 

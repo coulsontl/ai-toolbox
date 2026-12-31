@@ -49,8 +49,9 @@ use super::providers::{
 };
 use super::rectifier::*;
 use super::routes::{
-    build_target_url, match_agent_route, match_gateway_route, match_magpie_compat_route,
-    match_plugin_route, match_root_model_router_route, normalize_gemini_model_id,
+    build_target_url, match_agent_route, match_billing_route, match_gateway_route,
+    match_magpie_compat_route, match_plugin_route, match_root_model_router_route,
+    normalize_gemini_model_id, BillingRoute, BillingRouteKind,
     resolve_gemini_native_url, split_request_target, AgentRoute, AgentRouteKind, GatewayRoute,
     MagpieCompatRoute, MagpieCompatRouteKind, PluginRoute, PluginRouteKind,
 };
@@ -85,7 +86,7 @@ use crate::db::SqliteDbState;
 use crate::host::Emitter;
 use crate::http_client::{self, ProxyMode};
 use crate::plugins::api_keys::types::ApiKeyAccessScope;
-use crate::plugins::api_keys::AuthenticatedApiKey;
+use crate::plugins::api_keys::{ApiKeyAuthError, AuthenticatedApiKey};
 use crate::plugins::channel_rate_limit::{
     ChannelRateLimitConfig, ChannelRateLimitEvaluation, RateLimitRejection,
 };
@@ -106,7 +107,7 @@ use crate::plugins::model_router::{
 use crate::plugins::types::PluginProviderRequestOverlays;
 use crate::settings::proxy_pool::ProxySelection;
 use bytes::Bytes;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use futures_util::StreamExt;
 use http_body_util::BodyExt;
 use reqwest::header::{
@@ -1764,7 +1765,7 @@ async fn route_local_openai_models(
             context.plugin_manager.as_ref(),
             allowed_channel_fn,
         ) {
-            Ok(models) => model_router_models_response(route, &models, false),
+            Ok(models) => model_router_models_response(route, &models, false, auth_key.as_ref()),
             Err(error) => plugin_failure_response(route, 502, "model_router_unavailable", &error),
         };
         if request.method == "HEAD" {
@@ -1782,7 +1783,7 @@ async fn route_local_openai_models(
     // before; only a plugin-backed primary needs the local catalog.
     let first_provider = candidates.providers.first()?;
     first_provider.plugin_provider.as_ref()?;
-    if let Err(mut response) = authenticate_takeover_plugin_provider_api_key(
+    let auth_key = match authenticate_takeover_plugin_provider_api_key(
         context,
         route,
         first_provider,
@@ -1790,12 +1791,15 @@ async fn route_local_openai_models(
         TakeoverPluginKeyPurpose::ModelCatalog,
         options,
     ) {
-        if request.method == "HEAD" {
-            response.body.clear();
-            response.response_body_bytes = 0;
+        Ok(key) => key,
+        Err(mut response) => {
+            if request.method == "HEAD" {
+                response.body.clear();
+                response.response_body_bytes = 0;
+            }
+            return Some(response);
         }
-        return Some(response);
-    }
+    };
     let response = if candidates
         .selection
         .as_ref()
@@ -1803,7 +1807,12 @@ async fn route_local_openai_models(
     {
         local_openai_models_aggregate_unsupported_response(route, request)
     } else {
-        openai_models_catalog_response(route, request, &candidates.providers)
+        openai_models_catalog_response_for_key(
+            route,
+            request,
+            &candidates.providers,
+            auth_key.as_ref(),
+        )
     };
     // Model list requests stay part of the documented external-arrival count;
     // in-app connectivity tests using a provider override do not.
@@ -1822,15 +1831,28 @@ fn is_local_openai_models_route(request: &DebugHttpRequest, route: &GatewayRoute
         && route.agent_id.is_none()
 }
 
+#[cfg(test)]
 fn openai_models_catalog_response(
     route: &GatewayRoute,
     request: &DebugHttpRequest,
     providers: &[UpstreamProvider],
 ) -> DebugHttpResponse {
+    openai_models_catalog_response_for_key(route, request, providers, None)
+}
+
+fn openai_models_catalog_response_for_key(
+    route: &GatewayRoute,
+    request: &DebugHttpRequest,
+    providers: &[UpstreamProvider],
+    auth_key: Option<&AuthenticatedApiKey>,
+) -> DebugHttpResponse {
     let mut seen = HashSet::new();
     let mut data = Vec::new();
     for provider in providers {
         for model_id in &provider.meta.declared_models {
+            if auth_key.is_some_and(|key| !key.allows_model(model_id)) {
+                continue;
+            }
             push_openai_model_entry(&mut data, &mut seen, model_id, &provider.id);
         }
     }
@@ -1842,6 +1864,9 @@ fn openai_models_catalog_response(
             .map(str::trim)
             .filter(|model_id| !model_id.is_empty());
         if let Some(model_id) = default_model {
+            if auth_key.is_some_and(|key| !key.allows_model(model_id)) {
+                continue;
+            }
             push_openai_model_entry(&mut data, &mut seen, model_id, &provider.id);
         }
     }
@@ -1911,6 +1936,9 @@ fn local_openai_models_aggregate_unsupported_response(
 pub(super) fn auth_outcome_for_rejection_code(code: &str) -> Option<&'static str> {
     match code {
         "invalid_api_key" => Some("rejected_invalid_key"),
+        "api_key_expired" => Some("rejected_expired_key"),
+        "api_key_model_forbidden" => Some("rejected_model"),
+        "ip_temporarily_banned" => Some("rejected_ip_banned"),
         "api_key_ip_forbidden" => Some("rejected_ip"),
         "api_key_channel_forbidden" => Some("rejected_channel"),
         "api_key_tool_forbidden" => Some("rejected_tool"),
@@ -1944,6 +1972,142 @@ fn api_key_display_name(key: &AuthenticatedApiKey) -> Option<String> {
     } else {
         Some(name.to_string())
     }
+}
+
+fn key_name_display(name: &str) -> Option<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Local 429 for a non-loopback peer whose IP is temporarily banned.
+fn ip_banned_response(
+    route_name: &'static str,
+    cli_key: Option<GatewayCliKey>,
+    entry: &crate::plugins::api_keys::IpBanEntry,
+) -> DebugHttpResponse {
+    let retry_after_secs = entry.remaining_secs.unwrap_or(0);
+    let message = "Too many failed authentication attempts. Please try again later.";
+    let mut response = json_response(
+        429,
+        status_text_for(429),
+        json!({
+            "error": "ip_temporarily_banned",
+            "message": message,
+            "retry_after_secs": retry_after_secs,
+        }),
+        route_name,
+        None,
+        message,
+    );
+    response.error_category = Some("ip_temporarily_banned".to_string());
+    response.auth_outcome = Some("rejected_ip_banned".to_string());
+    response.cli_key = cli_key;
+    response
+        .headers
+        .retain(|(name, _)| !name.eq_ignore_ascii_case("Retry-After"));
+    if !entry.permanent {
+        response.headers.push((
+            "Retry-After".to_string(),
+            retry_after_secs.max(1).to_string(),
+        ));
+    }
+    response
+}
+
+/// Local 401 for an expired API key. Expired keys never count as brute-force
+/// failures.
+fn api_key_expired_response(
+    route_name: &'static str,
+    cli_key: Option<GatewayCliKey>,
+    key_name: Option<String>,
+) -> DebugHttpResponse {
+    let mut response = json_response(
+        401,
+        "Unauthorized",
+        json!({
+            "error": "api_key_expired",
+            "message": "This API key has expired.",
+        }),
+        route_name,
+        None,
+        "API key has expired",
+    );
+    response.error_category = Some("api_key_expired".to_string());
+    apply_auth_outcome_from_error(&mut response, "api_key_expired");
+    response.cli_key = cli_key;
+    response.api_key_name = key_name.as_deref().and_then(key_name_display);
+    response
+}
+
+/// Record one failed authentication for the non-loopback peer IP and write a
+/// security audit event + persisted ban state when this failure triggers a ban.
+fn record_brute_force_failure(
+    context: &GatewayRuntimeContext,
+    options: &GatewayRequestOptions,
+    api_keys: &crate::plugins::api_keys::ApiKeyRuntime,
+) {
+    if options.is_loopback_peer {
+        return;
+    }
+    let Some(peer_ip) = options.peer_ip else {
+        return;
+    };
+    if let Some(entry) = api_keys.record_auth_failure(peer_ip) {
+        if let Some(db) = context.db.as_ref() {
+            api_keys.persist_ip_bans_best_effort(db);
+        }
+        record_ip_brute_force_ban_audit(context, &entry, api_keys);
+    }
+}
+
+fn record_ip_brute_force_ban_audit(
+    context: &GatewayRuntimeContext,
+    entry: &crate::plugins::api_keys::IpBanEntry,
+    api_keys: &crate::plugins::api_keys::ApiKeyRuntime,
+) {
+    let Some(db) = context.db.as_ref() else {
+        return;
+    };
+    let window_secs = api_keys.get_ip_ban_policy().window_secs;
+    let ban_secs = entry
+        .expires_at
+        .map(|expires_at| expires_at.saturating_sub(entry.banned_at))
+        .unwrap_or(0);
+    crate::db::security_audit::record_security_audit_event(
+        db,
+        crate::db::security_audit::SecurityAuditEvent {
+            event_type: "security.ip_brute_force_banned".to_string(),
+            actor: None,
+            client_ip: Some(entry.ip.clone()),
+            user_agent: None,
+            target: None,
+            outcome: "blocked".to_string(),
+            detail_json: Some(json!({
+                "failureCount": entry.failure_count,
+                "banSecs": ban_secs,
+                "windowSecs": window_secs,
+            })),
+        },
+    );
+}
+
+/// Local 403 for a model outside the API key's allowlist.
+pub(super) fn plugin_model_forbidden_response(
+    route: &GatewayRoute,
+    requested_model: &str,
+) -> DebugHttpResponse {
+    let mut response = plugin_failure_response(
+        route,
+        403,
+        "api_key_model_forbidden",
+        "This API key is not allowed to use this model.",
+    );
+    response.requested_model = Some(requested_model.to_string());
+    response
 }
 
 /// Attach the authenticated key's name snapshot and the default auth outcome
@@ -2073,10 +2237,23 @@ pub(super) fn authorize_server_fail_closed_request_with_mode(
         ));
     };
     let api_keys = manager.api_keys();
+    if !options.is_loopback_peer {
+        if let Some(entry) = options.peer_ip.and_then(|ip| api_keys.check_ip_banned(ip)) {
+            return Err(ip_banned_response("gateway_access", None, &entry));
+        }
+    }
     let (_, query) = split_request_target(&request.path);
     let key = match api_keys.authenticate_configured_key(&request.headers, query.as_deref()) {
         Ok(key) => key,
-        Err(_) => {
+        Err(ApiKeyAuthError::Expired { key_name, .. }) => {
+            return Err(api_key_expired_response(
+                "gateway_access",
+                None,
+                Some(key_name),
+            ));
+        }
+        Err(ApiKeyAuthError::InvalidOrMissing) => {
+            record_brute_force_failure(context, options, api_keys);
             return Err(server_fail_closed_error(
                 401,
                 "invalid_api_key",
@@ -2122,6 +2299,226 @@ pub(super) async fn route_request_with_options(
             response.api_key_name.as_deref(),
         );
         response.live_request = Some(live.clone());
+    }
+    response
+}
+
+const BILLING_ROUTE_NAME: &str = "billing";
+const BILLING_UNLIMITED_USD: f64 = 100_000_000.0;
+
+fn billing_error_response(status: u16, error: &str, message: &str) -> DebugHttpResponse {
+    let mut response = json_response(
+        status,
+        status_text_for(status),
+        json!({ "error": error, "message": message }),
+        BILLING_ROUTE_NAME,
+        None,
+        message,
+    );
+    response.error_category = Some(error.to_string());
+    if let Some(outcome) = auth_outcome_for_rejection_code(error) {
+        response.auth_outcome = Some(outcome.to_string());
+    }
+    response
+}
+
+fn parse_billing_date(raw: &str) -> Option<NaiveDate> {
+    let trimmed = raw.trim();
+    NaiveDate::parse_from_str(trimmed, "%Y-%m-%d").ok()
+}
+
+fn billing_subscription_response(key: &AuthenticatedApiKey) -> DebugHttpResponse {
+    use rust_decimal::prelude::ToPrimitive;
+
+    let limit = key
+        .max_total_cost_usd
+        .and_then(|value| value.to_f64())
+        .unwrap_or(BILLING_UNLIMITED_USD);
+    json_response(
+        200,
+        "OK",
+        json!({
+            "object": "billing_subscription",
+            "has_payment_method": true,
+            "canceled": false,
+            "canceled_at": null,
+            "delinquent": null,
+            "access_until": key.expires_at.unwrap_or(0),
+            "soft_limit": 0,
+            "hard_limit": 0,
+            "system_hard_limit": 0,
+            "soft_limit_usd": limit,
+            "hard_limit_usd": limit,
+            "system_hard_limit_usd": limit,
+            "plan": { "title": "Pay-as-you-go", "id": "payg" },
+            "account_name": key.name,
+        }),
+        BILLING_ROUTE_NAME,
+        None,
+        "API key billing subscription",
+    )
+}
+
+fn billing_usage_response(
+    context: &GatewayRuntimeContext,
+    key: &AuthenticatedApiKey,
+    query: Option<&str>,
+) -> Result<DebugHttpResponse, DebugHttpResponse> {
+    use rust_decimal::prelude::ToPrimitive;
+    use rust_decimal::Decimal;
+
+    let mut start_raw: Option<String> = None;
+    let mut end_raw: Option<String> = None;
+    if let Some(query) = query {
+        for (name, value) in url::form_urlencoded::parse(query.as_bytes()) {
+            let value = value.trim().to_string();
+            if value.is_empty() {
+                continue;
+            }
+            match name.as_ref() {
+                "start_date" => start_raw = Some(value),
+                "end_date" => end_raw = Some(value),
+                _ => {}
+            }
+        }
+    }
+    let start_date = match start_raw.as_deref() {
+        Some(raw) => Some(parse_billing_date(raw).ok_or_else(|| {
+            billing_error_response(
+                400,
+                "invalid_request_error",
+                "start_date must use the YYYY-MM-DD date format.",
+            )
+        })?),
+        None => None,
+    };
+    let end_date = match end_raw.as_deref() {
+        Some(raw) => Some(parse_billing_date(raw).ok_or_else(|| {
+            billing_error_response(
+                400,
+                "invalid_request_error",
+                "end_date must use the YYYY-MM-DD date format.",
+            )
+        })?),
+        None => None,
+    };
+    if let (Some(start), Some(end)) = (start_date, end_date) {
+        if start > end {
+            return Err(billing_error_response(
+                400,
+                "invalid_request_error",
+                "start_date must not be after end_date.",
+            ));
+        }
+    }
+    let Some(db) = context.db.as_ref() else {
+        return Err(billing_error_response(
+            503,
+            "gateway_provider_state_missing",
+            "Proxy gateway was started without database access",
+        ));
+    };
+    let cost_usd = crate::plugins::api_keys::usage::api_key_total_cost_usd_in_date_range(
+        db, &key.id, start_date, end_date,
+    )
+    .map_err(|error| {
+        billing_error_response(502, "billing_usage_unavailable", &error)
+    })?;
+    let total_usage = (cost_usd * Decimal::from(100))
+        .round_dp(4)
+        .to_f64()
+        .unwrap_or(0.0);
+    Ok(json_response(
+        200,
+        "OK",
+        json!({ "object": "list", "total_usage": total_usage }),
+        BILLING_ROUTE_NAME,
+        None,
+        "API key billing usage in cents",
+    ))
+}
+
+/// Serve the classic OpenAI billing endpoints for API-key self-service.
+///
+/// Always requires a valid configured key (even when the desktop auth switch
+/// is off), applies the brute-force ban and IP allowlists to non-loopback
+/// peers, and deliberately skips channel scope, model allowlist, rate limits
+/// and quotas.
+async fn route_billing_request(
+    request: &DebugHttpRequest,
+    context: &GatewayRuntimeContext,
+    billing_route: &BillingRoute,
+    options: &GatewayRequestOptions,
+) -> DebugHttpResponse {
+    if !matches!(request.method.as_str(), "GET" | "HEAD") {
+        let mut response = billing_error_response(
+            405,
+            "method_not_allowed",
+            "The billing endpoint only accepts GET and HEAD.",
+        );
+        response
+            .headers
+            .push(("Allow".to_string(), "GET, HEAD".to_string()));
+        return response;
+    }
+    let Some(manager) = context.plugin_manager.as_ref() else {
+        return billing_error_response(
+            401,
+            "invalid_api_key",
+            "A valid plugin API key is required for this endpoint.",
+        );
+    };
+    let api_keys = manager.api_keys();
+    if !options.is_loopback_peer {
+        if let Some(entry) = options.peer_ip.and_then(|ip| api_keys.check_ip_banned(ip)) {
+            return ip_banned_response(BILLING_ROUTE_NAME, None, &entry);
+        }
+    }
+    let key = match api_keys
+        .authenticate_configured_key(&request.headers, billing_route.query.as_deref())
+    {
+        Ok(key) => key,
+        Err(ApiKeyAuthError::Expired { key_name, .. }) => {
+            return api_key_expired_response(BILLING_ROUTE_NAME, None, Some(key_name));
+        }
+        Err(ApiKeyAuthError::InvalidOrMissing) => {
+            record_brute_force_failure(context, options, api_keys);
+            return billing_error_response(
+                401,
+                "invalid_api_key",
+                "A valid plugin API key is required for this endpoint.",
+            );
+        }
+    };
+    if !options.is_loopback_peer {
+        if !api_keys.allows_global_peer(options.peer_ip) {
+            return billing_error_response(
+                403,
+                "api_key_ip_forbidden",
+                "This source address is not allowed to use the gateway.",
+            );
+        }
+        if !key.allowed_ips.is_empty() && !options.peer_ip.is_some_and(|ip| key.allows_ip(ip)) {
+            return billing_error_response(
+                403,
+                "api_key_ip_forbidden",
+                "This API key is not allowed to connect from this IP address.",
+            );
+        }
+    }
+    let mut response = match billing_route.kind {
+        BillingRouteKind::Subscription => billing_subscription_response(&key),
+        BillingRouteKind::Usage => {
+            match billing_usage_response(context, &key, billing_route.query.as_deref()) {
+                Ok(response) => response,
+                Err(response) => return response,
+            }
+        }
+    };
+    apply_plugin_api_key_auth(&mut response, Some(&key), Some("api_key"));
+    if request.method == "HEAD" {
+        response.body.clear();
+        response.response_body_bytes = 0;
     }
     response
 }
@@ -2181,6 +2578,17 @@ async fn route_request_with_options_inner(
             None,
             "local health endpoint",
         );
+    }
+
+    // Classic OpenAI billing endpoints answer API-key self-service queries
+    // locally. They authenticate the key themselves so expired keys and
+    // brute-force bans share the plugin route handling, and they run before
+    // the fail-closed gate so a valid key works even while the switch is off.
+    if let Some(billing_route) = match_billing_route(&request.path) {
+        let response =
+            Box::pin(route_billing_request(request, context, &billing_route, options)).await;
+        context.notify_privacy_masked(&response);
+        return response;
     }
 
     if let Err(response) = authorize_server_fail_closed_request(request, context, options) {
@@ -2851,18 +3259,32 @@ pub(super) fn authorize_plugin_tools_mcp_key_scope(
     request: &DebugHttpRequest,
     context: &GatewayRuntimeContext,
     fail_closed: bool,
+    options: &GatewayRequestOptions,
 ) -> Result<Option<AuthenticatedApiKey>, DebugHttpResponse> {
     let Some(manager) = context.plugin_manager.as_ref() else {
         return Ok(None);
     };
     let api_keys = manager.api_keys();
+    if !options.is_loopback_peer {
+        if let Some(entry) = options.peer_ip.and_then(|ip| api_keys.check_ip_banned(ip)) {
+            return Err(ip_banned_response("plugin-tools-mcp", None, &entry));
+        }
+    }
     if !api_keys.auth_enabled() && !fail_closed {
         return Ok(None);
     }
     let (_, query) = split_request_target(&request.path);
     let key = match api_keys.authenticate_configured_key(&request.headers, query.as_deref()) {
         Ok(key) => key,
-        Err(_) => {
+        Err(ApiKeyAuthError::Expired { key_name, .. }) => {
+            return Err(api_key_expired_response(
+                "plugin-tools-mcp",
+                None,
+                Some(key_name),
+            ));
+        }
+        Err(ApiKeyAuthError::InvalidOrMissing) => {
+            record_brute_force_failure(context, options, api_keys);
             let mut response = json_response(
                 401,
                 "Unauthorized",
@@ -2913,11 +3335,15 @@ async fn route_plugin_tools_mcp(
         apply_auth_outcome_from_error(&mut response, "loopback_only");
         return response;
     }
-    let auth_key =
-        match authorize_plugin_tools_mcp_key_scope(request, context, super::server_fail_closed()) {
-            Ok(key) => key,
-            Err(response) => return response,
-        };
+    let auth_key = match authorize_plugin_tools_mcp_key_scope(
+        request,
+        context,
+        super::server_fail_closed(),
+        options,
+    ) {
+        Ok(key) => key,
+        Err(response) => return response,
+    };
     let Some(manager) = context.plugin_manager.as_ref() else {
         return json_response(
             503,
@@ -3077,13 +3503,30 @@ fn authenticate_plugin_api_key(
         });
     }
     let api_keys = manager.api_keys();
+    if !options.is_loopback_peer {
+        if let Some(entry) = options.peer_ip.and_then(|ip| api_keys.check_ip_banned(ip)) {
+            return Err(ip_banned_response(
+                route.route_name,
+                Some(route.cli_key),
+                &entry,
+            ));
+        }
+    }
     let require_configured_key =
         api_keys.auth_enabled() || (!options.is_loopback_peer && super::server_fail_closed());
     let auth_key = if require_configured_key {
         match api_keys.authenticate_configured_key(&request.headers, plugin_route.query.as_deref())
         {
             Ok(key) => Some(key),
-            Err(_) => {
+            Err(ApiKeyAuthError::Expired { key_name, .. }) => {
+                return Err(api_key_expired_response(
+                    route.route_name,
+                    Some(route.cli_key),
+                    Some(key_name),
+                ));
+            }
+            Err(ApiKeyAuthError::InvalidOrMissing) => {
+                record_brute_force_failure(context, options, api_keys);
                 let mut response = json_response(
                     401,
                     "Unauthorized",
@@ -3231,8 +3674,9 @@ fn boxed_admit_plugin_api_key_limits<'a>(
 }
 
 /// Finalize API key quota and rate-limit bookkeeping for a plugin inference
-/// response. A channel-scope 403 is not usage: the reserved request is rolled
-/// back, the concurrency lease is released and the response is not attributed.
+/// response. A channel-scope or model-scope 403 is not usage: the reserved
+/// request is rolled back, the concurrency lease is released and the response
+/// is not attributed.
 /// Every other response is attributed to the key and keeps its lease attached
 /// alongside any downstream channel lease.
 #[inline(never)]
@@ -3247,7 +3691,10 @@ fn finalize_plugin_api_key_limits(
     let Some(key) = auth_key else {
         return;
     };
-    if response.error_category.as_deref() == Some("api_key_channel_forbidden") {
+    if matches!(
+        response.error_category.as_deref(),
+        Some("api_key_channel_forbidden" | "api_key_model_forbidden")
+    ) {
         apply_plugin_api_key_auth(response, Some(key), None);
         if quota_reserved {
             if let Some(manager) = context.plugin_manager.as_ref() {
@@ -3301,6 +3748,23 @@ fn takeover_plugin_channel_forbidden_response(
     response
 }
 
+fn takeover_plugin_model_forbidden_response(
+    route: &GatewayRoute,
+    provider: &UpstreamProvider,
+    requested_model: &str,
+) -> DebugHttpResponse {
+    let mut response = plugin_failure_response(
+        route,
+        403,
+        "api_key_model_forbidden",
+        "This API key is not allowed to use this model.",
+    );
+    response.provider_id = Some(provider.id.clone());
+    response.provider_name = Some(provider.name.clone());
+    response.requested_model = Some(requested_model.to_string());
+    response
+}
+
 /// Authenticate a gateway-takeover provider whose record stores an explicit
 /// plugin API key. Returns `Ok(None)` for placeholder keys, a missing plugin
 /// runtime, or when API key authentication is not required; otherwise the
@@ -3320,6 +3784,15 @@ fn authenticate_takeover_plugin_provider_api_key(
         return Ok(None);
     };
     let api_keys = manager.api_keys();
+    if !options.is_loopback_peer {
+        if let Some(entry) = options.peer_ip.and_then(|ip| api_keys.check_ip_banned(ip)) {
+            let mut response =
+                ip_banned_response(route.route_name, Some(route.cli_key), &entry);
+            response.provider_id = Some(provider.id.clone());
+            response.provider_name = Some(provider.name.clone());
+            return Err(response);
+        }
+    }
     let require_configured_key =
         api_keys.auth_enabled() || (!options.is_loopback_peer && super::server_fail_closed());
     if !require_configured_key {
@@ -3327,7 +3800,20 @@ fn authenticate_takeover_plugin_provider_api_key(
     }
     let key = match api_keys.authenticate_secret(&provider.api_key) {
         Ok(key) => key,
-        Err(_) => {
+        Err(ApiKeyAuthError::Expired { key_name, .. }) => {
+            let mut response = plugin_failure_response(
+                route,
+                401,
+                "api_key_expired",
+                "This API key has expired.",
+            );
+            response.provider_id = Some(provider.id.clone());
+            response.provider_name = Some(provider.name.clone());
+            response.api_key_name = key_name_display(&key_name);
+            return Err(response);
+        }
+        Err(ApiKeyAuthError::InvalidOrMissing) => {
+            record_brute_force_failure(context, options, api_keys);
             let mut response = plugin_failure_response(
                 route,
                 401,
@@ -3628,7 +4114,7 @@ async fn route_plugin_request_authenticated(
                 context.plugin_manager.as_ref(),
                 allowed_channel_fn,
             ) {
-                Ok(models) => model_router_models_response(&route, &models, gemini),
+                Ok(models) => model_router_models_response(&route, &models, gemini, auth_key),
                 Err(error) => {
                     plugin_failure_response(&route, 502, "model_router_unavailable", &error)
                 }
@@ -3668,9 +4154,9 @@ async fn route_plugin_request_authenticated(
                 Ok(ChannelEndpoint::DirectHttp(endpoint)) => {
                     let endpoint = custom_channels::plugin_endpoint_from_custom(&endpoint);
                     if gemini {
-                        plugin_gemini_models_response(&endpoint)
+                        plugin_gemini_models_response_with_key(&endpoint, auth_key)
                     } else {
-                        plugin_models_response(&endpoint)
+                        plugin_models_response_with_key(&endpoint, auth_key)
                     }
                 }
                 Ok(ChannelEndpoint::PluginHost(_)) => plugin_failure_response(
@@ -3723,8 +4209,8 @@ async fn route_plugin_request_authenticated(
                 }
             };
             match gateway_bridge::find_plugin_provider_row(&rows, None, &plugin_route.provider_id) {
-                Ok(row) if gemini => plugin_gemini_models_response_for(&row.models),
-                Ok(row) => plugin_models_response_for(&row.id, &row.models),
+                Ok(row) if gemini => plugin_gemini_models_response_for_key(&row.models, auth_key),
+                Ok(row) => plugin_models_response_for_key(&row.id, &row.models, auth_key),
                 Err(message) => {
                     plugin_failure_response(&route, 502, "plugin_provider_unavailable", &message)
                 }
@@ -3936,26 +4422,37 @@ pub(super) fn authorize_magpie_compat_request(
     let Some(manager) = context.plugin_manager.as_ref() else {
         return Ok(None);
     };
+    let api_keys = manager.api_keys();
+    if !options.is_loopback_peer {
+        if let Some(entry) = options.peer_ip.and_then(|ip| api_keys.check_ip_banned(ip)) {
+            return Err(ip_banned_response(MAGPIE_ROUTE_NAME, None, &entry));
+        }
+    }
     if is_trusted_gateway_host_request(request, options) {
         return Ok(None);
     }
-    let api_keys = manager.api_keys();
     let require_configured_key =
         api_keys.auth_enabled() || (!options.is_loopback_peer && super::server_fail_closed());
     let (_, query) = split_request_target(&request.path);
     let auth_key = if require_configured_key {
-        Some(
-            api_keys
-                .authenticate_configured_key(&request.headers, query.as_deref())
-                .map_err(|_| {
-                    magpie_error_response(
-                        401,
-                        "invalid_api_key",
-                        "A valid plugin API key is required for this endpoint.",
-                        None,
-                    )
-                })?,
-        )
+        match api_keys.authenticate_configured_key(&request.headers, query.as_deref()) {
+            Ok(key) => Some(key),
+            Err(ApiKeyAuthError::Expired { key_name, .. }) => {
+                let mut response =
+                    magpie_error_response(401, "api_key_expired", "This API key has expired.", None);
+                response.api_key_name = key_name_display(&key_name);
+                return Err(response);
+            }
+            Err(ApiKeyAuthError::InvalidOrMissing) => {
+                record_brute_force_failure(context, options, api_keys);
+                return Err(magpie_error_response(
+                    401,
+                    "invalid_api_key",
+                    "A valid plugin API key is required for this endpoint.",
+                    None,
+                ));
+            }
+        }
     } else {
         None
     };
@@ -4130,6 +4627,11 @@ async fn route_magpie_models_request(
                         .models
                         .iter()
                         .filter(|model| gateway_bridge::model_supports_chat(model))
+                        .filter(|model| {
+                            auth_key
+                                .as_ref()
+                                .is_none_or(|key| key.allows_model(&model.id))
+                        })
                     {
                         data.push(magpie_plugin_model_item(&row.id, model));
                     }
@@ -4155,6 +4657,12 @@ async fn route_magpie_models_request(
                         continue;
                     }
                     for model in &record.models {
+                        if auth_key
+                            .as_ref()
+                            .is_some_and(|key| !key.allows_model(&model.id))
+                        {
+                            continue;
+                        }
                         data.push(magpie_custom_channel_model_item(&record, model));
                     }
                 }
@@ -4799,12 +5307,14 @@ async fn route_magpie_compat_request(
     }
 }
 
-fn plugin_models_response_for(
+fn plugin_models_response_for_key(
     provider_id: &str,
     models: &[gateway_bridge::PluginModelInfo],
+    auth_key: Option<&AuthenticatedApiKey>,
 ) -> DebugHttpResponse {
     let data = models
         .iter()
+        .filter(|model| auth_key.is_none_or(|key| key.allows_model(&model.id)))
         .map(|model| {
             let name = if model.name.trim().is_empty() {
                 model.id.as_str()
@@ -4830,17 +5340,27 @@ fn plugin_models_response_for(
     )
 }
 
+#[cfg(test)]
 pub(super) fn plugin_models_response(
     endpoint: &gateway_bridge::PluginProviderEndpoint,
 ) -> DebugHttpResponse {
-    plugin_models_response_for(&endpoint.provider_id, &endpoint.models)
+    plugin_models_response_for_key(&endpoint.provider_id, &endpoint.models, None)
 }
 
-fn plugin_gemini_models_response_for(
+fn plugin_models_response_with_key(
+    endpoint: &gateway_bridge::PluginProviderEndpoint,
+    auth_key: Option<&AuthenticatedApiKey>,
+) -> DebugHttpResponse {
+    plugin_models_response_for_key(&endpoint.provider_id, &endpoint.models, auth_key)
+}
+
+fn plugin_gemini_models_response_for_key(
     models: &[gateway_bridge::PluginModelInfo],
+    auth_key: Option<&AuthenticatedApiKey>,
 ) -> DebugHttpResponse {
     let models = models
         .iter()
+        .filter(|model| auth_key.is_none_or(|key| key.allows_model(&model.id)))
         .map(|model| {
             let display_name = if model.name.trim().is_empty() {
                 model.id.as_str()
@@ -4863,11 +5383,11 @@ fn plugin_gemini_models_response_for(
     )
 }
 
-/// Gemini's native catalog shape (`GET /v1beta/models`).
-pub(super) fn plugin_gemini_models_response(
+fn plugin_gemini_models_response_with_key(
     endpoint: &gateway_bridge::PluginProviderEndpoint,
+    auth_key: Option<&AuthenticatedApiKey>,
 ) -> DebugHttpResponse {
-    plugin_gemini_models_response_for(&endpoint.models)
+    plugin_gemini_models_response_for_key(&endpoint.models, auth_key)
 }
 
 pub(super) fn plugin_failure_response(
@@ -5778,6 +6298,20 @@ pub(super) async fn forward_plugin_inference(
         }
     };
 
+    let requested_model =
+        extract_requested_model(request, route).unwrap_or_else(|| "unknown".to_string());
+    if let Some(key) = auth_key {
+        if !key.allows_model(&requested_model) {
+            let mut response = plugin_model_forbidden_response(route, &requested_model);
+            response.privacy = privacy;
+            return finalize_middleware_response(
+                response,
+                middleware_request.as_ref(),
+                &middleware_state,
+            );
+        }
+    }
+
     // The built-in model router fans the request out over its enabled route
     // targets; there is no single Bun-hosted endpoint to resolve here.
     if is_model_router_provider(&plugin_route.provider_id, None) {
@@ -5817,9 +6351,6 @@ pub(super) async fn forward_plugin_inference(
         )
         .await;
     }
-
-    let requested_model =
-        extract_requested_model(request, route).unwrap_or_else(|| "unknown".to_string());
 
     // Custom channels are plain HTTP endpoints stored in SQLite: they must
     // work even when no Bun plugin runtime is present.
@@ -6200,14 +6731,23 @@ fn model_router_display_name(model: &PluginModelInfo) -> &str {
 }
 
 /// The router's own catalog: every enabled route under its public model id.
+fn models_allowed_for_key<'a>(
+    models: &'a [PluginModelInfo],
+    auth_key: Option<&'a AuthenticatedApiKey>,
+) -> impl Iterator<Item = &'a PluginModelInfo> + 'a {
+    models
+        .iter()
+        .filter(move |model| auth_key.is_none_or(|key| key.allows_model(&model.id)))
+}
+
 fn model_router_models_response(
     route: &GatewayRoute,
     models: &[PluginModelInfo],
     gemini: bool,
+    auth_key: Option<&AuthenticatedApiKey>,
 ) -> DebugHttpResponse {
     let mut response = if gemini {
-        let entries = models
-            .iter()
+        let entries = models_allowed_for_key(models, auth_key)
             .map(|model| {
                 json!({
                     "name": format!("models/{}", model.id),
@@ -6224,8 +6764,7 @@ fn model_router_models_response(
             "model router Gemini model list",
         )
     } else {
-        let entries = models
-            .iter()
+        let entries = models_allowed_for_key(models, auth_key)
             .map(|model| {
                 json!({
                     "id": model.id,
@@ -9654,6 +10193,18 @@ pub(super) async fn forward_to_upstream(
                 }
             };
             let mut api_key_guard = TakeoverPluginApiKeyGuard::new(context, auth_key);
+            if api_key_guard
+                .auth_key()
+                .is_some_and(|key| !key.allows_model(&requested_model))
+            {
+                let mut response = takeover_plugin_model_forbidden_response(
+                    route,
+                    &provider,
+                    &requested_model,
+                );
+                apply_plugin_api_key_auth(&mut response, api_key_guard.auth_key(), None);
+                return response;
+            }
             if rate_limit_enabled {
                 let admission = match api_key_guard.auth_key() {
                     Some(key) => {
@@ -9869,6 +10420,18 @@ pub(super) async fn forward_to_upstream(
                 }
             };
             let mut guard = TakeoverPluginApiKeyGuard::new(context, auth_key);
+            if guard
+                .auth_key()
+                .is_some_and(|key| !key.allows_model(&requested_model))
+            {
+                let mut response = takeover_plugin_model_forbidden_response(
+                    route,
+                    &provider,
+                    &requested_model,
+                );
+                apply_plugin_api_key_auth(&mut response, guard.auth_key(), None);
+                return response;
+            }
             if rate_limit_enabled {
                 let admission = match guard.auth_key() {
                     Some(key) => {
@@ -48990,6 +49553,829 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
             let requests = seen.lock().unwrap();
             assert_eq!(requests.len(), 1, "{status}");
             assert_eq!(requests[0].encoding.as_deref(), Some("zstd"), "{status}");
+        }
+    }
+
+    // ---- API key expiry, brute-force bans, model allowlist and billing ---
+
+    fn gateway_api_key_test_manager(
+        db: &SqliteDbState,
+        root: &std::path::Path,
+    ) -> crate::plugins::PluginManagerState {
+        let manager = crate::plugins::PluginManager::new(db.clone(), root.join("app-data"));
+        crate::plugins::store::set_api_key_auth_enabled(db, true).unwrap();
+        manager
+    }
+
+    fn gateway_api_key_request_with_bearer(
+        method: &str,
+        path: &str,
+        secret: &str,
+        body: &[u8],
+    ) -> DebugHttpRequest {
+        let mut request = match method {
+            "POST" => debug_request_with_path("POST", path, body),
+            _ => request_with_method(method, path),
+        };
+        request
+            .headers
+            .push(("authorization".to_string(), format!("Bearer {secret}")));
+        request
+    }
+
+    fn create_custom_channel_with_models_for_api_keys(
+        db: &SqliteDbState,
+        base_url: &str,
+        model_ids: &[&str],
+    ) -> String {
+        let models = model_ids
+            .iter()
+            .map(|id| custom_channels::CustomChannelModel {
+                id: (*id).to_string(),
+                name: String::new(),
+                api_id: String::new(),
+            })
+            .collect();
+        custom_channels::create_custom_channel(
+            db,
+            custom_channels::CustomChannelCreateInput {
+                name: "API key test channel".to_string(),
+                protocol: "openai-chat".to_string(),
+                base_url: base_url.to_string(),
+                api_key: "sk-test-1234567890".to_string(),
+                key_strategy: None,
+                header_overrides: None,
+                body_overrides: None,
+                transform_options: None,
+                endpoints: None,
+                model_protocols: None,
+                tags: None,
+                models,
+                auto_sync_models: None,
+                auto_sync_model_pattern: None,
+                enabled: None,
+                remark: None,
+                usage_query: None,
+                proxy: None,
+                rate_limit: None,
+            },
+        )
+        .expect("create custom channel")
+        .id
+    }
+
+    fn catalog_model_ids(body: &Value) -> Vec<String> {
+        body["data"]
+            .as_array()
+            .unwrap_or_else(|| panic!("catalog data array missing: {body}"))
+            .iter()
+            .map(|item| item["id"].as_str().expect("model id").to_string())
+            .collect()
+    }
+
+    fn catalog_gemini_names(body: &Value) -> Vec<String> {
+        body["models"]
+            .as_array()
+            .unwrap_or_else(|| panic!("catalog models array missing: {body}"))
+            .iter()
+            .map(|item| item["name"].as_str().expect("model name").to_string())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn expired_plugin_api_key_returns_401_without_counting_brute_force_failures() {
+        let root = tempfile::tempdir().unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let manager = gateway_api_key_test_manager(&db, root.path());
+        let (_, secret) = crate::plugins::api_keys::store::create_api_key(
+            &db,
+            crate::plugins::api_keys::types::CreatePluginApiKeyInput {
+                name: "Trial".to_string(),
+                expires_at: Some("2020-01-01T00:00:00Z".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        manager.api_keys().refresh(&db).unwrap();
+        let context = GatewayRuntimeContext::new(gateway_test_settings(), Some(db.clone()), None)
+            .with_plugin_manager(manager.clone());
+        let peer_ip: std::net::IpAddr = "203.0.113.10".parse().unwrap();
+        let remote_options = GatewayRequestOptions {
+            is_loopback_peer: false,
+            peer_ip: Some(peer_ip),
+            ..Default::default()
+        };
+        let request = gateway_api_key_request_with_bearer(
+            "POST",
+            "/plugin/demo/v1/chat/completions",
+            &secret,
+            br#"{"model":"model-a","messages":[]}"#,
+        );
+        for _ in 0..105 {
+            let response = route_request_with_options(&request, &context, &remote_options).await;
+            assert_eq!(response.status_code, 401);
+            assert_eq!(response.error_category.as_deref(), Some("api_key_expired"));
+            assert_eq!(
+                response.auth_outcome.as_deref(),
+                Some("rejected_expired_key")
+            );
+            assert_eq!(response.api_key_name.as_deref(), Some("Trial"));
+            let body: Value = serde_json::from_slice(&response.body).unwrap();
+            assert_eq!(body["error"], "api_key_expired");
+            assert_eq!(body["message"], "This API key has expired.");
+        }
+        assert!(manager.api_keys().check_ip_banned(peer_ip).is_none());
+        assert!(manager.api_keys().list_ip_bans().is_empty());
+    }
+
+    #[tokio::test]
+    async fn invalid_plugin_api_keys_ban_the_remote_ip_after_threshold_and_audit() {
+        let root = tempfile::tempdir().unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let manager = gateway_api_key_test_manager(&db, root.path());
+        manager.api_keys().refresh(&db).unwrap();
+        let context = GatewayRuntimeContext::new(gateway_test_settings(), Some(db.clone()), None)
+            .with_plugin_manager(manager.clone());
+        let peer_ip: std::net::IpAddr = "203.0.113.77".parse().unwrap();
+        let remote_options = GatewayRequestOptions {
+            is_loopback_peer: false,
+            peer_ip: Some(peer_ip),
+            ..Default::default()
+        };
+        let request = gateway_api_key_request_with_bearer(
+            "POST",
+            "/plugin/demo/v1/chat/completions",
+            "sk-atb-invalid",
+            br#"{"model":"model-a","messages":[]}"#,
+        );
+
+        for attempt in 1..=100 {
+            let response = route_request_with_options(&request, &context, &remote_options).await;
+            assert_eq!(response.status_code, 401, "attempt {attempt}");
+            assert_eq!(
+                response.auth_outcome.as_deref(),
+                Some("rejected_invalid_key")
+            );
+        }
+        assert!(manager.api_keys().check_ip_banned(peer_ip).is_none());
+
+        // The 101st failure crosses the threshold and writes the ban + audit.
+        let trigger = route_request_with_options(&request, &context, &remote_options).await;
+        assert_eq!(trigger.status_code, 401);
+        let ban = manager
+            .api_keys()
+            .check_ip_banned(peer_ip)
+            .expect("banned after more than 100 failures in the window");
+        assert_eq!(ban.ip, "203.0.113.77");
+        assert_eq!(ban.source, "gateway_api_key");
+        assert_eq!(ban.failure_count, 101);
+        assert!(ban.remaining_secs.unwrap_or(0) > 3500);
+
+        // Subsequent requests are rejected before authentication.
+        let blocked = route_request_with_options(&request, &context, &remote_options).await;
+        assert_eq!(blocked.status_code, 429);
+        assert_eq!(
+            blocked.error_category.as_deref(),
+            Some("ip_temporarily_banned")
+        );
+        assert_eq!(
+            blocked.auth_outcome.as_deref(),
+            Some("rejected_ip_banned")
+        );
+        let retry_after = blocked
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("Retry-After"))
+            .map(|(_, value)| value.clone())
+            .expect("Retry-After header");
+        assert!(retry_after.parse::<u64>().unwrap() > 0);
+        let body: Value = serde_json::from_slice(&blocked.body).unwrap();
+        assert_eq!(body["error"], "ip_temporarily_banned");
+        assert_eq!(
+            body["message"],
+            "Too many failed authentication attempts. Please try again later."
+        );
+        assert!(body["retry_after_secs"].as_u64().unwrap() > 0);
+
+        let records = crate::db::security_audit::list_recent_security_audit_events(&db, 10)
+            .expect("list security audit events");
+        let ban_events: Vec<_> = records
+            .iter()
+            .filter(|record| record.event_type == "security.ip_brute_force_banned")
+            .collect();
+        assert_eq!(ban_events.len(), 1);
+        let event = ban_events[0];
+        assert_eq!(event.client_ip.as_deref(), Some("203.0.113.77"));
+        assert_eq!(event.outcome, "blocked");
+        let detail = event.detail_json.clone().expect("audit detail");
+        assert_eq!(detail["failureCount"], 101);
+        assert_eq!(detail["banSecs"], 3600);
+        assert_eq!(detail["windowSecs"], 900);
+
+        // Loopback failures never count toward a ban.
+        for _ in 0..105 {
+            let response = route_request_with_options(
+                &request,
+                &context,
+                &GatewayRequestOptions::default(),
+            )
+            .await;
+            assert_eq!(response.status_code, 401);
+        }
+        assert_eq!(manager.api_keys().list_ip_bans().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn api_key_model_allowlist_blocks_inference_without_consuming_quota_and_filters_catalogs(
+    ) {
+        let (base_url, captured) = spawn_mock_json_server("200 OK", CHAT_OK_BODY);
+        let root = tempfile::tempdir().unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let channel_id = create_custom_channel_with_models_for_api_keys(
+            &db,
+            &base_url,
+            &[
+                "allowed-model",
+                "blocked-model",
+                "router-allowed",
+                "router-blocked",
+            ],
+        );
+        route_to_router_route(&db, "router-allowed", &[channel_id.as_str()]);
+        route_to_router_route(&db, "router-blocked", &[channel_id.as_str()]);
+        let manager = gateway_api_key_test_manager(&db, root.path());
+        let (key, secret) = crate::plugins::api_keys::store::create_api_key(
+            &db,
+            crate::plugins::api_keys::types::CreatePluginApiKeyInput {
+                name: "Scoped key".to_string(),
+                allowed_models: Some(vec![
+                    "allowed-model".to_string(),
+                    "router-allowed".to_string(),
+                ]),
+                max_total_requests: Some(1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        manager.api_keys().refresh(&db).unwrap();
+        let context = GatewayRuntimeContext::new(gateway_test_settings(), Some(db.clone()), None)
+            .with_plugin_manager(manager);
+
+        let forbidden = gateway_api_key_request_with_bearer(
+            "POST",
+            &format!("/plugin/{channel_id}/v1/chat/completions"),
+            &secret,
+            br#"{"model":"blocked-model","messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        for _ in 0..3 {
+            let response = route_request_with_options(
+                &forbidden,
+                &context,
+                &GatewayRequestOptions::default(),
+            )
+            .await;
+            assert_eq!(response.status_code, 403);
+            assert_eq!(
+                response.error_category.as_deref(),
+                Some("api_key_model_forbidden")
+            );
+            assert_eq!(response.auth_outcome.as_deref(), Some("rejected_model"));
+            assert_eq!(response.api_key_name.as_deref(), Some("Scoped key"));
+            assert_eq!(response.requested_model.as_deref(), Some("blocked-model"));
+            assert!(response.api_key_id.is_none());
+            let body: Value = serde_json::from_slice(&response.body).unwrap();
+            assert_eq!(body["error"], "api_key_model_forbidden");
+            assert_eq!(
+                body["message"],
+                "This API key is not allowed to use this model."
+            );
+        }
+        assert!(
+            captured.lock().unwrap().is_empty(),
+            "forbidden models must never reach the upstream"
+        );
+
+        // Direct plugin channel catalogs filter by the key's model allowlist.
+        for (path, expectations) in [
+            (
+                format!("/plugin/{channel_id}/v1/models"),
+                vec!["allowed-model", "router-allowed"],
+            ),
+            (
+                format!("/plugin/{channel_id}/v1beta/models"),
+                vec!["models/allowed-model", "models/router-allowed"],
+            ),
+        ] {
+            let request =
+                gateway_api_key_request_with_bearer("GET", &path, &secret, b"");
+            let response = route_request_with_options(
+                &request,
+                &context,
+                &GatewayRequestOptions::default(),
+            )
+            .await;
+            assert_eq!(response.status_code, 200, "{path}");
+            let body: Value = serde_json::from_slice(&response.body).unwrap();
+            let entries = if path.ends_with("/v1beta/models") {
+                catalog_gemini_names(&body)
+            } else {
+                catalog_model_ids(&body)
+            };
+            assert_eq!(entries, expectations, "{path}");
+        }
+
+        // Model-router catalogs (direct plugin route and Magpie root) filter too.
+        for (path, expected) in [
+            ("/plugin/model-router/v1/models", vec!["router-allowed"]),
+            (
+                "/plugin/model-router/v1beta/models",
+                vec!["models/router-allowed"],
+            ),
+        ] {
+            let request =
+                gateway_api_key_request_with_bearer("GET", path, &secret, b"");
+            let response = route_request_with_options(
+                &request,
+                &context,
+                &GatewayRequestOptions::default(),
+            )
+            .await;
+            assert_eq!(response.status_code, 200, "{path}");
+            let body: Value = serde_json::from_slice(&response.body).unwrap();
+            let entries = if path.ends_with("/v1beta/models") {
+                catalog_gemini_names(&body)
+            } else {
+                catalog_model_ids(&body)
+            };
+            assert_eq!(entries, expected, "{path}");
+        }
+        let magpie_request =
+            gateway_api_key_request_with_bearer("GET", "/v1/models", &secret, b"");
+        let magpie = route_request_with_options(
+            &magpie_request,
+            &context,
+            &GatewayRequestOptions::default(),
+        )
+        .await;
+        assert_eq!(magpie.status_code, 200);
+        let magpie_body: Value = serde_json::from_slice(&magpie.body).unwrap();
+        assert_eq!(
+            catalog_model_ids(&magpie_body),
+            vec![
+                format!("{channel_id}/allowed-model"),
+                format!("{channel_id}/router-allowed"),
+            ]
+        );
+
+        // The allowed model still reaches the upstream and consumes the single
+        // reserved request, proving the three 403s were rolled back.
+        let allowed = gateway_api_key_request_with_bearer(
+            "POST",
+            &format!("/plugin/{channel_id}/v1/chat/completions"),
+            &secret,
+            br#"{"model":"allowed-model","messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        let response = route_request_with_options(
+            &allowed,
+            &context,
+            &GatewayRequestOptions::default(),
+        )
+        .await;
+        assert_eq!(response.status_code, 200, "{:?}", response.body);
+        assert_eq!(response.api_key_id.as_deref(), Some(key.id.as_str()));
+        assert!(captured.lock().unwrap().contains("\"allowed-model\""));
+
+        let exhausted = route_request_with_options(
+            &allowed,
+            &context,
+            &GatewayRequestOptions::default(),
+        )
+        .await;
+        assert_eq!(exhausted.status_code, 429);
+        assert_eq!(
+            exhausted.error_category.as_deref(),
+            Some("api_key_request_quota_exhausted")
+        );
+    }
+
+    fn gateway_billing_auth_request(
+        method: &str,
+        path: &str,
+        secret: Option<&str>,
+    ) -> DebugHttpRequest {
+        let mut request = request_with_method(method, path);
+        if let Some(secret) = secret {
+            request
+                .headers
+                .push(("authorization".to_string(), format!("Bearer {secret}")));
+        }
+        request
+    }
+
+    fn insert_gateway_billing_detail(
+        db: &SqliteDbState,
+        request_id: &str,
+        api_key_id: &str,
+        created_at: i64,
+        cost: &str,
+    ) {
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO proxy_request_logs (
+                    request_id, provider_id, app_type, model, usage_request_count,
+                    input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                    total_cost_usd, status_code, stream_outcome, created_at, api_key_id
+                 ) VALUES (?1, 'provider-a', 'claude', 'model-a', 1, 10, 5, 0, 0, ?2, 200, 'completed', ?3, ?4)",
+                rusqlite::params![request_id, cost, created_at, api_key_id],
+            )
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+        })
+        .expect("insert billing detail");
+    }
+
+    fn insert_gateway_billing_rollup(
+        db: &SqliteDbState,
+        date: &str,
+        api_key_id: &str,
+        cost: &str,
+    ) {
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO usage_daily_rollups (
+                    date, app_type, provider_id, model, api_key_id, request_count,
+                    success_count, input_tokens, output_tokens, total_cost_usd
+                 ) VALUES (?1, 'claude', 'provider-a', 'model-a', ?2, 1, 1, 10, 3, ?3)",
+                rusqlite::params![date, api_key_id, cost],
+            )
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+        })
+        .expect("insert billing rollup");
+    }
+
+    fn gateway_billing_today() -> chrono::NaiveDate {
+        chrono::Local::now().date_naive()
+    }
+
+    fn gateway_billing_local_noon(date: chrono::NaiveDate) -> i64 {
+        use chrono::TimeZone;
+        chrono::Local
+            .from_local_datetime(&date.and_hms_opt(12, 0, 0).unwrap())
+            .earliest()
+            .expect("local noon")
+            .timestamp()
+    }
+
+    #[tokio::test]
+    async fn billing_subscription_reports_limits_and_expiry_and_requires_configured_key() {
+        let root = tempfile::tempdir().unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let manager = crate::plugins::PluginManager::new(db.clone(), root.path().join("app-data"));
+        let (_, finite_secret) = crate::plugins::api_keys::store::create_api_key(
+            &db,
+            crate::plugins::api_keys::types::CreatePluginApiKeyInput {
+                name: "Trial".to_string(),
+                max_total_cost_usd: Some("25".to_string()),
+                expires_at: Some("2030-01-02T03:04:05Z".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (_, unlimited_secret) = crate::plugins::api_keys::store::create_api_key(
+            &db,
+            crate::plugins::api_keys::types::CreatePluginApiKeyInput {
+                name: "Open".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (_, expired_secret) = crate::plugins::api_keys::store::create_api_key(
+            &db,
+            crate::plugins::api_keys::types::CreatePluginApiKeyInput {
+                name: "Expired trial".to_string(),
+                expires_at: Some("2020-01-01T00:00:00Z".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        manager.api_keys().refresh(&db).unwrap();
+        let context = GatewayRuntimeContext::new(gateway_test_settings(), Some(db.clone()), None)
+            .with_plugin_manager(manager.clone());
+        let expected_access_until =
+            chrono::DateTime::parse_from_rfc3339("2030-01-02T03:04:05Z")
+                .unwrap()
+                .timestamp();
+
+        for path in [
+            "/v1/dashboard/billing/subscription",
+            "/v1/dashboard/billing/subscription/",
+            "/dashboard/billing/subscription",
+            "/plugin/model-router/v1/dashboard/billing/subscription",
+        ] {
+            // Even with the desktop auth switch off, a valid key is required.
+            let missing = route_request_with_options(
+                &gateway_billing_auth_request("GET", path, None),
+                &context,
+                &GatewayRequestOptions::default(),
+            )
+            .await;
+            assert_eq!(missing.status_code, 401, "{path}");
+            assert_eq!(missing.error_category.as_deref(), Some("invalid_api_key"));
+
+            let response = route_request_with_options(
+                &gateway_billing_auth_request("GET", path, Some(&finite_secret)),
+                &context,
+                &GatewayRequestOptions::default(),
+            )
+            .await;
+            assert_eq!(response.status_code, 200, "{path}");
+            assert_eq!(response.route_name, "billing");
+            assert_eq!(response.auth_outcome.as_deref(), Some("api_key"));
+            assert_eq!(response.api_key_name.as_deref(), Some("Trial"));
+            let body: Value = serde_json::from_slice(&response.body).unwrap();
+            assert_eq!(body["object"], "billing_subscription");
+            assert_eq!(body["has_payment_method"], true);
+            assert_eq!(body["canceled"], false);
+            assert!(body["canceled_at"].is_null());
+            assert!(body["delinquent"].is_null());
+            assert_eq!(body["access_until"], expected_access_until);
+            assert_eq!(body["soft_limit"], 0);
+            assert_eq!(body["hard_limit"], 0);
+            assert_eq!(body["system_hard_limit"], 0);
+            assert_eq!(body["soft_limit_usd"].as_f64(), Some(25.0));
+            assert_eq!(body["hard_limit_usd"].as_f64(), Some(25.0));
+            assert_eq!(body["system_hard_limit_usd"].as_f64(), Some(25.0));
+            assert_eq!(body["plan"]["title"], "Pay-as-you-go");
+            assert_eq!(body["plan"]["id"], "payg");
+            assert_eq!(body["account_name"], "Trial");
+        }
+
+        let unlimited = route_request_with_options(
+            &gateway_billing_auth_request(
+                "GET",
+                "/v1/dashboard/billing/subscription",
+                Some(&unlimited_secret),
+            ),
+            &context,
+            &GatewayRequestOptions::default(),
+        )
+        .await;
+        assert_eq!(unlimited.status_code, 200);
+        let body: Value = serde_json::from_slice(&unlimited.body).unwrap();
+        assert_eq!(body["access_until"], 0);
+        assert_eq!(body["hard_limit_usd"].as_f64(), Some(100_000_000.0));
+        assert_eq!(body["soft_limit_usd"].as_f64(), Some(100_000_000.0));
+        assert_eq!(body["system_hard_limit_usd"].as_f64(), Some(100_000_000.0));
+        assert_eq!(body["account_name"], "Open");
+
+        // Query `?key=` is accepted as a gateway credential.
+        let query_key = route_request_with_options(
+            &request_with_method(
+                "GET",
+                &format!("/v1/dashboard/billing/subscription?key={finite_secret}"),
+            ),
+            &context,
+            &GatewayRequestOptions::default(),
+        )
+        .await;
+        assert_eq!(query_key.status_code, 200);
+        assert_eq!(query_key.api_key_name.as_deref(), Some("Trial"));
+
+        let head = route_request_with_options(
+            &gateway_billing_auth_request(
+                "HEAD",
+                "/v1/dashboard/billing/subscription",
+                Some(&finite_secret),
+            ),
+            &context,
+            &GatewayRequestOptions::default(),
+        )
+        .await;
+        assert_eq!(head.status_code, 200);
+        assert!(head.body.is_empty());
+
+        let post = route_request_with_options(
+            &gateway_billing_auth_request(
+                "POST",
+                "/v1/dashboard/billing/subscription",
+                Some(&finite_secret),
+            ),
+            &context,
+            &GatewayRequestOptions::default(),
+        )
+        .await;
+        assert_eq!(post.status_code, 405);
+        assert_eq!(post.error_category.as_deref(), Some("method_not_allowed"));
+        assert!(post
+            .headers
+            .iter()
+            .any(|(name, value)| name.eq_ignore_ascii_case("Allow") && value == "GET, HEAD"));
+
+        let expired = route_request_with_options(
+            &gateway_billing_auth_request(
+                "GET",
+                "/v1/dashboard/billing/subscription",
+                Some(&expired_secret),
+            ),
+            &context,
+            &GatewayRequestOptions::default(),
+        )
+        .await;
+        assert_eq!(expired.status_code, 401);
+        assert_eq!(expired.error_category.as_deref(), Some("api_key_expired"));
+        assert_eq!(
+            expired.auth_outcome.as_deref(),
+            Some("rejected_expired_key")
+        );
+        assert_eq!(expired.api_key_name.as_deref(), Some("Expired trial"));
+        let body: Value = serde_json::from_slice(&expired.body).unwrap();
+        assert_eq!(body["error"], "api_key_expired");
+        assert_eq!(body["message"], "This API key has expired.");
+
+        // Repeated expired-key requests from a remote peer never ban the IP.
+        let peer_ip: std::net::IpAddr = "203.0.113.55".parse().unwrap();
+        let remote_options = GatewayRequestOptions {
+            is_loopback_peer: false,
+            peer_ip: Some(peer_ip),
+            ..Default::default()
+        };
+        let expired_request = gateway_billing_auth_request(
+            "GET",
+            "/v1/dashboard/billing/subscription",
+            Some(&expired_secret),
+        );
+        for _ in 0..105 {
+            let response =
+                route_request_with_options(&expired_request, &context, &remote_options).await;
+            assert_eq!(response.status_code, 401);
+            assert_eq!(response.error_category.as_deref(), Some("api_key_expired"));
+        }
+        assert!(manager.api_keys().check_ip_banned(peer_ip).is_none());
+
+        // Invalid billing keys still feed the brute-force guard.
+        let bad_peer: std::net::IpAddr = "203.0.113.66".parse().unwrap();
+        let bad_options = GatewayRequestOptions {
+            is_loopback_peer: false,
+            peer_ip: Some(bad_peer),
+            ..Default::default()
+        };
+        let bad_request = gateway_billing_auth_request(
+            "GET",
+            "/v1/dashboard/billing/subscription",
+            Some("sk-atb-wrong"),
+        );
+        for _ in 0..101 {
+            let response =
+                route_request_with_options(&bad_request, &context, &bad_options).await;
+            assert_eq!(response.status_code, 401);
+        }
+        let blocked =
+            route_request_with_options(&bad_request, &context, &bad_options).await;
+        assert_eq!(blocked.status_code, 429);
+        assert_eq!(
+            blocked.error_category.as_deref(),
+            Some("ip_temporarily_banned")
+        );
+        assert!(blocked
+            .headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("Retry-After")));
+    }
+
+    #[tokio::test]
+    async fn billing_usage_reports_cost_in_cents_with_date_filters_and_path_variants() {
+        let root = tempfile::tempdir().unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let manager = crate::plugins::PluginManager::new(db.clone(), root.path().join("app-data"));
+        let (key, secret) = crate::plugins::api_keys::store::create_api_key(
+            &db,
+            crate::plugins::api_keys::types::CreatePluginApiKeyInput {
+                name: "Usage key".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        manager.api_keys().refresh(&db).unwrap();
+        let context = GatewayRuntimeContext::new(gateway_test_settings(), Some(db.clone()), None)
+            .with_plugin_manager(manager);
+        let today = gateway_billing_today();
+        let yesterday = today - chrono::Duration::days(1);
+        let old = today - chrono::Duration::days(10);
+        let day_text = |date: chrono::NaiveDate| date.format("%Y-%m-%d").to_string();
+
+        insert_gateway_billing_detail(&db, "billing-today", &key.id, gateway_billing_local_noon(today), "0.123456");
+        insert_gateway_billing_detail(&db, "billing-yesterday", &key.id, gateway_billing_local_noon(yesterday), "1.000000");
+        insert_gateway_billing_detail(&db, "billing-old", &key.id, gateway_billing_local_noon(old), "2.000000");
+        insert_gateway_billing_detail(&db, "billing-other-key", "another-key", gateway_billing_local_noon(today), "9.000000");
+        insert_gateway_billing_rollup(&db, &day_text(today), &key.id, "0.500000");
+        insert_gateway_billing_rollup(&db, &day_text(yesterday), &key.id, "0.250000");
+        insert_gateway_billing_rollup(&db, &day_text(old), &key.id, "3.000000");
+
+        let assert_usage = |response: &DebugHttpResponse, expected_cents: f64, label: &str| {
+            assert_eq!(response.status_code, 200, "{label}: {:?}", String::from_utf8_lossy(&response.body));
+            let body: Value = serde_json::from_slice(&response.body).unwrap();
+            assert_eq!(body["object"], "list", "{label}");
+            let actual = body["total_usage"].as_f64().unwrap();
+            assert!(
+                (actual - expected_cents).abs() < 1e-6,
+                "{label}: expected {expected_cents}, got {actual}"
+            );
+        };
+
+        for path in [
+            "/v1/dashboard/billing/usage",
+            "/v1/dashboard/billing/usage/",
+            "/dashboard/billing/usage",
+            "/plugin/model-router/v1/dashboard/billing/usage",
+        ] {
+            let response = route_request_with_options(
+                &gateway_billing_auth_request("GET", path, Some(&secret)),
+                &context,
+                &GatewayRequestOptions::default(),
+            )
+            .await;
+            assert_usage(&response, 687.3456, path);
+            assert_eq!(response.auth_outcome.as_deref(), Some("api_key"));
+            assert_eq!(response.api_key_name.as_deref(), Some("Usage key"));
+        }
+
+        let today_range = format!(
+            "/v1/dashboard/billing/usage?key={secret}&start_date={}&end_date={}",
+            day_text(today),
+            day_text(today)
+        );
+        let response = route_request_with_options(
+            &request_with_method("GET", &today_range),
+            &context,
+            &GatewayRequestOptions::default(),
+        )
+        .await;
+        assert_usage(&response, 62.3456, "today query key");
+
+        let date_range = format!(
+            "/v1/dashboard/billing/usage?start_date={}&end_date={}",
+            day_text(yesterday),
+            day_text(today)
+        );
+        let response = route_request_with_options(
+            &gateway_billing_auth_request("GET", &date_range, Some(&secret)),
+            &context,
+            &GatewayRequestOptions::default(),
+        )
+        .await;
+        assert_usage(&response, 187.3456, "yesterday..today");
+
+        let single_day = format!(
+            "/v1/dashboard/billing/usage?start_date={}&end_date={}",
+            day_text(yesterday),
+            day_text(yesterday)
+        );
+        let response = route_request_with_options(
+            &gateway_billing_auth_request("GET", &single_day, Some(&secret)),
+            &context,
+            &GatewayRequestOptions::default(),
+        )
+        .await;
+        assert_usage(&response, 125.0, "yesterday only");
+
+        let reversed_query = format!(
+            "start_date={}&end_date={}",
+            day_text(today),
+            day_text(yesterday)
+        );
+        for (query, expected_message) in [
+            (
+                "start_date=2026-13-40",
+                "start_date must use the YYYY-MM-DD date format.",
+            ),
+            (
+                "end_date=not-a-date",
+                "end_date must use the YYYY-MM-DD date format.",
+            ),
+            (
+                reversed_query.as_str(),
+                "start_date must not be after end_date.",
+            ),
+        ] {
+            let response = route_request_with_options(
+                &gateway_billing_auth_request(
+                    "GET",
+                    &format!("/v1/dashboard/billing/usage?{query}"),
+                    Some(&secret),
+                ),
+                &context,
+                &GatewayRequestOptions::default(),
+            )
+            .await;
+            assert_eq!(response.status_code, 400, "{query}");
+            assert_eq!(
+                response.error_category.as_deref(),
+                Some("invalid_request_error")
+            );
+            let body: Value = serde_json::from_slice(&response.body).unwrap();
+            assert_eq!(body["error"], "invalid_request_error");
+            assert_eq!(body["message"], expected_message);
         }
     }
 }

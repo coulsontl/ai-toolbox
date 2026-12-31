@@ -625,6 +625,39 @@ pub(super) enum MagpieCompatRouteKind {
     },
 }
 
+/// Classic OpenAI billing endpoints served locally for API-key self-service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BillingRouteKind {
+    Subscription,
+    Usage,
+}
+
+/// A matched billing route with its raw query string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct BillingRoute {
+    pub(super) kind: BillingRouteKind,
+    pub(super) query: Option<String>,
+}
+
+/// Match the classic OpenAI billing endpoints on every public prefix.
+/// Trailing slashes are ignored.
+pub(super) fn match_billing_route(request_target: &str) -> Option<BillingRoute> {
+    let (path, query) = split_request_target(request_target);
+    let normalized = path.trim_end_matches('/');
+    let kind = match normalized {
+        "/v1/dashboard/billing/subscription"
+        | "/dashboard/billing/subscription"
+        | "/plugin/model-router/v1/dashboard/billing/subscription" => {
+            BillingRouteKind::Subscription
+        }
+        "/v1/dashboard/billing/usage"
+        | "/dashboard/billing/usage"
+        | "/plugin/model-router/v1/dashboard/billing/usage" => BillingRouteKind::Usage,
+        _ => return None,
+    };
+    Some(BillingRoute { kind, query })
+}
+
 pub(super) fn match_magpie_compat_route(request_target: &str) -> Option<MagpieCompatRoute> {
     let (path, query) = split_request_target(request_target);
     let mut video_task_id = None;
@@ -1947,6 +1980,58 @@ mod tests {
         let video_task =
             match_root_model_router_route("/v1/videos/task-1").expect("video task item");
         assert_eq!(video_task.video_task_id.as_deref(), Some("task-1"));
+    }
+
+    #[test]
+    fn billing_routes_match_subscription_and_usage_on_every_prefix() {
+        for path in [
+            "/v1/dashboard/billing/subscription",
+            "/dashboard/billing/subscription",
+            "/plugin/model-router/v1/dashboard/billing/subscription",
+            "/v1/dashboard/billing/subscription/",
+        ] {
+            assert_eq!(
+                match_billing_route(path),
+                Some(BillingRoute {
+                    kind: BillingRouteKind::Subscription,
+                    query: None,
+                }),
+                "{path}"
+            );
+        }
+        for path in [
+            "/v1/dashboard/billing/usage",
+            "/dashboard/billing/usage",
+            "/plugin/model-router/v1/dashboard/billing/usage",
+            "/dashboard/billing/usage//",
+        ] {
+            assert_eq!(
+                match_billing_route(path),
+                Some(BillingRoute {
+                    kind: BillingRouteKind::Usage,
+                    query: None,
+                }),
+                "{path}"
+            );
+        }
+        let with_query = match_billing_route(
+            "/v1/dashboard/billing/usage?start_date=2026-01-01&end_date=2026-01-31",
+        )
+        .expect("usage with query");
+        assert_eq!(with_query.kind, BillingRouteKind::Usage);
+        assert_eq!(
+            with_query.query.as_deref(),
+            Some("start_date=2026-01-01&end_date=2026-01-31")
+        );
+        let absolute = match_billing_route("http://127.0.0.1:37123/v1/dashboard/billing/usage?start_date=2026-01-01")
+            .expect("absolute URL");
+        assert_eq!(absolute.kind, BillingRouteKind::Usage);
+        assert_eq!(absolute.query.as_deref(), Some("start_date=2026-01-01"));
+
+        assert!(match_billing_route("/v1/dashboard/billing").is_none());
+        assert!(match_billing_route("/v1/dashboard/billing/other").is_none());
+        assert!(match_billing_route("/v1/billing/usage").is_none());
+        assert!(match_billing_route("/plugin/other/v1/dashboard/billing/usage").is_none());
     }
 }
 

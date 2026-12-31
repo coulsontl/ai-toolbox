@@ -289,6 +289,9 @@ const ApiKeyRevealModal: React.FC<ApiKeyRevealModalProps> = ({
                     {t('plugins.apiKeys.reveal.endpointHintRootCompat')}
                   </span>
                 ) : null}
+                <span className={modalStyles.sectionHint}>
+                  {t('plugins.apiKeys.reveal.billingEndpointsHint')}
+                </span>
               </div>
             ) : null}
 

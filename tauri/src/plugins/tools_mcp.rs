@@ -1750,6 +1750,8 @@ mod tests {
             rate_limit: None,
             max_total_cost_usd: None,
             max_total_requests: None,
+            expires_at: None,
+            allowed_models: Vec::new(),
         }
     }
 

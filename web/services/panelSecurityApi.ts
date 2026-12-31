@@ -11,6 +11,11 @@ import {
   notifyPanelAuthRequired,
   refreshPanelSession,
 } from '@/platform/web-shim/session';
+import type {
+  GatewayBruteForceConfig,
+  IpBanEntry,
+  IpBanSource,
+} from './pluginsApi';
 
 export type PanelIpWhitelistScope = 'all' | 'panel' | 'gateway';
 
@@ -50,6 +55,46 @@ export interface PanelIpWhitelistUpdatePayload {
 export interface PanelEntryUpdatePayload {
   enabled: boolean;
   entryPath: string;
+}
+
+export interface PanelSecurityBansResponse {
+  items: IpBanEntry[];
+}
+
+export type PanelLoginBanScope = 'panel' | 'all';
+
+export interface PanelLoginBruteForceConfig {
+  enabled: boolean;
+  progressiveEnabled: boolean;
+  exemptLoopback: boolean;
+  /** Failure threshold; backend range 1..=100, default 5. */
+  failureThreshold: number;
+  /** Base ban length in minutes; range 1..=1440, default 5. */
+  baseBanMinutes: number;
+  banScope: PanelLoginBanScope;
+}
+
+/** Unified server-side IP ban configuration and active ban list. */
+export interface PanelIpBanConfigResponse {
+  /** Set when `AI_TOOLBOX_IP_BAN_DISABLE=1` temporarily disables bans. */
+  disabledByEnv: boolean;
+  currentIp: string;
+  trustedProxiesConfigured: boolean;
+  panelLogin: PanelLoginBruteForceConfig;
+  gatewayApi: GatewayBruteForceConfig;
+  items: IpBanEntry[];
+}
+
+export interface AddPanelManualIpBanInput {
+  ip: string;
+  /** `null`/omitted means permanent. */
+  durationMinutes?: number | null;
+  reason?: string | null;
+}
+
+export interface PanelSecurityUnbanResponse {
+  removed: number;
+  items: IpBanEntry[];
 }
 
 export class PanelSecurityError extends Error {
@@ -136,4 +181,50 @@ export const savePanelEntry = async (
   panelSecurityRequest<PanelSecurityConfigResponse>('/api/panel/security/panel-entry', {
     method: 'PUT',
     body: JSON.stringify(payload),
+  });
+
+export const getPanelSecurityBans = async (): Promise<PanelIpBanConfigResponse> =>
+  panelSecurityRequest<PanelIpBanConfigResponse>('/api/panel/security/bans');
+
+/** @deprecated Use `getPanelSecurityBans`, which also returns ban policies. */
+export const listPanelSecurityBans = async (): Promise<PanelSecurityBansResponse> =>
+  getPanelSecurityBans();
+
+export const savePanelLoginBanPolicy = async (
+  config: PanelLoginBruteForceConfig,
+): Promise<PanelIpBanConfigResponse> =>
+  panelSecurityRequest<PanelIpBanConfigResponse>('/api/panel/security/bans/panel-policy', {
+    method: 'PUT',
+    body: JSON.stringify(config),
+  });
+
+export const savePanelGatewayBanPolicy = async (
+  config: GatewayBruteForceConfig,
+): Promise<PanelIpBanConfigResponse> =>
+  panelSecurityRequest<PanelIpBanConfigResponse>('/api/panel/security/bans/gateway-policy', {
+    method: 'PUT',
+    body: JSON.stringify(config),
+  });
+
+export const addPanelManualIpBan = async (
+  input: AddPanelManualIpBanInput,
+): Promise<PanelIpBanConfigResponse> =>
+  panelSecurityRequest<PanelIpBanConfigResponse>('/api/panel/security/bans', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+
+export const unbanPanelSecurityIp = async (
+  ip: string,
+  source?: IpBanSource,
+): Promise<PanelSecurityUnbanResponse> =>
+  panelSecurityRequest<PanelSecurityUnbanResponse>('/api/panel/security/bans', {
+    method: 'DELETE',
+    body: JSON.stringify({ ip, source }),
+  });
+
+export const clearPanelSecurityBans = async (): Promise<PanelSecurityUnbanResponse> =>
+  panelSecurityRequest<PanelSecurityUnbanResponse>('/api/panel/security/bans', {
+    method: 'DELETE',
+    body: JSON.stringify({ all: true }),
   });
