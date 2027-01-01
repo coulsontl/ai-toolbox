@@ -1,4 +1,5 @@
 use super::*;
+use super::super::super::state_cache;
 use crate::coding::proxy_gateway::pricing;
 use crate::coding::proxy_gateway::types::{GatewayUsageSummary, ModelPricing};
 
@@ -282,6 +283,68 @@ fn session_cost_cache_ignores_changes_in_fully_priced_sources() {
         .unwrap(),
         0
     );
+}
+
+#[test]
+fn cost_reconciliation_gate_skips_idle_load_and_reopens_when_prices_change() {
+    let _hold = state_cache::test_hold_cache_invalidations();
+    let root = tempfile::tempdir().unwrap();
+    write_jsonl(
+        &root.path().join("session.jsonl"),
+        &[priced_claude_message("cost-gate", "cost-gate-session", THEN)],
+    );
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    state_cache::test_reset_cache_metrics(&db);
+    let first = run_sync(&db, GatewayUsageTool::Claude, root.path());
+    assert_eq!(first.failed_files, 0, "{first:?}");
+    assert_eq!(first.inserted_records, 1);
+    let claude_summary = || {
+        usage_stats::usage_summary(
+            &db,
+            None,
+            None,
+            Some(&GatewayUsageToolFilter::from(GatewayUsageTool::Claude)),
+            true,
+        )
+        .unwrap()
+    };
+    assert_eq!(claude_summary().total_cost_usd, "0.000000");
+
+    // Unchanged files, prices and ledger: the gate skips load_prefix, parsing
+    // and the full fingerprint comparison.
+    state_cache::test_reset_cache_metrics(&db);
+    let idle = run_sync(&db, GatewayUsageTool::Claude, root.path());
+    assert_eq!(idle.failed_files, 0, "{idle:?}");
+    assert_eq!(idle.inserted_records, 0);
+    assert_eq!(idle.updated_records, 0);
+    let metrics = state_cache::test_cache_metrics(&db);
+    assert_eq!(metrics.build_index_calls, 0);
+    assert_eq!(metrics.load_single_state_calls, 0);
+    assert_eq!(metrics.load_prefix_calls, 0);
+
+    // New pricing changes the prices hash: the gate reopens and repairs costs.
+    cost_pricing(&db, COST_MODEL, "2", "4", "0.2");
+    state_cache::test_reset_cache_metrics(&db);
+    let repaired = run_sync(&db, GatewayUsageTool::Claude, root.path());
+    assert_eq!(repaired.failed_files, 0, "{repaired:?}");
+    assert_eq!(repaired.inserted_records, 0);
+    assert_eq!(repaired.updated_records, 1);
+    assert_eq!(claude_summary().total_cost_usd, "2.800000");
+    let metrics = state_cache::test_cache_metrics(&db);
+    assert_eq!(metrics.build_index_calls, 0);
+    assert_eq!(metrics.load_prefix_calls, 1);
+    assert_eq!(metrics.load_single_state_calls, 0);
+
+    // The repaired fingerprint is cached with the new prices hash.
+    state_cache::test_reset_cache_metrics(&db);
+    let settled = run_sync(&db, GatewayUsageTool::Claude, root.path());
+    assert_eq!(settled.failed_files, 0, "{settled:?}");
+    assert_eq!(settled.updated_records, 0);
+    let metrics = state_cache::test_cache_metrics(&db);
+    assert_eq!(metrics.build_index_calls, 0);
+    assert_eq!(metrics.load_prefix_calls, 0);
+    assert_eq!(metrics.load_single_state_calls, 0);
+    assert_eq!(claude_summary().total_cost_usd, "2.800000");
 }
 
 #[test]

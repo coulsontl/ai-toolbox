@@ -17,7 +17,7 @@
 use super::parsers::{
     bounded_session_first_token_ms, native_record, native_session_duration_ms,
 };
-use super::{GatewayUsageTool, SessionUsageGranularity, SessionUsageRecord, SourceState, SqliteDbState, TokenUsage};
+use super::{GatewayUsageTool, LazyLedger, SessionUsageGranularity, SessionUsageRecord, SourceState, SqliteDbState, TokenUsage};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -46,8 +46,7 @@ fn column(columns: &std::collections::HashSet<String>, name: &str) -> String {
 pub(super) fn sync_database(
     db: &SqliteDbState,
     path: &Path,
-    states: &mut HashMap<String, SourceState>,
-    claims: &mut HashMap<String, String>,
+    ledger: &mut LazyLedger,
     now: i64,
 ) -> Result<super::GatewaySessionUsageImportResult, String> {
     if !path.is_file() {
@@ -63,14 +62,15 @@ pub(super) fn sync_database(
         size = size.saturating_add(wal_meta.len());
     }
     let source_id = "minimax:database".to_string();
-    let old_state = states.get(&source_id).cloned().unwrap_or_default();
     let parser_revision = super::parsers::revision(GatewayUsageTool::Minimax);
-    if old_state.parser_revision == parser_revision
-        && old_state.modified_nanos == stamp
-        && old_state.size == size
-    {
+    if ledger.meta(&source_id).is_some_and(|meta| {
+        meta.parser_revision == parser_revision
+            && meta.modified_nanos == stamp
+            && meta.size == size
+    }) {
         return Ok(Default::default());
     }
+    let old_state = ledger.load_one(&source_id)?;
     let mut records = read_records(path)?;
     records.retain(|record| record.created_at <= now - super::SESSION_SETTLE_SECONDS);
     let next_state = SourceState {
@@ -89,8 +89,8 @@ pub(super) fn sync_database(
         scanned_files: 1,
         ..Default::default()
     };
-    let (state, changes) = super::persist_records(db, &source_id, next_state, records, claims, now)?;
-    states.insert(source_id, state);
+    let (_state, changes) =
+        super::persist_records(db, &source_id, next_state, records, ledger, now)?;
     result.merge(changes);
     Ok(result)
 }

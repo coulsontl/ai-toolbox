@@ -1,5 +1,5 @@
 use super::{
-    parsers, persist_records, GatewaySessionUsageImportResult, SessionUsageRecord, SourceState,
+    parsers, persist_records, GatewaySessionUsageImportResult, LazyLedger, SessionUsageRecord,
     SqliteDbState,
 };
 use crate::coding::proxy_gateway::types::{
@@ -7,7 +7,6 @@ use crate::coding::proxy_gateway::types::{
 };
 use crate::coding::proxy_gateway::usage_parser::TokenUsage;
 use rusqlite::{params_from_iter, types::Value, Connection, OpenFlags, OptionalExtension};
-use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
 
@@ -259,11 +258,19 @@ pub(super) fn sync_database(
     db: &SqliteDbState,
     tool: GatewayUsageTool,
     path: &Path,
-    states: &mut HashMap<String, SourceState>,
-    claimed_proxies: &mut HashMap<String, String>,
+    ledger: &mut LazyLedger,
     now: i64,
 ) -> Result<GatewaySessionUsageImportResult, String> {
     if !path.is_file() {
+        return Ok(GatewaySessionUsageImportResult::default());
+    }
+    let parser_revision = parsers::revision(tool);
+    let gate_key = format!("{}:database:{}", tool.as_str(), path.to_string_lossy());
+    let session_prefix = format!("{}:session:", tool.as_str());
+    let stamp = super::sqlite_file_stamp(path)?;
+    if super::external_db_stamp_matches(db.instance_id(), &gate_key, parser_revision, stamp, None)
+        && !ledger.has_pending_for_prefix(&session_prefix)
+    {
         return Ok(GatewaySessionUsageImportResult::default());
     }
     let source = Connection::open_with_flags(
@@ -280,26 +287,35 @@ pub(super) fn sync_database(
     for session in sessions {
         result.scanned_files += 1;
         let source_id = format!("{}:session:{}", tool.as_str(), session.id);
-        let mut state = states.get(&source_id).cloned().unwrap_or_default();
-        let parser_revision = parsers::revision(tool);
-        if state.parser_revision == parser_revision
-            && state.modified_nanos == session.watermark.max(0) as u64
-            && !state.pending
-        {
+        let watermark = session.watermark.max(0) as u64;
+        if ledger.meta(&source_id).is_some_and(|meta| {
+            meta.parser_revision == parser_revision
+                && meta.modified_nanos == watermark
+                && !meta.pending
+        }) {
             continue;
         }
+        let mut state = ledger.load_one(&source_id)?;
         state.parser_revision = parser_revision;
-        state.modified_nanos = session.watermark.max(0) as u64;
+        state.modified_nanos = watermark;
         state.pending = false;
         let parsed = read_session(tool, &source, schema, &session)?;
         state.pending = parsed.pending;
         let mut records = parsed.records;
-        super::adopt_known_records(&mut state, &mut records, states);
-        let (state, changes) =
-            persist_records(db, &source_id, state, records, claimed_proxies, now)?;
-        states.insert(source_id, state);
+        if records
+            .iter()
+            .any(|record| !state.records.contains_key(&record.request_id))
+        {
+            ledger.load_prefix(&format!("{}:", tool.as_str()))?;
+            super::adopt_known_records(&mut state, &mut records, ledger.loaded_states());
+        }
+        let (_state, changes) =
+            persist_records(db, &source_id, state, records, ledger, now)?;
         result.merge(changes);
     }
+    // Record the stamp only after the whole scan succeeded so a mid-way error
+    // is retried on the next sync.
+    super::record_external_db_stamp(db.instance_id(), ledger.epoch(), &gate_key, parser_revision, stamp, None);
     Ok(result)
 }
 

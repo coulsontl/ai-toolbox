@@ -578,8 +578,13 @@ fn v21_websocket_upgrade_defaults_old_logs_to_http_without_changing_usage() {
     let mut conn = test_conn();
     conn.execute_batch(
         "DROP INDEX idx_request_logs_proxy_envelope;
+         -- v45 makes idx_proxy_native_match reference request_kind, so restore
+         -- the v20 non-partial index before dropping the v21 column.
+         DROP INDEX idx_proxy_native_match;
          ALTER TABLE proxy_request_logs DROP COLUMN transport;
          ALTER TABLE proxy_request_logs DROP COLUMN request_kind;
+         CREATE INDEX idx_proxy_native_match
+             ON proxy_request_logs(app_type, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, created_at);
          INSERT INTO proxy_request_logs (request_id,provider_id,app_type,model,input_tokens,created_at,usage_request_count)
          VALUES ('before-websocket','provider','codex','test-model',123,1780000000,2);
          INSERT INTO usage_daily_rollups (date,app_type,provider_id,model,request_count,input_tokens,total_cost_usd,latency_sample_count)
@@ -3240,7 +3245,7 @@ fn v40_migration_adds_api_key_attribution_to_a_real_v39_database() {
             migrations::get_user_version(conn).unwrap(),
             TARGET_SCHEMA_VERSION
         );
-        assert_eq!(TARGET_SCHEMA_VERSION, 44);
+        assert_eq!(TARGET_SCHEMA_VERSION, 45);
 
         // Detail rows keep their history and stay unattributed (`NULL`), which
         // the usage queries read as "not recorded by an API key".
@@ -3447,7 +3452,7 @@ fn v43_migration_reattributes_plugin_and_magpie_rows_in_a_real_v42_database() {
             migrations::get_user_version(conn).unwrap(),
             TARGET_SCHEMA_VERSION
         );
-        assert_eq!(TARGET_SCHEMA_VERSION, 44);
+        assert_eq!(TARGET_SCHEMA_VERSION, 45);
 
         let row = |request_id: &str| -> (String, String) {
             conn.query_row(

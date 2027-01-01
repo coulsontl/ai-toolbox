@@ -2,7 +2,7 @@ use super::hermes::{columns, open_read_only};
 use super::parsers::{native_record, number, reported_cost, string, timestamp, ParsedSession};
 use super::{
     adopt_known_records, persist_records, GatewaySessionUsageImportResult, GatewayUsageTool,
-    SessionUsageRecord, SourceState, SqliteDbState, TokenUsage,
+    LazyLedger, SessionUsageRecord, SqliteDbState, TokenUsage,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -214,35 +214,45 @@ fn persist_snapshot(
     db: &SqliteDbState,
     source_id: &str,
     mut records: Vec<SessionUsageRecord>,
-    states: &mut HashMap<String, SourceState>,
-    claims: &mut HashMap<String, String>,
+    ledger: &mut LazyLedger,
     now: i64,
 ) -> Result<GatewaySessionUsageImportResult, String> {
-    let mut state = states.get(source_id).cloned().unwrap_or_default();
+    let mut state = ledger.load_one(source_id)?;
     state.parser_revision = super::parsers::revision(GatewayUsageTool::OpenClaw);
     state.pending = false;
-    adopt_known_records(&mut state, &mut records, states);
-    let (state, changes) = persist_records(db, source_id, state, records, claims, now)?;
-    states.insert(source_id.into(), state);
+    if records
+        .iter()
+        .any(|record| !state.records.contains_key(&record.request_id))
+    {
+        ledger.load_prefix(&format!("{}:", GatewayUsageTool::OpenClaw.as_str()))?;
+        adopt_known_records(&mut state, &mut records, ledger.loaded_states());
+    }
+    let (_state, changes) = persist_records(db, source_id, state, records, ledger, now)?;
     Ok(changes)
 }
 
 pub(super) fn sync_databases(
     db: &SqliteDbState,
     root: &Path,
-    states: &mut HashMap<String, SourceState>,
-    claims: &mut HashMap<String, String>,
+    ledger: &mut LazyLedger,
     now: i64,
 ) -> Result<GatewaySessionUsageImportResult, String> {
     let mut result = GatewaySessionUsageImportResult::default();
+    let parser_revision = super::parsers::revision(GatewayUsageTool::OpenClaw);
     for path in database_files(root) {
-        let sessions = read_database(&path, Some(states))?;
+        let gate_key = format!("openclaw:database:{}", path.to_string_lossy());
+        let stamp = super::sqlite_file_stamp(&path)?;
+        if super::external_db_stamp_matches(db.instance_id(), &gate_key, parser_revision, stamp, None)
+            && !ledger.has_pending_for_prefix(&format!("{}:", GatewayUsageTool::OpenClaw.as_str()))
+        {
+            continue;
+        }
+        let sessions = read_database(&path, Some(ledger))?;
         result.scanned_files += 1;
         for (source_id, records) in sessions {
-            result.merge(persist_snapshot(
-                db, &source_id, records, states, claims, now,
-            )?);
+            result.merge(persist_snapshot(db, &source_id, records, ledger, now)?);
         }
+        super::record_external_db_stamp(db.instance_id(), ledger.epoch(), &gate_key, parser_revision, stamp, None);
     }
     Ok(result)
 }
@@ -258,7 +268,7 @@ pub(super) fn database_files(root: &Path) -> Vec<PathBuf> {
 
 fn read_database(
     path: &Path,
-    states: Option<&HashMap<String, SourceState>>,
+    ledger: Option<&LazyLedger>,
 ) -> Result<Vec<(String, Vec<SessionUsageRecord>)>, String> {
     let source = open_read_only(path)?;
     let mut snapshots = Vec::new();
@@ -328,9 +338,9 @@ fn read_database(
             let (session, generation, encoding, blob, time) =
                 row.map_err(|error| error.to_string())?;
             let source_id = format!("openclaw:archive:{session}:{generation}");
-            if states
-                .and_then(|states| states.get(&source_id))
-                .is_some_and(|state| !state.pending && state.parser_revision == parser_revision)
+            if ledger
+                .and_then(|ledger| ledger.meta(&source_id))
+                .is_some_and(|meta| !meta.pending && meta.parser_revision == parser_revision)
             {
                 continue;
             }

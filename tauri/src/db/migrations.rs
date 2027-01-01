@@ -2,7 +2,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use super::schema::{sql_string_literal, JsonFieldPath};
 
-pub const TARGET_SCHEMA_VERSION: i32 = 44;
+pub const TARGET_SCHEMA_VERSION: i32 = 45;
 const FUTURE_SCHEMA_ERROR_PREFIX: &str = "AI_TOOLBOX_SQLITE_SCHEMA_TOO_NEW";
 
 // ---- the consolidation table ------------------------------------------------
@@ -286,6 +286,9 @@ pub fn run_all(conn: &mut Connection) -> Result<(), String> {
     }
     if current_version < 44 {
         run_migration_step(conn, 44, migrate_v44)?;
+    }
+    if current_version < 45 {
+        run_migration_step(conn, 45, migrate_v45)?;
     }
 
     Ok(())
@@ -2348,6 +2351,45 @@ fn migrate_v44(conn: &Connection) -> Result<(), String> {
     Ok(())
 }
 
+/// v45: make `idx_proxy_native_match` a partial index over proxy request rows.
+///
+/// The v20 index had no filter, so on installs with a long local session
+/// history every imported `data_source = 'session'` row was indexed too and
+/// matched the index before the `COALESCE(data_source, 'proxy') = 'proxy'`
+/// predicate discarded it. Restricting the index to proxy request rows keeps
+/// native usage reconciliation and its existence probe fast without indexing
+/// session history. `usage_daily_rollups` is not touched.
+///
+/// The table and every indexed column are checked first so databases with a
+/// trimmed or legacy `proxy_request_logs` shape skip the step instead of
+/// failing.
+fn migrate_v45(conn: &Connection) -> Result<(), String> {
+    if !table_exists(conn, "proxy_request_logs")? {
+        return Ok(());
+    }
+    for column in [
+        "data_source",
+        "request_kind",
+        "app_type",
+        "input_tokens",
+        "output_tokens",
+        "cache_read_tokens",
+        "cache_creation_tokens",
+        "created_at",
+    ] {
+        if !table_has_column(conn, "proxy_request_logs", column)? {
+            return Ok(());
+        }
+    }
+    conn.execute_batch(
+        "DROP INDEX IF EXISTS idx_proxy_native_match;
+         CREATE INDEX IF NOT EXISTS idx_proxy_native_match
+             ON proxy_request_logs(app_type, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, created_at)
+             WHERE COALESCE(data_source, 'proxy') = 'proxy' AND request_kind = 'request';",
+    )
+    .map_err(|error| format!("Failed to rebuild the native usage reconciliation index: {error}"))
+}
+
 fn seed_model_pricing(conn: &Connection) -> Result<(), String> {
     for (model_id, display_name, input, output, cache_read, cache_creation) in MODEL_PRICING_SEED {
         conn.execute(
@@ -2924,5 +2966,291 @@ mod tests {
             )
             .expect("create settings");
         migrate_v41(&empty_db).expect("missing settings row must not fail the migration");
+    }
+
+    /// Build the exact schema a shipped v44 database has by applying every
+    /// frozen step in order, so the v45 tests start from the real pre-upgrade
+    /// shape (including v20's non-partial `idx_proxy_native_match`) instead of
+    /// a lowered version marker on the new schema.
+    fn v44_database() -> Connection {
+        let conn = Connection::open_in_memory().expect("open in-memory database");
+        let steps: [fn(&Connection) -> Result<(), String>; 44] = [
+            migrate_v1, migrate_v2, migrate_v3, migrate_v4, migrate_v5, migrate_v6, migrate_v7,
+            migrate_v8, migrate_v9, migrate_v10, migrate_v11, migrate_v12, migrate_v13,
+            migrate_v14, migrate_v15, migrate_v16, migrate_v17, migrate_v18, migrate_v19,
+            migrate_v20, migrate_v21, migrate_v22, migrate_v23, migrate_v24, migrate_v25,
+            migrate_v26, migrate_v27, migrate_v28, migrate_v29, migrate_v30, migrate_v31,
+            migrate_v32, migrate_v33, migrate_v34, migrate_v35, migrate_v36, migrate_v37,
+            migrate_v38, migrate_v39, migrate_v40, migrate_v41, migrate_v42, migrate_v43,
+            migrate_v44,
+        ];
+        for (index, step) in steps.into_iter().enumerate() {
+            step(&conn).unwrap_or_else(|error| panic!("v{} fixture: {error}", index + 1));
+            set_user_version(&conn, (index + 1) as i32).expect("record fixture schema version");
+        }
+        assert_eq!(
+            get_user_version(&conn).expect("read fixture schema version"),
+            44
+        );
+        conn
+    }
+
+    #[test]
+    fn migrate_v45_turns_idx_proxy_native_match_into_a_proxy_only_partial_index() {
+        let mut conn = v44_database();
+        let legacy_index_sql: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master
+                 WHERE type = 'index' AND name = 'idx_proxy_native_match'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("v44 fixture has the v20 index");
+        assert!(
+            !legacy_index_sql.to_ascii_uppercase().contains(" WHERE "),
+            "v44 fixture must start from the non-partial v20 index: {legacy_index_sql}"
+        );
+
+        conn.execute_batch(
+            "INSERT INTO proxy_request_logs
+                 (request_id, provider_id, app_type, model, input_tokens, output_tokens,
+                  cache_read_tokens, cache_creation_tokens, created_at, data_source, request_kind)
+             VALUES
+                 ('SESSION:codex:provider:proxy-row', 'provider-a', 'codex', 'gpt-5', 101, 12, 3, 1, 1780000000, 'proxy', 'request'),
+                 ('SESSION:codex:session:session-row', 'session', 'codex', 'gpt-5', 101, 12, 3, 1, 1780000000, 'session', 'request'),
+                 ('SESSION:codex:provider:prewarm-row', 'provider-a', 'codex', 'gpt-5', 101, 12, 3, 1, 1780000000, 'proxy', 'prewarm');",
+        )
+        .expect("seed v44 request rows");
+
+        run_all(&mut conn).expect("upgrade v44 to v45");
+        assert_eq!(
+            get_user_version(&conn).expect("read upgraded schema version"),
+            TARGET_SCHEMA_VERSION
+        );
+        assert!(
+            TARGET_SCHEMA_VERSION >= 45,
+            "v45 must be part of the target schema"
+        );
+
+        let index_sql: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master
+                 WHERE type = 'index' AND name = 'idx_proxy_native_match'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read upgraded index");
+        assert!(
+            index_sql.contains(
+                "WHERE COALESCE(data_source, 'proxy') = 'proxy' AND request_kind = 'request'"
+            ),
+            "v45 index must be partial over proxy request rows: {index_sql}"
+        );
+
+        // The partial index covers only the proxy request row.
+        let indexed_rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM proxy_request_logs INDEXED BY idx_proxy_native_match
+                 WHERE COALESCE(data_source, 'proxy') = 'proxy' AND request_kind = 'request'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count rows visible through the partial index");
+        assert_eq!(indexed_rows, 1);
+
+        // Existing rows survive the index rebuild untouched.
+        let rows: Vec<(String, String, i64, i64)> = conn
+            .prepare(
+                "SELECT request_id, COALESCE(data_source, 'proxy'), input_tokens, output_tokens
+                 FROM proxy_request_logs ORDER BY request_id",
+            )
+            .expect("prepare rows")
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .expect("query rows")
+            .collect::<Result<_, _>>()
+            .expect("read rows");
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    "SESSION:codex:provider:prewarm-row".to_string(),
+                    "proxy".to_string(),
+                    101,
+                    12
+                ),
+                (
+                    "SESSION:codex:provider:proxy-row".to_string(),
+                    "proxy".to_string(),
+                    101,
+                    12
+                ),
+                (
+                    "SESSION:codex:session:session-row".to_string(),
+                    "session".to_string(),
+                    101,
+                    12
+                ),
+            ]
+        );
+
+        // Re-running the migration keeps the same index and rows.
+        run_all(&mut conn).expect("repeat migration");
+        let repeated_index_sql: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master
+                 WHERE type = 'index' AND name = 'idx_proxy_native_match'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read index after repeat");
+        assert_eq!(repeated_index_sql, index_sql);
+        let row_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM proxy_request_logs", [], |row| {
+                row.get(0)
+            })
+            .expect("count rows after repeat");
+        assert_eq!(row_count, 3);
+    }
+
+    fn explain_query_plan(
+        conn: &Connection,
+        sql: &str,
+        bindings: &[&dyn rusqlite::ToSql],
+    ) -> Vec<String> {
+        conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .expect("prepare explain query plan")
+            .query_map(bindings, |row| row.get::<_, String>(3))
+            .expect("run explain query plan")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("read explain query plan")
+    }
+
+    #[test]
+    fn migrate_v45_partial_index_serves_proxy_match_and_probe_queries() {
+        let mut conn = v44_database();
+        run_all(&mut conn).expect("upgrade v44 to v45");
+
+        // Heuristic proxy match from `session_import::match_proxy`.
+        let match_query = r#"SELECT request_id FROM proxy_request_logs
+             WHERE COALESCE(data_source, 'proxy') = 'proxy'
+               AND app_type IN (?1)
+               AND request_kind = 'request'
+               AND (?2 IS NULL OR request_id = ?2)
+               AND (?3 IS NULL OR request_id NOT GLOB 'SESSION:*')
+               AND (stream_outcome = 'completed' OR (stream_outcome IS NULL AND status_code >= 200 AND status_code < 300))
+               AND (
+                   LOWER(model) = LOWER(?4)
+                   OR LOWER(request_model) = LOWER(?4)
+                   OR LOWER(model) = LOWER(?5)
+                   OR LOWER(request_model) = LOWER(?5)
+                   OR LOWER(model) LIKE ?6 ESCAPE '\'
+                   OR LOWER(request_model) LIKE ?6 ESCAPE '\'
+               )
+               AND input_tokens = ?7 AND output_tokens = ?8
+               AND cache_read_tokens = ?9 AND cache_creation_tokens = ?10
+               AND ?11 BETWEEN created_at - (MAX(COALESCE(duration_ms, 0), 0) + 999) / 1000 - ?12
+                          AND created_at + ?13
+             LIMIT 2"#;
+        let app_type = "codex";
+        let no_request_id: Option<&str> = None;
+        let no_envelope: Option<&str> = None;
+        let model = "gpt-5";
+        let bare_model = "gpt-5";
+        let slash_suffix = "%/gpt-5";
+        let (input, output, cache_read, cache_creation): (i64, i64, i64, i64) = (101, 12, 3, 1);
+        let created_at: i64 = 1_780_000_000;
+        let (start_grace, end_grace): (i64, i64) = (10, 30);
+        let match_plan = explain_query_plan(
+            &conn,
+            match_query,
+            &[
+                &app_type,
+                &no_request_id,
+                &no_envelope,
+                &model,
+                &bare_model,
+                &slash_suffix,
+                &input,
+                &output,
+                &cache_read,
+                &cache_creation,
+                &created_at,
+                &start_grace,
+                &end_grace,
+            ],
+        );
+        assert!(
+            match_plan
+                .iter()
+                .any(|line| line.contains("idx_proxy_native_match")),
+            "proxy match query must use idx_proxy_native_match: {match_plan:?}"
+        );
+
+        // Fast short-circuit probe: does any proxy request row exist at all?
+        let existence_probe = "SELECT EXISTS (
+             SELECT 1 FROM proxy_request_logs
+             WHERE COALESCE(data_source, 'proxy') = 'proxy'
+               AND request_kind = 'request'
+         )";
+        let existence_probe_plan = explain_query_plan(&conn, existence_probe, &[]);
+        assert!(
+            existence_probe_plan
+                .iter()
+                .any(|line| line.contains("idx_proxy_native_match")),
+            "proxy existence probe must use idx_proxy_native_match: {existence_probe_plan:?}"
+        );
+
+        // Window probe that summarizes candidate proxy rows per app type.
+        // SQLite may pick either partial proxy-only index here; what matters
+        // is that the scan never touches session rows.
+        let window_probe_query = "SELECT app_type, MIN(created_at), MAX(created_at)
+             FROM proxy_request_logs
+             WHERE COALESCE(data_source, 'proxy') = 'proxy'
+               AND request_kind = 'request'
+             GROUP BY app_type";
+        let window_probe_plan = explain_query_plan(&conn, window_probe_query, &[]);
+        assert!(
+            window_probe_plan.iter().any(|line| {
+                line.contains("idx_proxy_native_match")
+                    || line.contains("idx_request_logs_proxy_envelope")
+            }),
+            "proxy window probe must use a partial proxy-only index: {window_probe_plan:?}"
+        );
+    }
+
+    #[test]
+    fn migrate_v45_skips_missing_table_and_missing_columns() {
+        let conn = Connection::open_in_memory().expect("open in-memory database");
+        migrate_v45(&conn).expect("missing table is a no-op");
+
+        conn.execute_batch(
+            "CREATE TABLE proxy_request_logs (
+                 request_id TEXT PRIMARY KEY NOT NULL,
+                 app_type TEXT NOT NULL,
+                 input_tokens INTEGER NOT NULL DEFAULT 0
+             );
+             INSERT INTO proxy_request_logs (request_id, app_type, input_tokens)
+             VALUES ('legacy', 'codex', 1);",
+        )
+        .expect("create trimmed table");
+        migrate_v45(&conn).expect("missing columns is a no-op");
+
+        let index_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'index' AND name = 'idx_proxy_native_match'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read index metadata");
+        assert_eq!(index_count, 0, "trimmed tables must not gain the index");
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM proxy_request_logs", [], |row| {
+                row.get(0)
+            })
+            .expect("count rows");
+        assert_eq!(count, 1);
     }
 }

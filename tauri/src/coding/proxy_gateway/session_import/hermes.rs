@@ -1,13 +1,13 @@
 use super::parsers::native_record;
 use super::{
-    persist_records, GatewaySessionUsageImportResult, GatewayUsageTool, SessionUsageGranularity,
-    SourceState, SqliteDbState, TokenUsage, SESSION_SETTLE_SECONDS,
+    persist_records, GatewaySessionUsageImportResult, GatewayUsageTool, LazyLedger,
+    SessionUsageGranularity, SqliteDbState, TokenUsage, SESSION_SETTLE_SECONDS,
 };
 use rusqlite::{Connection, OpenFlags};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::time::Duration;
 
@@ -215,16 +215,39 @@ fn read_usage(source: &Connection, table: &str) -> Result<Vec<ModelUsage>, Strin
     result
 }
 
+/// Price-sensitive extra gate hash for Hermes. `unsettled` marks a pass that
+/// deferred a recent row, so the next sync rescans even when the database and
+/// pricing table are unchanged.
+fn hermes_gate_extra_hash(prices_hash: [u8; 32], unsettled: bool) -> [u8; 32] {
+    let marker: &[u8] = if unsettled { b"unsettled" } else { b"settled" };
+    super::combine_gate_hashes(prices_hash, marker)
+}
+
 pub(super) fn sync_database(
     db: &SqliteDbState,
     path: &Path,
     source_prefix: &str,
-    states: &mut HashMap<String, SourceState>,
-    claims: &mut HashMap<String, String>,
+    ledger: &mut LazyLedger,
+    prices_hash: Option<[u8; 32]>,
     now: i64,
 ) -> Result<GatewaySessionUsageImportResult, String> {
     if !path.is_file() {
         return Ok(Default::default());
+    }
+    let parser_revision = super::parsers::revision(GatewayUsageTool::Hermes);
+    let gate_key = format!("hermes:database:{}", path.to_string_lossy());
+    let stamp = super::sqlite_file_stamp(path)?;
+    if let Some(hash) = prices_hash {
+        let extra = hermes_gate_extra_hash(hash, false);
+        if super::external_db_stamp_matches(
+            db.instance_id(),
+            &gate_key,
+            parser_revision,
+            stamp,
+            Some(extra),
+        ) {
+            return Ok(Default::default());
+        }
     }
     let source = open_read_only(path)?;
     // Schema v21 rows and current rows can coexist after an interrupted
@@ -259,9 +282,9 @@ pub(super) fn sync_database(
     let mut continued_legacy = BTreeMap::<String, ModelUsage>::new();
     rows.retain(|row| {
         let old_source = format!("{source_prefix}:{}:unknown:legacy", row.session);
-        if !states
-            .get(&old_source)
-            .is_some_and(|state| state.cumulative_usage.is_some())
+        if !ledger
+            .meta(&old_source)
+            .is_some_and(|meta| meta.has_cumulative_usage)
         {
             return true;
         }
@@ -319,17 +342,19 @@ pub(super) fn sync_database(
         scanned_files: 1,
         ..Default::default()
     };
+    let mut has_unsettled = false;
     for mut row in rows {
-        let source_id = format!("{source_prefix}:{}:{}:{}", row.session, row.model, row.scope);
-        let mut state = states.get(&source_id).cloned().unwrap_or_default();
-        let previous = state.cumulative_usage.clone().unwrap_or_default();
         if row
             .snapshot
             .last_seen
             .is_some_and(|time| time > now - SESSION_SETTLE_SECONDS)
         {
+            has_unsettled = true;
             continue;
         }
+        let source_id = format!("{source_prefix}:{}:{}:{}", row.session, row.model, row.scope);
+        let mut state = ledger.load_one(&source_id)?;
+        let previous = state.cumulative_usage.clone().unwrap_or_default();
         let mut delta = [0; 4];
         for (index, value) in row.snapshot.tokens.iter_mut().enumerate() {
             *value = (*value).max(previous.tokens[index]);
@@ -387,8 +412,8 @@ pub(super) fn sync_database(
             // Persist that fact even though no monetary adjustment is needed.
             if row.snapshot.unpriced_tokens != previous.unpriced_tokens {
                 state.cumulative_usage = Some(row.snapshot);
-                db.with_conn(|conn| super::save_state(conn, &source_id, &state))?;
-                states.insert(source_id, state);
+                db.with_conn(|conn| super::save_state_unchecked(conn, &source_id, &state))?;
+                ledger.record_committed(&source_id, state);
             }
             continue;
         }
@@ -426,9 +451,20 @@ pub(super) fn sync_database(
         // cumulative adjustment is signed; it must not charge both values.
         record.reported_cost_usd = Some(cost.to_string());
         state.cumulative_usage = Some(row.snapshot);
-        let (state, changes) = persist_records(db, &source_id, state, vec![record], claims, now)?;
-        states.insert(source_id, state);
+        let (_state, changes) =
+            persist_records(db, &source_id, state, vec![record], ledger, now)?;
         result.merge(changes);
+    }
+    if let Some(hash) = prices_hash {
+        let extra = hermes_gate_extra_hash(hash, has_unsettled);
+        super::record_external_db_stamp(
+            db.instance_id(),
+            ledger.epoch(),
+            &gate_key,
+            parser_revision,
+            stamp,
+            Some(extra),
+        );
     }
     Ok(result)
 }

@@ -187,6 +187,9 @@ fn restore_sqlite_snapshot_and_migrate(
     })();
 
     let _ = std::fs::remove_file(&safety_path);
+    // Restore, migrate and rollback all rewrite the live database; a failed
+    // rollback leaves it in an unknown state, so every path invalidates.
+    crate::coding::proxy_gateway::session_import::invalidate_caches();
     result
 }
 

@@ -1,6 +1,8 @@
 use super::{
-    modified_nanos, parsers, save_state, session_files, source_identity, GatewayUsageTool,
-    PluginSourceReader, SessionUsageRecord, SourceState, SqliteDbState, SourceReaderSession,
+    cost_reconciliation_gate_matches, modified_nanos, parsers, record_cost_reconciliation_gate,
+    save_state_unchecked, session_files, source_identity, CostGateSignature, GatewayUsageTool,
+    LazyLedger, PluginSourceReader, SessionUsageRecord, SourceState, SqliteDbState,
+    SourceReaderSession,
 };
 use crate::coding::proxy_gateway::usage_stats;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -158,6 +160,9 @@ struct SourceStamp {
     /// `(root_id, rel_path)` when this transcript came from a plugin reader;
     /// the pricing pass must reopen it through that reader.
     reader_ref: Option<(String, String)>,
+    /// `true` when the transcript is owned by an active plugin reader and must
+    /// never fall back to a host-process disk read.
+    is_reader: bool,
 }
 
 /// One transcript candidate before its metadata is resolved.
@@ -166,6 +171,123 @@ struct CandidateFile {
     database: bool,
     discovered: Option<(u64, u64)>,
     reader_ref: Option<(String, String)>,
+    is_reader: bool,
+}
+
+/// Transcript candidate already enumerated by the main sync loop.
+pub(super) struct PreDiscoveredFile {
+    pub logical_path: PathBuf,
+    pub size: u64,
+    pub modified_nanos: u64,
+    pub reader_ref: Option<(String, String)>,
+    pub is_reader: bool,
+}
+
+/// Lightweight hash of the file inventory and the unresolved-cost sources the
+/// last committed reconciliation was based on. Used by the gate to skip the
+/// full fingerprint (which serializes every imported record) when nothing that
+/// can affect it changed.
+fn files_and_relevant_hash(
+    files: &[SourceStamp],
+    relevant: &BTreeSet<String>,
+) -> Result<[u8; 32], String> {
+    let mut signature = Sha256::new();
+    signature.update(b"native-cost-reconciliation-gate-v1");
+    for file in files {
+        let stamp = relevant
+            .contains(&file.source_id)
+            .then_some((file.size, file.modified, file.wal_stamp));
+        signature.update(
+            serde_json::to_vec(&(file.path.to_string_lossy(), stamp))
+                .map_err(|error| error.to_string())?,
+        );
+    }
+    Ok(signature.finalize().into())
+}
+
+/// Register the database stores a tool prices alongside its transcripts.
+fn add_database_candidates(
+    cli_key: GatewayUsageTool,
+    sources: &[(GatewayUsageTool, PathBuf)],
+    files: &mut Vec<CandidateFile>,
+) {
+    for (_, root) in sources.iter().filter(|(tool, _)| *tool == cli_key) {
+        match cli_key {
+            GatewayUsageTool::OpenCode => {
+                let path = root.join("opencode.db");
+                if path.is_file() {
+                    files.push(CandidateFile {
+                        path,
+                        database: true,
+                        discovered: None,
+                        reader_ref: None,
+                        is_reader: false,
+                    });
+                }
+            }
+            // MiMoCode's root is the database file itself.
+            GatewayUsageTool::Mimocode => {
+                if root.is_file() {
+                    files.push(CandidateFile {
+                        path: root.clone(),
+                        database: true,
+                        discovered: None,
+                        reader_ref: None,
+                        is_reader: false,
+                    });
+                }
+            }
+            GatewayUsageTool::OpenClaw => files.extend(
+                super::open_claw::database_files(root)
+                    .into_iter()
+                    .map(|path| CandidateFile {
+                        path,
+                        database: true,
+                        discovered: None,
+                        reader_ref: None,
+                        is_reader: false,
+                    }),
+            ),
+            GatewayUsageTool::Devin
+            | GatewayUsageTool::Minimax
+            | GatewayUsageTool::QoderIde
+            | GatewayUsageTool::QoderIdeCn => {
+                // The root itself is the database; `session_files` never walks
+                // it, so pricing must re-read that one file.
+                if root.is_file() {
+                    files.push(CandidateFile {
+                        path: root.clone(),
+                        database: true,
+                        discovered: None,
+                        reader_ref: None,
+                        is_reader: false,
+                    });
+                }
+            }
+            GatewayUsageTool::Antigravity => {
+                // Usage comes from `conversations/<uuid>.db`, so the pricing
+                // retry must read the same databases rather than the mirror.
+                if let Ok(entries) = fs::read_dir(root.join("conversations")) {
+                    files.extend(
+                        entries
+                            .flatten()
+                            .map(|entry| entry.path())
+                            .filter(|path| {
+                                path.extension().and_then(|value| value.to_str()) == Some("db")
+                            })
+                            .map(|path| CandidateFile {
+                                path,
+                                database: true,
+                                discovered: None,
+                                reader_ref: None,
+                                is_reader: false,
+                            }),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn source_fingerprint(
@@ -260,26 +382,71 @@ pub(super) fn reconcile_session_costs(
     sources: &[(GatewayUsageTool, PathBuf)],
     states: &mut HashMap<String, SourceState>,
 ) -> Result<u64, String> {
-    reconcile_session_costs_with_reader(db, cli_key, sources, states, None, None, None)
+    let mut ledger = LazyLedger::open(db)?;
+    let active_readers = HashMap::new();
+    let mut qoder_labels = super::LazyQoderLabels::new(sources, &active_readers, None);
+    let mut qoder_contexts = super::LazyQoderContexts::new(Some(HashMap::new()));
+    let repaired = reconcile_session_costs_with_reader(
+        db,
+        cli_key,
+        sources,
+        &mut ledger,
+        None,
+        None,
+        None,
+        None,
+        &mut qoder_labels,
+        &mut qoder_contexts,
+    );
+    for (id, state) in ledger.loaded_states() {
+        states.insert(id.clone(), state.clone());
+    }
+    if repaired.is_ok() {
+        ledger.finish();
+    }
+    repaired
 }
 
 /// [`reconcile_session_costs`] with the reader context the sync job opened.
 ///
 /// A tool routed to a plugin reader is discovered and re-read through that
 /// reader here as well; it never falls back to host-process transcript reads.
+/// The main loop's already enumerated transcript files are reused through
+/// `pre_discovered`, and the cost gate skips the full fingerprint when the
+/// file inventory, prices and committed cache state are unchanged.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn reconcile_session_costs_with_reader(
     db: &SqliteDbState,
     cli_key: GatewayUsageTool,
     sources: &[(GatewayUsageTool, PathBuf)],
-    states: &mut HashMap<String, SourceState>,
+    ledger: &mut LazyLedger,
     mut reader: Option<&mut PluginSourceReader>,
-    dynamic_labels: Option<&HashMap<String, String>>,
-    qoder_context: Option<&super::qoder_context::QoderAppContext>,
+    active_reader_binding: Option<(&str, &str)>,
+    pre_discovered: Option<&[PreDiscoveredFile]>,
+    shared_prices: Option<(&[[String; 5]], [u8; 32])>,
+    qoder_labels: &mut super::LazyQoderLabels<'_>,
+    qoder_contexts: &mut super::LazyQoderContexts,
 ) -> Result<u64, String> {
     let source_prefix = format!("{}:", cli_key.as_str());
     let cache_id = format!("cost-reconciliation:{}", cli_key.as_str());
+    // A failed import has no committed usage to price. Do not turn its one
+    // ledger failure into a second error while trying to save an empty cache.
+    if !ledger.has_any_records_for_prefix(&source_prefix, &cache_id) {
+        return Ok(0);
+    }
     let mut files = Vec::<CandidateFile>::new();
-    if let Some(session) = reader.as_deref_mut() {
+    if let Some(discovered_files) = pre_discovered {
+        // The main loop already enumerated this tool's transcripts; only the
+        // database stores are resolved again here.
+        files.extend(discovered_files.iter().map(|file| CandidateFile {
+            path: file.logical_path.clone(),
+            database: false,
+            discovered: Some((file.size, file.modified_nanos)),
+            reader_ref: file.reader_ref.clone(),
+            is_reader: file.is_reader,
+        }));
+        add_database_candidates(cli_key, sources, &mut files);
+    } else if let Some(session) = reader.as_deref_mut() {
         // Reader-backed tool: enumerate through the same session the import
         // used, with the importer's per-root `not_found` rule. A real discovery
         // error fails pricing for this tool; the native disk walk is never
@@ -298,6 +465,7 @@ pub(super) fn reconcile_session_costs_with_reader(
                 database: false,
                 discovered: Some((file.size, file.modified_nanos)),
                 reader_ref: Some((file.root_id, file.rel_path)),
+                is_reader: true,
             });
         }
     } else {
@@ -322,81 +490,12 @@ pub(super) fn reconcile_session_costs_with_reader(
                             database: false,
                             discovered: None,
                             reader_ref: None,
+                            is_reader: false,
                         }),
                 );
             }
-            match cli_key {
-                GatewayUsageTool::OpenCode => {
-                    let path = root.join("opencode.db");
-                    if path.is_file() {
-                        files.push(CandidateFile {
-                            path,
-                            database: true,
-                            discovered: None,
-                            reader_ref: None,
-                        });
-                    }
-                }
-                // MiMoCode's root is the database file itself.
-                GatewayUsageTool::Mimocode => {
-                    if root.is_file() {
-                        files.push(CandidateFile {
-                            path: root.clone(),
-                            database: true,
-                            discovered: None,
-                            reader_ref: None,
-                        });
-                    }
-                }
-                GatewayUsageTool::OpenClaw => files.extend(
-                    super::open_claw::database_files(root)
-                        .into_iter()
-                        .map(|path| CandidateFile {
-                            path,
-                            database: true,
-                            discovered: None,
-                            reader_ref: None,
-                        }),
-                ),
-                GatewayUsageTool::Devin
-                | GatewayUsageTool::Minimax
-                | GatewayUsageTool::QoderIde
-                | GatewayUsageTool::QoderIdeCn => {
-                    // The root itself is the database; `session_files` never walks
-                    // it, so pricing must re-read that one file.
-                    if root.is_file() {
-                        files.push(CandidateFile {
-                            path: root.clone(),
-                            database: true,
-                            discovered: None,
-                            reader_ref: None,
-                        });
-                    }
-                }
-                GatewayUsageTool::Antigravity => {
-                    // Usage comes from `conversations/<uuid>.db`, so the pricing
-                    // retry must read the same databases rather than the mirror.
-                    if let Ok(entries) = fs::read_dir(root.join("conversations")) {
-                        files.extend(
-                            entries
-                                .flatten()
-                                .map(|entry| entry.path())
-                                .filter(|path| {
-                                    path.extension().and_then(|value| value.to_str())
-                                        == Some("db")
-                                })
-                                .map(|path| CandidateFile {
-                                    path,
-                                    database: true,
-                                    discovered: None,
-                                    reader_ref: None,
-                                }),
-                        );
-                    }
-                }
-                _ => {}
-            }
         }
+        add_database_candidates(cli_key, sources, &mut files);
     }
     // Database records retain the same precedence as ordinary native sync.
     files.sort_by(|left, right| {
@@ -414,8 +513,7 @@ pub(super) fn reconcile_session_costs_with_reader(
             let (size, modified) = match file.discovered {
                 Some(values) => values,
                 None => {
-                    let metadata =
-                        fs::metadata(&file.path).map_err(|error| error.to_string())?;
+                    let metadata = fs::metadata(&file.path).map_err(|error| error.to_string())?;
                     (metadata.len(), modified_nanos(&metadata))
                 }
             };
@@ -449,41 +547,77 @@ pub(super) fn reconcile_session_costs_with_reader(
                 database: file.database,
                 wal_stamp,
                 reader_ref: file.reader_ref,
+                is_reader: file.is_reader,
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
-    let imported = states
-        .iter()
-        .filter(|(id, _)| id.starts_with(&source_prefix) && id.as_str() != cache_id)
-        .collect::<BTreeMap<_, _>>();
-    // A failed import has no committed usage to price. Do not turn its one
-    // ledger failure into a second error while trying to save an empty cache.
-    if imported.values().all(|state| state.records.is_empty()) {
-        return Ok(0);
-    }
-    let prices = db.with_conn(|conn| {
-        let mut query = conn.prepare("SELECT model_id, input_cost_per_million, output_cost_per_million, cache_read_cost_per_million, cache_creation_cost_per_million FROM model_pricing ORDER BY model_id").map_err(|error| error.to_string())?;
-        let rows = query.query_map([], |row| Ok([row.get::<_, String>(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?])).map_err(|error| error.to_string())?;
-        rows.collect::<Result<Vec<_>,_>>().map_err(|error| error.to_string())
-    })?;
-    let old_relevant = states
-        .get(&cache_id)
-        .map(|state| state.cost_reconciliation_sources.iter().cloned().collect())
+
+    let loaded_prices: Vec<[String; 5]>;
+    let (prices, prices_hash): (&[[String; 5]], [u8; 32]) = match shared_prices {
+        Some((prices, hash)) => (prices, hash),
+        None => {
+            loaded_prices = super::load_model_prices(db)?;
+            let hash = super::model_prices_hash(&loaded_prices)?;
+            (&loaded_prices, hash)
+        }
+    };
+    let reader_binding = active_reader_binding
+        .map(|(plugin_id, reader_id)| (plugin_id.to_string(), reader_id.to_string()));
+    let cache_meta = ledger.meta(&cache_id).cloned();
+    let cached_fingerprint = cache_meta
+        .as_ref()
+        .and_then(|meta| meta.cost_reconciliation_fingerprint.clone());
+    let old_relevant: BTreeSet<String> = cache_meta
+        .as_ref()
+        .map(|meta| meta.cost_reconciliation_sources.iter().cloned().collect())
         .unwrap_or_default();
-    let old_fingerprint = source_fingerprint(&files, &old_relevant, &imported, &prices)?;
-    if states
-        .get(&cache_id)
-        .and_then(|state| state.cost_reconciliation_fingerprint.as_ref())
-        == Some(&old_fingerprint)
+    let gate_signature = CostGateSignature {
+        epoch: ledger.epoch(),
+        prices_hash,
+        reader_binding: reader_binding.clone(),
+        db_cost_fingerprint: cached_fingerprint.clone().unwrap_or_default(),
+        files_and_relevant_hash: files_and_relevant_hash(&files, &old_relevant)?,
+    };
+    if cached_fingerprint.is_some()
+        && !ledger.is_tool_dirty(&source_prefix)
+        && cost_reconciliation_gate_matches(db.instance_id(), cli_key.as_str(), &gate_signature)
     {
         return Ok(0);
     }
-    let mut ledger = BTreeMap::<&String, Vec<&super::ImportedRecord>>::new();
+
+    // The gate missed (or the tool changed in this pass): load the tool's
+    // ledger states once and run the full fingerprint comparison.
+    ledger.load_prefix(&source_prefix)?;
+    let imported = ledger
+        .loaded_states()
+        .iter()
+        .filter(|(id, _)| id.starts_with(&source_prefix) && id.as_str() != cache_id.as_str())
+        .collect::<BTreeMap<_, _>>();
+    if imported.values().all(|state| state.records.is_empty()) {
+        return Ok(0);
+    }
+    let old_fingerprint = source_fingerprint(&files, &old_relevant, &imported, prices)?;
+    if cached_fingerprint.as_deref() == Some(old_fingerprint.as_str()) {
+        record_cost_reconciliation_gate(db.instance_id(), cli_key.as_str(), gate_signature);
+        return Ok(0);
+    }
+
+    let mut record_ledger = BTreeMap::<&String, Vec<&super::ImportedRecord>>::new();
     for state in imported.values() {
         for (id, record) in &state.records {
-            ledger.entry(id).or_default().push(record);
+            record_ledger.entry(id).or_default().push(record);
         }
     }
+    if super::is_qoder_cli(cli_key) {
+        qoder_labels.ensure_loaded(cli_key, reader.as_deref_mut());
+        qoder_contexts.ensure_loaded(cli_key);
+    }
+    let dynamic_labels = if super::is_qoder_cli(cli_key) {
+        qoder_labels.get(cli_key)
+    } else {
+        None
+    };
+    let qoder_context = qoder_contexts.get(cli_key);
     let mut relevant = BTreeSet::new();
     let mut price_matches = HashMap::new();
     let mut native = BTreeMap::new();
@@ -506,10 +640,21 @@ pub(super) fn reconcile_session_costs_with_reader(
                 records,
                 ..Default::default()
             }
-        } else if let (Some(session), Some((root_id, rel_path))) =
-            (reader.as_deref_mut(), file.reader_ref.as_ref())
-        {
+        } else if file.is_reader {
             // Reader-backed tool: reopen the transcript through its session.
+            // A missing session is an error; host disk reads are never used.
+            let session = reader.as_deref_mut().ok_or_else(|| {
+                format!(
+                    "Reader session is unavailable for {} pricing",
+                    cli_key.as_str()
+                )
+            })?;
+            let (root_id, rel_path) = file.reader_ref.as_ref().ok_or_else(|| {
+                format!(
+                    "Reader reference is missing for {} pricing",
+                    file.path.display()
+                )
+            })?;
             let stream = session.open_read(root_id, rel_path).map_err(|error| {
                 format!(
                     "Reader could not reopen {} for pricing: {error}",
@@ -543,21 +688,25 @@ pub(super) fn reconcile_session_costs_with_reader(
             .iter()
             .map(|record| record.request_id.as_str())
             .collect::<BTreeSet<_>>();
-        if states.get(&file.source_id).is_some_and(|state| {
-            state.records.iter().any(|(id, previous)| {
-                !previous.retired
-                    && previous.matched_proxy_id.is_none()
-                    && !present.contains(id.as_str())
-                    && previous
-                        .recorded_cost
-                        .as_ref()
-                        .is_none_or(|cost| cost.source == "unavailable")
+        if ledger
+            .loaded_states()
+            .get(&file.source_id)
+            .is_some_and(|state| {
+                state.records.iter().any(|(id, previous)| {
+                    !previous.retired
+                        && previous.matched_proxy_id.is_none()
+                        && !present.contains(id.as_str())
+                        && previous
+                            .recorded_cost
+                            .as_ref()
+                            .is_none_or(|cost| cost.source == "unavailable")
+                })
             })
-        }) {
+        {
             relevant.insert(file.source_id.clone());
         }
         for record in parsed.records {
-            if let Some(previous) = ledger.get(&record.request_id) {
+            if let Some(previous) = record_ledger.get(&record.request_id) {
                 if previous.iter().any(|previous| {
                     !previous.retired
                         && previous.matched_proxy_id.is_none()
@@ -592,8 +741,9 @@ pub(super) fn reconcile_session_costs_with_reader(
             native.insert(record.request_id.clone(), record);
         }
     }
-    let fingerprint = source_fingerprint(&files, &relevant, &imported, &prices)?;
-    let mut committed_states = HashMap::new();
+    let fingerprint = source_fingerprint(&files, &relevant, &imported, prices)?;
+    let committed_files_hash = files_and_relevant_hash(&files, &relevant)?;
+    let mut committed_states = Vec::<(String, SourceState)>::new();
     let mut repaired = HashMap::<String, (RecordedCost, CostRepair)>::new();
     db.with_conn_mut(|conn| {
         let transaction = conn.transaction().map_err(|error| error.to_string())?;
@@ -602,7 +752,7 @@ pub(super) fn reconcile_session_costs_with_reader(
         for record in native.into_values() {
             let fingerprint = record.fingerprint();
             let legacy_fingerprint = record.legacy_fingerprint();
-            let previous = ledger.get(&record.request_id).into_iter().flatten()
+            let previous = record_ledger.get(&record.request_id).into_iter().flatten()
                 .filter(|previous| !previous.retired && previous.matched_proxy_id.is_none()
                     && (previous.fingerprint == fingerprint || previous.fingerprint == legacy_fingerprint)
                     && (previous.envelope_id.is_none() || record.usage.envelope_id.is_none() || previous.envelope_id == record.usage.envelope_id))
@@ -728,7 +878,11 @@ pub(super) fn reconcile_session_costs_with_reader(
                 insert_repairs(&mut repaired, &group);
             }
         }
-        for (source_id,state) in states.iter().filter(|(id,_)| id.starts_with(&source_prefix)) {
+        for (source_id, state) in ledger
+            .loaded_states()
+            .iter()
+            .filter(|(id, _)| id.starts_with(&source_prefix))
+        {
             if !state.records.keys().any(|id| repaired.contains_key(id)) { continue; }
             let mut updated = state.clone();
             for (id, record) in &mut updated.records {
@@ -738,14 +892,27 @@ pub(super) fn reconcile_session_costs_with_reader(
                     if let Some(accounting) = &mut record.accounting { accounting.set_cost(&cost.total_usd); }
                 }
             }
-            save_state(&transaction, source_id, &updated)?;
-            committed_states.insert(source_id.clone(), updated);
+            save_state_unchecked(&transaction, source_id, &updated)?;
+            committed_states.push((source_id.clone(), updated));
         }
-        let cache = SourceState { cost_reconciliation_fingerprint: Some(fingerprint), cost_reconciliation_sources: relevant.into_iter().collect(), ..Default::default() };
-        save_state(&transaction, &cache_id, &cache)?;
-        committed_states.insert(cache_id, cache);
+        let cache = SourceState { cost_reconciliation_fingerprint: Some(fingerprint.clone()), cost_reconciliation_sources: relevant.into_iter().collect(), ..Default::default() };
+        save_state_unchecked(&transaction, &cache_id, &cache)?;
+        committed_states.push((cache_id.clone(), cache));
         transaction.commit().map_err(|error| error.to_string())
     })?;
-    states.extend(committed_states);
+    for (source_id, state) in committed_states {
+        ledger.record_committed(&source_id, state);
+    }
+    record_cost_reconciliation_gate(
+        db.instance_id(),
+        cli_key.as_str(),
+        CostGateSignature {
+            epoch: ledger.epoch(),
+            prices_hash,
+            reader_binding,
+            db_cost_fingerprint: fingerprint,
+            files_and_relevant_hash: committed_files_hash,
+        },
+    );
     Ok(repaired.len() as u64)
 }

@@ -16,8 +16,9 @@ use super::parsers::{bounded_session_duration_ms, native_record};
 use super::qoder_cli::{normalize_token_usage, resolve_model_name};
 use super::qoder_context::{ide_tool_for, QoderAppContext};
 use super::{
-    modified_nanos, persist_records, save_state, GatewaySessionUsageImportResult,
-    GatewayUsageTool, SessionUsageGranularity, SessionUsageRecord, SourceState, SqliteDbState,
+    modified_nanos, persist_records, save_state_unchecked, GatewaySessionUsageImportResult,
+    GatewayUsageTool, LazyLedger, LazyQoderContexts, LazyQoderLabels, PluginSourceReader,
+    SessionUsageGranularity, SessionUsageRecord, SourceState, SqliteDbState,
     SESSION_SETTLE_SECONDS,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -111,17 +112,22 @@ enum RequestIdField {
 }
 
 /// Sync background fork usage from `<config_dir>/logs/runs/*/qodercli.log`.
+///
+/// The run directory scan and watermark comparison run first; the existing
+/// session index, model labels and Desktop context are only loaded when at
+/// least one run changed (or a revision/pending/prune condition needs work).
 pub(super) fn sync_runs(
     db: &SqliteDbState,
     tool: GatewayUsageTool,
     config_dir: &Path,
-    dynamic_labels: &HashMap<String, String>,
-    app_context: &QoderAppContext,
-    session_ownership: &SessionOwnershipMap,
-    known_provider_request_ids: &HashSet<String>,
-    states: &mut HashMap<String, SourceState>,
-    claims: &mut HashMap<String, String>,
+    ledger: &mut LazyLedger,
+    session_ownership: &mut SessionOwnershipMap,
+    known_provider_request_ids: &mut HashSet<String>,
     now: i64,
+    load_index: impl FnOnce(&mut SessionOwnershipMap, &mut HashSet<String>) -> Result<(), String>,
+    qoder_labels: &mut LazyQoderLabels<'_>,
+    transcript_reader: Option<&mut PluginSourceReader>,
+    qoder_contexts: &mut LazyQoderContexts,
 ) -> Result<GatewaySessionUsageImportResult, String> {
     let runs_dir = config_dir.join("logs").join("runs");
     if !runs_dir.is_dir() {
@@ -129,14 +135,15 @@ pub(super) fn sync_runs(
     }
 
     let source_id = format!("{}:fork_runs", tool.as_str());
-    let old_state = states.get(&source_id).cloned().unwrap_or_default();
     let parser_revision = super::parsers::revision(tool);
-    let revision_changed = old_state.parser_revision != parser_revision;
+    let old_meta = ledger.meta(&source_id).cloned().unwrap_or_default();
+    let revision_changed = old_meta.parser_revision != parser_revision;
+    let old_pending = old_meta.pending;
 
     let mut existing_runs = if revision_changed {
         BTreeMap::new()
     } else {
-        old_state.scanned_runs.clone()
+        old_meta.scanned_runs.clone().unwrap_or_default()
     };
 
     let mut discovered_runs = BTreeMap::<String, (std::path::PathBuf, u64, u64)>::new();
@@ -177,9 +184,21 @@ pub(super) fn sync_runs(
         }
     }
 
-    if changed_runs.is_empty() && !revision_changed && !old_state.pending && !pruned_any {
+    if changed_runs.is_empty() && !revision_changed && !old_pending && !pruned_any {
         return Ok(Default::default());
     }
+
+    if let Err(error) = load_index(session_ownership, known_provider_request_ids) {
+        log::warn!(
+            "Failed to load existing Qoder session index for {}: {error}",
+            tool.as_str()
+        );
+    }
+    qoder_labels.ensure_loaded(tool, transcript_reader);
+    qoder_contexts.ensure_loaded(tool);
+    let dynamic_labels = qoder_labels.get(tool).cloned().unwrap_or_default();
+    let app_context = qoder_contexts.get_or_default(tool);
+    let old_state = ledger.load_one(&source_id)?;
 
     let mut result = GatewaySessionUsageImportResult::default();
     let mut records = BTreeMap::<String, SessionUsageRecord>::new();
@@ -216,7 +235,7 @@ pub(super) fn sync_runs(
             let Some(record) = build_fork_record(
                 tool,
                 &call,
-                dynamic_labels,
+                &dynamic_labels,
                 app_context,
                 session_ownership,
             ) else {
@@ -255,20 +274,19 @@ pub(super) fn sync_runs(
     if records.is_empty() {
         // Still persist watermark advances so unchanged run directories are
         // skipped on subsequent 60-second sync ticks.
-        db.with_conn(|conn| save_state(conn, &source_id, &next_state))?;
-        states.insert(source_id, next_state);
+        db.with_conn(|conn| save_state_unchecked(conn, &source_id, &next_state))?;
+        ledger.record_committed(&source_id, next_state);
         return Ok(result);
     }
 
-    let (state, changes) = persist_records(
+    let (_state, changes) = persist_records(
         db,
         &source_id,
         next_state,
         records.into_values().collect(),
-        claims,
+        ledger,
         now,
     )?;
-    states.insert(source_id, state);
     result.merge(changes);
     Ok(result)
 }

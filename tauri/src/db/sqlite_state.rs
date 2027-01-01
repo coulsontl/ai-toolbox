@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
@@ -32,10 +33,22 @@ const MIGRATION_BACKUP_KEEP: usize = 5;
 /// that matters just because a few upgrades happened afterwards.
 const MIGRATION_BACKUP_PREFIX: &str = "ai-toolbox-schema-";
 
+/// Process-wide source of unique database instance ids.
+///
+/// Caches keyed by `SqliteDbState::instance_id()` stay isolated between
+/// different databases (for example, a restored backup) while every clone of
+/// one state shares the same id.
+static NEXT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+
+fn allocate_instance_id() -> u64 {
+    NEXT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 #[derive(Clone)]
 pub struct SqliteDbState {
     conn: Arc<Mutex<Connection>>,
     db_path: PathBuf,
+    instance_id: u64,
 }
 
 impl SqliteDbState {
@@ -63,6 +76,7 @@ impl SqliteDbState {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             db_path,
+            instance_id: allocate_instance_id(),
         })
     }
 
@@ -73,6 +87,7 @@ impl SqliteDbState {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             db_path: PathBuf::from(":memory:"),
+            instance_id: allocate_instance_id(),
         })
     }
 
@@ -145,6 +160,15 @@ impl SqliteDbState {
 
     pub fn db_path(&self) -> &Path {
         &self.db_path
+    }
+
+    /// Unique identifier for this database instance.
+    ///
+    /// Clones of the same state share the id; a separately opened database
+    /// always gets a different one. In-memory caches use it to discard entries
+    /// that belong to another database.
+    pub fn instance_id(&self) -> u64 {
+        self.instance_id
     }
 
     pub fn db(&self) -> &Self {
@@ -496,5 +520,28 @@ mod retention_tests {
         prune_migration_backups(dir, 3).unwrap();
         assert_eq!(prune_migration_backups(dir, 3).unwrap(), 0);
         assert_eq!(names(dir).len(), 3);
+    }
+}
+
+#[cfg(test)]
+mod instance_id_tests {
+    use super::*;
+
+    #[test]
+    fn instance_ids_are_unique_per_database_and_shared_across_clones() {
+        let first = SqliteDbState::in_memory_for_test().expect("first in-memory database");
+        let second = SqliteDbState::in_memory_for_test().expect("second in-memory database");
+
+        assert_ne!(
+            first.instance_id(),
+            second.instance_id(),
+            "separate databases must never share an instance id"
+        );
+        let clone = first.clone();
+        assert_eq!(
+            first.instance_id(),
+            clone.instance_id(),
+            "clones of one state must share its instance id"
+        );
     }
 }

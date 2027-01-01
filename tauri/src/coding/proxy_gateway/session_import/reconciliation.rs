@@ -1,4 +1,7 @@
-use super::{save_state, GatewayUsageTool, SessionUsageRecord, SourceState, SqliteDbState};
+use super::{
+    save_state_unchecked, GatewayUsageTool, LazyLedger, SessionUsageRecord, SourceState,
+    SqliteDbState,
+};
 use rusqlite::{params, Connection, OptionalExtension};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -74,6 +77,7 @@ pub(super) fn mark_archived(conn: &Connection, cutoff: i64) -> Result<(), String
         .map_err(|error| error.to_string())?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| error.to_string())?;
+    let mut any_changed = false;
     for (source_id, json) in rows {
         let mut state: SourceState =
             serde_json::from_str(&json).map_err(|error| error.to_string())?;
@@ -87,8 +91,14 @@ pub(super) fn mark_archived(conn: &Connection, cutoff: i64) -> Result<(), String
             }
         }
         if changed {
-            save_state(conn, &source_id, &state)?;
+            save_state_unchecked(conn, &source_id, &state)?;
+            any_changed = true;
         }
+    }
+    if any_changed {
+        // The caller commits this transaction; invalidating here drops any
+        // cached index so the next sync re-reads the archived flags.
+        super::invalidate_caches();
     }
     Ok(())
 }
@@ -144,18 +154,26 @@ fn subtract(conn: &Connection, saved: &Contribution, require_exact: bool) -> Res
 
 pub(super) fn retire_desktop_records(
     db: &SqliteDbState,
-    states: &mut HashMap<String, SourceState>,
+    ledger: &mut LazyLedger,
     records: Vec<SessionUsageRecord>,
 ) -> Result<u64, String> {
+    if records.is_empty() {
+        return Ok(0);
+    }
     let candidates = records
         .into_iter()
         .filter(|record| record.cli_key == GatewayUsageTool::ClaudeDesktop)
         .map(|record| (record.request_id.clone(), record))
         .collect::<BTreeMap<_, _>>();
+    if candidates.is_empty() {
+        return Ok(0);
+    }
+    ledger.load_prefix(&format!("{}:", GatewayUsageTool::ClaudeDesktop.as_str()))?;
     let mut candidates = candidates
         .into_values()
         .filter_map(|record| {
-            let old = states
+            let old = ledger
+                .loaded_states()
                 .values()
                 .filter_map(|state| state.records.get(&record.request_id))
                 .find(|record| !record.retired)?
@@ -170,6 +188,7 @@ pub(super) fn retire_desktop_records(
         return Ok(0);
     }
     let mut repaired = HashMap::<String, Contribution>::new();
+    let mut committed_states = Vec::<(String, SourceState)>::new();
     db.with_conn_mut(|conn| {
         let transaction = conn.transaction().map_err(|error| error.to_string())?;
         let mut legacy_groups = BTreeMap::<String, Vec<(String, Contribution)>>::new();
@@ -201,27 +220,22 @@ pub(super) fn retire_desktop_records(
             }
             if subtract(&transaction, &total, true)? { repaired.extend(group); }
         }
-        for (source_id, state) in states.iter() {
+        for (source_id, state) in ledger.loaded_states().iter() {
+            if !state.records.keys().any(|id| repaired.contains_key(id)) { continue; }
             let mut updated = state.clone();
-            let mut changed = false;
             for (id, record) in &mut updated.records {
                 if let Some(saved) = repaired.get(id) {
                     record.retired = true;
                     record.accounting = Some(saved.clone());
-                    changed = true;
                 }
             }
-            if changed { save_state(&transaction, source_id, &updated)?; }
+            save_state_unchecked(&transaction, source_id, &updated)?;
+            committed_states.push((source_id.clone(), updated));
         }
         transaction.commit().map_err(|error| error.to_string())
     })?;
-    for state in states.values_mut() {
-        for (id, record) in &mut state.records {
-            if let Some(saved) = repaired.get(id) {
-                record.retired = true;
-                record.accounting = Some(saved.clone());
-            }
-        }
+    for (source_id, state) in committed_states {
+        ledger.record_committed(&source_id, state);
     }
     Ok(repaired.len() as u64)
 }

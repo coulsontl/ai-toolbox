@@ -57,8 +57,15 @@ mod qoder_fork_logs;
 mod qoder_ide;
 mod qwencode;
 mod reconciliation;
+mod state_cache;
 mod workbuddy_family;
 mod zcode;
+pub(crate) use state_cache::invalidate_caches;
+use state_cache::{
+    clear_cost_reconciliation_gate, combine_gate_hashes, cost_reconciliation_gate_matches,
+    external_db_stamp_matches, load_single_state, record_cost_reconciliation_gate,
+    record_external_db_stamp, sqlite_file_stamp, CostGateSignature, LazyLedger,
+};
 pub(super) fn mark_archived_contributions(conn: &Connection, cutoff: i64) -> Result<(), String> {
     reconciliation::mark_archived(conn, cutoff)
 }
@@ -147,6 +154,27 @@ const SCOPED_PROXY_ENVELOPE_LOOKUP: &str = "SELECT request_id FROM proxy_request
        AND request_kind = 'request'
        AND (?3 IS NULL OR request_id = ?3)
      LIMIT 1";
+
+// Front short-circuit probe: enumerates proxy request rows only. Both the v45
+// partial index `idx_proxy_native_match` and the v30 envelope index cover only
+// `data_source='proxy'` request rows, so when no proxy row is unclaimed this
+// never touches imported session history.
+const LATE_PROXY_UNCLAIMED_LOOKUP: &str =
+    "SELECT request_id, app_type, created_at, duration_ms, stream_outcome, status_code
+     FROM proxy_request_logs
+     WHERE COALESCE(data_source, 'proxy') = 'proxy' AND request_kind = 'request'";
+
+// Heuristic candidate window query: served by
+// `idx_request_logs_app_created_at(app_type, created_at DESC)`, so each merged
+// time window is a bounded range scan and never walks session rows between two
+// distant windows.
+const LATE_PROXY_WINDOW_LOOKUP: &str =
+    "SELECT request_id, app_type, model, input_tokens, output_tokens,
+            cache_read_tokens, cache_creation_tokens, created_at, session_id
+     FROM proxy_request_logs
+     WHERE app_type = ?1 AND created_at >= ?2 AND created_at <= ?3
+       AND data_source = 'session'
+       AND COALESCE(json_extract(usage_metadata, '$.granularity'), 'request') = 'request'";
 
 #[derive(Clone, Debug)]
 struct SessionUsageRecord {
@@ -911,7 +939,7 @@ fn prune_shared_qoder_state(
             state.records = kept;
             state.parser_revision = 0;
             state.scanned_runs.clear();
-            save_state(transaction, &id, &state)?;
+            save_state_unchecked(transaction, &id, &state)?;
         }
     }
     Ok(())
@@ -1047,7 +1075,9 @@ fn clear_imported_usage(db: &SqliteDbState, app_types: &[String]) -> Result<(), 
                     .map_err(|error| error.to_string())?;
             }
         }
-        transaction.commit().map_err(|error| error.to_string())
+        transaction.commit().map_err(|error| error.to_string())?;
+        invalidate_caches();
+        Ok(())
     })
 }
 
@@ -1161,11 +1191,20 @@ async fn import_session_usage_core(
                     Vec::new()
                 }
             };
-            let states = load_states(&db)?;
-            let prepared = agents
-                .iter()
-                .map(|agent| plugin_agent::prepare_agent_sync(agent, &states))
-                .collect::<Vec<_>>();
+            // Only the target agents' own rows are read; an empty selection
+            // never touches the ledger at all.
+            let prepared = if agents.is_empty() {
+                Vec::new()
+            } else {
+                agents
+                    .iter()
+                    .map(|agent| {
+                        let source_id = format!("{}:agent_usage", agent.usage_app_type());
+                        let old_state = load_single_state(&db, &source_id)?.unwrap_or_default();
+                        Ok(plugin_agent::prepare_agent_sync(agent, old_state))
+                    })
+                    .collect::<Result<Vec<_>, String>>()?
+            };
             let rebuild_generation = REBUILD_GENERATION.load(Ordering::SeqCst);
             Ok((result, prepared, rebuild_generation))
         })
@@ -1240,9 +1279,12 @@ async fn collect_and_commit_plugin_agents(
                 // Re-prepare after acquiring `plugin_agent_sync_mutex` so a
                 // manual sync that waited behind an earlier collection starts
                 // from the watermark that just committed.
-                let latest = match load_states(&db) {
-                    Ok(states) => plugin_agent::prepare_agent_sync(&agent, &states),
-                    Err(_) => plugin_agent::prepare_agent_sync(&agent, &HashMap::new()),
+                let source_id = format!("{}:agent_usage", agent.usage_app_type());
+                let latest = match load_single_state(&db, &source_id) {
+                    Ok(old_state) => {
+                        plugin_agent::prepare_agent_sync(&agent, old_state.unwrap_or_default())
+                    }
+                    Err(_) => plugin_agent::prepare_agent_sync(&agent, SourceState::default()),
                 };
                 plugin_agent::collect_prepared_agent(&latest, plugins.as_ref(), now, false)
             })
@@ -1285,26 +1327,35 @@ async fn collect_and_commit_plugin_agents(
         let committed = {
             let db = db.clone();
             crate::host::async_runtime::spawn_blocking(move || -> Result<_, String> {
-                let mut states = load_states(&db)?;
-                let mut claimed_proxies = claimed_proxies_from_states(&states);
-                let mut changes = GatewaySessionUsageImportResult::default();
-                plugin_agent::commit_prepared_agent(
-                    &db,
-                    &prepared,
-                    collection,
-                    &mut states,
-                    &mut claimed_proxies,
-                    now,
-                    &mut changes,
-                );
-                // A proxy row may have landed while the plugin was being read.
-                match reconcile_late_proxy_rows(&db, &mut states, &mut claimed_proxies) {
-                    Ok(updated) => changes.updated_records += updated,
-                    Err(error) => {
-                        log::warn!("Late proxy row reconciliation will retry: {error}");
+                let mut ledger = LazyLedger::open(&db)?;
+                let outcome = (|| -> Result<GatewaySessionUsageImportResult, String> {
+                    let old_state = ledger.load_one(&prepared.source_id)?;
+                    let mut changes = GatewaySessionUsageImportResult::default();
+                    plugin_agent::commit_prepared_agent(
+                        &db,
+                        &prepared,
+                        collection,
+                        old_state,
+                        &mut ledger,
+                        now,
+                        &mut changes,
+                    );
+                    // A proxy row may have landed while the plugin was being read.
+                    match reconcile_late_proxy_rows_lazy(&db, &mut ledger) {
+                        Ok(updated) => changes.updated_records += updated,
+                        Err(error) => {
+                            log::warn!("Late proxy row reconciliation will retry: {error}");
+                        }
                     }
+                    Ok(changes)
+                })();
+                // A failed pass leaves the cache empty so the next pass rebuilds
+                // the authoritative index from SQLite instead of caching a
+                // partially updated ledger.
+                if outcome.is_ok() {
+                    ledger.finish();
                 }
-                Ok(changes)
+                outcome
             })
             .await
         };
@@ -2116,7 +2167,14 @@ fn load_states(db: &SqliteDbState) -> Result<HashMap<String, SourceState>, Strin
     })
 }
 
-fn save_state(conn: &Connection, source_id: &str, state: &SourceState) -> Result<(), String> {
+/// Persist one ledger state row without touching the in-memory index. Used by
+/// pipeline transactions, which hand the committed state to the active
+/// [`LazyLedger`] instead of invalidating the cache mid-pass.
+fn save_state_unchecked(
+    conn: &Connection,
+    source_id: &str,
+    state: &SourceState,
+) -> Result<(), String> {
     let json = serde_json::to_string(state).map_err(|error| error.to_string())?;
     let timestamp = Utc::now().to_rfc3339();
     conn.execute(
@@ -2127,6 +2185,69 @@ fn save_state(conn: &Connection, source_id: &str, state: &SourceState) -> Result
     )
     .map_err(|error| error.to_string())?;
     Ok(())
+}
+
+/// Direct ledger write used outside the pipeline (tests, diagnostics). It
+/// invalidates every in-memory index so the next sync reads the new row.
+#[cfg_attr(not(test), allow(dead_code))]
+fn save_state(conn: &Connection, source_id: &str, state: &SourceState) -> Result<(), String> {
+    save_state_unchecked(conn, source_id, state)?;
+    invalidate_caches();
+    Ok(())
+}
+
+/// One read of the whole model pricing table for a sync pass.
+fn load_model_prices(db: &SqliteDbState) -> Result<Vec<[String; 5]>, String> {
+    db.with_conn(|conn| {
+        let mut query = conn
+            .prepare(
+                "SELECT model_id, input_cost_per_million, output_cost_per_million,
+                        cache_read_cost_per_million, cache_creation_cost_per_million
+                 FROM model_pricing ORDER BY model_id",
+            )
+            .map_err(|error| error.to_string())?;
+        let rows = query
+            .query_map([], |row| {
+                Ok([
+                    row.get::<_, String>(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ])
+            })
+            .map_err(|error| error.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())
+    })
+}
+
+/// Stable hash of the pricing table, shared by the cost-reconciliation
+/// fingerprint and the external-database gates.
+fn model_prices_hash(prices: &[[String; 5]]) -> Result<[u8; 32], String> {
+    let mut signature = Sha256::new();
+    signature.update(b"native-cost-reconciliation-v3");
+    signature.update(serde_json::to_vec(prices).map_err(|error| error.to_string())?);
+    Ok(signature.finalize().into())
+}
+
+/// Load the pricing table once per pass; failures are logged and degrade to
+/// "no shared prices" so the sync continues with per-tool reads or no gate.
+fn load_shared_model_prices(db: &SqliteDbState) -> Option<(Vec<[String; 5]>, [u8; 32])> {
+    let prices = match load_model_prices(db) {
+        Ok(prices) => prices,
+        Err(error) => {
+            log::warn!("Failed to load model pricing for session cost reconciliation: {error}");
+            return None;
+        }
+    };
+    match model_prices_hash(&prices) {
+        Ok(hash) => Some((prices, hash)),
+        Err(error) => {
+            log::warn!("Failed to hash model pricing for session cost reconciliation: {error}");
+            None
+        }
+    }
 }
 
 /// The token-event timeline a Codex child inherited from its parent.
@@ -2583,6 +2704,8 @@ fn load_existing_qoder_index(
     ownership: &mut qoder_fork_logs::SessionOwnershipMap,
     known_requests: &mut HashSet<String>,
 ) -> Result<(), String> {
+    #[cfg(test)]
+    state_cache::test_record_named_probe(db, "load_existing_qoder_index");
     let ide_tool = qoder_context::ide_tool_for(cli_tool);
     db.with_conn(|conn| {
         let mut stmt = conn
@@ -2779,6 +2902,150 @@ fn sync_sources_core(
     )
 }
 
+/// Lazily loaded Qoder model-label catalog per edition.
+///
+/// The catalog is only read when a Qoder transcript is actually parsed (main
+/// loop, fork run logs or a cost reparse), so an idle sync never starts a
+/// labels-only reader worker or touches the config directory.
+struct LazyQoderLabels<'a> {
+    sources: &'a [(GatewayUsageTool, PathBuf)],
+    active_readers: &'a HashMap<(String, String), ActivePluginReader>,
+    plugins: Option<&'a PluginManagerState>,
+    loaded: HashMap<GatewayUsageTool, HashMap<String, String>>,
+}
+
+impl<'a> LazyQoderLabels<'a> {
+    fn new(
+        sources: &'a [(GatewayUsageTool, PathBuf)],
+        active_readers: &'a HashMap<(String, String), ActivePluginReader>,
+        plugins: Option<&'a PluginManagerState>,
+    ) -> Self {
+        Self {
+            sources,
+            active_readers,
+            plugins,
+            loaded: HashMap::new(),
+        }
+    }
+
+    fn ensure_loaded(
+        &mut self,
+        tool: GatewayUsageTool,
+        transcript_reader: Option<&mut PluginSourceReader>,
+    ) {
+        if self.loaded.contains_key(&tool) {
+            return;
+        }
+        let labels = self.load_labels(tool, transcript_reader);
+        self.loaded.insert(tool, labels);
+    }
+
+    fn get(&self, tool: GatewayUsageTool) -> Option<&HashMap<String, String>> {
+        self.loaded.get(&tool)
+    }
+
+    fn load_labels(
+        &self,
+        tool: GatewayUsageTool,
+        transcript_reader: Option<&mut PluginSourceReader>,
+    ) -> HashMap<String, String> {
+        let Some(binding) = active_reader_for(self.active_readers, tool, "dynamic_model_labels")
+        else {
+            return qoder_config_dir_for_sources(self.sources, tool)
+                .map(|config_dir| qoder_cli::load_dynamic_model_labels(&config_dir))
+                .unwrap_or_default();
+        };
+        let Some(manager) = self.plugins else {
+            return HashMap::new();
+        };
+        let shares_transcript_worker =
+            active_reader_for(self.active_readers, tool, "transcript").is_some_and(|transcript| {
+                transcript.plugin_id == binding.plugin_id
+                    && transcript.reader_id == binding.reader_id
+            });
+        if shares_transcript_worker {
+            return transcript_reader
+                .map(read_dynamic_labels_from_session)
+                .unwrap_or_default();
+        }
+        let roots = qoder_dynamic_labels_file(self.sources, tool)
+            .map(|path| {
+                vec![ReaderRootSpec {
+                    root_id: DYNAMIC_MODEL_LABELS_ROOT.to_string(),
+                    path,
+                    mode: ReaderRootMode::File,
+                }]
+            })
+            .unwrap_or_default();
+        if roots.is_empty() {
+            return HashMap::new();
+        }
+        match manager.readers().open_plugin_session_blocking(
+            &binding.plugin_id,
+            &binding.reader_id,
+            &roots,
+        ) {
+            Ok(mut session) => {
+                let labels = read_dynamic_labels_from_session(&mut session);
+                session.shutdown().ok();
+                labels
+            }
+            Err(error) => {
+                log::warn!(
+                    "Reader plugin '{}' could not open the {} model labels: {error}",
+                    binding.plugin_id,
+                    tool.as_str()
+                );
+                HashMap::new()
+            }
+        }
+    }
+}
+
+/// Lazily loaded Qoder Desktop metadata context per edition.
+struct LazyQoderContexts {
+    loaded: HashMap<GatewayUsageTool, qoder_context::QoderAppContext>,
+    /// `true` when a caller supplied fixture contexts; host databases are
+    /// never read in that mode.
+    fixture_only: bool,
+    default_context: OnceLock<qoder_context::QoderAppContext>,
+}
+
+impl LazyQoderContexts {
+    fn new(preloaded: Option<HashMap<GatewayUsageTool, qoder_context::QoderAppContext>>) -> Self {
+        match preloaded {
+            Some(map) => Self {
+                loaded: map,
+                fixture_only: true,
+                default_context: OnceLock::new(),
+            },
+            None => Self {
+                loaded: HashMap::new(),
+                fixture_only: false,
+                default_context: OnceLock::new(),
+            },
+        }
+    }
+
+    fn ensure_loaded(&mut self, tool: GatewayUsageTool) {
+        if self.fixture_only || !is_qoder_cli(tool) || self.loaded.contains_key(&tool) {
+            return;
+        }
+        self.loaded.insert(tool, qoder_context::load_context(tool));
+    }
+
+    fn get(&self, tool: GatewayUsageTool) -> Option<&qoder_context::QoderAppContext> {
+        self.loaded.get(&tool)
+    }
+
+    fn get_or_default(&self, tool: GatewayUsageTool) -> &qoder_context::QoderAppContext {
+        self.get(tool).unwrap_or_else(|| {
+            self.default_context
+                .get_or_init(qoder_context::QoderAppContext::default)
+        })
+    }
+}
+
 fn sync_sources_core_with_qoder_contexts(
     db: &SqliteDbState,
     sources: &[(GatewayUsageTool, PathBuf)],
@@ -2790,722 +3057,734 @@ fn sync_sources_core_with_qoder_contexts(
     explicit_agents: Option<&[AgentManifest]>,
     qoder_contexts_override: Option<HashMap<GatewayUsageTool, qoder_context::QoderAppContext>>,
 ) -> Result<GatewaySessionUsageImportResult, String> {
-    let mut states = load_states(db)?;
-    let mut claimed_proxies = claimed_proxies_from_states(&states);
-    // Preload Qoder Desktop metadata (`main.sqlite` + legacy `local.db`) once
-    // per edition so transcript parsing remains pure (for plugin readers) and
-    // background fork logs share the exact same attribution context.
-    let qoder_contexts = match qoder_contexts_override {
-        Some(map) => map,
-        None => {
-            let mut map = HashMap::new();
-            for (tool, _) in sources {
-                if is_qoder_cli(*tool) && !map.contains_key(tool) {
-                    map.insert(*tool, qoder_context::load_context(*tool));
-                }
-            }
-            map
-        }
-    };
-    let mut qoder_session_ownership =
-        HashMap::<GatewayUsageTool, qoder_fork_logs::SessionOwnershipMap>::new();
-    let mut qoder_known_requests = HashMap::<GatewayUsageTool, HashSet<String>>::new();
-    // Antigravity needs all of its profiles at once to dedupe a conversation
-    // UUID that appears in more than one of them, so the first source triggers
-    // one sync over the whole set.
-    let antigravity_roots = sources
-        .iter()
-        .filter(|(cli_key, _)| *cli_key == GatewayUsageTool::Antigravity)
-        .map(|(_, root)| root.clone())
-        .collect::<Vec<_>>();
-    let mut antigravity_synced = antigravity_roots.is_empty();
-    let mut result = GatewaySessionUsageImportResult::default();
-    let mut failed_tools = HashSet::new();
+    let mut ledger = LazyLedger::open(db)?;
+    let outcome = (|| -> Result<GatewaySessionUsageImportResult, String> {
+        // Qoder Desktop metadata (`main.sqlite` + legacy `local.db`) is loaded
+        // on demand the first time an edition actually parses a transcript or
+        // fork run; fixture contexts supplied by tests are kept verbatim.
+        let mut qoder_contexts = LazyQoderContexts::new(qoder_contexts_override);
+        let mut qoder_session_ownership =
+            HashMap::<GatewayUsageTool, qoder_fork_logs::SessionOwnershipMap>::new();
+        let mut qoder_known_requests = HashMap::<GatewayUsageTool, HashSet<String>>::new();
+        // Antigravity needs all of its profiles at once to dedupe a conversation
+        // UUID that appears in more than one of them, so the first source triggers
+        // one sync over the whole set.
+        let antigravity_roots = sources
+            .iter()
+            .filter(|(cli_key, _)| *cli_key == GatewayUsageTool::Antigravity)
+            .map(|(_, root)| root.clone())
+            .collect::<Vec<_>>();
+        let mut antigravity_synced = antigravity_roots.is_empty();
+        let mut result = GatewaySessionUsageImportResult::default();
+        let mut failed_tools = HashSet::new();
 
-    // ---- active plugin readers: one session per tool for this job ----------
-    let active_readers = active_reader_map(db);
-    let mut reader_sessions = HashMap::<GatewayUsageTool, PluginSourceReader>::new();
-    let mut dynamic_labels = HashMap::<GatewayUsageTool, HashMap<String, String>>::new();
-    let mut reader_tools = Vec::new();
-    let mut seen_tools = HashSet::new();
-    for (tool, _) in sources {
-        if supports_transcript_reader(*tool) && seen_tools.insert(*tool) {
-            reader_tools.push(*tool);
-        }
-    }
-    for tool in &reader_tools {
-        let Some(binding) = active_reader_for(&active_readers, *tool, "transcript") else {
-            continue;
-        };
-        let Some(manager) = plugins else {
-            result.failed_files += 1;
-            failed_tools.insert(*tool);
-            log::warn!(
-                "An active reader for '{}' is configured but no plugin manager is available; \
-                 skipping its transcripts instead of falling back to native reads",
-                tool.as_str()
-            );
-            continue;
-        };
-        let mut roots = reader_root_specs(sources, *tool);
-        if is_qoder_cli(*tool) {
-            // The label catalog and the transcript share one worker when the
-            // same reader owns both targets, so the job starts one sidecar.
-            let label_binding = active_reader_for(&active_readers, *tool, "dynamic_model_labels");
-            if label_binding.is_some_and(|labels| {
-                labels.plugin_id == binding.plugin_id && labels.reader_id == binding.reader_id
-            }) {
-                if let Some(path) = qoder_dynamic_labels_file(sources, *tool) {
-                    roots.push(ReaderRootSpec {
-                        root_id: DYNAMIC_MODEL_LABELS_ROOT.to_string(),
-                        path,
-                        mode: ReaderRootMode::File,
-                    });
-                }
+        // ---- active plugin readers: one session per tool for this job ----------
+        let active_readers = active_reader_map(db);
+        let mut reader_sessions = HashMap::<GatewayUsageTool, PluginSourceReader>::new();
+        let mut reader_tools = Vec::new();
+        let mut seen_tools = HashSet::new();
+        for (tool, _) in sources {
+            if supports_transcript_reader(*tool) && seen_tools.insert(*tool) {
+                reader_tools.push(*tool);
             }
         }
-        match manager.readers().open_plugin_session_blocking(
-            &binding.plugin_id,
-            &binding.reader_id,
-            &roots,
-        ) {
-            Ok(session) => {
-                reader_sessions.insert(*tool, session);
-            }
-            Err(error) => {
+        for tool in &reader_tools {
+            let Some(binding) = active_reader_for(&active_readers, *tool, "transcript") else {
+                continue;
+            };
+            let Some(manager) = plugins else {
                 result.failed_files += 1;
                 failed_tools.insert(*tool);
                 log::warn!(
-                    "Reader plugin '{}' could not open {} transcripts ({}); no native fallback: {}",
-                    binding.plugin_id,
-                    tool.as_str(),
-                    binding.reader_id,
-                    error
+                    "An active reader for '{}' is configured but no plugin manager is available; \
+                     skipping its transcripts instead of falling back to native reads",
+                    tool.as_str()
                 );
+                continue;
+            };
+            let mut roots = reader_root_specs(sources, *tool);
+            if is_qoder_cli(*tool) {
+                // The label catalog and the transcript share one worker when the
+                // same reader owns both targets, so the job starts one sidecar.
+                let label_binding = active_reader_for(&active_readers, *tool, "dynamic_model_labels");
+                if label_binding.is_some_and(|labels| {
+                    labels.plugin_id == binding.plugin_id && labels.reader_id == binding.reader_id
+                }) {
+                    if let Some(path) = qoder_dynamic_labels_file(sources, *tool) {
+                        roots.push(ReaderRootSpec {
+                            root_id: DYNAMIC_MODEL_LABELS_ROOT.to_string(),
+                            path,
+                            mode: ReaderRootMode::File,
+                        });
+                    }
+                }
+            }
+            match manager.readers().open_plugin_session_blocking(
+                &binding.plugin_id,
+                &binding.reader_id,
+                &roots,
+            ) {
+                Ok(session) => {
+                    reader_sessions.insert(*tool, session);
+                }
+                Err(error) => {
+                    result.failed_files += 1;
+                    failed_tools.insert(*tool);
+                    log::warn!(
+                        "Reader plugin '{}' could not open {} transcripts ({}); no native fallback: {}",
+                        binding.plugin_id,
+                        tool.as_str(),
+                        binding.reader_id,
+                        error
+                    );
+                }
             }
         }
-    }
+        let mut qoder_labels = LazyQoderLabels::new(sources, &active_readers, plugins);
 
-    // The model-label catalog is read once per job and reused by every file of
-    // the tool. An active reader must be used; an unclaimed target stays a
-    // direct read.
-    for tool in reader_tools.iter().filter(|tool| is_qoder_cli(**tool)) {
-        if failed_tools.contains(tool) {
-            continue;
+        // ---- file enumeration --------------------------------------------------
+        let mut files = Vec::<(GatewayUsageTool, SessionFile)>::new();
+        for tool in &reader_tools {
+            if failed_tools.contains(tool) {
+                continue;
+            }
+            let roots = reader_root_specs(sources, *tool);
+            let discovered = match reader_sessions.get_mut(tool) {
+                Some(session) => discover_through_reader(*tool, &roots, session),
+                None => discover_native_files(*tool, &roots),
+            };
+            match discovered {
+                Ok(found) => files.extend(
+                    found
+                        .into_iter()
+                        .map(|file| (*tool, SessionFile::Discovered(file))),
+                ),
+                // A root that does not exist yet is an empty source, matching the
+                // native reader's rule. Anything else fails the tool: the old
+                // walk silently dropped `EPERM` entries.
+                Err(error) if error.code() == "not_found" => {}
+                Err(error) => {
+                    result.failed_files += 1;
+                    failed_tools.insert(*tool);
+                    log::warn!(
+                        "Could not discover {} session files: {error}",
+                        tool.as_str()
+                    );
+                }
+            }
         }
-        let labels = match active_reader_for(&active_readers, *tool, "dynamic_model_labels") {
-            Some(binding) => match plugins {
-                Some(manager) => {
-                    let shares_transcript_worker =
-                        active_reader_for(&active_readers, *tool, "transcript").is_some_and(
-                            |transcript| {
-                                transcript.plugin_id == binding.plugin_id
-                                    && transcript.reader_id == binding.reader_id
-                            },
-                        );
-                    if shares_transcript_worker {
-                        reader_sessions
-                            .get_mut(tool)
-                            .map(read_dynamic_labels_from_session)
-                            .unwrap_or_default()
-                    } else {
-                        let roots = qoder_dynamic_labels_file(sources, *tool)
-                            .map(|path| {
-                                vec![ReaderRootSpec {
-                                    root_id: DYNAMIC_MODEL_LABELS_ROOT.to_string(),
-                                    path,
-                                    mode: ReaderRootMode::File,
-                                }]
-                            })
-                            .unwrap_or_default();
-                        if roots.is_empty() {
-                            HashMap::new()
-                        } else {
-                            match manager.readers().open_plugin_session_blocking(
-                                &binding.plugin_id,
-                                &binding.reader_id,
-                                &roots,
-                            ) {
-                                Ok(mut session) => {
-                                    let labels = read_dynamic_labels_from_session(&mut session);
-                                    session.shutdown().ok();
-                                    labels
+        // Tools with a dedicated sync adapter keep their legacy walk. Qoder IDE's
+        // and MiMoCode's databases are read only by their SQLite sync adapters
+        // below; `session_files` still reports those databases so cost
+        // reconciliation can price them, but handing them to the transcript loop
+        // parses binary as JSON and counts a failed file on every sync. ZCode keeps
+        // going through `parse_file`, which has its own database branch.
+        for (cli_key, root) in sources {
+            if reader_tools.contains(cli_key)
+                || matches!(
+                    *cli_key,
+                    GatewayUsageTool::QoderIde
+                        | GatewayUsageTool::QoderIdeCn
+                        | GatewayUsageTool::Mimocode
+                )
+            {
+                continue;
+            }
+            files.extend(
+                session_files(*cli_key, root)
+                    .into_iter()
+                    .map(|path| (*cli_key, SessionFile::Path(path))),
+            );
+        }
+        files.sort_by(|left, right| left.1.path().file_name().cmp(&right.1.path().file_name()));
+        files.dedup_by(|left, right| left.0 == right.0 && left.1.path() == right.1.path());
+        // A Codex child names its parent by *thread* id, but a paginated thread's
+        // rollover file is named `...-<thread>_<page>` and several files can carry
+        // one thread id. Index every spelling of every rollout — thread id and
+        // rollout id — so a child resolves whichever one its metadata recorded, and
+        // keep them grouped so the parent's whole lineage can be read, not just the
+        // one file that happens to sort last.
+        let mut codex_files = HashMap::<String, Vec<PathBuf>>::new();
+        for (_, file) in files
+            .iter()
+            .filter(|(cli_key, _)| *cli_key == GatewayUsageTool::Codex)
+        {
+            let path = file.path();
+            let mut keys = vec![source_identity(GatewayUsageTool::Codex, path)];
+            if let Some(name) =
+                crate::coding::session_manager::codex_rollout::parse_rollout_path(path)
+            {
+                for key in [name.thread_id, name.rollout_id] {
+                    if !keys.contains(&key) {
+                        keys.push(key);
+                    }
+                }
+            }
+            for key in keys {
+                let paths = codex_files.entry(key).or_default();
+                if !paths.contains(&path.to_path_buf()) {
+                    paths.push(path.to_path_buf());
+                }
+            }
+        }
+        let mut retired_records = Vec::new();
+        // Only a rebuild reports through the rebuild progress panel. The 60-second
+        // sync shares this function; while a freshly claimed rebuild still waits on
+        // the sync mutex, an in-flight periodic sync would otherwise write its own
+        // scan phase and counters into the new task's panel.
+        macro_rules! report_progress {
+            ($update:expr) => {
+                if reports_rebuild_progress {
+                    update_rebuild_progress($update);
+                }
+            };
+        }
+        report_progress!(|progress| {
+            progress.phase = SessionRebuildPhase::ImportingFiles;
+            progress.total_files = files.len() as u64;
+        });
+        // Transcript candidates already enumerated by the main loop are handed
+        // to cost reconciliation so it never walks the same tree again. The
+        // database-rooted tools resolve their stores through their own adapter
+        // arms instead.
+        let mut pre_discovered_by_tool =
+            HashMap::<GatewayUsageTool, Vec<cost_reconciliation::PreDiscoveredFile>>::new();
+        for (tool, _) in sources {
+            if !matches!(
+                tool,
+                GatewayUsageTool::QoderIde
+                    | GatewayUsageTool::QoderIdeCn
+                    | GatewayUsageTool::Devin
+                    | GatewayUsageTool::Minimax
+                    | GatewayUsageTool::Mimocode
+            ) {
+                pre_discovered_by_tool.entry(*tool).or_default();
+            }
+        }
+        for (cli_key, file) in files {
+            result.scanned_files += 1;
+            let path = file.path().to_path_buf();
+            let source_id = format!("{}:{}", cli_key.as_str(), source_identity(cli_key, &path));
+            // Unchanged-file detection uses the discovery stamp so a reader
+            // session is never opened just to learn that nothing changed. Legacy
+            // files are stat'ed here once and the same values feed the cost
+            // reconciliation inventory below.
+            let stat = match &file {
+                SessionFile::Discovered(discovered) => {
+                    Ok((discovered.modified_nanos, discovered.size))
+                }
+                SessionFile::Path(path) => fs::metadata(path)
+                    .map(|metadata| (modified_nanos(&metadata), metadata.len()))
+                    .map_err(|error| error.to_string()),
+            };
+            if let Ok((stamp, size)) = stat.as_ref().copied() {
+                if let Some(entries) = pre_discovered_by_tool.get_mut(&cli_key) {
+                    let reader_ref = match (&file, reader_sessions.contains_key(&cli_key)) {
+                        (SessionFile::Discovered(discovered), true) => {
+                            Some((discovered.root_id.clone(), discovered.rel_path.clone()))
+                        }
+                        _ => None,
+                    };
+                    entries.push(cost_reconciliation::PreDiscoveredFile {
+                        logical_path: path.clone(),
+                        size,
+                        modified_nanos: stamp,
+                        is_reader: reader_ref.is_some(),
+                        reader_ref,
+                    });
+                }
+            }
+            let processed =
+                (|| -> Result<Option<(SourceState, GatewaySessionUsageImportResult)>, String> {
+                    let (stamp, discovered_size) = stat.clone().map_err(|error| error)?;
+                    let parser_revision = parsers::revision(cli_key);
+                    let meta = ledger.meta(&source_id).cloned().unwrap_or_default();
+                    if meta.parser_revision == parser_revision
+                        && meta.modified_nanos == stamp
+                        && meta.size == discovered_size
+                        && !meta.pending
+                    {
+                        return Ok(None);
+                    }
+                    let mut old_state = ledger.load_one(&source_id)?;
+                    // A rebuild preserved this source's matched-proxy ids under an
+                    // `archived-match:` marker (the ledger rows themselves were
+                    // cleared). Fold them back in so `persist_records` treats them
+                    // as the record's previous match — the archived proxy's
+                    // contribution stays excluded instead of being imported as a
+                    // second session row.
+                    if ledger.has_source(&format!("archived-match:{source_id}")) {
+                        let marker = ledger.load_one(&format!("archived-match:{source_id}"))?;
+                        for (record_id, record) in &marker.records {
+                            old_state
+                                .records
+                                .entry(record_id.clone())
+                                .or_insert_with(|| record.clone());
+                        }
+                    }
+                    let fallback = (stamp / 1_000_000_000) as i64;
+                    if is_qoder_cli(cli_key) {
+                        qoder_contexts.ensure_loaded(cli_key);
+                        qoder_labels.ensure_loaded(cli_key, reader_sessions.get_mut(&cli_key));
+                    }
+                    let dynamic_labels = qoder_labels.get(cli_key);
+                    let qoder_context = qoder_contexts.get(cli_key);
+                    // An active plugin reader owns the bytes; its open-time fstat
+                    // is the ledger stamp. An unclaimed file (native discovery or a
+                    // legacy adapter) still parses directly from disk.
+                    let (ledger_size, ledger_stamp, mut parsed) =
+                        match (&file, reader_sessions.get_mut(&cli_key)) {
+                            (SessionFile::Discovered(discovered), Some(session)) => {
+                                let stream = session
+                                    .open_read(&discovered.root_id, &discovered.rel_path)
+                                    .map_err(|error| {
+                                        format!(
+                                            "reader could not open {}:{}: {error}",
+                                            discovered.root_id, discovered.rel_path
+                                        )
+                                    })?;
+                                let meta = stream.meta();
+                                let (ledger_size, ledger_stamp) =
+                                    (meta.size, meta.modified_nanos);
+                                let parsed = parsers::parse_file_from_reader_with_qoder_context(
+                                    cli_key,
+                                    &path,
+                                    stream.into_buf_read(),
+                                    dynamic_labels,
+                                    qoder_context,
+                                    fallback,
+                                )?;
+                                (ledger_size, ledger_stamp, parsed)
+                            }
+                            _ => {
+                                let parsed = parsers::parse_file_with_qoder_context(
+                                    cli_key,
+                                    &path,
+                                    dynamic_labels,
+                                    qoder_context,
+                                    fallback,
+                                )?;
+                                (discovered_size, stamp, parsed)
+                            }
+                        };
+                    if is_qoder_cli(cli_key) {
+                        let ownership = qoder_session_ownership.entry(cli_key).or_default();
+                        let known = qoder_known_requests.entry(cli_key).or_default();
+                        for record in &parsed.records {
+                            if let Some(raw_rid) = extract_provider_request_id(&record.request_id) {
+                                known.insert(raw_rid.to_string());
+                            }
+                            if !record.session_id.is_empty() {
+                                let owner = ownership.entry(record.session_id.clone()).or_insert_with(
+                                    || qoder_fork_logs::SessionOwnership {
+                                        tool: record.cli_key,
+                                        project_path: None,
+                                        model: None,
+                                    },
+                                );
+                                if owner
+                                    .project_path
+                                    .as_deref()
+                                    .is_none_or(|path| path.trim().is_empty())
+                                {
+                                    owner.project_path = record
+                                        .project_path
+                                        .clone()
+                                        .filter(|path| !path.trim().is_empty());
                                 }
-                                Err(error) => {
-                                    log::warn!(
-                                        "Reader plugin '{}' could not open the {} model labels: {error}",
-                                        binding.plugin_id,
-                                        tool.as_str()
-                                    );
-                                    HashMap::new()
+                                if let Some(model) = qoder_usable_model(&record.model) {
+                                    owner.model = Some(model.to_string());
                                 }
                             }
                         }
                     }
-                }
-                None => HashMap::new(),
-            },
-            None => qoder_config_dir_for_sources(sources, *tool)
-                .map(|config_dir| qoder_cli::load_dynamic_model_labels(&config_dir))
-                .unwrap_or_default(),
-        };
-        dynamic_labels.insert(*tool, labels);
-    }
-
-    // ---- file enumeration --------------------------------------------------
-    let mut files = Vec::<(GatewayUsageTool, SessionFile)>::new();
-    for tool in &reader_tools {
-        if failed_tools.contains(tool) {
-            continue;
-        }
-        let roots = reader_root_specs(sources, *tool);
-        let discovered = match reader_sessions.get_mut(tool) {
-            Some(session) => discover_through_reader(*tool, &roots, session),
-            None => discover_native_files(*tool, &roots),
-        };
-        match discovered {
-            Ok(found) => files.extend(
-                found
-                    .into_iter()
-                    .map(|file| (*tool, SessionFile::Discovered(file))),
-            ),
-            // A root that does not exist yet is an empty source, matching the
-            // native reader's rule. Anything else fails the tool: the old
-            // walk silently dropped `EPERM` entries.
-            Err(error) if error.code() == "not_found" => {}
-            Err(error) => {
-                result.failed_files += 1;
-                failed_tools.insert(*tool);
-                log::warn!(
-                    "Could not discover {} session files: {error}",
-                    tool.as_str()
-                );
-            }
-        }
-    }
-    // Tools with a dedicated sync adapter keep their legacy walk. Qoder IDE's
-    // and MiMoCode's databases are read only by their SQLite sync adapters
-    // below; `session_files` still reports those databases so cost
-    // reconciliation can price them, but handing them to the transcript loop
-    // parses binary as JSON and counts a failed file on every sync. ZCode keeps
-    // going through `parse_file`, which has its own database branch.
-    for (cli_key, root) in sources {
-        if reader_tools.contains(cli_key)
-            || matches!(
-                *cli_key,
-                GatewayUsageTool::QoderIde
-                    | GatewayUsageTool::QoderIdeCn
-                    | GatewayUsageTool::Mimocode
-            )
-        {
-            continue;
-        }
-        files.extend(
-            session_files(*cli_key, root)
-                .into_iter()
-                .map(|path| (*cli_key, SessionFile::Path(path))),
-        );
-    }
-    files.sort_by(|left, right| left.1.path().file_name().cmp(&right.1.path().file_name()));
-    files.dedup_by(|left, right| left.0 == right.0 && left.1.path() == right.1.path());
-    // A Codex child names its parent by *thread* id, but a paginated thread's
-    // rollover file is named `...-<thread>_<page>` and several files can carry
-    // one thread id. Index every spelling of every rollout — thread id and
-    // rollout id — so a child resolves whichever one its metadata recorded, and
-    // keep them grouped so the parent's whole lineage can be read, not just the
-    // one file that happens to sort last.
-    let mut codex_files = HashMap::<String, Vec<PathBuf>>::new();
-    for (_, file) in files
-        .iter()
-        .filter(|(cli_key, _)| *cli_key == GatewayUsageTool::Codex)
-    {
-        let path = file.path();
-        let mut keys = vec![source_identity(GatewayUsageTool::Codex, path)];
-        if let Some(name) = crate::coding::session_manager::codex_rollout::parse_rollout_path(path)
-        {
-            for key in [name.thread_id, name.rollout_id] {
-                if !keys.contains(&key) {
-                    keys.push(key);
-                }
-            }
-        }
-        for key in keys {
-            let paths = codex_files.entry(key).or_default();
-            if !paths.contains(&path.to_path_buf()) {
-                paths.push(path.to_path_buf());
-            }
-        }
-    }
-    let mut retired_records = Vec::new();
-    // Only a rebuild reports through the rebuild progress panel. The 60-second
-    // sync shares this function; while a freshly claimed rebuild still waits on
-    // the sync mutex, an in-flight periodic sync would otherwise write its own
-    // scan phase and counters into the new task's panel.
-    macro_rules! report_progress {
-        ($update:expr) => {
-            if reports_rebuild_progress {
-                update_rebuild_progress($update);
-            }
-        };
-    }
-    report_progress!(|progress| {
-        progress.phase = SessionRebuildPhase::ImportingFiles;
-        progress.total_files = files.len() as u64;
-    });
-    for (cli_key, file) in files {
-        result.scanned_files += 1;
-        let path = file.path().to_path_buf();
-        let source_id = format!("{}:{}", cli_key.as_str(), source_identity(cli_key, &path));
-        let mut old_state = states.get(&source_id).cloned().unwrap_or_default();
-        // A rebuild preserved this source's matched-proxy ids under an
-        // `archived-match:` marker (the ledger rows themselves were cleared).
-        // Fold them back in so `persist_records` treats them as the record's
-        // previous match — the archived proxy's contribution stays excluded
-        // instead of being imported as a second session row.
-        if let Some(marker) = states.get(&format!("archived-match:{source_id}")) {
-            for (record_id, record) in &marker.records {
-                old_state
-                    .records
-                    .entry(record_id.clone())
-                    .or_insert_with(|| record.clone());
-            }
-        }
-        let processed = (|| {
-            // Unchanged-file detection uses the discovery stamp so a reader
-            // session is never opened just to learn that nothing changed.
-            let (stamp, discovered_size) = match &file {
-                SessionFile::Discovered(file) => (file.modified_nanos, file.size),
-                SessionFile::Path(path) => {
-                    let metadata = fs::metadata(path).map_err(|error| error.to_string())?;
-                    (modified_nanos(&metadata), metadata.len())
-                }
-            };
-            let parser_revision = parsers::revision(cli_key);
-            if old_state.parser_revision == parser_revision
-                && old_state.modified_nanos == stamp
-                && old_state.size == discovered_size
-                && !old_state.pending
-            {
-                return Ok(None);
-            }
-            let fallback = (stamp / 1_000_000_000) as i64;
-            // An active plugin reader owns the bytes; its open-time fstat is
-            // the ledger stamp. An unclaimed file (native discovery or a
-            // legacy adapter) still parses directly from disk.
-            let (ledger_size, ledger_stamp, mut parsed) =
-                match (&file, reader_sessions.get_mut(&cli_key)) {
-                    (SessionFile::Discovered(discovered), Some(session)) => {
-                        let stream = session
-                            .open_read(&discovered.root_id, &discovered.rel_path)
-                            .map_err(|error| {
-                                format!(
-                                    "reader could not open {}:{}: {error}",
-                                    discovered.root_id, discovered.rel_path
-                                )
-                            })?;
-                        let meta = stream.meta();
-                        let (ledger_size, ledger_stamp) = (meta.size, meta.modified_nanos);
-                        let parsed = parsers::parse_file_from_reader_with_qoder_context(
-                            cli_key,
-                            &path,
-                            stream.into_buf_read(),
-                            dynamic_labels.get(&cli_key),
-                            qoder_contexts.get(&cli_key),
-                            fallback,
-                        )?;
-                        (ledger_size, ledger_stamp, parsed)
+                    retired_records.append(&mut parsed.retired_records);
+                    if let Some(parent_id) = &parsed.parent_thread_id {
+                        let parent = match codex_files.get(parent_id) {
+                            Some(parent_paths) => {
+                                read_codex_parent_snapshots(parent_paths, fallback)?
+                            }
+                            None => {
+                                let parent_source = format!("codex:{parent_id}");
+                                if ledger.has_source(&parent_source) {
+                                    ledger.load_one(&parent_source)?.codex_snapshots
+                                } else {
+                                    return Err(format!(
+                                        "Parent Codex rollout {parent_id} is unavailable; deferred child usage"
+                                    ));
+                                }
+                            }
+                        };
+                        parsers::exclude_codex_replay(&mut parsed, &parent);
                     }
-                    _ => {
-                        let metadata = fs::metadata(&path).map_err(|error| error.to_string())?;
-                        let parsed = parsers::parse_file_with_qoder_context(
-                            cli_key,
-                            &path,
-                            dynamic_labels.get(&cli_key),
-                            qoder_contexts.get(&cli_key),
-                            fallback,
-                        )?;
-                        (metadata.len(), modified_nanos(&metadata), parsed)
+                    let mut next_state = SourceState {
+                        cost_reconciliation_fingerprint: old_state
+                            .cost_reconciliation_fingerprint
+                            .clone(),
+                        cost_reconciliation_sources: old_state.cost_reconciliation_sources.clone(),
+                        cumulative_usage: old_state.cumulative_usage.clone(),
+                        parser_revision,
+                        modified_nanos: ledger_stamp,
+                        size: ledger_size,
+                        pending: parsed.pending,
+                        records: old_state.records.clone(),
+                        codex_snapshots: parsed.snapshots,
+                        ..Default::default()
+                    };
+                    let needs_adopt = parsed.records.iter().any(|record| {
+                        record.cli_key == GatewayUsageTool::Dsh
+                            || !next_state.records.contains_key(&record.request_id)
+                    });
+                    if needs_adopt {
+                        ledger.load_prefix(&format!("{}:", cli_key.as_str()))?;
+                        adopt_known_records(
+                            &mut next_state,
+                            &mut parsed.records,
+                            ledger.loaded_states(),
+                        );
                     }
-                };
-            if is_qoder_cli(cli_key) {
-                let ownership = qoder_session_ownership.entry(cli_key).or_default();
-                let known = qoder_known_requests.entry(cli_key).or_default();
-                for record in &parsed.records {
-                    if let Some(raw_rid) = extract_provider_request_id(&record.request_id) {
-                        known.insert(raw_rid.to_string());
-                    }
-                    if !record.session_id.is_empty() {
-                        let owner = ownership
-                            .entry(record.session_id.clone())
-                            .or_insert_with(|| qoder_fork_logs::SessionOwnership {
-                                tool: record.cli_key,
-                                project_path: None,
-                                model: None,
-                            });
-                        if owner
-                            .project_path
-                            .as_deref()
-                            .is_none_or(|path| path.trim().is_empty())
-                        {
-                            owner.project_path = record
-                                .project_path
-                                .clone()
-                                .filter(|path| !path.trim().is_empty());
-                        }
-                        if let Some(model) = qoder_usable_model(&record.model) {
-                            owner.model = Some(model.to_string());
-                        }
+                    persist_records(
+                        db,
+                        &source_id,
+                        next_state,
+                        parsed.records,
+                        &mut ledger,
+                        now,
+                    )
+                    .map(Some)
+                })();
+            match processed {
+                Ok(Some((_state, changes))) => {
+                    source_failures().clear(&source_id);
+                    result.merge(changes);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    result.failed_files += 1;
+                    failed_tools.insert(cli_key);
+                    let message =
+                        format!("Skipping local session usage {}: {error}", path.display());
+                    if source_failures().should_log(&source_id, &message) {
+                        log::warn!("{message}");
                     }
                 }
             }
-            retired_records.append(&mut parsed.retired_records);
-            if let Some(parent_id) = &parsed.parent_thread_id {
-                let parent = match codex_files.get(parent_id) {
-                    Some(parent_paths) => read_codex_parent_snapshots(parent_paths, fallback)?,
-                    None => match states.get(&format!("codex:{parent_id}")) {
-                        Some(state) => state.codex_snapshots.clone(),
-                        None => {
-                            return Err(format!(
-                            "Parent Codex rollout {parent_id} is unavailable; deferred child usage"
-                        ))
-                        }
-                    },
-                };
-                parsers::exclude_codex_replay(&mut parsed, &parent);
-            }
-            let mut next_state = SourceState {
-                cost_reconciliation_fingerprint: old_state.cost_reconciliation_fingerprint.clone(),
-                cost_reconciliation_sources: old_state.cost_reconciliation_sources.clone(),
-                cumulative_usage: old_state.cumulative_usage.clone(),
-                parser_revision,
-                modified_nanos: ledger_stamp,
-                size: ledger_size,
-                pending: parsed.pending,
-                records: old_state.records.clone(),
-                codex_snapshots: parsed.snapshots,
-                ..Default::default()
-            };
-            adopt_known_records(&mut next_state, &mut parsed.records, &states);
-            persist_records(
-                db,
-                &source_id,
-                next_state,
-                parsed.records,
-                &mut claimed_proxies,
-                now,
-            )
-            .map(Some)
-        })();
-        match processed {
-            Ok(Some((state, changes))) => {
-                source_failures().clear(&source_id);
-                states.insert(source_id, state);
-                result.merge(changes);
-            }
-            Ok(None) => {}
-            Err(error) => {
-                result.failed_files += 1;
-                failed_tools.insert(cli_key);
-                let message = format!("Skipping local session usage {}: {error}", path.display());
-                if source_failures().should_log(&source_id, &message) {
-                    log::warn!("{message}");
-                }
-            }
+            report_progress!(|progress| {
+                progress.processed_files = progress.processed_files.saturating_add(1);
+                progress.inserted_records = result.inserted_records;
+                progress.updated_records = result.updated_records;
+                progress.skipped_records = result.skipped_records;
+                progress.failed_files = result.failed_files;
+            });
         }
-        report_progress!(|progress| {
-            progress.processed_files = progress.processed_files.saturating_add(1);
-            progress.inserted_records = result.inserted_records;
-            progress.updated_records = result.updated_records;
-            progress.skipped_records = result.skipped_records;
-            progress.failed_files = result.failed_files;
-        });
-    }
-    // Grok Build 2.0 stores per-turn usage in `agent-host{,-daemon}/sessions/
-    // <id>/usage.json`; the generic transcript walk only sees the legacy
-    // updates/unified logs, so its dedicated adapter runs after them (unified
-    // records already in `states` let the adapter skip covered sessions).
-    let grok_roots = sources
-        .iter()
-        .filter(|(cli_key, _)| *cli_key == GatewayUsageTool::Grok)
-        .map(|(_, root)| root.clone())
-        .collect::<Vec<_>>();
-    if !grok_roots.is_empty() {
-        match grok::sync_host_usage_files(db, &grok_roots, &mut states, &mut claimed_proxies, now)
-        {
-            Ok(changes) => result.merge(changes),
-            Err(error) => {
-                result.failed_files += 1;
-                failed_tools.insert(GatewayUsageTool::Grok);
-                log::warn!("Grok Build 2.0 session usage sync failed: {error}");
-            }
-        }
-    }
-    for (cli_key, root) in sources {
-        if *cli_key == GatewayUsageTool::OpenClaw {
-            match open_claw::sync_databases(db, root, &mut states, &mut claimed_proxies, now) {
+        // Grok Build 2.0 stores per-turn usage in `agent-host{,-daemon}/sessions/
+        // <id>/usage.json`; the generic transcript walk only sees the legacy
+        // updates/unified logs, so its dedicated adapter runs after them (unified
+        // records already in the ledger let the adapter skip covered sessions).
+        let grok_roots = sources
+            .iter()
+            .filter(|(cli_key, _)| *cli_key == GatewayUsageTool::Grok)
+            .map(|(_, root)| root.clone())
+            .collect::<Vec<_>>();
+        if !grok_roots.is_empty() {
+            match grok::sync_host_usage_files(db, &grok_roots, &mut ledger, now) {
                 Ok(changes) => result.merge(changes),
                 Err(error) => {
                     result.failed_files += 1;
-                    failed_tools.insert(*cli_key);
-                    log::warn!("OpenClaw session usage sync failed: {error}");
+                    failed_tools.insert(GatewayUsageTool::Grok);
+                    log::warn!("Grok Build 2.0 session usage sync failed: {error}");
                 }
             }
         }
-        if *cli_key == GatewayUsageTool::Hermes {
-            // Hermes keeps one database per profile beside the root one; a
-            // profile run is invisible if only `state.db` is opened.
-            for (path, source_prefix) in hermes::database_paths(root) {
-                match hermes::sync_database(
-                    db,
-                    &path,
-                    &source_prefix,
-                    &mut states,
-                    &mut claimed_proxies,
-                    now,
-                ) {
+        // The pricing table is read at most once per pass and shared by the
+        // Hermes gate and every tool's cost reconciliation.
+        let mut shared_prices: Option<(Vec<[String; 5]>, [u8; 32])> = None;
+        if sources
+            .iter()
+            .any(|(cli_key, _)| *cli_key == GatewayUsageTool::Hermes)
+        {
+            shared_prices = load_shared_model_prices(db);
+        }
+        let hermes_prices_hash = shared_prices.as_ref().map(|(_, hash)| *hash);
+        for (cli_key, root) in sources {
+            if *cli_key == GatewayUsageTool::OpenClaw {
+                match open_claw::sync_databases(db, root, &mut ledger, now) {
                     Ok(changes) => result.merge(changes),
                     Err(error) => {
                         result.failed_files += 1;
                         failed_tools.insert(*cli_key);
-                        log::warn!(
-                            "Hermes session usage sync failed for {}: {error}",
-                            path.display()
-                        );
+                        log::warn!("OpenClaw session usage sync failed: {error}");
+                    }
+                }
+            }
+            if *cli_key == GatewayUsageTool::Hermes {
+                // Hermes keeps one database per profile beside the root one; a
+                // profile run is invisible if only `state.db` is opened.
+                for (path, source_prefix) in hermes::database_paths(root) {
+                    match hermes::sync_database(
+                        db,
+                        &path,
+                        &source_prefix,
+                        &mut ledger,
+                        hermes_prices_hash,
+                        now,
+                    ) {
+                        Ok(changes) => result.merge(changes),
+                        Err(error) => {
+                            result.failed_files += 1;
+                            failed_tools.insert(*cli_key);
+                            log::warn!(
+                                "Hermes session usage sync failed for {}: {error}",
+                                path.display()
+                            );
+                        }
+                    }
+                }
+            }
+            if *cli_key == GatewayUsageTool::Qwencode {
+                // The per-request files and the session rollup must be merged
+                // before import: the rollup only contributes what the request
+                // files do not cover, which a per-file walk cannot see.
+                match qwencode::sync_root(db, root, &mut ledger, now) {
+                    Ok(changes) => result.merge(changes),
+                    Err(error) => {
+                        result.failed_files += 1;
+                        failed_tools.insert(*cli_key);
+                        log::warn!("Qwen Code session usage sync failed: {error}");
+                    }
+                }
+            }
+            if *cli_key == GatewayUsageTool::Antigravity && !antigravity_synced {
+                // Every Antigravity profile is read in one call so the same
+                // conversation UUID in several profiles is imported once.
+                antigravity_synced = true;
+                match antigravity::sync_databases(db, &antigravity_roots, &mut ledger, now) {
+                    Ok(changes) => result.merge(changes),
+                    Err(error) => {
+                        result.failed_files += 1;
+                        failed_tools.insert(*cli_key);
+                        log::warn!("Antigravity session usage sync failed: {error}");
+                    }
+                }
+            }
+            if matches!(
+                *cli_key,
+                GatewayUsageTool::OpenCode
+                    | GatewayUsageTool::Mimocode
+                    | GatewayUsageTool::Devin
+                    | GatewayUsageTool::Minimax
+                    | GatewayUsageTool::QoderIde
+                    | GatewayUsageTool::QoderIdeCn
+            ) {
+                // These tools keep usage in SQLite rather than in a transcript
+                // tree; the root resolver points at the database file itself.
+                let (sync, label) = match *cli_key {
+                    // OpenCode's root is its data directory; MiMoCode's is the
+                    // database file itself.
+                    GatewayUsageTool::OpenCode => (
+                        open_code::sync_database(
+                            db,
+                            *cli_key,
+                            &root.join("opencode.db"),
+                            &mut ledger,
+                            now,
+                        ),
+                        "OpenCode",
+                    ),
+                    GatewayUsageTool::Mimocode => (
+                        open_code::sync_database(db, *cli_key, root, &mut ledger, now),
+                        "MiMoCode",
+                    ),
+                    GatewayUsageTool::Devin => (
+                        devin::sync_database(db, root, &mut ledger, now),
+                        "Devin",
+                    ),
+                    GatewayUsageTool::QoderIde | GatewayUsageTool::QoderIdeCn => (
+                        qoder_ide::sync_database(db, *cli_key, root, &mut ledger, now),
+                        if *cli_key == GatewayUsageTool::QoderIde {
+                            "Qoder"
+                        } else {
+                            "Qoder CN"
+                        },
+                    ),
+                    _ => (
+                        minimax::sync_database(db, root, &mut ledger, now),
+                        "MiniMax",
+                    ),
+                };
+                match sync {
+                    Ok(changes) => result.merge(changes),
+                    Err(error) => {
+                        result.failed_files += 1;
+                        failed_tools.insert(*cli_key);
+                        log::warn!("{label} session usage sync failed: {error}");
                     }
                 }
             }
         }
-        if *cli_key == GatewayUsageTool::Qwencode {
-            // The per-request files and the session rollup must be merged
-            // before import: the rollup only contributes what the request
-            // files do not cover, which a per-file walk cannot see.
-            match qwencode::sync_root(db, root, &mut states, &mut claimed_proxies, now) {
-                Ok(changes) => result.merge(changes),
-                Err(error) => {
-                    result.failed_files += 1;
-                    failed_tools.insert(*cli_key);
-                    log::warn!("Qwen Code session usage sync failed: {error}");
-                }
+        // Sync Qoder background fork usage (`<config_dir>/logs/runs/*/qodercli.log`)
+        // after transcripts and legacy IDE databases so cross-source dedupe and
+        // session ownership attribution see every session. The fork collector
+        // checks its run watermarks before loading the existing index, labels or
+        // desktop context, so an idle pass does no work here.
+        let mut synced_qoder_fork_tools = HashSet::new();
+        for (cli_key, _) in sources {
+            if !is_qoder_cli(*cli_key)
+                || failed_tools.contains(cli_key)
+                || !synced_qoder_fork_tools.insert(*cli_key)
+            {
+                continue;
             }
-        }
-        if *cli_key == GatewayUsageTool::Antigravity && !antigravity_synced {
-            // Every Antigravity profile is read in one call so the same
-            // conversation UUID in several profiles is imported once.
-            antigravity_synced = true;
-            match antigravity::sync_databases(
+            let Some(config_dir) = qoder_fork_config_dir_for_sources(sources, *cli_key) else {
+                continue;
+            };
+            let ownership = qoder_session_ownership.entry(*cli_key).or_default();
+            let known = qoder_known_requests.entry(*cli_key).or_default();
+            let load_index = |ownership: &mut qoder_fork_logs::SessionOwnershipMap,
+                              known: &mut HashSet<String>| {
+                load_existing_qoder_index(db, *cli_key, ownership, known)
+            };
+            match qoder_fork_logs::sync_runs(
                 db,
-                &antigravity_roots,
-                &mut states,
-                &mut claimed_proxies,
+                *cli_key,
+                &config_dir,
+                &mut ledger,
+                ownership,
+                known,
                 now,
+                load_index,
+                &mut qoder_labels,
+                reader_sessions.get_mut(cli_key),
+                &mut qoder_contexts,
             ) {
                 Ok(changes) => result.merge(changes),
                 Err(error) => {
                     result.failed_files += 1;
-                    failed_tools.insert(*cli_key);
-                    log::warn!("Antigravity session usage sync failed: {error}");
+                    log::warn!(
+                        "Qoder fork run log sync failed for {}: {error}",
+                        cli_key.as_str()
+                    );
                 }
             }
         }
-        if matches!(
-            *cli_key,
-            GatewayUsageTool::OpenCode
-                | GatewayUsageTool::Mimocode
-                | GatewayUsageTool::Devin
-                | GatewayUsageTool::Minimax
-                | GatewayUsageTool::QoderIde
-                | GatewayUsageTool::QoderIdeCn
-        ) {
-            // These tools keep usage in SQLite rather than in a transcript
-            // tree; the root resolver points at the database file itself.
-            let (sync, label) = match *cli_key {
-                // OpenCode's root is its data directory; MiMoCode's is the
-                // database file itself.
-                GatewayUsageTool::OpenCode => (
-                    open_code::sync_database(
-                        db,
-                        *cli_key,
-                        &root.join("opencode.db"),
-                        &mut states,
-                        &mut claimed_proxies,
-                        now,
-                    ),
-                    "OpenCode",
-                ),
-                GatewayUsageTool::Mimocode => (
-                    open_code::sync_database(
-                        db,
-                        *cli_key,
-                        root,
-                        &mut states,
-                        &mut claimed_proxies,
-                        now,
-                    ),
-                    "MiMoCode",
-                ),
-                GatewayUsageTool::Devin => (
-                    devin::sync_database(db, root, &mut states, &mut claimed_proxies, now),
-                    "Devin",
-                ),
-                GatewayUsageTool::QoderIde | GatewayUsageTool::QoderIdeCn => (
-                    qoder_ide::sync_database(
-                        db,
-                        *cli_key,
-                        root,
-                        &mut states,
-                        &mut claimed_proxies,
-                        now,
-                    ),
-                    if *cli_key == GatewayUsageTool::QoderIde {
-                        "Qoder"
-                    } else {
-                        "Qoder CN"
-                    },
-                ),
-                _ => (
-                    minimax::sync_database(db, root, &mut states, &mut claimed_proxies, now),
-                    "MiniMax",
-                ),
-            };
-            match sync {
-                Ok(changes) => result.merge(changes),
-                Err(error) => {
-                    result.failed_files += 1;
-                    failed_tools.insert(*cli_key);
-                    log::warn!("{label} session usage sync failed: {error}");
-                }
-            }
-        }
-    }
-    // Sync Qoder background fork usage (`<config_dir>/logs/runs/*/qodercli.log`)
-    // after transcripts and legacy IDE databases so cross-source dedupe and
-    // session ownership attribution see every session.
-    let mut synced_qoder_fork_tools = HashSet::new();
-    for (cli_key, _) in sources {
-        if !is_qoder_cli(*cli_key)
-            || failed_tools.contains(cli_key)
-            || !synced_qoder_fork_tools.insert(*cli_key)
-        {
-            continue;
-        }
-        let Some(config_dir) = qoder_fork_config_dir_for_sources(sources, *cli_key) else {
-            continue;
-        };
-        let ownership = qoder_session_ownership.entry(*cli_key).or_default();
-        let known = qoder_known_requests.entry(*cli_key).or_default();
-        if let Err(error) = load_existing_qoder_index(db, *cli_key, ownership, known) {
-            log::warn!(
-                "Failed to load existing Qoder session index for {}: {error}",
-                cli_key.as_str()
+        // Plugin CLI agents (`magpie.agent` + `sessions.usage`) are independent of
+        // the transcript roots above: their own `collectSessionUsage` walks the
+        // declared roots inside the read-only sandbox and feeds the same ledger.
+        // One failing plugin degrades to `failed_files` and never interrupts the
+        // built-in tools or the other plugins.
+        //
+        // The normal 60-second/manual import passes `false`: its plugin half runs
+        // in a separate phase that does not hold the writer lock. A rebuild keeps
+        // `true` so the whole destructive pass stays inside one critical section.
+        if include_plugin_agents {
+            let agent_targets =
+                match plugin_agent::resolve_target_agents(plugins, explicit_agents, cli_keys) {
+                    Ok(agents) => agents,
+                    Err(error) => {
+                        log::warn!("Failed to resolve plugin agent session usage targets: {error}");
+                        Vec::new()
+                    }
+                };
+            plugin_agent::sync_agent_usage(
+                db,
+                plugins,
+                &agent_targets,
+                &mut ledger,
+                now,
+                reports_rebuild_progress,
+                &mut result,
             );
         }
-        let empty_labels = HashMap::new();
-        let empty_ctx = qoder_context::QoderAppContext::default();
-        match qoder_fork_logs::sync_runs(
-            db,
-            *cli_key,
-            &config_dir,
-            dynamic_labels.get(cli_key).unwrap_or(&empty_labels),
-            qoder_contexts.get(cli_key).unwrap_or(&empty_ctx),
-            ownership,
-            known,
-            &mut states,
-            &mut claimed_proxies,
-            now,
-        ) {
-            Ok(changes) => result.merge(changes),
-            Err(error) => {
-                result.failed_files += 1;
-                log::warn!(
-                    "Qoder fork run log sync failed for {}: {error}",
-                    cli_key.as_str()
-                );
-            }
+        report_progress!(|progress| progress.phase = SessionRebuildPhase::ReconcileLateRows);
+        result.updated_records += reconcile_late_proxy_rows_lazy(db, &mut ledger)?;
+        report_progress!(|progress| progress.phase = SessionRebuildPhase::RetireDesktopRecords);
+        result.updated_records +=
+            reconciliation::retire_desktop_records(db, &mut ledger, retired_records)?;
+        // A tool that failed earlier in this pass may have committed partial
+        // state; drop its gate so the next sync redoes the full check instead of
+        // trusting the previous pass's signature.
+        for tool in GatewayUsageTool::all()
+            .into_iter()
+            .filter(|tool| cost_reconciliation::supports(*tool) && failed_tools.contains(tool))
+        {
+            clear_cost_reconciliation_gate(db.instance_id(), tool.as_str());
         }
-    }
-    // Plugin CLI agents (`magpie.agent` + `sessions.usage`) are independent of
-    // the transcript roots above: their own `collectSessionUsage` walks the
-    // declared roots inside the read-only sandbox and feeds the same ledger.
-    // One failing plugin degrades to `failed_files` and never interrupts the
-    // built-in tools or the other plugins.
-    //
-    // The normal 60-second/manual import passes `false`: its plugin half runs
-    // in a separate phase that does not hold the writer lock. A rebuild keeps
-    // `true` so the whole destructive pass stays inside one critical section.
-    if include_plugin_agents {
-        let agent_targets =
-            match plugin_agent::resolve_target_agents(plugins, explicit_agents, cli_keys) {
-                Ok(agents) => agents,
+        let cost_tools = GatewayUsageTool::all()
+            .into_iter()
+            .filter(|tool| {
+                cost_reconciliation::supports(*tool)
+                    && !failed_tools.contains(tool)
+                    && ledger.has_any_records_for_prefix(
+                        &format!("{}:", tool.as_str()),
+                        &format!("cost-reconciliation:{}", tool.as_str()),
+                    )
+            })
+            .collect::<Vec<_>>();
+        if !cost_tools.is_empty() && shared_prices.is_none() {
+            shared_prices = load_shared_model_prices(db);
+        }
+        let shared_prices_ref = shared_prices
+            .as_ref()
+            .map(|(prices, hash)| (prices.as_slice(), *hash));
+        for cli_key in cost_tools {
+            report_progress!(|progress| progress.phase = SessionRebuildPhase::ReconcileCosts);
+            // A tool routed to a plugin reader keeps that reader for the pricing
+            // pass; it must never fall back to host-process disk reads.
+            let pre_discovered = pre_discovered_by_tool.get(&cli_key).map(Vec::as_slice);
+            let active_reader_binding = active_reader_for(&active_readers, cli_key, "transcript")
+                .map(|binding| (binding.plugin_id.as_str(), binding.reader_id.as_str()));
+            match cost_reconciliation::reconcile_session_costs_with_reader(
+                db,
+                cli_key,
+                sources,
+                &mut ledger,
+                reader_sessions.get_mut(&cli_key),
+                active_reader_binding,
+                pre_discovered,
+                shared_prices_ref,
+                &mut qoder_labels,
+                &mut qoder_contexts,
+            ) {
+                Ok(updated) => result.updated_records += updated,
                 Err(error) => {
-                    log::warn!("Failed to resolve plugin agent session usage targets: {error}");
-                    Vec::new()
+                    clear_cost_reconciliation_gate(db.instance_id(), cli_key.as_str());
+                    result.failed_files += 1;
+                    log::warn!(
+                        "{} session cost reconciliation will retry: {error}",
+                        cli_key.as_str()
+                    );
                 }
-            };
-        plugin_agent::sync_agent_usage(
-            db,
-            plugins,
-            &agent_targets,
-            &mut states,
-            &mut claimed_proxies,
-            now,
-            reports_rebuild_progress,
-            &mut result,
-        );
-    }
-    report_progress!(|progress| progress.phase = SessionRebuildPhase::ReconcileLateRows);
-    result.updated_records += reconcile_late_proxy_rows(db, &mut states, &mut claimed_proxies)?;
-    report_progress!(|progress| progress.phase = SessionRebuildPhase::RetireDesktopRecords);
-    result.updated_records +=
-        reconciliation::retire_desktop_records(db, &mut states, retired_records)?;
-    for cli_key in GatewayUsageTool::all()
-        .into_iter()
-        // Do not reparse a failed source and count its failure twice. Other
-        // tools can still reconcile, and this tool retries on the next sync.
-        .filter(|tool| cost_reconciliation::supports(*tool) && !failed_tools.contains(tool))
-    {
-        report_progress!(|progress| progress.phase = SessionRebuildPhase::ReconcileCosts);
-        // A tool routed to a plugin reader keeps that reader for the pricing
-        // pass; it must never fall back to host-process disk reads.
-        match cost_reconciliation::reconcile_session_costs_with_reader(
-            db,
-            cli_key,
-            sources,
-            &mut states,
-            reader_sessions.get_mut(&cli_key),
-            dynamic_labels.get(&cli_key),
-            qoder_contexts.get(&cli_key),
-        ) {
-            Ok(updated) => result.updated_records += updated,
-            Err(error) => {
-                result.failed_files += 1;
-                log::warn!(
-                    "{} session cost reconciliation will retry: {error}",
-                    cli_key.as_str()
-                );
             }
         }
-    }
-    report_progress!(|progress| progress.phase = SessionRebuildPhase::RollupAndPrune);
-    // Backfills can add old rows after the proxy writer's pruning throttle has
-    // run. Archive them now, even when the gateway itself has never started.
-    let maintenance = super::settings::load_settings_from_sqlite_state(db).and_then(|settings| {
-        db.with_conn(|conn| {
-            super::usage_stats::rollup_and_prune(conn, i64::from(settings.log_retention_days))
-        })
-    });
-    if let Err(error) = maintenance {
-        // Imported usage and its ledger have committed. Keep the successful
-        // result/event even when retention maintenance must retry later.
-        log::warn!("Local usage saved, but history maintenance failed: {error}");
-    }
-    // Close the job's reader workers explicitly; a failed shutdown only means
-    // the child had to be killed.
-    for (_, mut session) in reader_sessions {
-        if let Err(error) = session.shutdown() {
-            log::warn!("Reader plugin shutdown failed: {error}");
+        report_progress!(|progress| progress.phase = SessionRebuildPhase::RollupAndPrune);
+        // Backfills can add old rows after the proxy writer's pruning throttle has
+        // run. Archive them now, even when the gateway itself has never started.
+        let maintenance = super::settings::load_settings_from_sqlite_state(db).and_then(|settings| {
+            db.with_conn(|conn| {
+                super::usage_stats::rollup_and_prune(conn, i64::from(settings.log_retention_days))
+            })
+        });
+        if let Err(error) = maintenance {
+            // Imported usage and its ledger have committed. Keep the successful
+            // result/event even when retention maintenance must retry later.
+            log::warn!("Local usage saved, but history maintenance failed: {error}");
         }
+        // Close the job's reader workers explicitly; a failed shutdown only means
+        // the child had to be killed.
+        for (_, mut session) in reader_sessions {
+            if let Err(error) = session.shutdown() {
+                log::warn!("Reader plugin shutdown failed: {error}");
+            }
+        }
+        Ok(result)
+    })();
+    // A failed pass leaves the cache empty so the next pass rebuilds the
+    // authoritative index from SQLite instead of caching a partially updated
+    // ledger.
+    if outcome.is_ok() {
+        ledger.finish();
     }
-    Ok(result)
+    outcome
 }
 
 fn adopt_known_records(
@@ -3566,14 +3845,16 @@ fn persist_records(
     source_id: &str,
     mut state: SourceState,
     records: Vec<SessionUsageRecord>,
-    claimed_proxies: &mut HashMap<String, String>,
+    ledger: &mut LazyLedger,
     now: i64,
 ) -> Result<(SourceState, GatewaySessionUsageImportResult), String> {
-    let mut claims = HashMap::new();
-    let mut released_claims = HashSet::new();
     let mut changes = GatewaySessionUsageImportResult::default();
     let source_default_app_type = source_id.split(':').next().unwrap_or("");
-    db.with_conn_mut(|conn| {
+    let (claims, released_claims) = {
+        let claimed_proxies = ledger.claimed_proxies();
+        let mut claims = HashMap::new();
+        let mut released_claims = HashSet::new();
+        db.with_conn_mut(|conn| {
         let transaction = conn.transaction().map_err(|error| error.to_string())?;
         for record in records {
             changes.parsed_records += 1;
@@ -3713,13 +3994,18 @@ fn persist_records(
         }
         // The ledger and usage rows must commit together, including no-op rows
         // that are already represented by a gateway log.
-        save_state(&transaction, source_id, &state)?;
-        transaction.commit().map_err(|error| error.to_string())
-    })?;
-    for proxy_id in released_claims {
-        claimed_proxies.remove(&proxy_id);
+        save_state_unchecked(&transaction, source_id, &state)?;
+        transaction.commit().map_err(|error| error.to_string())?;
+        Ok((claims, released_claims))
+    })?};
+    {
+        let claimed_proxies = ledger.claimed_proxies_mut();
+        for proxy_id in released_claims {
+            claimed_proxies.remove(&proxy_id);
+        }
+        claimed_proxies.extend(claims);
     }
-    claimed_proxies.extend(claims);
+    ledger.record_committed(source_id, state.clone());
     Ok((state, changes))
 }
 
@@ -3821,7 +4107,9 @@ fn match_proxy(
         let only_proxy_slot: Box<dyn rusqlite::ToSql> = Box::new(only_proxy_id);
         param_refs.push(only_proxy_slot.as_ref() as &dyn rusqlite::ToSql);
         let exact = conn
-            .query_row(&sql, param_refs.as_slice(), |row| row.get::<_, String>(0))
+            .prepare_cached(&sql)
+            .map_err(|error| error.to_string())?
+            .query_row(param_refs.as_slice(), |row| row.get::<_, String>(0))
             .optional()
             .map_err(|error| error.to_string())?;
         if let Some(proxy_id) = exact {
@@ -3917,7 +4205,7 @@ fn match_proxy(
         bm = tail_base + 10,
         sp = tail_base + 11,
     );
-    let mut query = conn.prepare(&sql).map_err(|error| error.to_string())?;
+    let mut query = conn.prepare_cached(&sql).map_err(|error| error.to_string())?;
     let mut params_vec: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
     for app_type in &app_types {
         params_vec.push(Box::new((*app_type).to_string()));
@@ -4340,112 +4628,399 @@ fn migrate_archived_rollup_app_type(
     Ok(true)
 }
 
+/// Session-row app_type spellings a proxy row with `proxy_app_type` can match.
+fn session_app_types_for_proxy_app_type(proxy_app_type: &str) -> Vec<&str> {
+    match proxy_app_type {
+        "workbuddy_desktop" => vec!["workbuddy", "workbuddy_desktop"],
+        "codebuddy_cli" => vec!["codebuddy", "codebuddy_cli"],
+        other => vec![other],
+    }
+}
+
+/// Ledger state prefixes that can hold records attributed to a session
+/// `app_type`. Qoder Desktop App turns parsed from the shared CLI transcripts
+/// stay under the CLI prefix.
+fn state_prefixes_for_session_app_type(app_type: &str) -> Vec<String> {
+    match app_type {
+        "qoder_ide" => vec!["qoder_ide:".to_string(), "qodercli:".to_string()],
+        "qoder_ide_cn" => vec!["qoder_ide_cn:".to_string(), "qodercli_cn:".to_string()],
+        "workbuddy_desktop" => vec!["workbuddy:".to_string()],
+        "codebuddy_cli" => vec!["codebuddy:".to_string()],
+        other => vec![format!("{other}:")],
+    }
+}
+
+struct LateProxyRow {
+    request_id: String,
+    app_type: String,
+    model: String,
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_read_tokens: u64,
+    cache_creation_tokens: u64,
+    created_at: i64,
+    session_id: Option<String>,
+}
+
+fn map_late_proxy_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LateProxyRow> {
+    Ok(LateProxyRow {
+        request_id: row.get(0)?,
+        app_type: row.get(1)?,
+        model: row.get(2)?,
+        input_tokens: row.get::<_, i64>(3)?.max(0) as u64,
+        output_tokens: row.get::<_, i64>(4)?.max(0) as u64,
+        cache_read_tokens: row.get::<_, i64>(5)?.max(0) as u64,
+        cache_creation_tokens: row.get::<_, i64>(6)?.max(0) as u64,
+        created_at: row.get(7)?,
+        session_id: row.get(8)?,
+    })
+}
+
+struct UnclaimedProxyRow {
+    request_id: String,
+    app_type: String,
+    created_at: i64,
+    duration_ms: Option<i64>,
+    stream_outcome: Option<String>,
+    status_code: Option<i64>,
+}
+
+fn merge_time_windows(windows: &mut Vec<(i64, i64)>) {
+    windows.sort_unstable();
+    let mut merged: Vec<(i64, i64)> = Vec::with_capacity(windows.len());
+    for (start, end) in windows.drain(..) {
+        match merged.last_mut() {
+            Some(last) if start <= last.1.saturating_add(1) => {
+                last.1 = last.1.max(end);
+            }
+            _ => merged.push((start, end)),
+        }
+    }
+    *windows = merged;
+}
+
+fn late_proxy_session_record(
+    row: &LateProxyRow,
+    envelope_id: Option<String>,
+) -> Option<SessionUsageRecord> {
+    // Plugin agent rows keep their exact dynamic app_type; built-in rows still
+    // round-trip through the enum spelling.
+    let (cli_key, app_type_override) = if row.app_type.starts_with("agent:") {
+        (
+            GatewayUsageTool::Agent,
+            Some(row.app_type.clone()),
+        )
+    } else {
+        let cli_key =
+            serde_json::from_value::<GatewayUsageTool>(serde_json::Value::String(
+                row.app_type.clone(),
+            ))
+            .ok()?;
+        (cli_key, None)
+    };
+    Some(SessionUsageRecord {
+        metadata: SessionUsageMetadata::default(),
+        request_id: row.request_id.clone(),
+        legacy_request_ids: Vec::new(),
+        cli_key,
+        app_type_override,
+        model: row.model.clone(),
+        created_at: row.created_at,
+        session_id: row.session_id.clone().unwrap_or_default(),
+        usage: TokenUsage {
+            input_tokens: Some(row.input_tokens),
+            output_tokens: Some(row.output_tokens),
+            cache_read_tokens: Some(row.cache_read_tokens),
+            cache_creation_tokens: Some(row.cache_creation_tokens),
+            cache_creation_1h_tokens: None,
+            envelope_id,
+        },
+        reported_cost_usd: None,
+        // Only used to re-find a proxy match; neither the project nor the
+        // duration enters the matcher and this row is not written back.
+        project_path: None,
+        credits: None,
+        duration_ms: None,
+        first_token_ms: None,
+        reasoning_effort: None,
+    })
+}
+
+/// Match late-arriving proxy rows against already-imported session rows.
+///
+/// The old scan loaded every session state and every session detail row on
+/// every sync. This version first checks (through the v45 partial index) whether
+/// any proxy row is still unclaimed, then narrows session candidates to the
+/// envelope ids / heuristic windows those rows can actually match.
+fn reconcile_late_proxy_rows_lazy(
+    db: &SqliteDbState,
+    ledger: &mut LazyLedger,
+) -> Result<u64, String> {
+    let unclaimed = {
+        let claimed_proxies = ledger.claimed_proxies();
+        db.with_conn(|conn| {
+            let mut statement = conn
+                .prepare(LATE_PROXY_UNCLAIMED_LOOKUP)
+                .map_err(|error| error.to_string())?;
+            let rows = statement
+                .query_map([], |row| {
+                    Ok(UnclaimedProxyRow {
+                        request_id: row.get(0)?,
+                        app_type: row.get(1)?,
+                        created_at: row.get(2)?,
+                        duration_ms: row.get(3)?,
+                        stream_outcome: row.get(4)?,
+                        status_code: row.get(5)?,
+                    })
+                })
+                .map_err(|error| error.to_string())?;
+            let mut unclaimed = Vec::new();
+            for row in rows {
+                let row = row.map_err(|error| error.to_string())?;
+                if !claimed_proxies.contains_key(&row.request_id) {
+                    unclaimed.push(row);
+                }
+            }
+            Ok(unclaimed)
+        })?
+    };
+    if unclaimed.is_empty() {
+        return Ok(0);
+    }
+
+    let mut candidates = HashMap::<String, LateProxyRow>::new();
+
+    // Path A: proxy rows whose request id carries a native envelope identity
+    // can only match session rows that recorded that envelope.
+    let mut envelope_prefixes = Vec::<String>::new();
+    for row in &unclaimed {
+        if !row.request_id.starts_with("SESSION:") {
+            continue;
+        }
+        for session_app_type in session_app_types_for_proxy_app_type(&row.app_type) {
+            for prefix in state_prefixes_for_session_app_type(session_app_type) {
+                if !envelope_prefixes.contains(&prefix) {
+                    envelope_prefixes.push(prefix);
+                }
+            }
+        }
+    }
+    if !envelope_prefixes.is_empty() {
+        for prefix in &envelope_prefixes {
+            ledger.load_prefix(prefix)?;
+        }
+        let mut candidate_ids = HashSet::new();
+        for (source_id, state) in ledger.loaded_states() {
+            if !envelope_prefixes
+                .iter()
+                .any(|prefix| source_id.starts_with(prefix))
+            {
+                continue;
+            }
+            for (record_id, record) in &state.records {
+                if record.matched_proxy_id.is_none()
+                    && !record.retired
+                    && record.envelope_id.is_some()
+                {
+                    candidate_ids.insert(record_id.clone());
+                }
+            }
+        }
+        if !candidate_ids.is_empty() {
+            let ids = candidate_ids.into_iter().collect::<Vec<_>>();
+            db.with_conn(|conn| {
+                let mut statement = conn
+                    .prepare_cached(
+                        "SELECT request_id, app_type, model, input_tokens, output_tokens,
+                                cache_read_tokens, cache_creation_tokens, created_at, session_id
+                         FROM proxy_request_logs
+                         WHERE request_id = ?1 AND data_source = 'session'
+                           AND COALESCE(json_extract(usage_metadata, '$.granularity'), 'request') = 'request'",
+                    )
+                    .map_err(|error| error.to_string())?;
+                for id in &ids {
+                    if let Some(row) = statement
+                        .query_row([id], map_late_proxy_row)
+                        .optional()
+                        .map_err(|error| error.to_string())?
+                    {
+                        candidates.insert(row.request_id.clone(), row);
+                    }
+                }
+                Ok(())
+            })?;
+        }
+    }
+
+    // Path B: completed proxy rows can match heuristic session rows inside the
+    // same execution window. Merge the windows per session app_type so the
+    // index scan runs once per contiguous range.
+    let mut windows_by_app_type = HashMap::<String, Vec<(i64, i64)>>::new();
+    for row in &unclaimed {
+        let completed = row.stream_outcome.as_deref() == Some("completed")
+            || (row.stream_outcome.is_none()
+                && row
+                    .status_code
+                    .is_some_and(|code| (200..300).contains(&code)));
+        if !completed {
+            continue;
+        }
+        let start = row.created_at
+            - (row.duration_ms.unwrap_or(0).max(0) + 999) / 1000
+            - PROXY_MATCH_START_GRACE_SECONDS;
+        let end = row.created_at + PROXY_MATCH_END_GRACE_SECONDS;
+        for session_app_type in session_app_types_for_proxy_app_type(&row.app_type) {
+            windows_by_app_type
+                .entry(session_app_type.to_string())
+                .or_default()
+                .push((start, end));
+        }
+    }
+    if !windows_by_app_type.is_empty() {
+        let mut grouped = windows_by_app_type.into_iter().collect::<Vec<_>>();
+        grouped.sort_by(|left, right| left.0.cmp(&right.0));
+        db.with_conn(|conn| {
+            let mut statement = conn
+                .prepare_cached(LATE_PROXY_WINDOW_LOOKUP)
+                .map_err(|error| error.to_string())?;
+            for (session_app_type, mut windows) in grouped {
+                merge_time_windows(&mut windows);
+                for &(start, end) in windows.iter() {
+                    let rows = statement
+                        .query_map(
+                            params![session_app_type.as_str(), start, end],
+                            map_late_proxy_row,
+                        )
+                        .map_err(|error| error.to_string())?;
+                    for row in rows {
+                        let row = row.map_err(|error| error.to_string())?;
+                        candidates
+                            .entry(row.request_id.clone())
+                            .or_insert(row);
+                    }
+                }
+            }
+            Ok(())
+        })?;
+    }
+    if candidates.is_empty() {
+        return Ok(0);
+    }
+
+    let mut prefixes_to_load = Vec::<String>::new();
+    for row in candidates.values() {
+        for prefix in state_prefixes_for_session_app_type(&row.app_type) {
+            if !prefixes_to_load.contains(&prefix) {
+                prefixes_to_load.push(prefix);
+            }
+        }
+    }
+    for prefix in prefixes_to_load {
+        ledger.load_prefix(&prefix)?;
+    }
+
+    let mut matched_rows = Vec::<(String, String, String)>::new();
+    {
+        let claimed_proxies = ledger.claimed_proxies();
+        let loaded_states = ledger.loaded_states();
+        let owners = loaded_states
+            .iter()
+            .flat_map(|(source_id, state)| {
+                state
+                    .records
+                    .keys()
+                    .map(move |id| (id.as_str(), source_id.as_str()))
+            })
+            .collect::<HashMap<_, _>>();
+        let mut claimed_this_round = HashSet::new();
+        db.with_conn(|conn| {
+            for row in candidates.values() {
+                let Some(source_id) = owners.get(row.request_id.as_str()).copied() else {
+                    continue;
+                };
+                let Some(source_state) = loaded_states.get(source_id) else {
+                    continue;
+                };
+                let envelope_id = source_state
+                    .records
+                    .get(&row.request_id)
+                    .and_then(|record| record.envelope_id.clone());
+                let Some(record) = late_proxy_session_record(row, envelope_id) else {
+                    continue;
+                };
+                let matched = find_matching_proxy(conn, &record, None)?;
+                let Some(proxy_id) = matched.filter(|proxy_id| {
+                    !claimed_proxies.contains_key(proxy_id)
+                        && !claimed_this_round.contains(proxy_id)
+                }) else {
+                    continue;
+                };
+                claimed_this_round.insert(proxy_id.clone());
+                matched_rows.push((row.request_id.clone(), source_id.to_string(), proxy_id));
+            }
+            Ok(())
+        })?;
+    }
+    if matched_rows.is_empty() {
+        return Ok(0);
+    }
+
+    let mut updated_states = HashMap::<String, SourceState>::new();
+    for (session_id, source_id, proxy_id) in &matched_rows {
+        let state = updated_states
+            .entry(source_id.clone())
+            .or_insert_with(|| {
+                ledger
+                    .loaded_states()
+                    .get(source_id)
+                    .cloned()
+                    .unwrap_or_default()
+            });
+        if let Some(record) = state.records.get_mut(session_id) {
+            record.matched_proxy_id = Some(proxy_id.clone());
+        }
+    }
+    db.with_conn_mut(|conn| {
+        let transaction = conn.transaction().map_err(|error| error.to_string())?;
+        for (session_id, _, _) in &matched_rows {
+            transaction
+                .execute(
+                    "DELETE FROM proxy_request_logs WHERE request_id = ?1 AND data_source = 'session'",
+                    [session_id],
+                )
+                .map_err(|error| error.to_string())?;
+        }
+        for (source_id, state) in &updated_states {
+            save_state_unchecked(&transaction, source_id, state)?;
+        }
+        transaction.commit().map_err(|error| error.to_string())
+    })?;
+    for (source_id, state) in updated_states {
+        ledger.record_committed(&source_id, state);
+    }
+    for (session_id, _, proxy_id) in &matched_rows {
+        ledger
+            .claimed_proxies_mut()
+            .insert(proxy_id.clone(), session_id.clone());
+    }
+    Ok(matched_rows.len() as u64)
+}
+
+/// Test helper: reconcile late proxy rows against an in-memory state snapshot.
+#[cfg(test)]
 fn reconcile_late_proxy_rows(
     db: &SqliteDbState,
     states: &mut HashMap<String, SourceState>,
     claimed_proxies: &mut HashMap<String, String>,
 ) -> Result<u64, String> {
-    let owners = states
-        .iter()
-        .flat_map(|(source_id, state)| {
-            state
-                .records
-                .keys()
-                .map(move |id| (id.clone(), source_id.clone()))
-        })
-        .collect::<HashMap<_, _>>();
-    let rows = db.with_conn(|conn| {
-        let mut query = conn.prepare(
-            "SELECT request_id, app_type, model, input_tokens, output_tokens, cache_read_tokens,
-                    cache_creation_tokens, created_at, session_id
-             FROM proxy_request_logs WHERE data_source = 'session'
-               AND COALESCE(json_extract(usage_metadata, '$.granularity'), 'request') = 'request'",
-        ).map_err(|error| error.to_string())?;
-        let rows = query
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, i64>(3)?.max(0) as u64,
-                    row.get::<_, i64>(4)?.max(0) as u64,
-                    row.get::<_, i64>(5)?.max(0) as u64,
-                    row.get::<_, i64>(6)?.max(0) as u64,
-                    row.get::<_, i64>(7)?,
-                    row.get::<_, Option<String>>(8)?,
-                ))
-            })
-            .map_err(|error| error.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(|error| error.to_string())
-    })?;
-    let mut changed = 0;
-    for (id, cli, model, input, output, read, creation, created_at, session_id) in rows {
-        let Some(source_id) = owners.get(&id) else {
-            continue;
-        };
-        // Plugin agent rows keep their exact dynamic app_type; built-in rows
-        // still round-trip through the enum spelling.
-        let (cli_key, app_type_override) = if cli.starts_with("agent:") {
-            (GatewayUsageTool::Agent, Some(cli))
-        } else {
-            let Ok(cli_key) =
-                serde_json::from_value::<GatewayUsageTool>(serde_json::Value::String(cli))
-            else {
-                continue;
-            };
-            (cli_key, None)
-        };
-        let record = SessionUsageRecord {
-            metadata: SessionUsageMetadata::default(),
-            request_id: id.clone(),
-            legacy_request_ids: Vec::new(),
-            cli_key,
-            app_type_override,
-            model,
-            created_at,
-            session_id: session_id.unwrap_or_default(),
-            usage: TokenUsage {
-                input_tokens: Some(input),
-                output_tokens: Some(output),
-                cache_read_tokens: Some(read),
-                cache_creation_tokens: Some(creation),
-                cache_creation_1h_tokens: None,
-                envelope_id: states
-                    .get(source_id)
-                    .and_then(|state| state.records.get(&id))
-                    .and_then(|record| record.envelope_id.clone()),
-            },
-            reported_cost_usd: None,
-            // Only used to re-find a proxy match; neither the project nor the
-            // duration enters the matcher and this row is not written back.
-            project_path: None,
-            credits: None,
-            duration_ms: None,
-            first_token_ms: None,
-            reasoning_effort: None,
-        };
-        let matched = db.with_conn(|conn| find_matching_proxy(conn, &record, None))?;
-        let Some(proxy_id) = matched.filter(|proxy_id| !claimed_proxies.contains_key(proxy_id))
-        else {
-            continue;
-        };
-        let Some(mut state) = states.get(source_id).cloned() else {
-            continue;
-        };
-        state.records.get_mut(&id).unwrap().matched_proxy_id = Some(proxy_id.clone());
-        db.with_conn_mut(|conn| {
-            let transaction = conn.transaction().map_err(|error| error.to_string())?;
-            transaction.execute("DELETE FROM proxy_request_logs WHERE request_id = ?1 AND data_source = 'session'", [&id])
-                .map_err(|error| error.to_string())?;
-            save_state(&transaction, source_id, &state)?;
-            transaction.commit().map_err(|error| error.to_string())
-        })?;
-        states.insert(source_id.clone(), state);
-        claimed_proxies.insert(proxy_id, id);
-        changed += 1;
+    let mut ledger = LazyLedger::open(db)?;
+    let updated = reconcile_late_proxy_rows_lazy(db, &mut ledger)?;
+    for (id, state) in ledger.loaded_states() {
+        states.insert(id.clone(), state.clone());
     }
-    Ok(changed)
+    *claimed_proxies = ledger.claimed_proxies().clone();
+    ledger.finish();
+    Ok(updated)
 }
 
 #[cfg(test)]

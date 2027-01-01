@@ -80,7 +80,6 @@ pub(super) struct PreparedAgentSync {
     pub app_type: String,
     pub source_id: String,
     pub parser_revision: u32,
-    pub old_state: SourceState,
     pub since_ms: Option<i64>,
 }
 
@@ -91,12 +90,11 @@ pub(super) struct PreparedAgentSync {
 /// incremental watermark.
 pub(super) fn prepare_agent_sync(
     agent: &AgentManifest,
-    states: &HashMap<String, SourceState>,
+    old_state: SourceState,
 ) -> PreparedAgentSync {
     let app_type = agent.usage_app_type();
     let source_id = format!("{app_type}:agent_usage");
     let parser_revision = agent.session_usage_parser_revision();
-    let old_state = states.get(&source_id).cloned().unwrap_or_default();
     let since_ms = if old_state.parser_revision == parser_revision
         && !old_state.pending
         && old_state.modified_nanos > 0
@@ -110,7 +108,6 @@ pub(super) fn prepare_agent_sync(
         app_type,
         source_id,
         parser_revision,
-        old_state,
         since_ms,
     }
 }
@@ -151,16 +148,30 @@ pub(super) fn sync_agent_usage(
     db: &SqliteDbState,
     plugins: Option<&PluginManagerState>,
     agents: &[AgentManifest],
-    states: &mut HashMap<String, SourceState>,
-    claimed_proxies: &mut HashMap<String, String>,
+    ledger: &mut LazyLedger,
     now: i64,
     rebuild: bool,
     result: &mut GatewaySessionUsageImportResult,
 ) {
     for agent in agents {
-        let prepared = prepare_agent_sync(agent, states);
+        let source_id = format!("{}:agent_usage", agent.usage_app_type());
+        let old_state = match load_single_state(db, &source_id) {
+            Ok(state) => state.unwrap_or_default(),
+            Err(error) => {
+                report_agent_failure(&source_id, &agent.id, &error, result);
+                continue;
+            }
+        };
+        let prepared = prepare_agent_sync(agent, old_state);
         let collection = match collect_prepared_agent(&prepared, plugins, now, rebuild) {
             Ok(collection) => collection,
+            Err(error) => {
+                report_agent_failure(&prepared.source_id, &prepared.agent.id, &error, result);
+                continue;
+            }
+        };
+        let fresh_state = match ledger.load_one(&prepared.source_id) {
+            Ok(state) => state,
             Err(error) => {
                 report_agent_failure(&prepared.source_id, &prepared.agent.id, &error, result);
                 continue;
@@ -170,8 +181,8 @@ pub(super) fn sync_agent_usage(
             db,
             &prepared,
             collection,
-            states,
-            claimed_proxies,
+            fresh_state,
+            ledger,
             now,
             result,
         );
@@ -186,8 +197,8 @@ pub(super) fn commit_prepared_agent(
     db: &SqliteDbState,
     prepared: &PreparedAgentSync,
     collection: agent_sessions::AgentUsageCollection,
-    states: &mut HashMap<String, SourceState>,
-    claimed_proxies: &mut HashMap<String, String>,
+    old_state: SourceState,
+    ledger: &mut LazyLedger,
     now: i64,
     result: &mut GatewaySessionUsageImportResult,
 ) {
@@ -196,15 +207,12 @@ pub(super) fn commit_prepared_agent(
         app_type,
         source_id,
         parser_revision,
-        old_state: prepared_old_state,
         ..
     } = prepared;
-    // Always merge onto the freshest ledger state loaded under `sync_mutex` so
-    // an earlier concurrent sync's committed records and watermark cannot be
+    // The caller loads the freshest ledger state under `sync_mutex` so an
+    // earlier concurrent sync's committed records and watermark cannot be
     // overwritten by a snapshot taken before waiting on the collection lock.
-    let old_state = states
-        .get(source_id)
-        .unwrap_or(prepared_old_state);
+    let old_state = &old_state;
     if collection.truncated {
         log::warn!(
             "Plugin agent '{}' usage collection was truncated after {} page(s); keeping the \
@@ -254,10 +262,9 @@ pub(super) fn commit_prepared_agent(
         codex_snapshots: Vec::new(),
         ..Default::default()
     };
-    match persist_records(db, source_id, next_state, records, claimed_proxies, now) {
-        Ok((state, changes)) => {
+    match persist_records(db, source_id, next_state, records, ledger, now) {
+        Ok((_state, changes)) => {
             source_failures().clear(source_id);
-            states.insert(source_id.clone(), state);
             result.merge(changes);
         }
         Err(error) => report_agent_failure(source_id, &agent.id, &error, result),

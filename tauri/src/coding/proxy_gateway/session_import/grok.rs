@@ -448,16 +448,66 @@ fn collect_host_usage_files_in(sessions_dir: &Path, files: &mut Vec<PathBuf>) {
 pub(super) fn sync_host_usage_files(
     db: &SqliteDbState,
     roots: &[PathBuf],
-    states: &mut HashMap<String, SourceState>,
-    claims: &mut HashMap<String, String>,
+    ledger: &mut super::LazyLedger,
     now: i64,
 ) -> Result<GatewaySessionUsageImportResult, String> {
     let files = host_usage_files(roots);
-    let unified_sessions = unified_covered_sessions(states);
+    let parser_revision = super::parsers::revision(GatewayUsageTool::Grok);
     let mut result = GatewaySessionUsageImportResult::default();
+    let mut pending_files = Vec::new();
     for path in files {
         result.scanned_files += 1;
-        match sync_single_host_usage_file(db, &path, states, claims, now, &unified_sessions) {
+        let metadata = match fs::metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                result.failed_files += 1;
+                log::warn!(
+                    "Skipping Grok Build 2.0 session usage {}: Failed to read metadata: {error}",
+                    path.display()
+                );
+                continue;
+            }
+        };
+        let file_modified = super::modified_nanos(&metadata);
+        let size = metadata.len();
+        let session_dir = path.parent().unwrap_or(&path);
+        let sibling_fingerprint = host_gate_siblings_fingerprint(session_dir);
+        let source_id = format!(
+            "{}:{}",
+            GatewayUsageTool::Grok.as_str(),
+            super::source_identity(GatewayUsageTool::Grok, &path)
+        );
+        let unchanged = ledger.meta(&source_id).is_some_and(|meta| {
+            meta.parser_revision == parser_revision
+                && meta.modified_nanos == file_modified
+                && meta.size == size
+                && meta.auxiliary_fingerprint.as_deref() == Some(sibling_fingerprint.as_str())
+                && !meta.pending
+        });
+        if unchanged {
+            continue;
+        }
+        pending_files.push((path, source_id, file_modified, size, sibling_fingerprint));
+    }
+    if pending_files.is_empty() {
+        return Ok(result);
+    }
+    // Only a changed host usage file needs the unified-log coverage set; load
+    // the tool's ledger states once and reuse them for every pending file.
+    ledger.load_prefix(&format!("{}:", GatewayUsageTool::Grok.as_str()))?;
+    let unified_sessions = unified_covered_sessions(ledger.loaded_states());
+    for (path, source_id, file_modified, size, sibling_fingerprint) in pending_files {
+        match sync_single_host_usage_file(
+            db,
+            &path,
+            &source_id,
+            file_modified,
+            size,
+            sibling_fingerprint,
+            ledger,
+            now,
+            &unified_sessions,
+        ) {
             Ok(changes) => result.merge(changes),
             Err(error) => {
                 result.failed_files += 1;
@@ -494,31 +544,17 @@ fn unified_covered_sessions(states: &HashMap<String, SourceState>) -> HashSet<St
 fn sync_single_host_usage_file(
     db: &SqliteDbState,
     file_path: &Path,
-    states: &mut HashMap<String, SourceState>,
-    claims: &mut HashMap<String, String>,
+    source_id: &str,
+    file_modified: u64,
+    size: u64,
+    sibling_fingerprint: String,
+    ledger: &mut super::LazyLedger,
     now: i64,
     unified_sessions: &HashSet<String>,
 ) -> Result<GatewaySessionUsageImportResult, String> {
-    let metadata = fs::metadata(file_path)
-        .map_err(|error| format!("Failed to read metadata: {error}"))?;
-    let file_modified = super::modified_nanos(&metadata);
     let session_dir = file_path.parent().unwrap_or(file_path);
-    let sibling_fingerprint = host_gate_siblings_fingerprint(session_dir);
-    let source_id = format!(
-        "{}:{}",
-        GatewayUsageTool::Grok.as_str(),
-        super::source_identity(GatewayUsageTool::Grok, file_path)
-    );
     let parser_revision = super::parsers::revision(GatewayUsageTool::Grok);
-    let old_state = states.get(&source_id).cloned().unwrap_or_default();
-    if old_state.parser_revision == parser_revision
-        && old_state.modified_nanos == file_modified
-        && old_state.size == metadata.len()
-        && old_state.auxiliary_fingerprint.as_deref() == Some(sibling_fingerprint.as_str())
-        && !old_state.pending
-    {
-        return Ok(GatewaySessionUsageImportResult::default());
-    }
+    let old_state = ledger.load_one(source_id)?;
 
     let decision = host_session_turn_gate(session_dir);
     if decision.gate == HostTurnGate::SkipAll {
@@ -529,12 +565,11 @@ fn sync_single_host_usage_file(
         let mut state = old_state;
         state.parser_revision = parser_revision;
         state.modified_nanos = file_modified;
-        state.size = metadata.len();
+        state.size = size;
         state.auxiliary_fingerprint = Some(sibling_fingerprint);
         state.pending = false;
-        let (state, changes) =
-            super::persist_records(db, &source_id, state, Vec::new(), claims, now)?;
-        states.insert(source_id, state);
+        let (_state, changes) =
+            super::persist_records(db, source_id, state, Vec::new(), ledger, now)?;
         return Ok(changes);
     }
 
@@ -552,12 +587,11 @@ fn sync_single_host_usage_file(
         let mut state = old_state;
         state.parser_revision = parser_revision;
         state.modified_nanos = file_modified;
-        state.size = metadata.len();
+        state.size = size;
         state.auxiliary_fingerprint = Some(sibling_fingerprint);
         state.pending = false;
-        let (state, changes) =
-            super::persist_records(db, &source_id, state, Vec::new(), claims, now)?;
-        states.insert(source_id, state);
+        let (_state, changes) =
+            super::persist_records(db, source_id, state, Vec::new(), ledger, now)?;
         return Ok(changes);
     }
     let reasoning_effort = host_session_reasoning_effort(session_dir);
@@ -565,7 +599,7 @@ fn sync_single_host_usage_file(
     let mut state = old_state;
     state.parser_revision = parser_revision;
     state.modified_nanos = file_modified;
-    state.size = metadata.len();
+    state.size = size;
     state.auxiliary_fingerprint = Some(sibling_fingerprint);
     state.pending = false;
 
@@ -619,11 +653,10 @@ fn sync_single_host_usage_file(
         state.pending = true;
     }
     let mut records: Vec<SessionUsageRecord> = records.into_values().collect();
-    super::adopt_known_records(&mut state, &mut records, states);
-    let (state, mut changes) =
-        super::persist_records(db, &source_id, state, records, claims, now)?;
+    super::adopt_known_records(&mut state, &mut records, ledger.loaded_states());
+    let (_state, mut changes) =
+        super::persist_records(db, source_id, state, records, ledger, now)?;
     changes.skipped_records += skipped;
-    states.insert(source_id, state);
     Ok(changes)
 }
 

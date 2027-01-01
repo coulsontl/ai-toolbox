@@ -424,22 +424,23 @@ fn preserve_known_models(
 pub(super) fn sync_databases(
     db: &super::SqliteDbState,
     roots: &[PathBuf],
-    states: &mut HashMap<String, super::SourceState>,
-    claims: &mut HashMap<String, String>,
+    ledger: &mut super::LazyLedger,
     now: i64,
 ) -> Result<super::GatewaySessionUsageImportResult, String> {
     let mut result = super::GatewaySessionUsageImportResult::default();
+    let parser_revision = super::parsers::revision(GatewayUsageTool::Antigravity);
     for (session_id, path) in databases(roots) {
         let source_id = format!("antigravity:{session_id}");
         let (stamp, size) = database_stamp_and_size(&path)?;
-        let old_state = states.get(&source_id).cloned().unwrap_or_default();
-        if old_state.parser_revision == super::parsers::revision(GatewayUsageTool::Antigravity)
-            && old_state.modified_nanos == stamp
-            && old_state.size == size
-        {
+        if ledger.meta(&source_id).is_some_and(|meta| {
+            meta.parser_revision == parser_revision
+                && meta.modified_nanos == stamp
+                && meta.size == size
+        }) {
             continue;
         }
         result.scanned_files += 1;
+        let old_state = ledger.load_one(&source_id)?;
         let mut records = Vec::new();
         for (idx, record_index, generation) in read_generations(&path) {
             let created_at = generation.created_at as i64;
@@ -471,7 +472,7 @@ pub(super) fn sync_databases(
             cost_reconciliation_fingerprint: old_state.cost_reconciliation_fingerprint.clone(),
             cost_reconciliation_sources: old_state.cost_reconciliation_sources.clone(),
             cumulative_usage: old_state.cumulative_usage.clone(),
-            parser_revision: super::parsers::revision(GatewayUsageTool::Antigravity),
+            parser_revision,
             modified_nanos: stamp,
             size,
             pending: false,
@@ -479,9 +480,8 @@ pub(super) fn sync_databases(
             codex_snapshots: Vec::new(),
             ..Default::default()
         };
-        let (state, changes) =
-            super::persist_records(db, &source_id, next_state, records, claims, now)?;
-        states.insert(source_id, state);
+        let (_state, changes) =
+            super::persist_records(db, &source_id, next_state, records, ledger, now)?;
         result.merge(changes);
     }
     Ok(result)
@@ -661,6 +661,17 @@ pub(super) fn parse(path: &Path, _fallback: i64) -> Result<ParsedSession, String
 mod tests {
     use super::*;
     use crate::coding::proxy_gateway::types::GatewayUsageToolFilter;
+
+    fn sync_databases_for_test(
+        db: &crate::db::SqliteDbState,
+        roots: &[PathBuf],
+        now: i64,
+    ) -> Result<super::super::GatewaySessionUsageImportResult, String> {
+        let mut ledger = super::super::LazyLedger::open(db)?;
+        let result = sync_databases(db, roots, &mut ledger, now);
+        ledger.finish();
+        result
+    }
 
     #[test]
     fn is_transcript_matches_only_valid_mirror_files() {
@@ -949,13 +960,9 @@ mod tests {
             )
             .unwrap();
         let db = crate::db::SqliteDbState::in_memory_for_test().unwrap();
-        let mut states = HashMap::new();
-        let mut claims = HashMap::new();
-        let result = sync_databases(
+        let result = sync_databases_for_test(
             &db,
             &[root.path().to_path_buf()],
-            &mut states,
-            &mut claims,
             1_800_000_100,
         )
         .unwrap();
@@ -978,11 +985,9 @@ mod tests {
         assert_eq!(row.output_tokens, 200);
         assert_eq!(row.upstream_model_id, "gemini-2.5-pro");
         // Rescanning an unchanged database must not import it again.
-        let second = sync_databases(
+        let second = sync_databases_for_test(
             &db,
             &[root.path().to_path_buf()],
-            &mut states,
-            &mut claims,
             1_800_000_160,
         )
         .unwrap();
@@ -1021,13 +1026,9 @@ mod tests {
             )
             .unwrap();
         let db = crate::db::SqliteDbState::in_memory_for_test().unwrap();
-        let mut states = HashMap::new();
-        let mut claims = HashMap::new();
-        let result = sync_databases(
+        let result = sync_databases_for_test(
             &db,
             &[root.path().to_path_buf()],
-            &mut states,
-            &mut claims,
             1_800_000_100,
         )
         .unwrap();
@@ -1057,13 +1058,9 @@ mod tests {
         fs::create_dir_all(&conversations).unwrap();
         rusqlite::Connection::open(conversations.join("empty.db")).unwrap();
         let db = crate::db::SqliteDbState::in_memory_for_test().unwrap();
-        let mut states = HashMap::new();
-        let mut claims = HashMap::new();
-        let result = sync_databases(
+        let result = sync_databases_for_test(
             &db,
             &[root.path().to_path_buf()],
-            &mut states,
-            &mut claims,
             1_800_000_100,
         )
         .unwrap();
@@ -1113,9 +1110,7 @@ mod tests {
 
         let roots = vec![cli.path().to_path_buf(), ide.path().to_path_buf()];
         let db = crate::db::SqliteDbState::in_memory_for_test().unwrap();
-        let mut states = HashMap::new();
-        let mut claims = HashMap::new();
-        let result = sync_databases(&db, &roots, &mut states, &mut claims, 1_800_000_100).unwrap();
+        let result = sync_databases_for_test(&db, &roots, 1_800_000_100).unwrap();
         assert_eq!(result.scanned_files, 1);
         assert_eq!(
             result.inserted_records, 2,
@@ -1172,10 +1167,8 @@ mod tests {
             )
             .unwrap();
         let db = crate::db::SqliteDbState::in_memory_for_test().unwrap();
-        let mut states = HashMap::new();
-        let mut claims = HashMap::new();
         let roots = vec![root.path().to_path_buf()];
-        let first = sync_databases(&db, &roots, &mut states, &mut claims, 1_800_000_100).unwrap();
+        let first = sync_databases_for_test(&db, &roots, 1_800_000_100).unwrap();
         assert_eq!(first.inserted_records, 1);
         let request_id = format!("SESSION:antigravity:{session}:gen:1:0");
         let model_of = || -> String {
@@ -1198,7 +1191,7 @@ mod tests {
                 [field_bytes(1, &unknown)],
             )
             .unwrap();
-        let second = sync_databases(&db, &roots, &mut states, &mut claims, 1_800_000_160).unwrap();
+        let second = sync_databases_for_test(&db, &roots, 1_800_000_160).unwrap();
         assert_eq!(second.failed_files, 0);
         assert_eq!(second.scanned_files, 1);
         assert_eq!(model_of(), "gemini-4-neon");

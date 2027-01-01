@@ -19,6 +19,9 @@ mod websocket_tests;
 #[path = "reader_tests.rs"]
 mod reader_tests;
 
+#[path = "perf_tests.rs"]
+mod perf_tests;
+
 #[path = "plugin_agent_tests.rs"]
 mod plugin_agent_tests;
 
