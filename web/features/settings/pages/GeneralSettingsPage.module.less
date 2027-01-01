@@ -264,6 +264,35 @@
   overflow-wrap: anywhere;
 }
 
+.backupTableWrap {
+  margin-bottom: 16px;
+
+  :global(.ant-table-thead > tr > th[data-resizable-col='true']::before) {
+    display: none !important;
+  }
+
+  :global(.ant-table-thead > tr > th[data-resizable-col='true']) {
+    padding-inline-end: 14px !important;
+  }
+
+  /* Bordered tables already draw a 1px vertical cell border; keep the handle
+     hairline hidden at rest so borders never double up, and show it on hover
+     or active drag. */
+  :global(
+    .ant-table-thead
+      > tr
+      > th[data-resizable-col='true']
+      > [role='separator']:not(:hover):not([data-resizing='true'])::after
+  ) {
+    opacity: 0;
+  }
+
+  :global(.ant-table-tbody > tr > td) {
+    overflow: hidden;
+    overflow-wrap: anywhere;
+  }
+}
+
 .releaseNotes {
   display: flex;
   min-width: 0;

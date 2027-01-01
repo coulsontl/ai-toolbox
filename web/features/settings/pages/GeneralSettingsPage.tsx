@@ -1,5 +1,6 @@
 import React from 'react';
 import { App, Typography, Button, Select, Space, message, Modal, Table, Input, Card, Divider, Checkbox, Tooltip } from '@/ui';
+import type { ColumnsType, ColumnType } from '@/ui';
 import {
   BookOpen,
   Bot as AgentIcon,
@@ -51,6 +52,13 @@ import { useRuntimeStore } from '@/stores/runtimeStore';
 import { AdminAccountSection, PanelSecuritySection } from '@/features/auth';
 import InlineNotice from '@/components/common/InlineNotice';
 import { AppSwitch } from '@/components/common/AppSwitch';
+import {
+  computeResizableTableScrollX,
+  ResizableTableHeaderCell,
+  useResizableColumns,
+  type ColumnWidthSpecs,
+  type ResizableTableHeaderCellProps,
+} from '@/components/common/TableColumnResize';
 import { usePluginCustomTabs } from '@/features/coding/shared/plugins/usePluginCustomTabs';
 import {
   getPluginPageTabKey,
@@ -147,6 +155,33 @@ const { Text } = Typography;
 
 export { SETTINGS_SECTIONS, isSettingsSection } from '../utils/settingsSections';
 export type { SettingsSection } from '../utils/settingsSections';
+
+type BackupTableColumnKey = 'storageType' | 'path' | 'username' | 'lastBackup';
+
+interface BackupSummaryRow {
+  key: string;
+  storageType: string;
+  path: string;
+  username: string;
+  lastBackup: string;
+}
+
+const BACKUP_COLUMN_WIDTHS_STORAGE_KEY = 'ai-toolbox:settings-backup-summary:column-widths';
+const BACKUP_TABLE_MIN_SCROLL_X = 480;
+
+const BACKUP_COLUMN_WIDTH_SPECS: ColumnWidthSpecs<BackupTableColumnKey> = {
+  storageType: { minWidth: 80 },
+  path: { minWidth: 100 },
+  username: { minWidth: 80 },
+  lastBackup: { minWidth: 96 },
+};
+
+const BACKUP_COLUMN_DEFAULT_WIDTHS: Record<BackupTableColumnKey, number> = {
+  storageType: 160,
+  path: 260,
+  username: 160,
+  lastBackup: 180,
+};
 
 const TOOL_LABEL_KEYS: Record<string, string> = {
   opencode: 'subModules.opencode',
@@ -1273,12 +1308,74 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
   };
 
   // Backup settings table data
-  const backupColumns = [
-    { title: t('settings.backupSettings.storageType'), dataIndex: 'storageType', key: 'storageType' },
-    { title: t('settings.backupSettings.backupTarget'), dataIndex: 'path', key: 'path' },
-    ...(backupType === 'webdav' ? [{ title: t('settings.webdav.username'), dataIndex: 'username', key: 'username' }] : []),
-    { title: t('settings.lastBackup'), dataIndex: 'lastBackup', key: 'lastBackup' },
+  const {
+    columnWidths: backupColumnWidths,
+    resizingKey: resizingBackupColumn,
+    startResize: startBackupColumnResize,
+    resetColumnWidth: resetBackupColumnWidth,
+  } = useResizableColumns({
+    storageKey: BACKUP_COLUMN_WIDTHS_STORAGE_KEY,
+    specs: BACKUP_COLUMN_WIDTH_SPECS,
+  });
+  const backupTableComponents = React.useMemo(
+    () => ({ header: { cell: ResizableTableHeaderCell } }),
+    [],
+  );
+
+  const backupColumnProps = (
+    columnKey: BackupTableColumnKey,
+  ): Pick<ColumnType<BackupSummaryRow>, 'width' | 'onHeaderCell'> => ({
+    width: backupColumnWidths[columnKey],
+    onHeaderCell: () => ({
+      resizable: true,
+      resizing: resizingBackupColumn === columnKey,
+      onResizeStart: (event: React.PointerEvent<HTMLSpanElement>) =>
+        startBackupColumnResize(columnKey, event, BACKUP_COLUMN_DEFAULT_WIDTHS[columnKey]),
+      onResizeReset: () => resetBackupColumnWidth(columnKey),
+    } as ResizableTableHeaderCellProps),
+  });
+
+  const backupColumns: ColumnsType<BackupSummaryRow> = [
+    {
+      title: t('settings.backupSettings.storageType'),
+      dataIndex: 'storageType',
+      key: 'storageType',
+      ...backupColumnProps('storageType'),
+    },
+    {
+      title: t('settings.backupSettings.backupTarget'),
+      dataIndex: 'path',
+      key: 'path',
+      ...backupColumnProps('path'),
+    },
+    ...(backupType === 'webdav'
+      ? [{
+          title: t('settings.webdav.username'),
+          dataIndex: 'username',
+          key: 'username',
+          ...backupColumnProps('username'),
+        }]
+      : []),
+    {
+      title: t('settings.lastBackup'),
+      dataIndex: 'lastBackup',
+      key: 'lastBackup',
+      ...backupColumnProps('lastBackup'),
+    },
   ];
+
+  const visibleBackupColumnKeys: BackupTableColumnKey[] = backupType === 'webdav'
+    ? ['storageType', 'path', 'username', 'lastBackup']
+    : ['storageType', 'path', 'lastBackup'];
+  const backupScrollX = computeResizableTableScrollX(
+    visibleBackupColumnKeys.map((key) => ({
+      key,
+      defaultWidth: BACKUP_COLUMN_DEFAULT_WIDTHS[key],
+    })),
+    backupColumnWidths,
+    BACKUP_COLUMN_WIDTH_SPECS,
+    BACKUP_TABLE_MIN_SCROLL_X,
+  );
 
   const storageTypeLabel =
     backupType === 'local'
@@ -1295,7 +1392,7 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
           ? `${repositoryConfig.owner}/${repositoryConfig.repository} (${repositoryConfig.platform})`
           : t('common.notSet');
 
-  const backupData = [
+  const backupData: BackupSummaryRow[] = [
     {
       key: '1',
       storageType: storageTypeLabel,
@@ -1955,14 +2052,18 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
           </Button>
         }
       />
-      <Table
-        columns={backupColumns}
-        dataSource={backupData}
-        pagination={false}
-        size="small"
-        bordered
-        style={{ marginBottom: 16 }}
-      />
+      <div className={styles.backupTableWrap}>
+        <Table<BackupSummaryRow>
+          columns={backupColumns}
+          dataSource={backupData}
+          pagination={false}
+          size="small"
+          bordered
+          tableLayout="fixed"
+          components={backupTableComponents}
+          scroll={{ x: backupScrollX }}
+        />
+      </div>
       <Space wrap>
         <Button
           type="primary"

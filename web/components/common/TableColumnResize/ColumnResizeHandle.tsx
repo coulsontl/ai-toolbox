@@ -37,6 +37,7 @@ export function ColumnResizeHandle({
       aria-orientation="vertical"
       aria-label={hint}
       title={hint}
+      data-resizing={active ? 'true' : undefined}
       className={handleClassName}
       onPointerDown={onResizeStart}
       onClick={(event) => event.stopPropagation()}
