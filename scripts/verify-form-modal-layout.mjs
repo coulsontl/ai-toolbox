@@ -7,17 +7,12 @@
  *   `layout="horizontal"` with `labelCol` / `wrapperCol`.
  * - Model family (`*ModelFormModal.tsx` / `*ModelModal.tsx`, plus the shared
  *   `web/components/common/ModelFormModal/index.tsx`): `layout={MODEL_FORM_LAYOUT}`
- *   (`vertical`, from `shared/modelFormLayout.ts`). That shape is what gives a
- *   JSON editor or a capability-chip row the dialog's full width; a fixed label
+ *   (`vertical`, from `shared/modelFormLayout.ts`) and
+ *   `width={MODEL_FORM_MODAL_WIDTH}` (720). That shape is what gives a JSON
+ *   editor or a capability-chip row the dialog's full width; a fixed label
  *   column squeezed every control into the same narrow right-hand strip.
- *   The shared WorkBuddy / CodeBuddy `ModelsJsonModelModal` is the documented
- *   exception: it uses a horizontal label-left / control-right form inside the
- *   standard 920px modal (user-directed 2026-12-26). The shared
- *   `components/common/ModelFormModal/index.tsx` stays vertical by default and
- *   supports an explicit `horizontal` opt-in used by the DSH model dialog
- *   (same user-directed left-label / right-control shape and standard 920px
- *   width). Both still have to pass the paired-field grid and helper-text
- *   checks below.
+ *   Every model dialog — including the shared WorkBuddy / CodeBuddy
+ *   `ModelsJsonModelModal` — follows this shape.
  *
  * ## What the check is really about
  *
@@ -44,7 +39,7 @@
  * exempt). Elsewhere in the app — single-field config modals, settings forms,
  * pricing / backup / privacy modals — any layout is fine and is NOT scanned.
  *
- * Two related conventions are guarded on the same governed files:
+ * Three related conventions are guarded on the same governed files:
  *
  * - Static `<Form.Item>` helper text uses `extra=`, never an unvalidated
  *   `help=` (antd's `help` collapses the row gap and hides `rules` errors).
@@ -53,6 +48,9 @@
  *   (or `preset="form"` on the `@/ui` `Modal`, which applies the same standard
  *   width and centered default) instead of a per-file pixel width
  *   (`ImportPluginProviderModal.tsx` is exempt).
+ * - Every model dialog passes `width={MODEL_FORM_MODAL_WIDTH}` (directly or as
+ *   the fallback of a `??` expression) instead of a hardcoded pixel width or
+ *   `STANDARD_FORM_MODAL_WIDTH`.
  */
 import { readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -121,17 +119,15 @@ const stripComments = (source) => source
 const layoutOf = (source, relativePath) => {
   const code = stripComments(source);
   const layouts = new Set();
-  // Match string literals and braced string literals only — a braced
-  // expression such as `{horizontal ? 'horizontal' : ...}` must not be read
-  // as an unconditional `horizontal` layout.
+  // Match string literals and braced string literals only, not conditional
+  // expressions that merely mention a layout name.
   for (const match of code.matchAll(
     /layout\s*=\s*(?:"(horizontal|vertical)"|'(horizontal|vertical)'|\{\s*['"](horizontal|vertical)['"]\s*\})/g,
   )) {
     layouts.add(match[1] ?? match[2] ?? match[3]);
   }
-  // A constant or conditional whose default branch is `MODEL_FORM_LAYOUT`
-  // still renders `vertical` by default (`ModelFormModal`'s explicit
-  // `horizontal` opt-in keeps the file judged by its default vertical shape).
+  // A constant or fallback expression whose default branch is
+  // `MODEL_FORM_LAYOUT` still renders `vertical` by default.
   if (/layout=\{[^}]*\bMODEL_FORM_LAYOUT\b[^}]*\}/.test(code)) {
     layouts.add('via-constant');
   }
@@ -285,17 +281,9 @@ const EXEMPT_FILES = new Map([
 /**
  * Files excluded from the per-family layout-uniformity comparison only.
  *
- * `ModelsJsonModelModal` intentionally uses a horizontal label-left /
- * control-right form (user-directed 2026-12-26: 「左侧标题右侧内容，不是让你内容分成2栏」).
- * Its fields still stay in one column and keep the paired-field / triple grids,
- * so only the family vote is skipped.
+ * Currently empty: every model dialog uses `MODEL_FORM_LAYOUT` vertical.
  */
-const FAMILY_UNIFORMITY_EXEMPT_FILES = new Map([
-  [
-    'features/coding/shared/modelsJson/ModelsJsonModelModal.tsx',
-    'WorkBuddy/CodeBuddy model dialog uses horizontal layout (label-left, control-right) by explicit user request.',
-  ],
-]);
+const FAMILY_UNIFORMITY_EXEMPT_FILES = new Map();
 
 /** Provider dialogs whose main `<Modal>` must use the shared standard width. */
 const WIDTH_GUARDED_FILE = /(?:ProviderFormModal|ProviderModal)\.tsx$/;
@@ -314,9 +302,31 @@ const WIDTH_GUARD_EXEMPT_FILES = new Map([
   ],
 ]);
 
+/**
+ * Cross-file uniformity, **within each family**.
+ *
+ * Model dialogs and provider dialogs are separate families with different field
+ * shapes: a model dialog carries JSON editors and a capability-chip row, a
+ * provider dialog is a handful of one-line inputs. They were migrated on
+ * different dates, so comparing one family against the other would report a
+ * violation that nothing can fix without migrating both in the same commit.
+ *
+ * Within a family the rule still holds — that is the ZCode bug: one model
+ * dialog vertical, five horizontal.
+ */
+const familyOf = (relative) => (
+  // Model forms first: the shared `components/common/ModelFormModal/index.tsx`
+  // ends in `index.tsx`, not `ModelFormModal.tsx`, so the suffix test alone
+  // classified it as a provider dialog.
+  /ModelFormModal/.test(relative) || /ModelModal\.tsx$/.test(relative)
+    ? 'model'
+    : 'provider'
+);
+
 const violations = [];
 const perFileLayout = new Map();
-let widthGuardedCount = 0;
+let providerWidthGuardedCount = 0;
+let modelWidthGuardedCount = 0;
 
 for (const file of files) {
   const source = await readFile(file, 'utf8');
@@ -327,6 +337,24 @@ for (const file of files) {
     continue;
   }
   const code = stripComments(source);
+  const family = familyOf(relative);
+
+  // Every model dialog takes its width from the shared model constant (720).
+  // The shared `ModelFormModal` passes it as the fallback of a `??` expression;
+  // the module-local dialogs pass it directly. A hardcoded pixel width or the
+  // provider `STANDARD_FORM_MODAL_WIDTH` breaks that family-wide baseline.
+  if (family === 'model') {
+    const usesModelWidth = /width=\{(?:[^}]*\?\?\s*)?MODEL_FORM_MODAL_WIDTH\}/.test(code);
+    if (usesModelWidth) {
+      modelWidthGuardedCount += 1;
+    } else {
+      violations.push({
+        file: relative,
+        problem: 'does not pass `width={MODEL_FORM_MODAL_WIDTH}` on its model <Modal> — use the shared model width instead of a hardcoded pixel width or `STANDARD_FORM_MODAL_WIDTH`',
+      });
+    }
+  }
+
   const layouts = layoutOf(source, relative);
 
   if (layouts.size === 0) {
@@ -415,7 +443,7 @@ for (const file of files) {
     const usesStandardWidth = /width=\{STANDARD_FORM_MODAL_WIDTH\}/.test(code);
     const usesFormPreset = /\bpreset\s*=\s*(?:"form"|'form'|\{\s*["']form["']\s*\})/.test(code);
     if (usesStandardWidth || usesFormPreset) {
-      widthGuardedCount += 1;
+      providerWidthGuardedCount += 1;
     } else {
       violations.push({
         file: relative,
@@ -424,27 +452,6 @@ for (const file of files) {
     }
   }
 }
-
-/**
- * Cross-file uniformity, **within each family**.
- *
- * Model dialogs and provider dialogs are separate families with different field
- * shapes: a model dialog carries JSON editors and a capability-chip row, a
- * provider dialog is a handful of one-line inputs. They were migrated on
- * different dates, so comparing one family against the other would report a
- * violation that nothing can fix without migrating both in the same commit.
- *
- * Within a family the rule still holds — that is the ZCode bug: one model
- * dialog vertical, five horizontal.
- */
-const familyOf = (relative) => (
-  // Model forms first: the shared `components/common/ModelFormModal/index.tsx`
-  // ends in `index.tsx`, not `ModelFormModal.tsx`, so the suffix test alone
-  // classified it as a provider dialog.
-  /ModelFormModal/.test(relative) || /ModelModal\.tsx$/.test(relative)
-    ? 'model'
-    : 'provider'
-);
 
 const layoutsByFamily = new Map();
 for (const [file, layout] of perFileLayout) {
@@ -495,8 +502,8 @@ if (violations.length > 0) {
   for (const family of familiesWithViolations) {
     if (family === 'model') {
       console.error(
-        'Fix (model dialogs): import MODEL_FORM_LAYOUT from `features/coding/shared/modelFormLayout`\n'
-          + 'and pass `layout={MODEL_FORM_LAYOUT}`. Never combine it with `labelCol` / `wrapperCol`.\n'
+        'Fix (model dialogs): import MODEL_FORM_LAYOUT and MODEL_FORM_MODAL_WIDTH from `features/coding/shared/modelFormLayout`\n'
+          + 'and pass `layout={MODEL_FORM_LAYOUT}` and `width={MODEL_FORM_MODAL_WIDTH}`. Never combine it with `labelCol` / `wrapperCol`.\n'
           + 'See docs/new-cli-onboarding-sop.md §4.0.2-A.',
       );
     } else {
@@ -513,5 +520,6 @@ if (violations.length > 0) {
 
 console.log(
   `Form modal layout check passed (${files.length} files, all `
-  + `${[...distinctLayouts].join('/')}; ${widthGuardedCount} provider modals use STANDARD_FORM_MODAL_WIDTH).`,
+  + `${[...distinctLayouts].join('/')}; ${providerWidthGuardedCount} provider modals use STANDARD_FORM_MODAL_WIDTH, `
+  + `${modelWidthGuardedCount} model modals use MODEL_FORM_MODAL_WIDTH).`,
 );

@@ -4,21 +4,19 @@ import {
   Form,
   Input,
   Select,
-  InputNumber,
   Checkbox,
   Typography,
-  Tag,
-  Divider,
 } from '@/ui';
 import { useTranslation } from 'react-i18next';
+import type { PresetModel } from '@/constants/presetModels';
+import ImeSafeAutoComplete from '@/components/common/ImeSafeAutoComplete';
 import {
-  PRESET_MODELS,
-  getPresetModelsVersion,
-  subscribePresetModels,
-  type PresetModel,
-} from '@/constants/presetModels';
+  ModelPresetDropdown,
+  ModelPresetTrigger,
+  useModelPresetGroups,
+} from '@/components/common/ModelPresetPicker';
 import type { GrokApiFormat } from '@/types/grok';
-import ModelPresetSearchPanel from '@/components/common/ModelPresetSearchPanel';
+import { CONTEXT_LIMIT_PRESETS } from '@/features/coding/shared/modelLimitPresets';
 import {
   extractReasoningEffortsFromPresetVariants,
   getGrokPrimaryPresetNpmTypes,
@@ -31,11 +29,25 @@ import {
   MODEL_FORM_CHECKBOX_STYLES,
   MODEL_FORM_EXTRA_STYLE,
   MODEL_FORM_LAYOUT,
+  MODEL_FORM_MODAL_WIDTH,
   MODEL_FORM_PAIR_STYLE,
 } from '@/features/coding/shared/modelFormLayout';
 import modelFormStyles from '../../shared/modelFormLayout.module.less';
 
 const { Text } = Typography;
+
+/** Limit inputs are stored as positive integers; empty or non-numeric text clears the field. */
+const parsePositiveInteger = (value: string | number | undefined): number | undefined => {
+  if (typeof value === 'number') {
+    return Number.isInteger(value) && value > 0 ? value : undefined;
+  }
+  const text = (value ?? '').trim();
+  if (!/^\d+$/.test(text)) {
+    return undefined;
+  }
+  const parsed = Number.parseInt(text, 10);
+  return parsed > 0 ? parsed : undefined;
+};
 
 interface GrokModelFormModalProps {
   open: boolean;
@@ -71,51 +83,11 @@ const GrokModelFormModal: React.FC<GrokModelFormModalProps> = ({
   const [submitting, setSubmitting] = React.useState(false);
   const [presetsExpanded, setPresetsExpanded] = React.useState(false);
   const reasoningEfforts = Form.useWatch('reasoningEfforts', form) as string[] | undefined;
-  const presetModelsVersion = React.useSyncExternalStore(
-    subscribePresetModels,
-    getPresetModelsVersion,
-    getPresetModelsVersion,
+  const primaryNpmTypes = React.useMemo(
+    () => getGrokPrimaryPresetNpmTypes(apiFormat),
+    [apiFormat],
   );
-
-  // Primary strip: xAI + current channel protocol family. Rest go to "other".
-  const { primaryPresets, otherPresets, allPresets, primaryNpmTypes } = React.useMemo(() => {
-    const primaryNpmTypes = getGrokPrimaryPresetNpmTypes(apiFormat);
-    const primaryNpmSet = new Set(primaryNpmTypes);
-    const primary: PresetModel[] = [];
-    const other: PresetModel[] = [];
-    const seen = new Set<string>();
-
-    const pushUnique = (target: PresetModel[], preset: PresetModel) => {
-      const id = preset.id?.trim();
-      if (!id || seen.has(id)) {
-        return;
-      }
-      seen.add(id);
-      target.push(preset);
-    };
-
-    // Keep declared primary group order (xAI first, then protocol-matched SDKs).
-    primaryNpmTypes.forEach((npmType) => {
-      (PRESET_MODELS[npmType] || []).forEach((preset) => {
-        pushUnique(primary, preset);
-      });
-    });
-    Object.entries(PRESET_MODELS).forEach(([npmType, models]) => {
-      if (primaryNpmSet.has(npmType)) {
-        return;
-      }
-      models.forEach((preset) => {
-        pushUnique(other, preset);
-      });
-    });
-
-    return {
-      primaryPresets: primary,
-      otherPresets: other,
-      allPresets: [...primary, ...other],
-      primaryNpmTypes,
-    };
-  }, [apiFormat, presetModelsVersion]);
+  const presetGroups = useModelPresetGroups(primaryNpmTypes);
 
   React.useEffect(() => {
     if (!open) {
@@ -209,7 +181,9 @@ const GrokModelFormModal: React.FC<GrokModelFormModalProps> = ({
       onOk={() => void handleOk()}
       confirmLoading={submitting}
       destroyOnHidden
-      width={640}
+      width={MODEL_FORM_MODAL_WIDTH}
+      okText={t('common.save')}
+      cancelText={t('common.cancel')}
     >
       <Form
         form={form}
@@ -262,77 +236,55 @@ const GrokModelFormModal: React.FC<GrokModelFormModalProps> = ({
             <Form.Item name="key" hidden>
               <Input />
             </Form.Item>
-            {allPresets.length > 0 && (
-              <a
-                style={{
-                  flexShrink: 0,
-                  fontSize: 12,
-                  fontWeight: 500,
-                  color: 'var(--ant-color-text-secondary)',
-                  cursor: 'pointer',
-                  userSelect: 'none',
-                  whiteSpace: 'nowrap',
-                }}
-                onClick={() => setPresetsExpanded((prev) => !prev)}
-              >
-                {t('grok.model.selectPreset')}
-                {presetsExpanded ? ' ▴' : ' ▾'}
-              </a>
-            )}
+            <ModelPresetTrigger
+              expanded={presetsExpanded}
+              onToggle={() => setPresetsExpanded((prev) => !prev)}
+              visible={presetGroups.hasAny}
+              label={t('grok.model.selectPreset')}
+            />
           </div>
           <Text type="secondary" style={{ fontSize: 12 }}>
             {t('grok.model.upstreamIdSameAsKeyHint')}
           </Text>
         </Form.Item>
 
-        {presetsExpanded && allPresets.length > 0 && (
-          <Form.Item style={{ marginTop: -8 }}>
-            <ModelPresetSearchPanel
-              preferredNpm={primaryNpmTypes[0]}
-              onSelect={applyPreset}
-            >
-              {/* Primary: xAI + current channel API family. Other SDKs stay secondary. */}
-              {primaryPresets.length > 0 && (
-                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, maxHeight: 220, overflowY: 'auto' }}>
-                  {primaryPresets.map((preset) => (
-                    <Tag
-                      key={`primary-${preset.id}`}
-                      style={{ cursor: 'pointer' }}
-                      onClick={() => applyPreset(preset)}
-                    >
-                      {preset.name}
-                    </Tag>
-                  ))}
-                </div>
-              )}
-              {otherPresets.length > 0 && (
-                <>
-                  <Divider style={{ margin: '12px 0', fontSize: 12 }}>
-                    {t('grok.model.otherPresets')}
-                  </Divider>
-                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, maxHeight: 220, overflowY: 'auto' }}>
-                    {otherPresets.map((preset) => (
-                      <Tag
-                        key={`other-${preset.id}-${preset.name}`}
-                        style={{ cursor: 'pointer' }}
-                        onClick={() => applyPreset(preset)}
-                      >
-                        {preset.name}
-                      </Tag>
-                    ))}
-                  </div>
-                </>
-              )}
-            </ModelPresetSearchPanel>
-          </Form.Item>
-        )}
+        <ModelPresetDropdown
+          expanded={presetsExpanded}
+          primaryPresets={presetGroups.primaryPresets}
+          otherPresets={presetGroups.otherPresets}
+          preferredNpm={presetGroups.preferredNpm}
+          onSelect={applyPreset}
+          otherPresetsLabel={t('grok.model.otherPresets')}
+        />
 
         <Form.Item name="displayName" label={t('grok.model.displayName')}>
           <Input placeholder={t('grok.model.displayNamePlaceholder')} />
         </Form.Item>
 
-        <Form.Item name="contextWindow" label={t('grok.model.contextWindow')}>
-          <InputNumber min={1} style={{ width: '100%' }} placeholder="256000" />
+        <Form.Item
+          name="contextWindow"
+          label={t('grok.model.contextWindow')}
+          getValueFromEvent={parsePositiveInteger}
+          rules={[
+            {
+              validator: (_: unknown, value: unknown) => {
+                if (value && !/^\d+$/.test(String(value))) {
+                  return Promise.reject(new Error(t('settings.model.invalidNumber')));
+                }
+                return Promise.resolve();
+              },
+            },
+          ]}
+        >
+          <ImeSafeAutoComplete
+            options={CONTEXT_LIMIT_PRESETS}
+            placeholder="256000"
+            style={{ width: '100%' }}
+            filterOption={(inputValue, option) =>
+              (option?.label.toLowerCase().includes(inputValue.toLowerCase())
+                || option?.value.includes(inputValue)) ?? false
+            }
+          />
         </Form.Item>
 
         {/* The supported efforts and the default one are the same setting read

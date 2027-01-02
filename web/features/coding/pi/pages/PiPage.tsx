@@ -2248,7 +2248,6 @@ const PiPage: React.FC = () => {
 
         <ModelFormModal
           open={!!piModelModal}
-          width={700}
           isEdit={!!piModelModal?.modelId}
           initialValues={piModelModal ? {
             id: piModelModal.modelId ?? getStringField(piModelModal.model ?? {}, 'id'),

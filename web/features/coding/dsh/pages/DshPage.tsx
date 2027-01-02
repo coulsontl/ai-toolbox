@@ -32,7 +32,6 @@ import DshConfigPreviewModal from '@/components/common/DshConfigPreviewModal';
 import type {
   ProviderConnectivityStatusItem,
 } from '@/components/common/ProviderCard/types';
-import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';
 import ModelFormModal from '@/components/common/ModelFormModal';
 import type { ModelFormValues } from '@/components/common/ModelFormModal';
 import FetchModelsModal from '@/components/common/FetchModelsModal';
@@ -2354,8 +2353,6 @@ const DshPage: React.FC = () => {
 
         <ModelFormModal
           open={!!dshModelModal}
-          width={STANDARD_FORM_MODAL_WIDTH}
-          horizontal
           isEdit={!!dshModelModal?.modelId}
           initialValues={dshModelModal ? {
             id: dshModelModal.modelId ?? getStringField(dshModelModal.model ?? {}, 'id'),

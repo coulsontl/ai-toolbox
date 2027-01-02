@@ -1,14 +1,15 @@
 import React from 'react';
-import { Modal, Form, Input, InputNumber, Select, Tag, Divider, Typography } from '@/ui';
+import { Modal, Form, Input, Select, Typography } from '@/ui';
 import { useTranslation } from 'react-i18next';
+import type { PresetModel } from '@/constants/presetModels';
+import ImeSafeAutoComplete from '@/components/common/ImeSafeAutoComplete';
 import {
-  PRESET_MODELS,
-  getPresetModelsVersion,
-  subscribePresetModels,
-  type PresetModel,
-} from '@/constants/presetModels';
+  ModelPresetDropdown,
+  ModelPresetTrigger,
+  useModelPresetGroups,
+} from '@/components/common/ModelPresetPicker';
 import type { CodexCatalogModel } from '@/types/codex';
-import ModelPresetSearchPanel from '@/components/common/ModelPresetSearchPanel';
+import { CONTEXT_LIMIT_PRESETS } from '@/features/coding/shared/modelLimitPresets';
 import {
   CODEX_REASONING_LEVELS,
   CODEX_SUPPORTED_MODALITIES,
@@ -22,11 +23,25 @@ import { CODEX_SERVICE_TIER_OPTIONS } from './ServiceTiersEditor';
 import {
   MODEL_FORM_EXTRA_STYLE,
   MODEL_FORM_LAYOUT,
+  MODEL_FORM_MODAL_WIDTH,
   MODEL_FORM_PAIR_STYLE,
 } from '@/features/coding/shared/modelFormLayout';
 import modelFormStyles from '../../shared/modelFormLayout.module.less';
 
 const { Text } = Typography;
+
+/** Limit inputs are stored as positive integers; empty or non-numeric text clears the field. */
+const parsePositiveInteger = (value: string | number | undefined): number | undefined => {
+  if (typeof value === 'number') {
+    return Number.isInteger(value) && value > 0 ? value : undefined;
+  }
+  const text = (value ?? '').trim();
+  if (!/^\d+$/.test(text)) {
+    return undefined;
+  }
+  const parsed = Number.parseInt(text, 10);
+  return parsed > 0 ? parsed : undefined;
+};
 
 /** Modalities Codex understands; anything else is dropped at catalog generation. */
 const CODEX_MODALITY_OPTIONS = CODEX_SUPPORTED_MODALITIES.map((value) => ({
@@ -67,30 +82,7 @@ const CodexModelFormModal: React.FC<CodexModelFormModalProps> = ({
   const [submitting, setSubmitting] = React.useState(false);
   const [presetsExpanded, setPresetsExpanded] = React.useState(false);
   const reasoningLevels = Form.useWatch('reasoningLevels', form) as string[] | undefined;
-  const presetModelsVersion = React.useSyncExternalStore(
-    subscribePresetModels,
-    getPresetModelsVersion,
-    getPresetModelsVersion,
-  );
-
-  const presetModels = React.useMemo(
-    () => (presetNpmType ? PRESET_MODELS[presetNpmType] ?? [] : []),
-    [presetNpmType, presetModelsVersion],
-  );
-  const otherPresetModels = React.useMemo(() => {
-    const seenIds = new Set<string>();
-    return Object.entries(PRESET_MODELS)
-      .filter(([npmType]) => npmType !== presetNpmType)
-      .flatMap(([, models]) => models)
-      .filter((preset) => {
-        const id = preset.id?.trim();
-        if (!id || seenIds.has(id)) {
-          return false;
-        }
-        seenIds.add(id);
-        return true;
-      });
-  }, [presetNpmType, presetModelsVersion]);
+  const presetGroups = useModelPresetGroups(presetNpmType);
 
   React.useEffect(() => {
     if (!open) {
@@ -198,7 +190,7 @@ const CodexModelFormModal: React.FC<CodexModelFormModalProps> = ({
       onOk={() => void handleOk()}
       confirmLoading={submitting}
       destroyOnHidden
-      width={640}
+      width={MODEL_FORM_MODAL_WIDTH}
       okText={t('common.save')}
       cancelText={t('common.cancel')}
     >
@@ -226,61 +218,23 @@ const CodexModelFormModal: React.FC<CodexModelFormModalProps> = ({
                 onBlur={(event) => handleUpstreamModelBlur(event.target.value)}
               />
             </Form.Item>
-            {presetModels.length > 0 && (
-              <a
-                style={{
-                  flexShrink: 0,
-                  fontSize: 12,
-                  fontWeight: 500,
-                  color: 'var(--ant-color-text-secondary)',
-                  cursor: 'pointer',
-                  userSelect: 'none',
-                  whiteSpace: 'nowrap',
-                }}
-                onClick={() => setPresetsExpanded((prev) => !prev)}
-              >
-                {t('codex.model.selectPreset')}
-                {presetsExpanded ? ' ▴' : ' ▾'}
-              </a>
-            )}
+            <ModelPresetTrigger
+              expanded={presetsExpanded}
+              onToggle={() => setPresetsExpanded((prev) => !prev)}
+              visible={presetGroups.hasAny}
+              label={t('codex.model.selectPreset')}
+            />
           </div>
         </Form.Item>
 
-        {presetsExpanded && presetModels.length > 0 && (
-          <Form.Item style={{ marginTop: -8 }}>
-            <ModelPresetSearchPanel preferredNpm={presetNpmType} onSelect={applyPreset}>
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, maxHeight: 220, overflowY: 'auto' }}>
-                {presetModels.map((preset) => (
-                  <Tag
-                    key={`primary-${preset.id}`}
-                    style={{ cursor: 'pointer' }}
-                    onClick={() => applyPreset(preset)}
-                  >
-                    {preset.name}
-                  </Tag>
-                ))}
-              </div>
-              {otherPresetModels.length > 0 && (
-                <>
-                  <Divider style={{ margin: '12px 0', fontSize: 12 }}>
-                    {t('codex.model.otherPresets')}
-                  </Divider>
-                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, maxHeight: 220, overflowY: 'auto' }}>
-                    {otherPresetModels.map((preset) => (
-                      <Tag
-                        key={`other-${preset.id}`}
-                        style={{ cursor: 'pointer' }}
-                        onClick={() => applyPreset(preset)}
-                      >
-                        {preset.name}
-                      </Tag>
-                    ))}
-                  </div>
-                </>
-              )}
-            </ModelPresetSearchPanel>
-          </Form.Item>
-        )}
+        <ModelPresetDropdown
+          expanded={presetsExpanded}
+          primaryPresets={presetGroups.primaryPresets}
+          otherPresets={presetGroups.otherPresets}
+          preferredNpm={presetGroups.preferredNpm}
+          onSelect={applyPreset}
+          otherPresetsLabel={t('codex.model.otherPresets')}
+        />
 
         <Form.Item name="displayName" label={t('codex.model.displayName')}>
           <Input placeholder={t('codex.model.displayNamePlaceholder')} />
@@ -290,11 +244,29 @@ const CodexModelFormModal: React.FC<CodexModelFormModalProps> = ({
             how fast it answers — so they share a row (user-directed,
             2026-11-01: 「上下文窗口 和 速度等级 放到一行吧」). */}
         <div style={MODEL_FORM_PAIR_STYLE}>
-          <Form.Item name="contextWindow" label={t('codex.model.contextWindow')}>
-            <InputNumber
-              min={1}
-              style={{ width: '100%' }}
+          <Form.Item
+            name="contextWindow"
+            label={t('codex.model.contextWindow')}
+            getValueFromEvent={parsePositiveInteger}
+            rules={[
+              {
+                validator: (_: unknown, value: unknown) => {
+                  if (value && !/^\d+$/.test(String(value))) {
+                    return Promise.reject(new Error(t('settings.model.invalidNumber')));
+                  }
+                  return Promise.resolve();
+                },
+              },
+            ]}
+          >
+            <ImeSafeAutoComplete
+              options={CONTEXT_LIMIT_PRESETS}
               placeholder={t('codex.model.contextWindowPlaceholder')}
+              style={{ width: '100%' }}
+              filterOption={(inputValue, option) =>
+                (option?.label.toLowerCase().includes(inputValue.toLowerCase())
+                  || option?.value.includes(inputValue)) ?? false
+              }
             />
           </Form.Item>
 

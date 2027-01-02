@@ -793,7 +793,6 @@ const OmoNativeProvidersSection: React.FC<OmoNativeProvidersSectionProps> = ({
 
       <ModelFormModal
         open={!!modelModal}
-        width={700}
         isEdit={!!modelModal?.modelId}
         initialValues={
           modelModal?.prefill ??

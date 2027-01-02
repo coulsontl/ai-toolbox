@@ -1,31 +1,32 @@
 import React from 'react';
 import {
   Checkbox,
-  Divider,
   Form,
   Input,
-  InputNumber,
   Modal,
   Radio,
   Select,
   Space,
-  Tag,
   Typography,
 } from '@/ui';
 import { labelWithHelp } from '@/components/common/FieldHelp';
-import ModelPresetSearchPanel from '@/components/common/ModelPresetSearchPanel';
-import { useTranslation } from 'react-i18next';
+import ImeSafeAutoComplete from '@/components/common/ImeSafeAutoComplete';
 import {
-  PRESET_MODELS,
-  getPresetModelsVersion,
-  subscribePresetModels,
-  type PresetModel,
-} from '@/constants/presetModels';
+  ModelPresetDropdown,
+  ModelPresetTrigger,
+  useModelPresetGroups,
+} from '@/components/common/ModelPresetPicker';
+import { useTranslation } from 'react-i18next';
+import type { PresetModel } from '@/constants/presetModels';
 import type {
   ZcodeModelOptionSpecs,
   ZcodeModelProperties,
   ZcodeModelRow,
 } from '@/types/zcode';
+import {
+  CONTEXT_LIMIT_PRESETS,
+  OUTPUT_LIMIT_PRESETS,
+} from '@/features/coding/shared/modelLimitPresets';
 import {
   ZCODE_MODALITY_FIELDS,
   buildInputFormat,
@@ -41,11 +42,25 @@ import {
   MODEL_FORM_CHECKBOX_STYLES,
   MODEL_FORM_EXTRA_STYLE,
   MODEL_FORM_LAYOUT,
+  MODEL_FORM_MODAL_WIDTH,
   MODEL_FORM_PAIR_STYLE,
 } from '@/features/coding/shared/modelFormLayout';
 import modelFormStyles from '../../shared/modelFormLayout.module.less';
 
 const { Text } = Typography;
+
+/** Limit inputs are stored as positive integers; empty or non-numeric text clears the field. */
+const parsePositiveInteger = (value: string | number | undefined): number | undefined => {
+  if (typeof value === 'number') {
+    return Number.isInteger(value) && value > 0 ? value : undefined;
+  }
+  const text = (value ?? '').trim();
+  if (!/^\d+$/.test(text)) {
+    return undefined;
+  }
+  const parsed = Number.parseInt(text, 10);
+  return parsed > 0 ? parsed : undefined;
+};
 
 /**
  * ZCode's own reasoning levels, ordered low to high — the same list its desktop
@@ -180,41 +195,9 @@ const ZcodeModelFormModal: React.FC<ZcodeModelFormModalProps> = ({
   const ruleKind = Form.useWatch('ruleKind', form) as 'smart' | 'manual' | undefined;
   const reasoningLevels = Form.useWatch('reasoningLevels', form) as string[] | undefined;
   const isManual = ruleKind === 'manual';
-  const presetModelsVersion = React.useSyncExternalStore(
-    subscribePresetModels,
-    getPresetModelsVersion,
-    getPresetModelsVersion,
-  );
-
   // Protocol-matched presets first; the rest stay reachable below the divider.
-  const { primaryPresets, otherPresets, primaryNpmTypes } = React.useMemo(() => {
-    const primaryNpmTypes = preferredPresetNpmTypes(apiType);
-    const primaryNpmSet = new Set(primaryNpmTypes);
-    const primary: PresetModel[] = [];
-    const other: PresetModel[] = [];
-    const seen = new Set<string>();
-
-    const pushUnique = (target: PresetModel[], preset: PresetModel) => {
-      const id = preset.id?.trim();
-      if (!id || seen.has(id)) {
-        return;
-      }
-      seen.add(id);
-      target.push(preset);
-    };
-
-    primaryNpmTypes.forEach((npmType) => {
-      (PRESET_MODELS[npmType] || []).forEach((preset) => pushUnique(primary, preset));
-    });
-    Object.entries(PRESET_MODELS).forEach(([npmType, models]) => {
-      if (primaryNpmSet.has(npmType)) {
-        return;
-      }
-      models.forEach((preset) => pushUnique(other, preset));
-    });
-
-    return { primaryPresets: primary, otherPresets: other, primaryNpmTypes };
-  }, [apiType, presetModelsVersion]);
+  const primaryNpmTypes = React.useMemo(() => preferredPresetNpmTypes(apiType), [apiType]);
+  const presetGroups = useModelPresetGroups(primaryNpmTypes);
 
   const modalityOptions = React.useMemo(() => {
     // The manual schema accepts fewer modalities than the smart one; the field
@@ -245,6 +228,7 @@ const ZcodeModelFormModal: React.FC<ZcodeModelFormModalProps> = ({
       inputModalities: presetInputModalities(preset, isManual ? 'manual' : 'smart'),
       ...(preset.tool_call === undefined ? {} : { supportsToolCall: preset.tool_call }),
     });
+    setPresetsExpanded(false);
   };
 
   React.useEffect(() => {
@@ -302,7 +286,7 @@ const ZcodeModelFormModal: React.FC<ZcodeModelFormModalProps> = ({
       onOk={() => void handleOk()}
       confirmLoading={submitting}
       destroyOnHidden
-      width={680}
+      width={MODEL_FORM_MODAL_WIDTH}
       okText={t('common.save')}
       cancelText={t('common.cancel')}
     >
@@ -317,68 +301,23 @@ const ZcodeModelFormModal: React.FC<ZcodeModelFormModalProps> = ({
             >
               <Input placeholder="deepseek-chat" disabled={isEdit} style={{ flex: 1 }} />
             </Form.Item>
-            {primaryPresets.length + otherPresets.length > 0 && (
-              <a
-                style={{
-                  flexShrink: 0,
-                  fontSize: 12,
-                  fontWeight: 500,
-                  color: 'var(--ant-color-text-secondary)',
-                  cursor: 'pointer',
-                  userSelect: 'none',
-                  whiteSpace: 'nowrap',
-                }}
-                onClick={() => setPresetsExpanded(!presetsExpanded)}
-              >
-                {t('common.model.selectPreset')}
-                {presetsExpanded ? ' ▴' : ' ▾'}
-              </a>
-            )}
+            <ModelPresetTrigger
+              expanded={presetsExpanded}
+              onToggle={() => setPresetsExpanded(!presetsExpanded)}
+              visible={presetGroups.hasAny}
+              label={t('common.model.selectPreset')}
+            />
           </div>
         </Form.Item>
 
-        {presetsExpanded && (
-          <Form.Item style={{ marginTop: -8 }}>
-            <ModelPresetSearchPanel
-              preferredNpm={primaryNpmTypes[0]}
-              onSelect={handlePresetSelect}
-            >
-              <div style={{ maxHeight: 200, overflowY: 'auto', paddingRight: 4 }}>
-                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-                  {primaryPresets.map((preset) => (
-                    <Tag
-                      key={preset.id}
-                      style={{ cursor: 'pointer', transition: 'all 0.2s' }}
-                      onClick={() => handlePresetSelect(preset)}
-                    >
-                      {preset.name}
-                    </Tag>
-                  ))}
-                </div>
-                {otherPresets.length > 0 && (
-                  <>
-                    <Divider
-                      style={{ margin: '12px 0', fontSize: 12, color: 'var(--color-text-tertiary)' }}
-                    >
-                      {t('common.model.otherPresets')}
-                    </Divider>
-                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-                      {otherPresets.map((preset) => (
-                        <Tag
-                          key={preset.id}
-                          style={{ cursor: 'pointer', transition: 'all 0.2s' }}
-                          onClick={() => handlePresetSelect(preset)}
-                        >
-                          {preset.name}
-                        </Tag>
-                      ))}
-                    </div>
-                  </>
-                )}
-              </div>
-            </ModelPresetSearchPanel>
-          </Form.Item>
-        )}
+        <ModelPresetDropdown
+          expanded={presetsExpanded}
+          primaryPresets={presetGroups.primaryPresets}
+          otherPresets={presetGroups.otherPresets}
+          preferredNpm={presetGroups.preferredNpm}
+          onSelect={handlePresetSelect}
+          otherPresetsLabel={t('common.model.otherPresets')}
+        />
 
         <Form.Item name="displayName" label={t('zcode.model.displayName')}>
           <Input placeholder={t('zcode.model.displayNamePlaceholder')} />
@@ -408,11 +347,16 @@ const ZcodeModelFormModal: React.FC<ZcodeModelFormModalProps> = ({
             name="contextWindow"
             label={labelWithHelp(t('zcode.model.contextWindow'), t('zcode.model.help.contextWindow'))}
             rules={manualRequiredRule}
+            getValueFromEvent={parsePositiveInteger}
           >
-            <InputNumber
-              min={1}
+            <ImeSafeAutoComplete
+              options={CONTEXT_LIMIT_PRESETS}
               style={{ width: '100%' }}
               placeholder={t('zcode.model.contextWindowPlaceholder')}
+              filterOption={(inputValue, option) =>
+                (option?.label.toLowerCase().includes(inputValue.toLowerCase())
+                  || option?.value.includes(inputValue)) ?? false
+              }
             />
           </Form.Item>
 
@@ -420,11 +364,16 @@ const ZcodeModelFormModal: React.FC<ZcodeModelFormModalProps> = ({
             name="maxOutputTokensMax"
             label={labelWithHelp(t('zcode.model.maxOutputTokens'), t('zcode.model.help.maxOutputTokens'))}
             rules={manualRequiredRule}
+            getValueFromEvent={parsePositiveInteger}
           >
-            <InputNumber
-              min={1}
+            <ImeSafeAutoComplete
+              options={OUTPUT_LIMIT_PRESETS}
               style={{ width: '100%' }}
               placeholder={t('zcode.model.maxOutputTokensPlaceholder')}
+              filterOption={(inputValue, option) =>
+                (option?.label.toLowerCase().includes(inputValue.toLowerCase())
+                  || option?.value.includes(inputValue)) ?? false
+              }
             />
           </Form.Item>
         </div>

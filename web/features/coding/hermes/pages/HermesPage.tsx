@@ -1808,7 +1808,6 @@ const HermesPage: React.FC = () => {
 
         <ModelFormModal
           open={!!modelModal}
-          width={560}
           isEdit={!!modelModal?.modelId}
           initialValues={modelModalInitialValues}
           existingIds={modelModal?.modelId ? [] : modelModalExistingIds}

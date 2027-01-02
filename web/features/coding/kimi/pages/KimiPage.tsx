@@ -1276,6 +1276,9 @@ const KimiPage: React.FC = () => {
           isEdit={Boolean(modelModalRowKey)}
           initialValues={modelModalInitialValues}
           providerKey={parseKimiSettingsConfig(modelModalProvider.settingsConfig).providerKey}
+          apiFormat={typeof modelModalProvider.meta?.apiFormat === 'string'
+            ? modelModalProvider.meta.apiFormat
+            : undefined}
           existingKeys={parseKimiSettingsConfig(modelModalProvider.settingsConfig)
             .catalogModels.map((model) => model.key)
             // The edited row's own key is not a collision.

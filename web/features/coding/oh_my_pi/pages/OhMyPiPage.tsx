@@ -2288,7 +2288,6 @@ const OhMyPiPage: React.FC = () => {
 
         <ModelFormModal
           open={!!ompModelModal}
-          width={700}
           isEdit={!!ompModelModal?.modelId}
           initialValues={ompModelModal ? {
             id: ompModelModal.modelId ?? getStringField(ompModelModal.model ?? {}, 'id'),

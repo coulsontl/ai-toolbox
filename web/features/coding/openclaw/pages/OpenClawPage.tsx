@@ -85,10 +85,11 @@ import type {
   OpenClawToolsConfig,
   ReadOpenClawConfigResult,
 } from '@/types/openclaw';
-import { buildPiModelCostFromFormValues, normalizePiModelCost } from '@/utils/piModelCost';
+import { buildPiModelCostFromFormValues, normalizePiModelCost, readPiModelCostFormValues } from '@/utils/piModelCost';
 import type { OpenCodeProvider } from '@/types/opencode';
 
 import JsonEditor from '@/components/common/JsonEditor';
+import ModelFormModal, { type ModelFormValues } from '@/components/common/ModelFormModal';
 import FileConfigPreviewModal from '@/components/common/FileConfigPreviewModal';
 import FetchModelsModal from '@/components/common/FetchModelsModal';
 import type { FetchModelsApplyResult } from '@/components/common/FetchModelsModal/types';
@@ -99,9 +100,6 @@ import OpenClawProviderCard from '../components/OpenClawProviderCard';
 import OpenClawProviderFormModal, {
   type ProviderFormValues,
 } from '../components/OpenClawProviderFormModal';
-import OpenClawModelFormModal, {
-  type ModelFormValues,
-} from '../components/OpenClawModelFormModal';
 import ImportFromOpenCodeModal, {
   type ImportedProvider,
 } from '../components/ImportFromOpenCodeModal';
@@ -156,6 +154,22 @@ import { extractOpenClawProviderFromCcSwitch } from '../utils/importMapping';
 import styles from './OpenClawPage.module.less';
 
 const { Text } = Typography;
+
+/** Known model fields handled by dedicated form controls; everything else is preserved as extra params. */
+const KNOWN_MODEL_FIELDS = new Set([
+  'id', 'name', 'alias', 'contextWindow', 'maxTokens', 'reasoning', 'input', 'cost',
+]);
+
+/** Extract unknown top-level fields from an OpenClaw model for the extra-params editor. */
+const extractOpenClawExtraFields = (model: OpenClawModel): Record<string, unknown> | undefined => {
+  const extra: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(model)) {
+    if (!KNOWN_MODEL_FIELDS.has(key) && value !== undefined) {
+      extra[key] = value;
+    }
+  }
+  return Object.keys(extra).length > 0 ? extra : undefined;
+};
 
 const buildOpenClawFavoriteProviderConfig = (
   providerId: string,
@@ -943,6 +957,33 @@ const OpenClawPage: React.FC = () => {
     setModelModalOpen(true);
   };
 
+  const modelTargetProviderConfig = config?.models?.providers?.[modelTargetProvider];
+
+  // Shared `ModelFormModal` re-seeds the form whenever `initialValues` changes,
+  // so keep the object stable for as long as the dialog targets the same model.
+  const modelModalInitialValues = React.useMemo<Partial<ModelFormValues> | undefined>(() => {
+    if (!editingModel) return undefined;
+    return {
+      id: modelCopyMode ? `${editingModel.id}_copy` : editingModel.id,
+      name: modelCopyMode
+        ? `${editingModel.name || editingModel.id} copy`
+        : (editingModel.name || ''),
+      contextLimit: editingModel.contextWindow,
+      outputLimit: editingModel.maxTokens,
+      reasoning: editingModel.reasoning || false,
+      ...readPiModelCostFormValues(editingModel.cost),
+      extraParams: extractOpenClawExtraFields(editingModel),
+    };
+  }, [editingModel, modelCopyMode]);
+
+  // Editing keeps the id fixed; adding/copying checks against every model id.
+  const modelModalExistingIds = React.useMemo(
+    () => (editingModel && !modelCopyMode
+      ? []
+      : (modelTargetProviderConfig?.models ?? []).map((model) => model.id)),
+    [editingModel, modelCopyMode, modelTargetProviderConfig],
+  );
+
   const handleDeleteModel = async (providerId: string, modelId: string) => {
     if (!config?.models?.providers?.[providerId]) return;
     try {
@@ -1074,8 +1115,8 @@ const OpenClawPage: React.FC = () => {
         ...preserved,
         id: values.id,
         name: values.name || undefined,
-        contextWindow: values.contextWindow,
-        maxTokens: values.maxTokens,
+        contextWindow: values.contextLimit,
+        maxTokens: values.outputLimit,
         reasoning: values.reasoning || undefined,
         cost: buildPiModelCostFromFormValues(editingModel?.cost, values) as OpenClawModelCost | undefined,
         ...(values.extraParams || {}),
@@ -1956,16 +1997,28 @@ const OpenClawPage: React.FC = () => {
               />
             )}
 
-            <OpenClawModelFormModal
+            <ModelFormModal
               open={modelModalOpen}
-              editingModel={editingModel}
-              isCopy={modelCopyMode}
-              existingIds={
-                config?.models?.providers?.[modelTargetProvider]?.models?.map((m) => m.id) || []
-              }
-              apiProtocol={config?.models?.providers?.[modelTargetProvider]?.api}
+              isEdit={Boolean(editingModel && !modelCopyMode)}
+              initialValues={modelModalInitialValues}
+              existingIds={modelModalExistingIds}
+              npmType={modelTargetProviderConfig
+                ? openClawApiToNpm(modelTargetProviderConfig.api, modelTargetProviderConfig.baseUrl)
+                : undefined}
+              showOptions={false}
+              showVariants={false}
+              showModalities={false}
+              showInputTypes={false}
+              showApi={false}
+              showReasoning
+              showCost
+              showExtraParams
+              limitRequired={false}
+              nameRequired={false}
+              toolName="OpenClaw"
               onCancel={() => setModelModalOpen(false)}
-              onSubmit={handleModelSubmit}
+              onSuccess={handleModelSubmit}
+              onDuplicateId={() => message.error(t('agentCli.modelIdExists'))}
             />
 
             <OpenClawConfigPathModal

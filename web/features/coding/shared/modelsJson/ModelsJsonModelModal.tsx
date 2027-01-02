@@ -6,20 +6,17 @@ import {
   InputNumber,
   Modal,
   Select,
-  Tag,
   Typography,
   type FormInstance,
 } from '@/ui';
 import { useTranslation } from 'react-i18next';
 import ImeSafeAutoComplete from '@/components/common/ImeSafeAutoComplete';
-import ModelPresetSearchPanel from '@/components/common/ModelPresetSearchPanel';
-import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';
 import {
-  PRESET_MODELS,
-  getPresetModelsVersion,
-  subscribePresetModels,
-  type PresetModel,
-} from '@/constants/presetModels';
+  ModelPresetDropdown,
+  ModelPresetTrigger,
+  useModelPresetGroups,
+} from '@/components/common/ModelPresetPicker';
+import type { PresetModel } from '@/constants/presetModels';
 import type {
   WorkbuddyFamilyModelInput,
   WorkbuddyFamilyProviderView,
@@ -35,16 +32,16 @@ import {
   MODEL_FORM_CHIP_ROW_STYLE,
   MODEL_FORM_EXTRA_STYLE,
   MODEL_FORM_GROUP_LABEL_STYLE,
+  MODEL_FORM_LAYOUT,
+  MODEL_FORM_MODAL_WIDTH,
   MODEL_FORM_TRIPLE_STYLE,
 } from '@/features/coding/shared/modelFormLayout';
+import modelFormStyles from '../modelFormLayout.module.less';
 import {
   CONTEXT_LIMIT_PRESETS,
   OUTPUT_LIMIT_PRESETS,
 } from '@/features/coding/shared/modelLimitPresets';
 const { Text } = Typography;
-
-const MODEL_FORM_LABEL_COL = { flex: '120px' };
-const MODEL_FORM_WRAPPER_COL = { flex: 'auto' };
 
 interface Props {
   open: boolean;
@@ -112,41 +109,14 @@ const ModelsJsonModelModal: React.FC<Props> = ({
       reasoningEffortOptions.filter((option) => supportedEfforts.includes(option.value)),
     [reasoningEffortOptions, supportedEfforts],
   );
-  const presetModelsVersion = React.useSyncExternalStore(
-    subscribePresetModels,
-    getPresetModelsVersion,
-    getPresetModelsVersion,
-  );
 
   /**
-   * Every preset the catalogue knows, deduped by id.
-   *
    * All `models.json` entries are OpenAI-compatible (the file stores a `url`,
    * not a protocol), so that group is listed first — but entries from the other
    * groups stay reachable rather than being hidden, because a `useCustomProtocol`
    * entry may legitimately point at a differently shaped endpoint.
    */
-  const presetModels = React.useMemo(() => {
-    const seen = new Set<string>();
-    const result: PresetModel[] = [];
-    const pushUnique = (preset: PresetModel) => {
-      const id = preset.id?.trim();
-      if (!id || seen.has(id)) {
-        return;
-      }
-      seen.add(id);
-      result.push(preset);
-    };
-    (PRESET_MODELS[MODELS_JSON_PRESET_NPM] || []).forEach(pushUnique);
-    Object.entries(PRESET_MODELS).forEach(([npmKey, models]) => {
-      if (npmKey === MODELS_JSON_PRESET_NPM) {
-        return;
-      }
-      models.forEach(pushUnique);
-    });
-    return result;
-    // The version bump is the only signal that the catalogue was (re)loaded.
-  }, [presetModelsVersion]);
+  const presetGroups = useModelPresetGroups(MODELS_JSON_PRESET_NPM);
 
   React.useEffect(() => {
     if (!open) {
@@ -167,6 +137,7 @@ const ModelsJsonModelModal: React.FC<Props> = ({
       ...presetFields,
       ...(defaultEffortIsStale ? { defaultEffort: undefined } : {}),
     });
+    setPresetsExpanded(false);
   };
 
   const handleOk = async () => {
@@ -190,15 +161,17 @@ const ModelsJsonModelModal: React.FC<Props> = ({
       // The cancel button must stay clickable while saving: antd's `loading`
       // on okButtonProps also locks cancel, so the spinner lives in the body.
       okButtonProps={{ disabled: saving }}
-      width={STANDARD_FORM_MODAL_WIDTH}
+      okText={t('common.save')}
+      cancelText={t('common.cancel')}
+      width={MODEL_FORM_MODAL_WIDTH}
       destroyOnHidden
     >
       <Form
         form={form}
-        layout="horizontal"
-        labelCol={MODEL_FORM_LABEL_COL}
-        wrapperCol={MODEL_FORM_WRAPPER_COL}
+        layout={MODEL_FORM_LAYOUT}
+        classNames={{ label: modelFormStyles.label }}
         styles={{ extra: MODEL_FORM_EXTRA_STYLE }}
+        style={{ marginTop: 24 }}
       >
         {/*
           `previousId` must be a registered field, not just a value parked on the
@@ -218,59 +191,21 @@ const ModelsJsonModelModal: React.FC<Props> = ({
             >
               <Input placeholder="gpt-4.1" disabled={editing} style={{ flex: 1 }} />
             </Form.Item>
-            {presetModels.length > 0 && (
-              <a
-                style={{
-                  flexShrink: 0,
-                  fontSize: 12,
-                  fontWeight: 500,
-                  color: 'var(--ant-color-text-secondary)',
-                  cursor: 'pointer',
-                  userSelect: 'none',
-                  whiteSpace: 'nowrap',
-                }}
-                onClick={() => setPresetsExpanded(!presetsExpanded)}
-              >
-                {t('common.model.selectPreset')}
-                {presetsExpanded ? ' ▴' : ' ▾'}
-              </a>
-            )}
+            <ModelPresetTrigger
+              expanded={presetsExpanded}
+              onToggle={() => setPresetsExpanded((prev) => !prev)}
+              visible={presetGroups.hasAny}
+            />
           </div>
         </Form.Item>
 
-        {presetsExpanded && presetModels.length > 0 && (
-          <Form.Item style={{ marginTop: -8 }}>
-            <ModelPresetSearchPanel
-              preferredNpm={MODELS_JSON_PRESET_NPM}
-              onSelect={handlePresetSelect}
-            >
-              {/* Capped and scrollable: the catalogue is over 100 entries, and
-                  letting it run the full height pushed every other field below
-                  the fold — the dialog looked like a preset browser with a form
-                  attached. */}
-              <div
-                style={{
-                  display: 'flex',
-                  flexWrap: 'wrap',
-                  gap: 8,
-                  maxHeight: 168,
-                  overflowY: 'auto',
-                  paddingRight: 4,
-                }}
-              >
-                {presetModels.map((preset) => (
-                  <Tag
-                    key={preset.id}
-                    style={{ cursor: 'pointer', transition: 'all 0.2s', marginInlineEnd: 0 }}
-                    onClick={() => handlePresetSelect(preset)}
-                  >
-                    {preset.name}
-                  </Tag>
-                ))}
-              </div>
-            </ModelPresetSearchPanel>
-          </Form.Item>
-        )}
+        <ModelPresetDropdown
+          expanded={presetsExpanded}
+          primaryPresets={presetGroups.primaryPresets}
+          otherPresets={presetGroups.otherPresets}
+          preferredNpm={presetGroups.preferredNpm}
+          onSelect={handlePresetSelect}
+        />
         <Form.Item name="name" label={t('workbuddy.model.name')}>
           <Input />
         </Form.Item>

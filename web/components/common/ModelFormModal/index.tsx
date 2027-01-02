@@ -1,7 +1,7 @@
 import React from 'react';
-import { Modal, Form, Input, Button, Select, message, Typography, Tag, Divider, Checkbox, InputNumber } from 'antd';
+import { Modal, Form, Input, Button, Select, message, Typography, Checkbox, InputNumber } from 'antd';
 import ImeSafeAutoComplete from '@/components/common/ImeSafeAutoComplete';
-import { RightOutlined, DownOutlined } from '@ant-design/icons';
+import { Settings2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import {
   CONTEXT_LIMIT_PRESETS,
@@ -16,13 +16,13 @@ import {
 } from '@/features/coding/shared/modelFormLayout';
 import modelFormStyles from '../../../features/coding/shared/modelFormLayout.module.less';
 import JsonEditor from '@/components/common/JsonEditor';
-import ModelPresetSearchPanel from '@/components/common/ModelPresetSearchPanel';
+import ProviderConfigCollapse from '@/features/coding/shared/providerConfig/ProviderConfigCollapse';
 import {
-  PRESET_MODELS,
-  getPresetModelsVersion,
-  subscribePresetModels,
-  type PresetModel,
-} from '@/constants/presetModels';
+  ModelPresetDropdown,
+  ModelPresetTrigger,
+  useModelPresetGroups,
+} from '@/components/common/ModelPresetPicker';
+import type { PresetModel } from '@/constants/presetModels';
 import {
   PI_INPUT_TYPES,
   buildPiThinkingLevelMapFromPreset,
@@ -32,13 +32,6 @@ import { hasCompleteModelLimitPair } from '@/utils/modelLimits';
 import { normalizeVariantsForProviderNpm } from '@/utils/openCodeVariantCompat';
 
 const { Text } = Typography;
-
-/** Label column width for the opt-in horizontal layout (DSH model dialog). */
-const HORIZONTAL_LABEL_WIDTH = 120;
-const HORIZONTAL_FORM_COL_PROPS = {
-  labelCol: { flex: `${HORIZONTAL_LABEL_WIDTH}px` },
-  wrapperCol: { flex: 'auto' },
-};
 
 /**
  * Labels this form pulls from `common.model.*`. Tools whose wording genuinely
@@ -194,15 +187,6 @@ interface ModelFormModalProps {
   npmType?: string;
   /** Modal width override (`number` px or a CSS width such as `STANDARD_FORM_MODAL_WIDTH`). */
   width?: number | string;
-  /**
-   * Opt into horizontal label-left / control-right rows for this dialog.
-   *
-   * The shared dialog defaults to vertical rows for every tool; DSH's model
-   * dialog opts in (user-directed 2026-12-26: 「左侧标题右侧内容」). Only the
-   * row layout changes — fields stay in a single column and paired grids stay
-   * side by side.
-   */
-  horizontal?: boolean;
 
   /** Callbacks */
   onCancel: () => void;
@@ -260,7 +244,6 @@ const ModelFormModal: React.FC<ModelFormModalProps> = ({
   nameRequired = true,
   npmType,
   width,
-  horizontal: useHorizontalLayout = false,
   onCancel,
   onSuccess,
   onDuplicateId,
@@ -296,23 +279,7 @@ const ModelFormModal: React.FC<ModelFormModalProps> = ({
   const costOutputValue = Form.useWatch('costOutput', form);
   const costCacheReadValue = Form.useWatch('costCacheRead', form);
   const costCacheWriteValue = Form.useWatch('costCacheWrite', form);
-  const presetModelsVersion = React.useSyncExternalStore(
-    subscribePresetModels,
-    getPresetModelsVersion,
-    getPresetModelsVersion,
-  );
-
-  const presetModels = React.useMemo(() => {
-    if (!npmType) return [];
-    return PRESET_MODELS[npmType] || [];
-  }, [npmType, presetModelsVersion]);
-
-  const otherPresetModels = React.useMemo(() => {
-    if (!npmType) return [];
-    return Object.entries(PRESET_MODELS)
-      .filter(([type]) => type !== npmType)
-      .flatMap(([, models]) => models);
-  }, [npmType, presetModelsVersion]);
+  const presetGroups = useModelPresetGroups(npmType);
 
   /**
    * Capability checkboxes this form offers, and therefore the only capability
@@ -1122,8 +1089,7 @@ const ModelFormModal: React.FC<ModelFormModalProps> = ({
     >
       <Form
         form={form}
-        layout={useHorizontalLayout ? 'horizontal' : MODEL_FORM_LAYOUT}
-        {...(useHorizontalLayout ? HORIZONTAL_FORM_COL_PROPS : {})}
+        layout={MODEL_FORM_LAYOUT}
         // Labels were the same size and weight as the values inside the inputs,
         // so nothing separated "what this field is" from "what is in it".
         classNames={{ label: modelFormStyles.label }}
@@ -1146,77 +1112,21 @@ const ModelFormModal: React.FC<ModelFormModalProps> = ({
                 style={{ flex: 1 }}
               />
             </Form.Item>
-            {npmType && presetModels.length > 0 && (
-              <a
-                style={{
-                  flexShrink: 0,
-                  fontSize: 12,
-                  fontWeight: 500,
-                  color: 'var(--ant-color-text-secondary)',
-                  cursor: 'pointer',
-                  userSelect: 'none',
-                  whiteSpace: 'nowrap',
-                }}
-                onClick={() => setPresetsExpanded(!presetsExpanded)}
-              >
-                {t('common.model.selectPreset')}
-                {presetsExpanded ? ' ▴' : ' ▾'}
-              </a>
-            )}
+            <ModelPresetTrigger
+              expanded={presetsExpanded}
+              onToggle={() => setPresetsExpanded(!presetsExpanded)}
+              visible={presetGroups.hasAny}
+            />
           </div>
         </Form.Item>
 
-        {presetsExpanded && presetModels.length > 0 && (
-          <Form.Item
-            style={{
-              marginTop: -8,
-              marginLeft: useHorizontalLayout ? HORIZONTAL_LABEL_WIDTH : undefined,
-            }}
-          >
-            <ModelPresetSearchPanel preferredNpm={npmType} onSelect={handlePresetSelect}>
-              {/* Capped and scrollable: the catalogue is over 100 entries, and
-                  letting it run the full height pushed every other field below the
-                  fold. */}
-              <div style={{ maxHeight: 200, overflowY: 'auto', paddingRight: 4 }}>
-                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-                  {presetModels.map((preset) => (
-                    <Tag
-                      key={preset.id}
-                      style={{
-                        cursor: 'pointer',
-                        transition: 'all 0.2s',
-                      }}
-                      onClick={() => handlePresetSelect(preset)}
-                    >
-                      {preset.name}
-                    </Tag>
-                  ))}
-                </div>
-                {otherPresetModels.length > 0 && (
-                  <>
-                    <Divider style={{ margin: '12px 0', fontSize: 12, color: 'var(--color-text-tertiary)' }}>
-                      {t('common.model.otherPresets')}
-                    </Divider>
-                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-                      {otherPresetModels.map((preset) => (
-                        <Tag
-                          key={preset.id}
-                          style={{
-                            cursor: 'pointer',
-                            transition: 'all 0.2s',
-                          }}
-                          onClick={() => handlePresetSelect(preset)}
-                        >
-                          {preset.name}
-                        </Tag>
-                      ))}
-                    </div>
-                  </>
-                )}
-              </div>
-            </ModelPresetSearchPanel>
-          </Form.Item>
-        )}
+        <ModelPresetDropdown
+          expanded={presetsExpanded}
+          primaryPresets={presetGroups.primaryPresets}
+          otherPresets={presetGroups.otherPresets}
+          preferredNpm={presetGroups.preferredNpm}
+          onSelect={handlePresetSelect}
+        />
 
         <Form.Item
           label={getKey('name')}
@@ -1303,27 +1213,24 @@ const ModelFormModal: React.FC<ModelFormModalProps> = ({
         )}
 
         {(showOptions || showVariants || showModalities || showThinkingLevelMap || showThinkingLevel || showOmpThinking || showCompat || showExtraParams || showApi || showCost) && (
-          <>
-            <div
-              style={{
-                marginLeft: useHorizontalLayout ? HORIZONTAL_LABEL_WIDTH : undefined,
-                marginBottom: advancedExpanded ? 16 : 0,
-              }}
-            >
-              <Button
-                type="link"
-                onClick={() => setAdvancedExpanded(!advancedExpanded)}
-                style={{ padding: 0, height: 'auto' }}
-              >
-                {advancedExpanded ? <DownOutlined /> : <RightOutlined />}
-                <span style={{ marginLeft: 4 }}>
-                  {t('common.advancedSettings')}
-                  {hasAdvancedContent && !advancedExpanded && (
-                    <span style={{ marginLeft: 4, color: '#1890ff' }}>*</span>
-                  )}
-                </span>
-              </Button>
-            </div>
+          <ProviderConfigCollapse
+            title={t('common.advancedSettings')}
+            icon={<Settings2 size={14} />}
+            expanded={advancedExpanded}
+            onExpandedChange={setAdvancedExpanded}
+            actions={hasAdvancedContent && !advancedExpanded ? (
+              <span
+                style={{
+                  width: 6,
+                  height: 6,
+                  borderRadius: '50%',
+                  background: 'var(--ant-color-primary)',
+                  display: 'inline-block',
+                }}
+                aria-hidden="true"
+              />
+            ) : undefined}
+          >
             {advancedExpanded && (
               <>
                 {showModalities && (
@@ -1364,12 +1271,7 @@ const ModelFormModal: React.FC<ModelFormModalProps> = ({
                         />
                       </Form.Item>
                     </div>
-                    <Form.Item
-                      style={{
-                        marginTop: -12,
-                        marginLeft: useHorizontalLayout ? HORIZONTAL_LABEL_WIDTH : undefined,
-                      }}
-                    >
+                    <Form.Item style={{ marginTop: -12 }}>
                       <Text type="secondary" style={{ fontSize: 12 }}>{t('common.model.modalitiesHint')}</Text>
                     </Form.Item>
                     <Form.Item
@@ -1563,7 +1465,7 @@ const ModelFormModal: React.FC<ModelFormModalProps> = ({
                 )}
               </>
             )}
-          </>
+          </ProviderConfigCollapse>
         )}
       </Form>
     </Modal>

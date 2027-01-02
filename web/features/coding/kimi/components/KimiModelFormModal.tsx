@@ -3,14 +3,22 @@ import { Checkbox, Form, Input, Modal, Select, Tooltip, Typography } from '@/ui'
 import { InfoCircleOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import type { KimiCatalogModel } from '@/types/kimi';
+import type { PresetModel } from '@/constants/presetModels';
 import ImeSafeAutoComplete from '@/components/common/ImeSafeAutoComplete';
+import {
+  ModelPresetDropdown,
+  ModelPresetTrigger,
+  useModelPresetGroups,
+} from '@/components/common/ModelPresetPicker';
 import {
   CONTEXT_LIMIT_PRESETS,
   OUTPUT_LIMIT_PRESETS,
 } from '@/features/coding/shared/modelLimitPresets';
 import {
+  buildKimiPresetFormValues,
   KIMI_SUPPORTED_CAPABILITIES,
   KIMI_SUPPORTED_EFFORTS,
+  kimiApiFormatToPresetNpm,
   normalizeKimiCapabilities,
   normalizeKimiStringArray,
 } from '../utils/kimiCatalogModels';
@@ -18,6 +26,7 @@ import {
 import {
   MODEL_FORM_EXTRA_STYLE,
   MODEL_FORM_LAYOUT,
+  MODEL_FORM_MODAL_WIDTH,
   MODEL_FORM_PAIR_STYLE,
   MODEL_FORM_TRIPLE_STYLE,
 } from '@/features/coding/shared/modelFormLayout';
@@ -45,6 +54,8 @@ interface KimiModelFormModalProps {
   initialValues?: KimiCatalogModel;
   /** Provider key used as the default for new rows. */
   providerKey: string;
+  /** Provider protocol (`meta.apiFormat`); its preset group is listed first. */
+  apiFormat?: string | null;
   /** Alias keys already taken by the other rows, used to reject collisions. */
   existingKeys?: string[];
   onCancel: () => void;
@@ -137,6 +148,7 @@ const KimiModelFormModal: React.FC<KimiModelFormModalProps> = ({
   isEdit,
   initialValues,
   providerKey,
+  apiFormat,
   existingKeys = [],
   onCancel,
   onSubmit,
@@ -144,7 +156,9 @@ const KimiModelFormModal: React.FC<KimiModelFormModalProps> = ({
   const { t } = useTranslation();
   const [form] = Form.useForm<KimiModelFormValues>();
   const [submitting, setSubmitting] = React.useState(false);
+  const [presetsExpanded, setPresetsExpanded] = React.useState(false);
   const supportEfforts = Form.useWatch('supportEfforts', form) as string[] | undefined;
+  const presetGroups = useModelPresetGroups(kimiApiFormatToPresetNpm(apiFormat));
 
   // The alias key is the `[models."<key>"]` table name, so two rows sharing one
   // would collapse into a single config.toml table on projection and make the
@@ -156,6 +170,7 @@ const KimiModelFormModal: React.FC<KimiModelFormModalProps> = ({
 
   React.useEffect(() => {
     if (!open) {
+      setPresetsExpanded(false);
       return;
     }
     form.setFieldsValue({
@@ -171,7 +186,24 @@ const KimiModelFormModal: React.FC<KimiModelFormModalProps> = ({
       defaultEffort: undefined,
       ...(initialValues ? toFormValues(initialValues) : {}),
     });
+    setPresetsExpanded(false);
   }, [form, initialValues, open]);
+
+  /**
+   * Fill the form from a preset. Adding derives the alias key from the
+   * provider key; editing keeps the row's identity (`key` / `model`) so a
+   * preset click never renames the row.
+   */
+  const applyPreset = (preset: PresetModel) => {
+    form.setFieldsValue(buildKimiPresetFormValues(preset, {
+      isEdit,
+      providerKey,
+      currentKey: form.getFieldValue('key') as string | undefined,
+      currentModel: form.getFieldValue('model') as string | undefined,
+      currentDefaultEffort: form.getFieldValue('defaultEffort') as string | undefined,
+    }));
+    setPresetsExpanded(false);
+  };
 
   /**
    * A default effort is only meaningful while it is one of the selected
@@ -204,7 +236,7 @@ const KimiModelFormModal: React.FC<KimiModelFormModalProps> = ({
       onOk={() => void handleOk()}
       confirmLoading={submitting}
       destroyOnHidden
-      width={640}
+      width={MODEL_FORM_MODAL_WIDTH}
       okText={t('common.save')}
       cancelText={t('common.cancel')}
     >
@@ -216,24 +248,44 @@ const KimiModelFormModal: React.FC<KimiModelFormModalProps> = ({
         style={{ marginTop: 24 }}
       >
         <Form.Item
-          name="key"
           label={t('kimi.model.key')}
-          rules={[
-            { required: true, message: t('common.error') },
-            {
-              validator: (_rule, value: string) => {
-                const key = (value ?? '').trim();
-                if (key && takenKeys.has(key)) {
-                  return Promise.reject(new Error(t('kimi.model.keyDuplicate')));
-                }
-                return Promise.resolve();
-              },
-            },
-          ]}
+          required
           extra={<Text type="secondary" style={{ fontSize: 12 }}>{t('kimi.model.keyHint')}</Text>}
         >
-          <Input placeholder="moonshotai/kimi-k3" />
+          <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+            <Form.Item
+              name="key"
+              noStyle
+              rules={[
+                { required: true, message: t('common.error') },
+                {
+                  validator: (_rule, value: string) => {
+                    const key = (value ?? '').trim();
+                    if (key && takenKeys.has(key)) {
+                      return Promise.reject(new Error(t('kimi.model.keyDuplicate')));
+                    }
+                    return Promise.resolve();
+                  },
+                },
+              ]}
+            >
+              <Input placeholder="moonshotai/kimi-k3" style={{ flex: 1 }} />
+            </Form.Item>
+            <ModelPresetTrigger
+              expanded={presetsExpanded}
+              onToggle={() => setPresetsExpanded((prev) => !prev)}
+              visible={presetGroups.hasAny}
+            />
+          </div>
         </Form.Item>
+
+        <ModelPresetDropdown
+          expanded={presetsExpanded}
+          primaryPresets={presetGroups.primaryPresets}
+          otherPresets={presetGroups.otherPresets}
+          preferredNpm={presetGroups.preferredNpm}
+          onSelect={applyPreset}
+        />
 
         <Form.Item
           name="model"

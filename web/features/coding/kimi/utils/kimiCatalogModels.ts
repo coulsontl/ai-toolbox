@@ -1,3 +1,4 @@
+import type { PresetModel } from '@/constants/presetModels';
 import type { KimiCatalogModel, KimiPresetModel } from '@/types/kimi';
 
 /**
@@ -130,6 +131,126 @@ function modalitiesToCapabilities(input: string[]): string[] | undefined {
     else if (modality === 'audio') push('audio_in');
   }
   return capabilities.length > 0 ? capabilities : undefined;
+}
+
+/**
+ * Preset SDK group for a Kimi provider's `meta.apiFormat`.
+ *
+ * The protocol the provider speaks decides which preset family the model
+ * dialog lists first; the remaining groups stay reachable under "other
+ * presets". Unknown/absent formats fall back to `undefined`, which the shared
+ * picker renders as the whole deduped catalogue.
+ */
+const KIMI_API_FORMAT_TO_PRESET_NPM: Record<string, string> = {
+  anthropic_messages: '@ai-sdk/anthropic',
+  gemini_native: '@ai-sdk/google',
+  openai_responses: '@ai-sdk/openai',
+  openai_chat: '@ai-sdk/openai-compatible',
+};
+
+export function kimiApiFormatToPresetNpm(apiFormat?: string | null): string | undefined {
+  const normalized = apiFormat?.trim();
+  return normalized ? KIMI_API_FORMAT_TO_PRESET_NPM[normalized] : undefined;
+}
+
+/** Effort levels a preset offers, restricted to the Kimi CLI vocabulary. */
+function presetSupportedEfforts(preset: PresetModel): string[] {
+  const variants = preset.variants;
+  if (!variants || typeof variants !== 'object') {
+    return [];
+  }
+  return KIMI_SUPPORTED_EFFORTS.filter((effort) => effort in variants);
+}
+
+/** Preset capabilities mapped onto the Kimi capability vocabulary. */
+function presetCapabilities(preset: PresetModel): string[] | undefined {
+  const inputModalities = Array.isArray(preset.modalities?.input)
+    ? preset.modalities.input
+    : [];
+  const capabilities = [...(modalitiesToCapabilities(inputModalities) ?? [])];
+  if (preset.tool_call === true) {
+    capabilities.push('tool_use');
+  }
+  if (preset.reasoning === true) {
+    capabilities.push('thinking');
+  }
+  return capabilities.length > 0 ? capabilities : undefined;
+}
+
+/** Values a preset click writes into the Kimi model dialog. */
+export interface KimiPresetFormValues {
+  key: string;
+  model: string;
+  displayName: string;
+  maxContextSize?: number;
+  maxOutputSize?: number;
+  capabilities?: string[];
+  supportEfforts?: string[];
+  defaultEffort?: string;
+}
+
+export interface KimiPresetFormContext {
+  /** Editing keeps the row's identity (`key` / `model`) instead of rewriting it. */
+  isEdit: boolean;
+  /** Provider key used as the alias-key prefix for new rows. */
+  providerKey: string;
+  currentKey?: string;
+  currentModel?: string;
+  currentDefaultEffort?: string;
+}
+
+/**
+ * Map a models.dev preset onto Kimi model-form values.
+ *
+ * - Add: `key` is `<providerKey>/<preset.id>` (the same shape
+ *   `buildKimiCatalogModelsFromPresets` writes) and `model` is `preset.id`.
+ * - Edit: the row's existing `key` / `model` are kept (falling back to
+ *   `preset.id` only when blank) so picking a preset never renames the row.
+ * - Capabilities follow the catalog projection: input modalities become
+ *   `*_in`, `tool_call` adds `tool_use`, `reasoning` adds `thinking`. When the
+ *   preset states none of them the field is omitted so the form keeps its
+ *   current value.
+ * - `variants` keys become `supportEfforts` (Kimi's four levels only); the
+ *   default effort stays when it is still offered, otherwise `high` (or the
+ *   first level) is selected.
+ */
+export function buildKimiPresetFormValues(
+  preset: PresetModel,
+  context: KimiPresetFormContext,
+): KimiPresetFormValues {
+  const presetId = preset.id;
+  const currentKey = context.currentKey ?? '';
+  const currentModel = context.currentModel ?? '';
+  const key = context.isEdit
+    ? (currentKey.trim() ? currentKey : presetId)
+    : (context.providerKey ? `${context.providerKey}/${presetId}` : presetId);
+  const model = context.isEdit
+    ? (currentModel.trim() ? currentModel : presetId)
+    : presetId;
+
+  const values: KimiPresetFormValues = {
+    key,
+    model,
+    displayName: preset.name || presetId,
+    maxContextSize: preset.contextLimit,
+    maxOutputSize: preset.outputLimit,
+  };
+
+  const capabilities = presetCapabilities(preset);
+  if (capabilities) {
+    values.capabilities = capabilities;
+  }
+
+  const supportEfforts = presetSupportedEfforts(preset);
+  if (supportEfforts.length > 0) {
+    values.supportEfforts = supportEfforts;
+    const currentDefaultEffort = context.currentDefaultEffort?.trim();
+    values.defaultEffort = currentDefaultEffort && supportEfforts.includes(currentDefaultEffort)
+      ? currentDefaultEffort
+      : (supportEfforts.includes('high') ? 'high' : supportEfforts[0]);
+  }
+
+  return values;
 }
 
 /**
