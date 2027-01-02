@@ -1955,7 +1955,13 @@ impl BunHost {
 
     // ---- provider-specific helpers ----------------------------------------
 
+    /// List the providers the enabled provider plugins declare. Returns an
+    /// empty array without downloading Bun or starting an empty host process
+    /// when no provider plugin is enabled.
     pub async fn providers(&self, params: Value) -> Result<Value, String> {
+        if !self.has_enabled_provider_plugin()? {
+            return Ok(json!([]));
+        }
         self.call("providers", params).await
     }
 
@@ -4317,6 +4323,112 @@ mod tests {
         let (_root, host) = test_host();
         assert!(host.list_searches().await.unwrap().is_empty());
         assert!(!host.status().await.running);
+    }
+
+    /// Point the Bun runtime at a path that cannot exist, so an accidental
+    /// `bun.ensure()` would either download a managed copy or report a
+    /// download failure instead of reusing a real installation.
+    fn use_missing_manual_bun(host: &BunHost, root: &tempfile::TempDir) {
+        let missing = root.path().join("missing-bun").join("bun");
+        let mut settings = store::get_plugin_settings(&host.db).unwrap();
+        settings.bun_manual_path = missing.to_string_lossy().to_string();
+        store::save_plugin_settings(&host.db, &settings).unwrap();
+    }
+
+    /// `providers()` must short-circuit before touching Bun whenever no
+    /// enabled provider plugin exists: empty listing, no host process, no Bun
+    /// download and no managed runtime directory created.
+    async fn assert_providers_never_starts_bun(host: &BunHost, root: &tempfile::TempDir) {
+        use_missing_manual_bun(host, root);
+
+        assert_eq!(host.providers(json!({})).await, Ok(json!([])));
+        assert!(
+            !host.is_running().await,
+            "providers() must not start the host process"
+        );
+        let host_status = host.status().await;
+        assert!(!host_status.running);
+        assert!(host_status.last_error.is_none(), "{:?}", host_status.last_error);
+
+        let bun_status = host.bun.status().await;
+        assert!(!bun_status.downloading, "providers() must not download Bun");
+        assert!(
+            !host.paths.bun_runtimes_dir().exists(),
+            "providers() must not create the managed Bun runtime directory"
+        );
+        if let Some(error) = &bun_status.last_error {
+            // `status()` itself probes the configured path; only its
+            // missing-path message is expected, never a download error.
+            assert!(
+                error.contains("does not exist"),
+                "unexpected Bun error after providers(): {error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn providers_returns_empty_without_installed_plugins_and_never_starts_bun() {
+        let (root, host) = test_host();
+        assert_providers_never_starts_bun(&host, &root).await;
+    }
+
+    #[tokio::test]
+    async fn providers_returns_empty_with_only_a_disabled_provider_plugin_and_never_starts_bun() {
+        let (root, host) = test_host();
+        let local_path = root.path().join("disabled-provider");
+        std::fs::create_dir_all(&local_path).unwrap();
+        store::upsert_installed_plugin(
+            &host.db,
+            &InstalledPluginRecord {
+                id: "disabled-provider".to_string(),
+                spec: "disabled-provider".to_string(),
+                package_name: "disabled-provider".to_string(),
+                display_name: "Disabled Provider".to_string(),
+                version: "1.0.0".to_string(),
+                kind: crate::plugins::types::PluginKind::Provider,
+                enabled: false,
+                source_type: "local".to_string(),
+                local_path: local_path.to_string_lossy().to_string(),
+                has_provider_entry: true,
+                providers: vec!["demo".to_string()],
+                options: json!({}),
+                ..InstalledPluginRecord::default()
+            },
+        )
+        .unwrap();
+        assert_providers_never_starts_bun(&host, &root).await;
+    }
+
+    #[tokio::test]
+    async fn providers_returns_empty_with_only_enabled_non_provider_plugins_and_never_starts_bun() {
+        let (root, host) = test_host();
+        // An enabled middleware plugin with hooks contributes host code but
+        // declares no provider entry.
+        store::upsert_installed_plugin(&host.db, &hooks_record(&root, "hooks-only")).unwrap();
+        // An enabled page-only extension with readers and tasks is UI-only too.
+        store::upsert_installed_plugin(
+            &host.db,
+            &InstalledPluginRecord {
+                id: "page-only".to_string(),
+                spec: "page-only".to_string(),
+                package_name: "page-only".to_string(),
+                display_name: "Page Only".to_string(),
+                version: "1.0.0".to_string(),
+                kind: crate::plugins::types::PluginKind::Page,
+                enabled: true,
+                source_type: "local".to_string(),
+                has_provider_entry: false,
+                contributions: crate::plugins::types::PluginContributions {
+                    has_readers: true,
+                    has_tasks: true,
+                    ..Default::default()
+                },
+                options: json!({}),
+                ..InstalledPluginRecord::default()
+            },
+        )
+        .unwrap();
+        assert_providers_never_starts_bun(&host, &root).await;
     }
 
     #[test]

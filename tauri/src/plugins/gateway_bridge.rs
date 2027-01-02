@@ -5967,4 +5967,33 @@ mod tests {
             .gateway()
             .mark_sign_in_notified("demo", "demo#2"));
     }
+
+    #[tokio::test]
+    async fn listing_provider_rows_without_plugins_returns_empty_and_never_starts_bun() {
+        let root = tempfile::tempdir().unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let manager = crate::plugins::PluginManager::new(db.clone(), root.path().to_path_buf());
+        // Point Bun at a path that cannot exist so any accidental `ensure()`
+        // would try to download instead of reusing a real installation.
+        let mut settings = store::get_plugin_settings(&db).unwrap();
+        settings.bun_manual_path = root
+            .path()
+            .join("missing-bun")
+            .join("bun")
+            .to_string_lossy()
+            .to_string();
+        store::save_plugin_settings(&db, &settings).unwrap();
+
+        let rows = list_plugin_provider_rows(&manager, false).await.unwrap();
+        assert!(rows.is_empty());
+        assert!(!manager.host().is_running().await);
+        assert!(!manager.host().status().await.running);
+
+        let refreshed = list_plugin_provider_rows(&manager, true).await.unwrap();
+        assert!(refreshed.is_empty());
+        assert!(!manager.host().is_running().await);
+        assert!(!manager.host().status().await.running);
+        assert!(!manager.paths().bun_runtimes_dir().exists());
+        assert!(!manager.bun().status().await.downloading);
+    }
 }
