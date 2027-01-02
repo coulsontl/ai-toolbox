@@ -58,10 +58,11 @@
   max-height: 0;
   opacity: 0;
   overflow: hidden;
-  transition: max-height 0.2s ease, opacity 0.2s ease;
+  transition: opacity 0.2s ease;
 
   &.expanded {
-    max-height: 720px;
+    max-height: none;
+    overflow: visible;
     opacity: 1;
   }
 }

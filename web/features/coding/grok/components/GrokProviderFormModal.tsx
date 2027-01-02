@@ -16,10 +16,8 @@ import type { GrokApiFormat, GrokCatalogModel, GrokProvider, GrokProviderFormVal
 import { fetchGrokOfficialModels } from '@/services/grokApi';
 import { readCurrentOpenCodeProviders } from '@/services/opencodeApi';
 import type { FetchedModel, FetchModelsResponse } from '@/components/common/FetchModelsModal/types';
-import BillingConfigCollapse from '@/features/coding/shared/providerBilling/BillingConfigCollapse';
-import CustomHeadersCollapse from '@/features/coding/shared/providerHeaders/CustomHeadersCollapse';
 import ProviderConfigCollapse from '@/features/coding/shared/providerConfig/ProviderConfigCollapse';
-import ProviderNotesCollapse from '@/features/coding/shared/providerConfig/ProviderNotesCollapse';
+import ProviderFormSections from '@/features/coding/shared/providerConfig/ProviderFormSections';
 import { FileCode2 } from 'lucide-react';
 import {
   getBillingConfigFromMeta,
@@ -35,8 +33,6 @@ import {
   mergeModelRewritesIntoMeta,
   type ModelRewritesState,
 } from '@/features/coding/shared/providerModelRewrites/modelRewritesUtils';
-import ModelRewritesCollapse from '@/features/coding/shared/providerModelRewrites/ModelRewritesCollapse';
-import SkipPrivacySection from '@/features/coding/shared/providerSkipPrivacy/SkipPrivacySection';
 import {
   getSkipPrivacyFromMeta,
   mergeSkipPrivacyIntoMeta,
@@ -590,13 +586,13 @@ const GrokProviderFormModal: React.FC<GrokProviderFormModalProps> = ({
     }
     const nextFieldValues = provider
       ? {
-          name: provider.name,
           apiKey: grokApiKey,
           baseUrl: grokBaseUrl || currentEndpoint?.baseUrl || '',
           model: grokModel || currentEndpointModel || '',
-          apiFormat: resolveGrokProviderApiFormat(settingsConfig, provider, currentEndpoint),
+          apiFormat:
+            form.getFieldValue('apiFormat')
+            || resolveGrokProviderApiFormat(settingsConfig, provider, currentEndpoint),
           configToml: grokConfig,
-          notes: provider.notes || '',
         }
       : {
           apiKey: grokApiKey,
@@ -1296,68 +1292,48 @@ const GrokProviderFormModal: React.FC<GrokProviderFormModalProps> = ({
         </div>
       </Form.Item>
 
-      <Form.Item wrapperCol={sectionWrapperCol}>
-        <ProviderConfigCollapse
-          title={t('grok.provider.advancedConfig')}
-          expanded={advancedConfigExpanded}
-          onExpandedChange={setAdvancedConfigExpanded}
-          icon={<FileCode2 />}
-        >
-          <Form.Item
-            name="configToml"
-            label="config.toml"
-            extra={<Text type="secondary" style={{ fontSize: 12 }}>{t('grok.provider.configTomlHelp')}</Text>}
-            rules={[validateTomlRule(t('grok.provider.configTomlInvalid'))]}
-            style={{ marginBottom: 0 }}
-          >
-            <TomlEditorFormItem
-              placeholder={t('grok.provider.configTomlPlaceholder')}
-            />
+      {/* Advanced config.toml stays visible in official mode, so keep
+          `editable` on and gate each gateway-only section with `show*`. */}
+      <ProviderFormSections
+        editable
+        advancedSettings={
+          <Form.Item wrapperCol={sectionWrapperCol}>
+            <ProviderConfigCollapse
+              title={t('grok.provider.advancedConfig')}
+              expanded={advancedConfigExpanded}
+              onExpandedChange={setAdvancedConfigExpanded}
+              icon={<FileCode2 />}
+            >
+              <Form.Item
+                name="configToml"
+                label="config.toml"
+                extra={<Text type="secondary" style={{ fontSize: 12 }}>{t('grok.provider.configTomlHelp')}</Text>}
+                rules={[validateTomlRule(t('grok.provider.configTomlInvalid'))]}
+                style={{ marginBottom: 0 }}
+              >
+                <TomlEditorFormItem
+                  placeholder={t('grok.provider.configTomlPlaceholder')}
+                />
+              </Form.Item>
+            </ProviderConfigCollapse>
           </Form.Item>
-        </ProviderConfigCollapse>
-      </Form.Item>
-
-      {!isOfficialMode && (
-        <Form.Item wrapperCol={sectionWrapperCol}>
-          <BillingConfigCollapse
-            value={billingConfig}
-            onChange={setBillingConfig}
-          />
-        </Form.Item>
-      )}
-
-      {!isOfficialMode && (
-        <Form.Item wrapperCol={sectionWrapperCol}>
-          <CustomHeadersCollapse
-            value={customHeaders}
-            onChange={setCustomHeaders}
-          />
-        </Form.Item>
-      )}
-
-      {!isOfficialMode && (
-        <Form.Item wrapperCol={sectionWrapperCol}>
-          <ModelRewritesCollapse
-            value={modelRewrites}
-            onChange={setModelRewrites}
-          />
-        </Form.Item>
-      )}
-
-      {!isOfficialMode && gatewaySupportsThisCli && (
-        <Form.Item wrapperCol={sectionWrapperCol}>
-          <SkipPrivacySection checked={skipPrivacy} onChange={setSkipPrivacy} />
-        </Form.Item>
-      )}
-
-      <Form.Item name="notes" wrapperCol={sectionWrapperCol}>
-        <ProviderNotesCollapse
-          title={t('grok.provider.notes')}
-          placeholder={t('grok.provider.notesPlaceholder')}
-          rows={2}
-          resetKey={notesCollapseResetKey}
-        />
-      </Form.Item>
+        }
+        showBilling={!isOfficialMode}
+        billing={billingConfig}
+        onBillingChange={setBillingConfig}
+        showCustomHeaders={!isOfficialMode}
+        customHeaders={customHeaders}
+        onCustomHeadersChange={setCustomHeaders}
+        showModelRewrites={!isOfficialMode}
+        modelRewrites={modelRewrites}
+        onModelRewritesChange={setModelRewrites}
+        showModelServiceTiers={false}
+        showSkipPrivacy={!isOfficialMode && gatewaySupportsThisCli}
+        skipPrivacy={skipPrivacy}
+        onSkipPrivacyChange={setSkipPrivacy}
+        notesRows={2}
+        notesResetKey={notesCollapseResetKey}
+      />
     </Form>
   );
 
@@ -1446,53 +1422,44 @@ const GrokProviderFormModal: React.FC<GrokProviderFormModalProps> = ({
           </>
         )}
 
-        <Form.Item wrapperCol={sectionWrapperCol}>
-          <ProviderConfigCollapse
-            title={t('grok.provider.advancedConfig')}
-            expanded={advancedConfigExpanded}
-            onExpandedChange={setAdvancedConfigExpanded}
-            icon={<FileCode2 />}
-          >
-            <Form.Item
-              name="configToml"
-              label="config.toml"
-              extra={<Text type="secondary" style={{ fontSize: 12 }}>{t('grok.provider.configTomlHelp')}</Text>}
-              rules={[validateTomlRule(t('grok.provider.configTomlInvalid'))]}
-              style={{ marginBottom: 0 }}
-            >
-              <TomlEditorFormItem
-                placeholder={t('grok.provider.configTomlPlaceholder')}
-              />
+        {/* Advanced config.toml stays visible in official mode, so keep
+            `editable` on and gate each gateway-only section with `show*`. */}
+        <ProviderFormSections
+          editable
+          advancedSettings={
+            <Form.Item wrapperCol={sectionWrapperCol}>
+              <ProviderConfigCollapse
+                title={t('grok.provider.advancedConfig')}
+                expanded={advancedConfigExpanded}
+                onExpandedChange={setAdvancedConfigExpanded}
+                icon={<FileCode2 />}
+              >
+                <Form.Item
+                  name="configToml"
+                  label="config.toml"
+                  extra={<Text type="secondary" style={{ fontSize: 12 }}>{t('grok.provider.configTomlHelp')}</Text>}
+                  rules={[validateTomlRule(t('grok.provider.configTomlInvalid'))]}
+                  style={{ marginBottom: 0 }}
+                >
+                  <TomlEditorFormItem
+                    placeholder={t('grok.provider.configTomlPlaceholder')}
+                  />
+                </Form.Item>
+              </ProviderConfigCollapse>
             </Form.Item>
-          </ProviderConfigCollapse>
-        </Form.Item>
-
-        {!isOfficialMode && (
-          <Form.Item wrapperCol={sectionWrapperCol}>
-            <CustomHeadersCollapse
-              value={customHeaders}
-              onChange={setCustomHeaders}
-            />
-          </Form.Item>
-        )}
-
-        {!isOfficialMode && (
-          <Form.Item wrapperCol={sectionWrapperCol}>
-            <ModelRewritesCollapse
-              value={modelRewrites}
-              onChange={setModelRewrites}
-            />
-          </Form.Item>
-        )}
-
-        <Form.Item name="notes" wrapperCol={sectionWrapperCol}>
-          <ProviderNotesCollapse
-            title={t('grok.provider.notes')}
-            placeholder={t('grok.provider.notesPlaceholder')}
-            rows={2}
-            resetKey={notesCollapseResetKey}
-          />
-        </Form.Item>
+          }
+          showBilling={false}
+          showCustomHeaders={!isOfficialMode}
+          customHeaders={customHeaders}
+          onCustomHeadersChange={setCustomHeaders}
+          showModelRewrites={!isOfficialMode}
+          modelRewrites={modelRewrites}
+          onModelRewritesChange={setModelRewrites}
+          showModelServiceTiers={false}
+          showSkipPrivacy={false}
+          notesRows={2}
+          notesResetKey={notesCollapseResetKey}
+        />
       </Form>
     </div>
   );

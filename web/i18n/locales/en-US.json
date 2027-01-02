@@ -2655,7 +2655,10 @@
         "list": "List"
       },
       "connectionTitle": "Connection",
-      "notConfigured": "Not configured"
+      "notConfigured": "Not configured",
+      "providerProfile": "Channel",
+      "providerProfileCustom": "Custom",
+      "providerProfileHelp": "Selecting a built-in channel auto-fills name, API type and Base URL (still editable); choose Custom to configure manually."
     },
     "viewDocs": "Official Docs",
     "configPath": "Config Path",

@@ -1,6 +1,5 @@
 import React from 'react';
 import {
-  Button,
   Form,
   Input,
   Modal,
@@ -10,20 +9,50 @@ import {
   Tooltip,
   Typography,
 } from '@/ui';
-import {
-  DownOutlined,
-  QuestionCircleOutlined,
-  RightOutlined,
-} from '@ant-design/icons';
+import { QuestionCircleOutlined } from '@ant-design/icons';
+import { Settings2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import JsonEditor from '@/components/common/JsonEditor';
 import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';
 import type { PiRuntimeProviderView } from '@/types/pi';
+import {
+  normalizeGatewayApiFormat,
+  type GatewayApiFormat,
+} from '@/features/coding/shared/gateway/providerProtocol';
+import {
+  CUSTOM_PROVIDER_ENDPOINT_KEY,
+  type GatewayProviderEndpointProfile,
+} from '@/features/coding/shared/gateway/providerProfiles';
+import ProviderChannelPresetRow from '@/features/coding/shared/providerConfig/ProviderChannelPresetRow';
+import ProviderConfigCollapse from '@/features/coding/shared/providerConfig/ProviderConfigCollapse';
+import ProviderFormSections from '@/features/coding/shared/providerConfig/ProviderFormSections';
+import {
+  buildUniquePresetProviderKey,
+  collectChannelPresetModels,
+  resolveChannelPresetSelection,
+  type ChannelPresetModelSeed,
+} from '@/features/coding/shared/providerConfig/providerChannelPresets';
 import { PI_API_OPTIONS } from '../utils/piApiOptions';
 import { asRecord, getStringField } from '../utils/providerModels';
 import { createDefaultProviderConfig, isRecordEmpty } from '../utils/providerConfig';
 
 const { Text } = Typography;
+
+/** Pi `models.json` `api` value each gateway channel protocol maps to. */
+const PI_API_BY_CHANNEL_FORMAT: Record<GatewayApiFormat, string> = {
+  openai_chat: 'openai-completions',
+  openai_responses: 'openai-responses',
+  anthropic_messages: 'anthropic-messages',
+  gemini_native: 'google-generative-ai',
+};
+
+const PI_API_VALUES = new Set(PI_API_OPTIONS.map((option) => option.value));
+
+/** Only offer channels whose protocol Pi can speak through `models.json`. */
+const filterPiChannelEndpoint = (endpoint: GatewayProviderEndpointProfile): boolean => {
+  const format = normalizeGatewayApiFormat(endpoint.apiFormat);
+  return Boolean(format && PI_API_VALUES.has(PI_API_BY_CHANNEL_FORMAT[format]));
+};
 
 /** The form's own fields; the four JSON blocks live outside `Form`. */
 export interface PiProviderFormValues {
@@ -41,6 +70,8 @@ export interface PiProviderDraft {
   headers: Record<string, unknown>;
   compat: Record<string, unknown>;
   modelOverrides: Record<string, unknown>;
+  /** Model catalog prescribed by the selected built-in channel (new providers only). */
+  presetModels?: ChannelPresetModelSeed[];
 }
 
 interface PiProviderFormModalProps {
@@ -49,6 +80,8 @@ interface PiProviderFormModalProps {
   provider?: PiRuntimeProviderView;
   /** Pre-fills from the source provider, saves as a new key. */
   copy?: boolean;
+  /** Existing provider keys, used to pick a non-colliding key for a channel preset. */
+  existingProviderKeys?: string[];
   saving?: boolean;
   onCancel: () => void;
   onSubmit: (draft: PiProviderDraft) => void;
@@ -68,6 +101,11 @@ const wrapperCol = { span: 20 };
  * an API-key field — it also carries OAuth objects and `$ENV` templates that a
  * single input cannot express.
  *
+ * The top row pairs the shared built-in channel preset selector with the
+ * protocol selector. Picking a built-in channel fills the protocol, endpoint,
+ * display name (when the user has not typed one), a non-colliding provider key
+ * (add mode) and hands the channel's model seeds back with the draft.
+ *
  * The four advanced JSON blocks overwrite wholesale when non-empty and delete
  * their key when emptied. That is how `models.json` keeps its unknown fields:
  * this modal never rewrites what it does not own.
@@ -76,6 +114,7 @@ const PiProviderFormModal: React.FC<PiProviderFormModalProps> = ({
   open,
   provider,
   copy = false,
+  existingProviderKeys = [],
   saving = false,
   onCancel,
   onSubmit,
@@ -91,6 +130,14 @@ const PiProviderFormModal: React.FC<PiProviderFormModalProps> = ({
   const [compatValid, setCompatValid] = React.useState(true);
   const [modelOverridesValid, setModelOverridesValid] = React.useState(true);
   const [advancedExpanded, setAdvancedExpanded] = React.useState(false);
+  const [channelSelectionKey, setChannelSelectionKey] = React.useState(
+    CUSTOM_PROVIDER_ENDPOINT_KEY,
+  );
+  const [presetModels, setPresetModels] = React.useState<ChannelPresetModelSeed[]>([]);
+  // Last values the channel preset wrote, so a later preset switch may replace
+  // them but a user-typed value is never overwritten.
+  const autoDisplayNameRef = React.useRef<string | undefined>(undefined);
+  const autoProviderKeyRef = React.useRef<string | undefined>(undefined);
 
   React.useEffect(() => {
     if (!open) {
@@ -113,6 +160,10 @@ const PiProviderFormModal: React.FC<PiProviderFormModalProps> = ({
     setCompatValid(true);
     setModelOverridesValid(true);
     setAdvancedExpanded(false);
+    setChannelSelectionKey(CUSTOM_PROVIDER_ENDPOINT_KEY);
+    setPresetModels([]);
+    autoDisplayNameRef.current = undefined;
+    autoProviderKeyRef.current = undefined;
     form.setFieldsValue({
       providerKey: isCopy && provider ? `${provider.providerKey}_copy` : provider?.providerKey,
       displayName: getStringField(providerConfig, 'name'),
@@ -124,6 +175,47 @@ const PiProviderFormModal: React.FC<PiProviderFormModalProps> = ({
         : undefined,
     });
   }, [open, provider, copy, form]);
+
+  const isCustomChannel = resolveChannelPresetSelection(channelSelectionKey).isCustom;
+
+  const handleChannelPresetChange = (selectionKey: string) => {
+    setChannelSelectionKey(selectionKey);
+    const selection = resolveChannelPresetSelection(selectionKey);
+    if (selection.isCustom || !selection.profile || !selection.endpoint) {
+      setPresetModels([]);
+      return;
+    }
+    const { profile, endpoint } = selection;
+    const channelFormat = normalizeGatewayApiFormat(endpoint.apiFormat);
+    const apiValue = channelFormat ? PI_API_BY_CHANNEL_FORMAT[channelFormat] : undefined;
+    form.setFieldsValue({
+      ...(apiValue ? { api: apiValue } : {}),
+      baseUrl: endpoint.baseUrl,
+    });
+
+    const currentDisplayName = form.getFieldValue('displayName') as string | undefined;
+    if (!currentDisplayName || currentDisplayName === autoDisplayNameRef.current) {
+      form.setFieldValue('displayName', profile.label);
+      autoDisplayNameRef.current = profile.label;
+    }
+
+    // Only a brand-new provider picks its key from the preset; an edit keeps
+    // its key and a copy keeps `<key>_copy`.
+    if (!provider) {
+      const currentProviderKey = form.getFieldValue('providerKey') as string | undefined;
+      if (!currentProviderKey || currentProviderKey === autoProviderKeyRef.current) {
+        const nextProviderKey = buildUniquePresetProviderKey(
+          endpoint.configProviderId || profile.id,
+          endpoint.id,
+          existingProviderKeys,
+        );
+        form.setFieldValue('providerKey', nextProviderKey);
+        autoProviderKeyRef.current = nextProviderKey;
+      }
+    }
+
+    setPresetModels(collectChannelPresetModels(endpoint, profile).models);
+  };
 
   const handleSubmit = async () => {
     if (!credentialValid || !headersValid || !compatValid || !modelOverridesValid) {
@@ -142,6 +234,7 @@ const PiProviderFormModal: React.FC<PiProviderFormModalProps> = ({
       headers: { ...headersJson },
       compat: { ...compatJson },
       modelOverrides: { ...modelOverridesJson },
+      ...(presetModels.length > 0 ? { presetModels: [...presetModels] } : {}),
     });
   };
 
@@ -154,6 +247,8 @@ const PiProviderFormModal: React.FC<PiProviderFormModalProps> = ({
         : t('pi.provider.addSupplierTitle')}
       open={open}
       width={STANDARD_FORM_MODAL_WIDTH}
+      okText={t('common.save')}
+      cancelText={t('common.cancel')}
       confirmLoading={saving}
       onCancel={onCancel}
       onOk={() => void handleSubmit()}
@@ -164,8 +259,23 @@ const PiProviderFormModal: React.FC<PiProviderFormModalProps> = ({
         layout="horizontal"
         labelCol={labelColFor(i18n.language)}
         wrapperCol={wrapperCol}
-        style={{ marginTop: 24 }}
       >
+        <ProviderChannelPresetRow
+          value={channelSelectionKey}
+          onChange={handleChannelPresetChange}
+          protocolControl={(
+            <Form.Item name="api" noStyle>
+              <Select
+                allowClear
+                showSearch
+                options={PI_API_OPTIONS}
+                disabled={!isCustomChannel}
+                placeholder={t('pi.provider.apiTypePlaceholder')}
+              />
+            </Form.Item>
+          )}
+          filterEndpoint={filterPiChannelEndpoint}
+        />
         <Form.Item
           label={t('pi.provider.providerKey')}
           name="providerKey"
@@ -174,17 +284,17 @@ const PiProviderFormModal: React.FC<PiProviderFormModalProps> = ({
           <Input
             disabled={Boolean(provider) && !copy}
             placeholder={t('pi.provider.providerKeyPlaceholder')}
+            onChange={() => {
+              autoProviderKeyRef.current = undefined;
+            }}
           />
         </Form.Item>
         <Form.Item label={t('pi.provider.displayName')} name="displayName">
-          <Input placeholder={t('pi.provider.displayNamePlaceholder')} />
-        </Form.Item>
-        <Form.Item label={t('pi.provider.apiType')} name="api">
-          <Select
-            allowClear
-            showSearch
-            options={PI_API_OPTIONS}
-            placeholder={t('pi.provider.apiTypePlaceholder')}
+          <Input
+            placeholder={t('pi.provider.displayNamePlaceholder')}
+            onChange={() => {
+              autoDisplayNameRef.current = undefined;
+            }}
           />
         </Form.Item>
         <Form.Item label={t('pi.provider.baseUrl')} name="baseUrl">
@@ -208,73 +318,86 @@ const PiProviderFormModal: React.FC<PiProviderFormModalProps> = ({
           <Switch />
         </Form.Item>
 
-        <div style={{ marginBottom: advancedExpanded ? 16 : 0 }}>
-          <Button
-            type="link"
-            onClick={() => setAdvancedExpanded((value) => !value)}
-            style={{ padding: 0, height: 'auto' }}
-          >
-            {advancedExpanded ? <DownOutlined /> : <RightOutlined />}
-            <span style={{ marginLeft: 4 }}>{t('common.advancedSettings')}</span>
-          </Button>
-        </div>
-
-        {advancedExpanded && (
-          <>
-            <div style={{ marginBottom: 16 }}>
-              <Text type="secondary">{t('pi.provider.credentialAdvancedJson')}</Text>
-              <JsonEditor
-                value={isRecordEmpty(credentialJson) ? undefined : credentialJson}
-                height={180}
-                onChange={(value, isValid) => {
-                  if (isValid) {
-                    setCredentialJson(asRecord(value));
-                  }
-                  setCredentialValid(isValid);
-                }}
-              />
-            </div>
-            <div style={{ marginBottom: 16 }}>
-              <Text type="secondary">{t('pi.provider.headersJson')}</Text>
-              <JsonEditor
-                value={isRecordEmpty(headersJson) ? undefined : headersJson}
-                height={160}
-                onChange={(value, isValid) => {
-                  if (isValid) {
-                    setHeadersJson(asRecord(value));
-                  }
-                  setHeadersValid(isValid);
-                }}
-              />
-            </div>
-            <div style={{ marginBottom: 16 }}>
-              <Text type="secondary">{t('pi.provider.compatJson')}</Text>
-              <JsonEditor
-                value={isRecordEmpty(compatJson) ? undefined : compatJson}
-                height={180}
-                onChange={(value, isValid) => {
-                  if (isValid) {
-                    setCompatJson(asRecord(value));
-                  }
-                  setCompatValid(isValid);
-                }}
-              />
-            </div>
-            <div style={{ marginBottom: 16 }}>
-              <Text type="secondary">{t('pi.provider.modelOverridesJson')}</Text>
-              <JsonEditor
-                value={isRecordEmpty(modelOverridesJson) ? undefined : modelOverridesJson}
-                height={200}
-                onChange={(value, isValid) => {
-                  if (isValid) {
-                    setModelOverridesJson(asRecord(value));
-                  }
-                  setModelOverridesValid(isValid);
-                }}
-              />
-            </div>
-          </>
-        )}
+        <ProviderFormSections
+          editable
+          showBilling={false}
+          showCustomHeaders={false}
+          showModelRewrites={false}
+          showModelServiceTiers={false}
+          showNotes={false}
+          notesResetKey="pi-provider-form-notes"
+          advancedSettings={(
+            <Form.Item wrapperCol={{ span: 24 }}>
+              <ProviderConfigCollapse
+                title={t('common.advancedSettings')}
+                expanded={advancedExpanded}
+                onExpandedChange={setAdvancedExpanded}
+                icon={<Settings2 size={14} />}
+              >
+                <div>
+                  <Text type="secondary" style={{ display: 'block', marginBottom: 6 }}>
+                    {t('pi.provider.credentialAdvancedJson')}
+                  </Text>
+                  <JsonEditor
+                    value={isRecordEmpty(credentialJson) ? undefined : credentialJson}
+                    height={180}
+                    onChange={(value, isValid) => {
+                      if (isValid) {
+                        setCredentialJson(asRecord(value));
+                      }
+                      setCredentialValid(isValid);
+                    }}
+                  />
+                </div>
+                <div>
+                  <Text type="secondary" style={{ display: 'block', marginBottom: 6 }}>
+                    {t('pi.provider.headersJson')}
+                  </Text>
+                  <JsonEditor
+                    value={isRecordEmpty(headersJson) ? undefined : headersJson}
+                    height={160}
+                    onChange={(value, isValid) => {
+                      if (isValid) {
+                        setHeadersJson(asRecord(value));
+                      }
+                      setHeadersValid(isValid);
+                    }}
+                  />
+                </div>
+                <div>
+                  <Text type="secondary" style={{ display: 'block', marginBottom: 6 }}>
+                    {t('pi.provider.compatJson')}
+                  </Text>
+                  <JsonEditor
+                    value={isRecordEmpty(compatJson) ? undefined : compatJson}
+                    height={180}
+                    onChange={(value, isValid) => {
+                      if (isValid) {
+                        setCompatJson(asRecord(value));
+                      }
+                      setCompatValid(isValid);
+                    }}
+                  />
+                </div>
+                <div>
+                  <Text type="secondary" style={{ display: 'block', marginBottom: 6 }}>
+                    {t('pi.provider.modelOverridesJson')}
+                  </Text>
+                  <JsonEditor
+                    value={isRecordEmpty(modelOverridesJson) ? undefined : modelOverridesJson}
+                    height={200}
+                    onChange={(value, isValid) => {
+                      if (isValid) {
+                        setModelOverridesJson(asRecord(value));
+                      }
+                      setModelOverridesValid(isValid);
+                    }}
+                  />
+                </div>
+              </ProviderConfigCollapse>
+            </Form.Item>
+          )}
+        />
       </Form>
     </Modal>
   );

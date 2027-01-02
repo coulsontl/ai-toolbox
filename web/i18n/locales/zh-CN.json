@@ -2655,7 +2655,10 @@
         "list": "列表"
       },
       "connectionTitle": "连接信息",
-      "notConfigured": "未配置"
+      "notConfigured": "未配置",
+      "providerProfile": "渠道",
+      "providerProfileCustom": "自定义",
+      "providerProfileHelp": "选择内置渠道后会自动填入名称、API 类型和 Base URL，Base URL 可按需修改；自定义渠道可手动配置。"
     },
     "viewDocs": "官方文档",
     "configPath": "配置文件路径",

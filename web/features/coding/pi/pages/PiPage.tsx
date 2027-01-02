@@ -83,6 +83,7 @@ import {
 } from '@/features/coding/shared/providerList';
 import ProviderListSection from '@/features/coding/shared/ProviderListSection';
 import CodingPageHeader from '@/features/coding/shared/CodingPageHeader';
+import type { ChannelPresetModelSeed } from '@/features/coding/shared/providerConfig/providerChannelPresets';
 import { ProviderCardGrid } from '@/features/coding/shared/providerCardView';
 import {
   closestCenter,
@@ -326,6 +327,41 @@ const buildPiModelFromOpenCodeModel = (
   }
 
   return merged;
+};
+
+/**
+ * Seed a `models.json` model from a built-in channel preset entry.
+ *
+ * Mirrors Fetch Models: the id stays verbatim, a matching preset supplies
+ * capabilities and `cost` (normalized by `buildFetchedPiModel`), and the
+ * channel catalog fills in what the preset lacks. `models[].cost` is
+ * fail-closed in Pi, so the merged record is normalized once more before it
+ * can reach `models.json`.
+ */
+const buildPiModelFromChannelSeed = (
+  seed: ChannelPresetModelSeed,
+  providerApi?: string,
+): Record<string, unknown> => {
+  const matchedPreset = findPresetModelById(seed.id, piApiToSdkName(providerApi));
+  const model: Record<string, unknown> = {
+    ...buildFetchedPiModel({ id: seed.id, name: seed.displayName }, matchedPreset),
+  };
+  const inputTypes = (seed.modalities?.input ?? []).filter((inputType) => PI_INPUT_TYPES.has(inputType));
+  if (typeof seed.contextWindow === 'number' && model.contextWindow === undefined) {
+    model.contextWindow = seed.contextWindow;
+  }
+  if (inputTypes.length > 0 && model.input === undefined) {
+    model.input = inputTypes;
+  }
+  if (model.cost !== undefined) {
+    const normalizedCost = normalizePiModelCost(model.cost);
+    if (normalizedCost) {
+      model.cost = normalizedCost;
+    } else {
+      delete model.cost;
+    }
+  }
+  return model;
 };
 
 const buildPiModelsProviderFromOpenCodeProvider = (
@@ -940,6 +976,19 @@ const PiPage: React.FC = () => {
         delete nextProviderConfigJson.modelOverrides;
       } else {
         nextProviderConfigJson.modelOverrides = draft.modelOverrides;
+      }
+      // A new provider that picked a built-in channel starts with that
+      // channel's model catalog when it has no models yet; edits and copies
+      // keep whatever model list the provider already carries.
+      if (!providerModal.provider && draft.presetModels?.length) {
+        const currentModels = Array.isArray(nextProviderConfigJson.models)
+          ? nextProviderConfigJson.models
+          : [];
+        if (currentModels.length === 0) {
+          nextProviderConfigJson.models = draft.presetModels.map((seed) =>
+            buildPiModelFromChannelSeed(seed, draft.values.api),
+          );
+        }
       }
       // An edit of a channel-only provider keeps writing models.json even when
       // every field was blanked (that is how the user deletes the channel);
@@ -2151,6 +2200,7 @@ const PiPage: React.FC = () => {
           open={!!providerModal}
           provider={providerModal?.provider}
           copy={providerModal?.copy}
+          existingProviderKeys={existingProviderIds}
           saving={saving}
           onCancel={() => setProviderModal(null)}
           onSubmit={(draft) => void handleSaveProviderModal(draft)}

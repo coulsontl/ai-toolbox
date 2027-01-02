@@ -146,6 +146,7 @@ import {
 import { ProviderCardGrid } from '@/features/coding/shared/providerCardView';
 import ProviderListSection from '@/features/coding/shared/ProviderListSection';
 import CodingPageHeader from '@/features/coding/shared/CodingPageHeader';
+import type { ChannelPresetModelSeed } from '@/features/coding/shared/providerConfig/providerChannelPresets';
 import OpenCodeProviderCard from '../components/OpenCodeProviderCard';
 import { resolveOpenCodeDefaultProviderId } from '../utils/providerCardMapping';
 
@@ -289,6 +290,47 @@ const buildOpenCodeModelFromPreset = (preset: PresetModel, fallbackName: string,
     return variants && Object.keys(variants).length > 0 ? { variants } : {};
   })(),
 });
+
+/**
+ * Seed an OpenCode model from a built-in channel preset entry.
+ *
+ * Preset capabilities come from `buildOpenCodeModelFromPreset` (including the
+ * npm-normalized variants and the all-or-nothing `limit` pair); the channel
+ * catalog fills in what the preset lacks. A seed only knows the context
+ * window, so it may refine an already-complete `limit` pair but never create
+ * a half-filled one — OpenCode rejects a `limit` with only one side.
+ */
+const buildOpenCodeModelFromPresetSeed = (
+  seed: ChannelPresetModelSeed,
+  providerNpm?: string,
+): OpenCodeModel => {
+  const matchedPreset = findPresetModelById(seed.id, providerNpm);
+  const base: OpenCodeModel = matchedPreset
+    ? buildOpenCodeModelFromPreset(matchedPreset, seed.displayName || seed.id, providerNpm)
+    : { name: seed.displayName || seed.id };
+  const seedModalities = seed.modalities
+    ? {
+      ...(seed.modalities.input?.length ? { input: seed.modalities.input } : {}),
+      ...(seed.modalities.output?.length ? { output: seed.modalities.output } : {}),
+    }
+    : undefined;
+  const mergedModalities = seedModalities
+    ? { ...(base.modalities ?? {}), ...seedModalities }
+    : base.modalities;
+  const limit = base.limit
+    && seed.contextWindow !== undefined
+    && hasCompleteModelLimitPair(base.limit.context, base.limit.output)
+    ? { ...base.limit, context: seed.contextWindow }
+    : base.limit;
+  return {
+    ...base,
+    ...(seed.attachment !== undefined ? { attachment: seed.attachment } : {}),
+    ...(mergedModalities && Object.keys(mergedModalities).length > 0
+      ? { modalities: mergedModalities }
+      : {}),
+    ...(limit ? { limit } : {}),
+  };
+};
 
 const buildFetchedOpenCodeModel = (
   fetchedModel: FetchedModel,
@@ -1275,13 +1317,29 @@ const OpenCodePage: React.FC = () => {
     const shouldPersistFilter = filterModels.length > 0;
     const existingProvider = currentProviderId ? config.provider[currentProviderId] : undefined;
     const managedProviderOptions = buildManagedProviderOptions(values);
+    const providerNpm = values.sdkType || '@ai-sdk/openai-compatible';
+    const existingModels = existingProvider?.models || baseProviderSnapshot?.models || {};
+    const presetModels = values.presetModels ?? [];
+    // A new provider that picked a built-in channel starts with that channel's
+    // model catalog when it has no models yet; edits keep their own models.
+    const shouldSeedPresetModels = !existingProvider
+      && presetModels.length > 0
+      && Object.keys(existingModels).length === 0;
+    const seededModels = shouldSeedPresetModels
+      ? Object.fromEntries(
+        presetModels.map((seed) => [
+          seed.id,
+          buildOpenCodeModelFromPresetSeed(seed, providerNpm),
+        ]),
+      )
+      : existingModels;
     const newProvider: OpenCodeProvider = {
       ...(baseProviderSnapshot ?? {}),
       ...(existingProvider ?? {}),
-      npm: values.sdkType || '@ai-sdk/openai-compatible',
+      npm: providerNpm,
       name: values.name,
       options: managedProviderOptions,
-      models: existingProvider?.models || baseProviderSnapshot?.models || {},
+      models: seededModels,
       whitelist: shouldPersistFilter && filterMode === 'whitelist' ? filterModels : undefined,
       blacklist: shouldPersistFilter && filterMode === 'blacklist' ? filterModels : undefined,
     };

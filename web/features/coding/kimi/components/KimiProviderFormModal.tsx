@@ -22,10 +22,8 @@ import type {
   KimiPresetModel,
   KimiProviderCategory,
 } from '@/types/kimi';
-import BillingConfigCollapse from '@/features/coding/shared/providerBilling/BillingConfigCollapse';
-import CustomHeadersCollapse from '@/features/coding/shared/providerHeaders/CustomHeadersCollapse';
 import ProviderConfigCollapse from '@/features/coding/shared/providerConfig/ProviderConfigCollapse';
-import ProviderNotesCollapse from '@/features/coding/shared/providerConfig/ProviderNotesCollapse';
+import ProviderFormSections from '@/features/coding/shared/providerConfig/ProviderFormSections';
 import {
   getBillingConfigFromMeta,
   mergeBillingConfigIntoMeta,
@@ -39,13 +37,26 @@ import {
   mergeModelRewritesIntoMeta,
   type ModelRewritesState,
 } from '@/features/coding/shared/providerModelRewrites/modelRewritesUtils';
-import ModelRewritesCollapse from '@/features/coding/shared/providerModelRewrites/ModelRewritesCollapse';
-import SkipPrivacySection from '@/features/coding/shared/providerSkipPrivacy/SkipPrivacySection';
 import {
   getSkipPrivacyFromMeta,
   mergeSkipPrivacyIntoMeta,
 } from '@/features/coding/shared/providerSkipPrivacy/skipPrivacyUtils';
 import { useGatewaySupportedCliKeys } from '@/features/coding/shared/gateway/useGatewaySupportedCliKeys';
+import {
+  CUSTOM_PROVIDER_ENDPOINT_KEY,
+  getGatewayProviderProfilesVersion,
+  mergeGatewayProfileReferenceIntoMeta,
+  subscribeGatewayProviderProfiles,
+} from '@/features/coding/shared/gateway/providerProfiles';
+import {
+  normalizeGatewayApiFormat,
+  type GatewayApiFormat,
+} from '@/features/coding/shared/gateway/providerProtocol';
+import {
+  buildChannelPresetOptions,
+  collectChannelPresetModels,
+  resolveChannelPresetSelection,
+} from '@/features/coding/shared/providerConfig/providerChannelPresets';
 import {
   parseKimiSettingsConfig,
   buildKimiSettingsConfig,
@@ -72,6 +83,36 @@ const DEFAULT_NEW_PROVIDER_CATALOG_MODEL: KimiCatalogModel = {
   maxContextSize: KIMI_OFFICIAL_DEFAULT_MODEL_MAX_CONTEXT_SIZE,
 };
 
+const OFFICIAL_CHANNEL_KEY = '__official__:';
+const DEFAULT_KIMI_API_FORMAT: GatewayApiFormat = 'openai_chat';
+const KIMI_API_FORMAT_OPTIONS: Array<{ value: GatewayApiFormat; label: string }> = [
+  { value: 'openai_chat', label: 'OpenAI Chat Completions' },
+  { value: 'openai_responses', label: 'OpenAI Responses' },
+  { value: 'anthropic_messages', label: 'Anthropic Messages' },
+  { value: 'gemini_native', label: 'Gemini Native' },
+];
+
+/**
+ * Merge the selected channel protocol into provider meta. Kimi is not in the
+ * backend's verified gateway profile tool list, so only `apiFormat` is stored —
+ * never a `gatewayProfile` reference. Official providers carry neither.
+ */
+function mergeKimiGatewayMeta(
+  meta: Record<string, unknown> | undefined,
+  apiFormat: GatewayApiFormat | undefined,
+): Record<string, unknown> | undefined {
+  if (apiFormat) {
+    return mergeGatewayProfileReferenceIntoMeta(meta, undefined, apiFormat);
+  }
+  if (!meta) {
+    return undefined;
+  }
+  const cleaned: Record<string, unknown> = { ...meta };
+  delete cleaned.apiFormat;
+  delete cleaned.api_format;
+  return mergeGatewayProfileReferenceIntoMeta(cleaned, undefined, undefined);
+}
+
 interface KimiProviderFormModalProps {
   open: boolean;
   provider: KimiProvider | null;
@@ -81,7 +122,6 @@ interface KimiProviderFormModalProps {
 
 interface FormValues {
   name: string;
-  category: KimiProviderCategory;
   notes?: string;
   apiKey?: string;
   baseUrl?: string;
@@ -104,6 +144,18 @@ const KimiProviderFormModal: React.FC<KimiProviderFormModalProps> = ({
 
   // Category state
   const [category, setCategory] = useState<KimiProviderCategory>('custom');
+  // Top channel row: Custom, the Official channel (add mode only), or a
+  // built-in gateway profile preset. Editing always reopens on Custom because
+  // Kimi does not persist a gatewayProfile reference.
+  const [channelKey, setChannelKey] = useState<string>(CUSTOM_PROVIDER_ENDPOINT_KEY);
+  const [apiFormat, setApiFormat] = useState<GatewayApiFormat>(DEFAULT_KIMI_API_FORMAT);
+  /** Last provider name this session auto-filled from a channel preset. */
+  const autoFilledNameRef = React.useRef('');
+  const gatewayProviderProfilesVersion = React.useSyncExternalStore(
+    subscribeGatewayProviderProfiles,
+    getGatewayProviderProfilesVersion,
+    getGatewayProviderProfilesVersion,
+  );
 
   // Model catalog list state
   const [catalogModels, setCatalogModels] = useState<KimiCatalogModel[]>([]);
@@ -137,8 +189,103 @@ const KimiProviderFormModal: React.FC<KimiProviderFormModalProps> = ({
   const presetRequestIdRef = React.useRef(0);
 
   const isOfficial = category === 'official';
+  const isCustomChannel = channelKey === CUSTOM_PROVIDER_ENDPOINT_KEY;
+  const channelLockedToOfficial = provider?.category === 'official';
 
   const notesCollapseResetKey = `${open ? 'open' : 'closed'}:${provider?.id ?? 'new'}`;
+
+  const channelOptions = useMemo(() => {
+    const customLabel = t('common.provider.providerProfileCustom');
+    const officialOption = {
+      value: OFFICIAL_CHANNEL_KEY,
+      label: t('kimi.providerForm.categoryOfficial'),
+    };
+    const presetOptions = buildChannelPresetOptions(customLabel);
+    if (channelLockedToOfficial) {
+      return [officialOption];
+    }
+    if (provider) {
+      // Editing an existing custom provider can switch to a built-in preset,
+      // but never to the Official channel (that row binds official accounts).
+      return presetOptions;
+    }
+    const builtInOptions = presetOptions.filter(
+      (option) => option.value !== CUSTOM_PROVIDER_ENDPOINT_KEY,
+    );
+    return [
+      { value: CUSTOM_PROVIDER_ENDPOINT_KEY, label: customLabel },
+      officialOption,
+      ...builtInOptions,
+    ];
+  }, [channelLockedToOfficial, gatewayProviderProfilesVersion, provider, t]);
+
+  const handleChannelChange = (selectionKey: string) => {
+    if (selectionKey === OFFICIAL_CHANNEL_KEY) {
+      if (provider) {
+        return;
+      }
+      presetRequestIdRef.current += 1;
+      setPresetModels([]);
+      setCategory('official');
+      setSkipPrivacy(false);
+      setChannelKey(OFFICIAL_CHANNEL_KEY);
+      setApiFormat(DEFAULT_KIMI_API_FORMAT);
+      return;
+    }
+
+    if (selectionKey === CUSTOM_PROVIDER_ENDPOINT_KEY) {
+      setCategory('custom');
+      setChannelKey(CUSTOM_PROVIDER_ENDPOINT_KEY);
+      return;
+    }
+
+    const selection = resolveChannelPresetSelection(selectionKey);
+    if (selection.isCustom || !selection.endpoint || !selection.profile) {
+      setCategory('custom');
+      setChannelKey(CUSTOM_PROVIDER_ENDPOINT_KEY);
+      return;
+    }
+
+    const { endpoint, profile } = selection;
+    // A built-in channel already seeds its own models, so drop any models.dev
+    // hint for a previously entered custom base URL.
+    presetRequestIdRef.current += 1;
+    setPresetModels([]);
+    setCategory('custom');
+    setChannelKey(selectionKey);
+    setApiFormat(normalizeGatewayApiFormat(endpoint.apiFormat) ?? DEFAULT_KIMI_API_FORMAT);
+    form.setFieldsValue({ baseUrl: endpoint.baseUrl });
+
+    // Fill the name only while it is empty or still holds the previous
+    // auto-filled preset label; a user-typed name is never overwritten.
+    const currentName = String(form.getFieldValue('name') ?? '').trim();
+    if (!currentName || currentName === autoFilledNameRef.current) {
+      form.setFieldsValue({ name: profile.label });
+      autoFilledNameRef.current = profile.label;
+    }
+
+    // Only a brand-new provider seeds the channel's recommended models; an
+    // edit keeps the existing catalog managed on the provider card.
+    if (provider) {
+      return;
+    }
+    const { models, defaultModel } = collectChannelPresetModels(endpoint, profile);
+    if (models.length === 0) {
+      return;
+    }
+    const nextModels: KimiCatalogModel[] = models.map((seed) => ({
+      key: seed.id,
+      model: seed.id,
+      provider: providerKey || CUSTOM_KIMI_PROVIDER_KEY,
+      displayName: seed.displayName,
+      // The CLI refuses to start a session without a positive context size.
+      maxContextSize: seed.contextWindow && seed.contextWindow > 0
+        ? seed.contextWindow
+        : KIMI_OFFICIAL_DEFAULT_MODEL_MAX_CONTEXT_SIZE,
+    }));
+    setCatalogModels(nextModels);
+    form.setFieldsValue({ defaultModelKey: defaultModel || nextModels[0].key });
+  };
 
   // Initialize form data when modal opens or provider changes
   useEffect(() => {
@@ -148,11 +295,18 @@ const KimiProviderFormModal: React.FC<KimiProviderFormModalProps> = ({
     // carry over from the previously edited provider.
     presetRequestIdRef.current += 1;
     setPresetModels([]);
+    autoFilledNameRef.current = '';
 
     if (provider) {
       const parsed = parseKimiSettingsConfig(provider.settingsConfig);
       const cat = (provider.category || 'custom') as KimiProviderCategory;
+      const rawMetaApiFormat = provider.meta?.apiFormat;
+      const storedApiFormat = normalizeGatewayApiFormat(
+        typeof rawMetaApiFormat === 'string' ? rawMetaApiFormat : undefined,
+      );
       setCategory(cat);
+      setChannelKey(cat === 'official' ? OFFICIAL_CHANNEL_KEY : CUSTOM_PROVIDER_ENDPOINT_KEY);
+      setApiFormat(cat === 'official' ? DEFAULT_KIMI_API_FORMAT : (storedApiFormat ?? DEFAULT_KIMI_API_FORMAT));
       setCatalogModels(parsed.catalogModels);
       setRawObject(parsed.rawObject);
       setRawJson(parsed.rawJson || (parsed.rawObject && Object.keys(parsed.rawObject).length > 0 ? JSON.stringify(parsed.rawObject, null, 2) : ''));
@@ -165,7 +319,6 @@ const KimiProviderFormModal: React.FC<KimiProviderFormModalProps> = ({
 
       form.setFieldsValue({
         name: provider.name || '',
-        category: cat,
         notes: provider.notes || '',
         apiKey: parsed.apiKey || '',
         baseUrl: parsed.baseUrl || '',
@@ -173,6 +326,8 @@ const KimiProviderFormModal: React.FC<KimiProviderFormModalProps> = ({
       });
     } else {
       setCategory('custom');
+      setChannelKey(CUSTOM_PROVIDER_ENDPOINT_KEY);
+      setApiFormat(DEFAULT_KIMI_API_FORMAT);
       setCatalogModels([{ ...DEFAULT_NEW_PROVIDER_CATALOG_MODEL }]);
       setRawObject({});
       setRawJson('');
@@ -185,7 +340,6 @@ const KimiProviderFormModal: React.FC<KimiProviderFormModalProps> = ({
 
       form.setFieldsValue({
         name: '',
-        category: 'custom',
         notes: '',
         apiKey: '',
         baseUrl: '',
@@ -317,7 +471,7 @@ const KimiProviderFormModal: React.FC<KimiProviderFormModalProps> = ({
 
       // Pre-validation for custom provider:
       // Backend constraint: non-official provider with defaultModelKey must have non-empty modelCatalog.models
-      const selectedCategory = values.category || category;
+      const selectedCategory = category;
 
       // When the advanced JSON panel is open, rawJson is the freshest source:
       // reconcile it into the structured inputs first so these validations and
@@ -391,9 +545,15 @@ const KimiProviderFormModal: React.FC<KimiProviderFormModalProps> = ({
       const meta = mergeSkipPrivacyIntoMeta(
         mergeModelRewritesIntoMeta(
           mergeCustomHeadersIntoMeta(
-            mergeBillingConfigIntoMeta(provider?.meta, isOfficialCategory
-              ? { enabled: false, pricingModelSource: 'inherit' }
-              : billingConfig),
+            mergeBillingConfigIntoMeta(
+              mergeKimiGatewayMeta(
+                provider?.meta,
+                isOfficialCategory ? undefined : apiFormat,
+              ),
+              isOfficialCategory
+                ? { enabled: false, pricingModelSource: 'inherit' }
+                : billingConfig,
+            ),
             isOfficialCategory
               ? { enabled: false, headers: [] }
               : customHeaders,
@@ -433,6 +593,8 @@ const KimiProviderFormModal: React.FC<KimiProviderFormModalProps> = ({
       onOk={handleSubmit}
       confirmLoading={loading}
       width={STANDARD_FORM_MODAL_WIDTH}
+      okText={t('common.save')}
+      cancelText={t('common.cancel')}
       destroyOnHidden
     >
       <Form
@@ -441,6 +603,33 @@ const KimiProviderFormModal: React.FC<KimiProviderFormModalProps> = ({
         labelCol={labelCol}
         wrapperCol={wrapperCol}
       >
+        {/* Channel + API format row: Custom, the Official channel (add mode
+            only) and the shared built-in channel presets. */}
+        <Form.Item
+          label={t('common.provider.providerProfile')}
+          required
+          extra={<Text type="secondary" style={{ fontSize: 12 }}>{t('common.provider.providerProfileHelp')}</Text>}
+        >
+          <div className={isOfficial ? undefined : styles.providerProfileRow}>
+            <Select
+              showSearch
+              optionFilterProp="label"
+              options={channelOptions}
+              value={channelKey}
+              onChange={handleChannelChange}
+              disabled={channelLockedToOfficial}
+            />
+            {!isOfficial && (
+              <Select
+                options={KIMI_API_FORMAT_OPTIONS}
+                value={apiFormat}
+                onChange={(value: GatewayApiFormat) => setApiFormat(value)}
+                disabled={!gatewaySupportsThisCli || !isCustomChannel}
+              />
+            )}
+          </div>
+        </Form.Item>
+
         {/* Basic Fields */}
         <Form.Item
           name="name"
@@ -448,24 +637,6 @@ const KimiProviderFormModal: React.FC<KimiProviderFormModalProps> = ({
           rules={[{ required: true, message: t('kimi.providerForm.nameRequired') }]}
         >
           <Input placeholder="e.g. My Kimi Provider" />
-        </Form.Item>
-
-        <Form.Item
-          name="category"
-          label={t('kimi.providerForm.category')}
-        >
-          <Select
-            onChange={(val: KimiProviderCategory) => {
-              setCategory(val);
-              if (val === 'official') {
-                setSkipPrivacy(false);
-              }
-            }}
-            options={[
-              { label: t('kimi.providerForm.categoryCustom'), value: 'custom' },
-              { label: t('kimi.providerForm.categoryOfficial'), value: 'official' },
-            ]}
-          />
         </Form.Item>
 
         {/* Official Provider Notice */}
@@ -560,70 +731,49 @@ const KimiProviderFormModal: React.FC<KimiProviderFormModalProps> = ({
           </>
         )}
 
-        {/* Advanced JSON Section */}
-        <Form.Item wrapperCol={sectionWrapperCol}>
-          <ProviderConfigCollapse
-            title={t('kimi.providerForm.advancedSettings')}
-            expanded={advancedExpanded}
-            onExpandedChange={handleAdvancedExpandedChange}
-            icon={<FileCode2 />}
-          >
-            <p className={styles.advancedHint}>
-              {t('kimi.providerForm.advancedSettingsDesc')}
-            </p>
-            <JsonEditor
-              value={rawJson}
-              onRawChange={setRawJson}
-              mode="text"
-              height={180}
-              minHeight={140}
-              maxHeight={360}
-              resizable
-            />
-          </ProviderConfigCollapse>
-        </Form.Item>
-
-        {/* Gateway billing / custom header overrides (custom providers only) */}
-        {!isOfficial && (
-          <>
+        {/* Advanced JSON stays visible in official mode, so keep `editable`
+            on and gate each gateway-only section with `show*`. */}
+        <ProviderFormSections
+          editable
+          advancedSettings={
             <Form.Item wrapperCol={sectionWrapperCol}>
-              <BillingConfigCollapse
-                value={billingConfig}
-                onChange={setBillingConfig}
-              />
+              <ProviderConfigCollapse
+                title={t('kimi.providerForm.advancedSettings')}
+                expanded={advancedExpanded}
+                onExpandedChange={handleAdvancedExpandedChange}
+                icon={<FileCode2 />}
+              >
+                <p className={styles.advancedHint}>
+                  {t('kimi.providerForm.advancedSettingsDesc')}
+                </p>
+                <JsonEditor
+                  value={rawJson}
+                  onRawChange={setRawJson}
+                  mode="text"
+                  height={180}
+                  minHeight={140}
+                  maxHeight={360}
+                  resizable
+                />
+              </ProviderConfigCollapse>
             </Form.Item>
-
-            <Form.Item wrapperCol={sectionWrapperCol}>
-              <CustomHeadersCollapse
-                value={customHeaders}
-                onChange={setCustomHeaders}
-              />
-            </Form.Item>
-
-            <Form.Item wrapperCol={sectionWrapperCol}>
-              <ModelRewritesCollapse
-                value={modelRewrites}
-                onChange={setModelRewrites}
-              />
-            </Form.Item>
-
-            {gatewaySupportsThisCli && (
-              <Form.Item wrapperCol={sectionWrapperCol}>
-                <SkipPrivacySection checked={skipPrivacy} onChange={setSkipPrivacy} />
-              </Form.Item>
-            )}
-          </>
-        )}
-
-        {/* Notes */}
-        <Form.Item name="notes" wrapperCol={sectionWrapperCol} style={{ marginBottom: 0 }}>
-          <ProviderNotesCollapse
-            title={t('kimi.providerForm.notes')}
-            placeholder={t('kimi.providerForm.notesPlaceholder')}
-            rows={2}
-            resetKey={notesCollapseResetKey}
-          />
-        </Form.Item>
+          }
+          showBilling={!isOfficial}
+          billing={billingConfig}
+          onBillingChange={setBillingConfig}
+          showCustomHeaders={!isOfficial}
+          customHeaders={customHeaders}
+          onCustomHeadersChange={setCustomHeaders}
+          showModelRewrites={!isOfficial}
+          modelRewrites={modelRewrites}
+          onModelRewritesChange={setModelRewrites}
+          showModelServiceTiers={false}
+          showSkipPrivacy={!isOfficial && gatewaySupportsThisCli}
+          skipPrivacy={skipPrivacy}
+          onSkipPrivacyChange={setSkipPrivacy}
+          notesRows={2}
+          notesResetKey={notesCollapseResetKey}
+        />
       </Form>
     </Modal>
   );

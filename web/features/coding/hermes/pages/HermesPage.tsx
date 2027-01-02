@@ -5,25 +5,20 @@ import {
   Button,
   Collapse,
   Form,
-  Input,
   Modal,
   Select,
   Space,
   Spin,
-  Tooltip,
   Typography,
   message,
 } from '@/ui';
 import {
   DatabaseOutlined,
-  DownOutlined,
   EditOutlined,
   FileTextOutlined,
   GlobalOutlined,
   ImportOutlined,
   MessageOutlined,
-  QuestionCircleOutlined,
-  RightOutlined,
   RobotOutlined,
   SettingOutlined,
   ToolOutlined,
@@ -48,7 +43,6 @@ import { restrictToVerticalAxis, restrictToWindowEdges } from '@dnd-kit/modifier
 import { revealItemInDir } from '@tauri-apps/plugin-opener';
 import { useTranslation } from 'react-i18next';
 import FileConfigPreviewModal from '@/components/common/FileConfigPreviewModal';
-import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';
 import type {
   ProviderConnectivityStatusItem,
 } from '@/components/common/ProviderCard/types';
@@ -71,6 +65,9 @@ import { ProviderCardGrid } from '@/features/coding/shared/providerCardView';
 import ProviderListSection from '@/features/coding/shared/ProviderListSection';
 import CodingPageHeader from '@/features/coding/shared/CodingPageHeader';
 import HermesProviderCard from '../components/HermesProviderCard';
+import HermesProviderFormModal, {
+  type HermesProviderDraft,
+} from '../components/HermesProviderFormModal';
 import SidebarSettingsModal from '@/components/common/SidebarSettingsModal';
 import CliManualPathSetting from '@/components/common/CliManualPathSetting';
 import { TRAY_CONFIG_REFRESH_EVENT } from '@/constants/configEvents';
@@ -118,6 +115,7 @@ import type { OpenCodeProvider } from '@/types/opencode';
 import type { AllApiHubProviderItem } from '@/types/allApiHub';
 import { extractHermesProviderFromCcSwitch } from '../utils/importMapping';
 import { buildFetchedHermesModel } from '../utils/hermesFetchedModels';
+import type { ChannelPresetModelSeed } from '@/features/coding/shared/providerConfig/providerChannelPresets';
 import { findPresetModelById } from '@/constants/presetModels';
 import { hermesPromptApi } from '@/services/hermesPromptApi';
 import type {
@@ -138,7 +136,6 @@ import {
   hermesApiModeToSdkName,
   getProviderModelRecords,
   getStringField,
-  isRecordEmpty,
   setOptionalStringField,
   HERMES_REASONING_LEVELS,
   parseReasoningEffort,
@@ -185,15 +182,35 @@ const SIDEBAR_ICON_BY_SECTION_ID: Record<string, React.ReactNode> = {
   'hermes-session-manager': <MessageOutlined />,
 };
 
-const HERMES_API_MODE_OPTIONS = [
-  'anthropic',
-  'openai',
-  'openai-completions',
-  'openai-responses',
-  'google',
-  'gemini',
-  'custom',
-].map((value) => ({ value, label: value }));
+/**
+ * Convert a built-in channel preset model seed into a Hermes `models` entry.
+ *
+ * Mirrors `buildFetchedHermesModel`: the preset model library fills `name`,
+ * `context_length`, `max_tokens` and `reasoning`; the channel catalog's context
+ * window is used when the preset declares none.
+ */
+const buildPresetHermesModel = (
+  seed: ChannelPresetModelSeed,
+  sdkName: string,
+): Record<string, unknown> | null => {
+  const modelId = seed.id?.trim();
+  if (!modelId) {
+    return null;
+  }
+  const matchedPreset = findPresetModelById(modelId, sdkName);
+  const record = buildFetchedHermesModel(
+    { id: modelId, name: seed.displayName?.trim() || modelId },
+    matchedPreset,
+  );
+  if (
+    typeof record.context_length !== 'number'
+    && typeof seed.contextWindow === 'number'
+    && seed.contextWindow > 0
+  ) {
+    record.context_length = seed.contextWindow;
+  }
+  return record;
+};
 
 /** Build the OpenCode-provider envelope that wraps a Hermes provider favorite. */
 const buildHermesFavoriteProviderConfig = (
@@ -246,7 +263,6 @@ const HermesPage: React.FC = () => {
   const [saving, setSaving] = React.useState(false);
   const [runtimeConfig, setRuntimeConfig] = React.useState<HermesRuntimeConfig | null>(null);
   const [modelForm] = Form.useForm();
-  const [providerModalForm] = Form.useForm();
   const [providerModal, setProviderModal] = React.useState<HermesProviderModalState | null>(null);
   const [allApiHubAvailable, setAllApiHubAvailable] = React.useState(false);
   const [allApiHubImportModalOpen, setAllApiHubImportModalOpen] = React.useState(false);
@@ -257,9 +273,6 @@ const HermesPage: React.FC = () => {
   const [selectedModelIdsByProvider, setSelectedModelIdsByProvider] = React.useState<Record<string, string[]>>({});
   const [fetchModelsProviderKey, setFetchModelsProviderKey] = React.useState<string | null>(null);
   const [fetchModelsModalOpen, setFetchModelsModalOpen] = React.useState(false);
-  const [providerJson, setProviderJson] = React.useState<Record<string, unknown>>({});
-  const [providerJsonValid, setProviderJsonValid] = React.useState(true);
-  const [providerAdvancedExpanded, setProviderAdvancedExpanded] = React.useState(false);
   const [modelModal, setModelModal] = React.useState<HermesModelModalState | null>(null);
   const [connectivityProviderId, setConnectivityProviderId] = React.useState<string | null>(null);
   const [connectivityModalOpen, setConnectivityModalOpen] = React.useState(false);
@@ -530,52 +543,29 @@ const HermesPage: React.FC = () => {
     }
   };
 
-  // Initialize the inlined provider edit/save modal whenever it opens.
-  React.useEffect(() => {
+  const handleSaveProviderModal = async (draft: HermesProviderDraft) => {
     if (!providerModal) {
       return;
     }
-    const sourceProvider = providerModal.provider;
-    const nextProviderJson = sourceProvider?.provider
-      ? asRecord(sourceProvider.provider)
-      : {};
-    setProviderJson(nextProviderJson);
-    setProviderJsonValid(true);
-    setProviderAdvancedExpanded(false);
-    providerModalForm.setFieldsValue({
-      // The key is the identity: edits lock it, copies pre-fill it with a
-      // `_copy` suffix and leave it editable, so the save lands as a new entry.
-      providerKey: providerModal.copy && sourceProvider
-        ? `${sourceProvider.providerKey}_copy`
-        : sourceProvider?.providerKey,
-      apiMode: sourceProvider?.apiMode || getStringField(nextProviderJson, 'api_mode'),
-      baseUrl: getStringField(nextProviderJson, 'base_url')
-        || getStringField(nextProviderJson, 'baseUrl'),
-      providerApiKey: getStringField(nextProviderJson, 'api_key')
-        || getStringField(nextProviderJson, 'apiKey'),
-      providerDisplayName: getStringField(nextProviderJson, 'display_name')
-        || sourceProvider?.displayName,
-    });
-  }, [providerModal, providerModalForm]);
-
-  const handleSaveProviderModal = async () => {
-    if (!providerJsonValid) {
-      message.error(t('hermes.invalidJson', { defaultValue: 'Invalid JSON.' }));
-      return;
-    }
-    const values = await providerModalForm.validateFields();
-    const providerKey = values.providerKey?.trim();
+    const providerKey = draft.values.providerKey?.trim();
     if (!providerKey) {
       message.error(t('hermes.provider.providerKeyRequired', { defaultValue: '请输入供应商 Key' }));
       return;
     }
-
-    const nextProviderJson = { ...providerJson };
-    setOptionalStringField(nextProviderJson, 'api_mode', values.apiMode);
-    setOptionalStringField(nextProviderJson, 'base_url', values.baseUrl);
-    setOptionalStringField(nextProviderJson, 'api_key', values.providerApiKey);
-    setOptionalStringField(nextProviderJson, 'display_name', values.providerDisplayName);
-    await handleSaveProvider({ providerKey, provider: nextProviderJson });
+    const nextProvider = { ...draft.provider };
+    // A newly added provider seeded from a built-in channel preset gets its
+    // initial model list from that preset when the JSON block declares none.
+    const existingModels = getProviderModelRecords(nextProvider);
+    if (!providerModal.provider && existingModels.length === 0 && draft.presetModels?.length) {
+      const sdkName = hermesApiModeToSdkName(getStringField(nextProvider, 'api_mode'));
+      const seededModels = draft.presetModels
+        .map((seed) => buildPresetHermesModel(seed, sdkName))
+        .filter((model): model is Record<string, unknown> => model !== null);
+      if (seededModels.length > 0) {
+        nextProvider.models = seededModels;
+      }
+    }
+    await handleSaveProvider({ providerKey, provider: nextProvider });
   };
 
   const handleSaveProvider = async (value: {
@@ -1806,96 +1796,15 @@ const HermesPage: React.FC = () => {
           onReset={handleResetRootDirectory}
         />
 
-        <Modal
-          title={providerModal?.provider && !providerModal.copy
-            ? t('hermes.provider.editSupplierTitle', { defaultValue: '编辑供应商', name: providerModal.provider.displayName })
-            : t('hermes.provider.addSupplierTitle', { defaultValue: '添加供应商' })}
+        <HermesProviderFormModal
           open={!!providerModal}
-          width={STANDARD_FORM_MODAL_WIDTH}
-          confirmLoading={saving}
+          provider={providerModal?.provider}
+          copy={providerModal?.copy}
+          existingProviderKeys={hermesProviders.map((provider) => provider.providerKey)}
+          saving={saving}
           onCancel={() => setProviderModal(null)}
-          onOk={handleSaveProviderModal}
-          destroyOnHidden
-        >
-          <Form form={providerModalForm} layout="vertical" className={styles.providerForm}>
-            <div className={styles.modalSection}>
-              <div className={styles.modalGrid}>
-                <Form.Item
-                  label={t('hermes.provider.providerKey', { defaultValue: '供应商 Key' })}
-                  name="providerKey"
-                  rules={[{ required: true, message: t('hermes.provider.providerKeyRequired', { defaultValue: '请输入供应商 Key' }) }]}
-                >
-                  <Input
-                    // Editing keeps the key; copying starts a new entry, so its
-                    // key stays editable — only the source key is locked.
-                    disabled={!!providerModal?.provider && !providerModal.copy}
-                    placeholder={t('hermes.provider.providerKeyPlaceholder', { defaultValue: '如 anthropic' })}
-                  />
-                </Form.Item>
-                <Form.Item
-                  label={t('hermes.provider.displayName', { defaultValue: '显示名称' })}
-                  name="providerDisplayName"
-                >
-                  <Input
-                    placeholder={t('hermes.provider.displayNamePlaceholder', { defaultValue: '供应商显示名称' })}
-                  />
-                </Form.Item>
-                <Form.Item label={t('hermes.provider.apiMode', { defaultValue: 'API mode' })} name="apiMode">
-                  <Select
-                    allowClear
-                    showSearch
-                    options={HERMES_API_MODE_OPTIONS}
-                    placeholder={t('hermes.provider.apiModePlaceholder', { defaultValue: 'anthropic / openai / ...' })}
-                  />
-                </Form.Item>
-                <Form.Item label={t('hermes.provider.baseUrl', { defaultValue: 'Base URL' })} name="baseUrl">
-                  <Input placeholder="https://api.anthropic.com" />
-                </Form.Item>
-                <Form.Item
-                  label={t('hermes.provider.apiKey', { defaultValue: 'API key' })}
-                  name="providerApiKey"
-                >
-                  <Input.Password autoComplete="off" />
-                </Form.Item>
-              </div>
-            </div>
-
-            <div className={styles.advancedToggle}>
-              <Button
-                type="link"
-                onClick={() => setProviderAdvancedExpanded(!providerAdvancedExpanded)}
-                className={styles.advancedToggleButton}
-              >
-                {providerAdvancedExpanded ? <DownOutlined /> : <RightOutlined />}
-                <span>{t('common.advancedSettings', { defaultValue: 'Advanced settings' })}</span>
-                <Tooltip title={t('hermes.provider.advancedHint', { defaultValue: 'Full provider config that is written to config.yaml (name is set from the provider name).' })}>
-                  <QuestionCircleOutlined style={{ color: 'var(--color-text-tertiary)' }} />
-                </Tooltip>
-              </Button>
-            </div>
-            {providerAdvancedExpanded && (
-              <div className={styles.modalSection}>
-                <div className={styles.advancedEditor}>
-                  <Text type="secondary">
-                    <FileTextOutlined style={{ marginRight: 4 }} />
-                    {t('hermes.provider.configJson', { defaultValue: 'Provider config (JSON)' })}
-                  </Text>
-                  <JsonEditor
-                    value={isRecordEmpty(providerJson) ? undefined : providerJson}
-                    height={240}
-                    mode="text"
-                    onChange={(value, isValid) => {
-                      if (isValid) {
-                        setProviderJson(asRecord(value));
-                      }
-                      setProviderJsonValid(isValid);
-                    }}
-                  />
-                </div>
-              </div>
-            )}
-          </Form>
-        </Modal>
+          onSubmit={(draft) => void handleSaveProviderModal(draft)}
+        />
 
         <ModelFormModal
           open={!!modelModal}

@@ -8,9 +8,7 @@ import { useTranslation } from 'react-i18next';
 import JsonEditor from '@/components/common/JsonEditor';
 import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';
 import type { FetchedModel, FetchModelsResponse } from '@/components/common/FetchModelsModal/types';
-import BillingConfigCollapse from '@/features/coding/shared/providerBilling/BillingConfigCollapse';
-import CustomHeadersCollapse from '@/features/coding/shared/providerHeaders/CustomHeadersCollapse';
-import ProviderNotesCollapse from '@/features/coding/shared/providerConfig/ProviderNotesCollapse';
+import ProviderFormSections from '@/features/coding/shared/providerConfig/ProviderFormSections';
 import {
   getBillingConfigFromMeta,
   mergeBillingConfigIntoMeta,
@@ -25,8 +23,6 @@ import {
   mergeModelRewritesIntoMeta,
   type ModelRewritesState,
 } from '@/features/coding/shared/providerModelRewrites/modelRewritesUtils';
-import ModelRewritesCollapse from '@/features/coding/shared/providerModelRewrites/ModelRewritesCollapse';
-import SkipPrivacySection from '@/features/coding/shared/providerSkipPrivacy/SkipPrivacySection';
 import {
   getSkipPrivacyFromMeta,
   mergeSkipPrivacyIntoMeta,
@@ -381,7 +377,6 @@ const GeminiCliProviderFormModal: React.FC<GeminiCliProviderFormModalProps> = ({
       label: t('geminicli.provider.apiFormatAnthropic'),
     },
   ], [t]);
-  const sectionWrapperCol = { span: 24 };
   const notesCollapseResetKey = `${open ? 'open' : 'closed'}:${provider?.id ?? 'new'}:${isCopy ? 'copy' : 'normal'}`;
   const isEdit = Boolean(provider && !isCopy);
   const canSelectProviderCategory = !provider;
@@ -973,47 +968,24 @@ const GeminiCliProviderFormModal: React.FC<GeminiCliProviderFormModalProps> = ({
             />
           )}
 
-          {!isOfficialMode && (
-            <Form.Item wrapperCol={sectionWrapperCol}>
-              <BillingConfigCollapse
-                value={billingConfig}
-                onChange={setBillingConfig}
-              />
-            </Form.Item>
-          )}
-
-          {!isOfficialMode && (
-            <Form.Item wrapperCol={sectionWrapperCol}>
-              <CustomHeadersCollapse
-                value={customHeaders}
-                onChange={setCustomHeaders}
-              />
-            </Form.Item>
-          )}
-
-          {!isOfficialMode && (
-            <Form.Item wrapperCol={sectionWrapperCol}>
-              <ModelRewritesCollapse
-                value={modelRewrites}
-                onChange={setModelRewrites}
-              />
-            </Form.Item>
-          )}
-
-          {!isOfficialMode && gatewaySupportsThisCli && (
-            <Form.Item wrapperCol={sectionWrapperCol}>
-              <SkipPrivacySection checked={skipPrivacy} onChange={setSkipPrivacy} />
-            </Form.Item>
-          )}
-
-          <Form.Item name="notes" wrapperCol={sectionWrapperCol}>
-            <ProviderNotesCollapse
-              title={t('geminicli.provider.notes')}
-              placeholder={t('geminicli.provider.notesPlaceholder')}
-              rows={3}
-              resetKey={notesCollapseResetKey}
-            />
-          </Form.Item>
+          <ProviderFormSections
+            editable={!isOfficialMode}
+            showBilling
+            billing={billingConfig}
+            onBillingChange={setBillingConfig}
+            showCustomHeaders
+            customHeaders={customHeaders}
+            onCustomHeadersChange={setCustomHeaders}
+            showModelRewrites
+            modelRewrites={modelRewrites}
+            onModelRewritesChange={setModelRewrites}
+            showModelServiceTiers={false}
+            showSkipPrivacy={gatewaySupportsThisCli}
+            skipPrivacy={skipPrivacy}
+            onSkipPrivacyChange={setSkipPrivacy}
+            notesRows={3}
+            notesResetKey={notesCollapseResetKey}
+          />
         </Form>
       )}
     </Modal>

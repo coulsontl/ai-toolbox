@@ -105,6 +105,7 @@ import {
 } from '@/features/coding/shared/providerList';
 import ProviderListSection from '@/features/coding/shared/ProviderListSection';
 import CodingPageHeader from '@/features/coding/shared/CodingPageHeader';
+import type { ChannelPresetModelSeed } from '@/features/coding/shared/providerConfig/providerChannelPresets';
 import { ProviderCardGrid } from '@/features/coding/shared/providerCardView';
 import OmpProviderCard from '../components/OmpProviderCard';
 import OmpProviderFormModal, {
@@ -314,6 +315,43 @@ const buildOmpModelFromOpenCodeModel = (
   }
 
   return merged;
+};
+
+/**
+ * Seed a `models.yml` model from a built-in channel preset entry.
+ *
+ * Mirrors Fetch Models: the id stays verbatim, a matching preset supplies
+ * capabilities, `thinking` and `cost` (normalized by `buildFetchedOmpModel`),
+ * and the channel catalog fills in what the preset lacks. OMP does not
+ * understand Pi's `thinkingLevelMap`, so it is never written. `models[].cost`
+ * is fail-closed, so the merged record is normalized once more before it can
+ * reach `models.yml`.
+ */
+const buildOmpModelFromChannelSeed = (
+  seed: ChannelPresetModelSeed,
+  providerApi?: string,
+): Record<string, unknown> => {
+  const matchedPreset = findPresetModelById(seed.id, ompApiToSdkName(providerApi));
+  const model: Record<string, unknown> = {
+    ...buildFetchedOmpModel({ id: seed.id, name: seed.displayName }, matchedPreset, providerApi),
+  };
+  const inputTypes = (seed.modalities?.input ?? []).filter((inputType) => PI_INPUT_TYPES.has(inputType));
+  if (typeof seed.contextWindow === 'number' && model.contextWindow === undefined) {
+    model.contextWindow = seed.contextWindow;
+  }
+  if (inputTypes.length > 0 && model.input === undefined) {
+    model.input = inputTypes;
+  }
+  delete model.thinkingLevelMap;
+  if (model.cost !== undefined) {
+    const normalizedCost = normalizePiModelCost(model.cost);
+    if (normalizedCost) {
+      model.cost = normalizedCost;
+    } else {
+      delete model.cost;
+    }
+  }
+  return model;
 };
 
 const buildOmpModelsProviderFromOpenCodeProvider = (
@@ -987,6 +1025,19 @@ const OhMyPiPage: React.FC = () => {
         draft.values,
         draft,
       );
+      // A new provider that picked a built-in channel starts with that
+      // channel's model catalog when it has no models yet; edits and copies
+      // keep whatever model list the provider already carries.
+      if (!providerModal.provider && draft.presetModels?.length) {
+        const currentModels = Array.isArray(nextProviderConfigJson.models)
+          ? nextProviderConfigJson.models
+          : [];
+        if (currentModels.length === 0) {
+          nextProviderConfigJson.models = draft.presetModels.map((seed) =>
+            buildOmpModelFromChannelSeed(seed, draft.values.api),
+          );
+        }
+      }
       // An edit of a channel-only provider keeps writing `models.yml` even when
       // every field was blanked (that is how the user deletes the channel);
       // adding a provider writes it only when something was filled in.
@@ -2229,6 +2280,7 @@ const OhMyPiPage: React.FC = () => {
           open={!!providerModal}
           provider={providerModal?.provider}
           copy={providerModal?.copy}
+          existingProviderKeys={existingProviderIds}
           saving={saving}
           onCancel={() => setProviderModal(null)}
           onSubmit={(draft) => void handleSaveProviderModal(draft)}

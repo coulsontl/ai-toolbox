@@ -44,6 +44,7 @@ import SidebarSettingsModal from '@/components/common/SidebarSettingsModal';
 import CliManualPathSetting from '@/components/common/CliManualPathSetting';
 import { TRAY_CONFIG_REFRESH_EVENT } from '@/constants/configEvents';
 import { findPresetModelById } from '@/constants/presetModels';
+import type { ChannelPresetModelSeed } from '@/features/coding/shared/providerConfig/providerChannelPresets';
 import {
   buildFetchedDshModel,
   dshApiToSdkName,
@@ -208,6 +209,68 @@ const DSH_KNOWN_MODEL_FIELDS = new Set([
   'id', 'name', 'contextWindow', 'maxTokens', 'input', 'reasoningEfforts', 'compat',
   'reasoning', 'cost',
 ]);
+
+/**
+ * Convert a built-in channel preset model seed into a dsh `models` entry.
+ *
+ * The channel catalog declares the display name and context window; the preset
+ * model library fills limits, input modalities and reasoning efforts. Only
+ * `DSH_KNOWN_MODEL_FIELDS` keys are kept so the saved entry stays within the
+ * upstream model schema.
+ */
+const buildPresetDshModel = (
+  seed: ChannelPresetModelSeed,
+  sdkName: string,
+): Record<string, unknown> | null => {
+  const modelId = seed.id?.trim();
+  if (!modelId) {
+    return null;
+  }
+  const matchedPresetModel = findPresetModelById(modelId, sdkName);
+  const record: Record<string, unknown> = {
+    ...buildFetchedDshModel(
+      { id: modelId, name: seed.displayName?.trim() || modelId },
+      matchedPresetModel,
+    ),
+  };
+  const displayName = seed.displayName?.trim();
+  if (displayName) {
+    record.name = displayName;
+  }
+  const contextWindow = seed.contextWindow ?? matchedPresetModel?.contextLimit;
+  if (typeof contextWindow === 'number' && contextWindow > 0) {
+    record.contextWindow = contextWindow;
+  }
+  const inputModalities = seed.modalities?.input?.length
+    ? seed.modalities.input
+    : matchedPresetModel?.modalities?.input?.length
+      ? matchedPresetModel.modalities.input
+      : (seed.supportsImage === true || seed.vision === true || seed.attachment === true)
+        ? ['text', 'image']
+        : undefined;
+  if (inputModalities && inputModalities.length > 0) {
+    record.input = inputModalities;
+  }
+  // Preset thinking levels fill unsupported levels with `null`; only keep real
+  // effort mappings so dsh never treats an unsupported level as available.
+  const filteredReasoningEfforts = Object.fromEntries(
+    Object.entries(asRecord(record.reasoningEfforts)).filter(
+      ([, value]) => value !== null && value !== undefined && value !== '',
+    ),
+  );
+  if (Object.keys(filteredReasoningEfforts).length > 0) {
+    record.reasoningEfforts = filteredReasoningEfforts;
+  } else {
+    delete record.reasoningEfforts;
+  }
+  const filteredRecord: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(record)) {
+    if (DSH_KNOWN_MODEL_FIELDS.has(key) && value !== undefined) {
+      filteredRecord[key] = value;
+    }
+  }
+  return filteredRecord;
+};
 
 /** 解析模型弹窗的输入类型字符串（JSON 数组）。 */
 const parseDshInputTypes = (value: string | undefined): string[] => {
@@ -801,6 +864,30 @@ const DshPage: React.FC = () => {
         delete nextProviderConfigJson.modelOverrides;
       } else {
         nextProviderConfigJson.modelOverrides = draft.modelOverrides;
+      }
+
+      // A newly added custom route seeded from a built-in channel preset gets
+      // its initial model list from that preset. Existing routes, copies and
+      // catalog-owned routes keep whatever models they already have.
+      const configuredModels = nextProviderConfigJson.models;
+      const hasConfiguredModels = Array.isArray(configuredModels)
+        ? configuredModels.length > 0
+        : configuredModels !== undefined && configuredModels !== null;
+      if (
+        !editingBuiltIn
+        && !existingProvider?.provider
+        && !hasConfiguredModels
+        && draft.presetModels?.length
+      ) {
+        const providerApi = getStringField(nextProviderConfigJson, 'api')
+          || (typeof draft.values.api === 'string' ? draft.values.api.trim() : '');
+        const sdkName = dshApiToSdkName(providerApi);
+        const seededModels = draft.presetModels
+          .map((seed) => buildPresetDshModel(seed, sdkName))
+          .filter((model): model is Record<string, unknown> => model !== null);
+        if (seededModels.length > 0) {
+          nextProviderConfigJson.models = seededModels;
+        }
       }
 
       let nextConfig: DshRuntimeConfig | null = null;

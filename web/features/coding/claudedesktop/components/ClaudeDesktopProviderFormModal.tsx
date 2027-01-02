@@ -11,20 +11,17 @@ import {
 } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
-import ProviderNotesCollapse from '@/features/coding/shared/providerConfig/ProviderNotesCollapse';
-import CustomHeadersCollapse from '@/features/coding/shared/providerHeaders/CustomHeadersCollapse';
+import ProviderFormSections from '@/features/coding/shared/providerConfig/ProviderFormSections';
 import {
   getCustomHeadersFromMeta,
   getEffectiveCustomHeaders,
   type CustomHeadersState,
 } from '@/features/coding/shared/providerHeaders/customHeadersUtils';
-import ModelRewritesCollapse from '@/features/coding/shared/providerModelRewrites/ModelRewritesCollapse';
 import { useGatewaySupportedCliKeys } from '@/features/coding/shared/gateway/useGatewaySupportedCliKeys';
 import {
   getModelRewritesFromMeta,
   type ModelRewritesState,
 } from '@/features/coding/shared/providerModelRewrites/modelRewritesUtils';
-import SkipPrivacySection from '@/features/coding/shared/providerSkipPrivacy/SkipPrivacySection';
 import { getSkipPrivacyFromMeta } from '@/features/coding/shared/providerSkipPrivacy/skipPrivacyUtils';
 import { useAppStore } from '@/stores';
 import type {
@@ -898,40 +895,23 @@ const ClaudeDesktopProviderFormModal: React.FC<ClaudeDesktopProviderFormModalPro
           </>
         )}
 
-        {!isOfficialMode && renderModelMappingSection()}
-
-        {!isOfficialMode && (
-          <Form.Item wrapperCol={sectionWrapperCol}>
-            <CustomHeadersCollapse
-              value={customHeaders}
-              onChange={setCustomHeaders}
-            />
-          </Form.Item>
-        )}
-
-        {!isOfficialMode && (
-          <Form.Item wrapperCol={sectionWrapperCol}>
-            <ModelRewritesCollapse
-              value={modelRewrites}
-              onChange={setModelRewrites}
-            />
-          </Form.Item>
-        )}
-
-        {!isOfficialMode && gatewaySupportsThisCli && (
-          <Form.Item wrapperCol={sectionWrapperCol}>
-            <SkipPrivacySection checked={skipPrivacy} onChange={setSkipPrivacy} />
-          </Form.Item>
-        )}
-
-        <Form.Item name="notes" wrapperCol={sectionWrapperCol}>
-          <ProviderNotesCollapse
-            title={'备注'}
-            placeholder="可选备注"
-            rows={3}
-            resetKey={notesCollapseResetKey}
-          />
-        </Form.Item>
+        <ProviderFormSections
+          editable={!isOfficialMode}
+          modelMapping={!isOfficialMode ? renderModelMappingSection() : undefined}
+          showBilling={false}
+          showCustomHeaders
+          customHeaders={customHeaders}
+          onCustomHeadersChange={setCustomHeaders}
+          showModelRewrites
+          modelRewrites={modelRewrites}
+          onModelRewritesChange={setModelRewrites}
+          showModelServiceTiers={false}
+          showSkipPrivacy={gatewaySupportsThisCli}
+          skipPrivacy={skipPrivacy}
+          onSkipPrivacyChange={setSkipPrivacy}
+          notesRows={3}
+          notesResetKey={notesCollapseResetKey}
+        />
       </Form>
     </Modal>
   );

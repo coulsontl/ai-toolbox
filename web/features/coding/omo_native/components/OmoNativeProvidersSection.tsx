@@ -782,6 +782,7 @@ const OmoNativeProvidersSection: React.FC<OmoNativeProvidersSectionProps> = ({
         open={Boolean(providerModal)}
         provider={providerModal?.provider}
         isCopy={providerModal?.copy === true}
+        existingProviderKeys={providers.map((provider) => provider.key)}
         onCancel={() => setProviderModal(null)}
         onSaved={async () => {
           setProviderModal(null);

@@ -67,6 +67,7 @@ import {
 } from '../utils/openClawFetchedModels';
 import { applyOpenClawUserAgent } from '../utils/providerHeaders';
 import { openClawApiToNpm, toOpenCodeProvider } from '../utils/apiToNpm';
+import type { ChannelPresetModelSeed } from '@/features/coding/shared/providerConfig/providerChannelPresets';
 import {
   extractOpenClawOtherConfigFields,
   mergeOpenClawOtherConfigFields,
@@ -84,7 +85,7 @@ import type {
   OpenClawToolsConfig,
   ReadOpenClawConfigResult,
 } from '@/types/openclaw';
-import { buildPiModelCostFromFormValues } from '@/utils/piModelCost';
+import { buildPiModelCostFromFormValues, normalizePiModelCost } from '@/utils/piModelCost';
 import type { OpenCodeProvider } from '@/types/opencode';
 
 import JsonEditor from '@/components/common/JsonEditor';
@@ -164,6 +165,57 @@ const buildOpenClawFavoriteProviderConfig = (
     providerId,
     config,
   } satisfies OpenClawFavoriteProviderPayload);
+
+/**
+ * Convert a built-in channel preset model seed into an OpenClaw `models` entry.
+ *
+ * Mirrors Fetch Models: the id stays verbatim, a matching preset fills
+ * capabilities and `cost`, and the channel catalog fills in what the preset
+ * lacks. `models[].cost` is fail-closed for OpenClaw (all four rates must be
+ * present), so any cost that reaches the config goes through
+ * `normalizePiModelCost`.
+ */
+const buildPresetOpenClawModel = (
+  seed: ChannelPresetModelSeed,
+  providerNpm: string,
+): OpenClawModel | null => {
+  const modelId = seed.id?.trim();
+  if (!modelId) {
+    return null;
+  }
+  const matchedPreset = findPresetModelById(modelId, providerNpm);
+  const model: OpenClawModel = {
+    ...buildFetchedOpenClawModel(
+      { id: modelId, name: seed.displayName?.trim() || modelId },
+      providerNpm,
+      matchedPreset,
+    ),
+  };
+  if (
+    typeof seed.contextWindow === 'number'
+    && seed.contextWindow > 0
+    && model.contextWindow === undefined
+  ) {
+    model.contextWindow = seed.contextWindow;
+  }
+  const seedInputTypes = seed.modalities?.input?.length
+    ? seed.modalities.input
+    : matchedPreset?.modalities?.input?.length
+      ? matchedPreset.modalities.input
+      : (seed.supportsImage === true || seed.vision === true || seed.attachment === true)
+        ? ['text', 'image']
+        : [];
+  if (seedInputTypes.length > 0) {
+    model.input = seedInputTypes;
+  }
+  if (matchedPreset?.cost !== undefined) {
+    const normalizedCost = normalizePiModelCost(matchedPreset.cost);
+    if (normalizedCost !== undefined) {
+      model.cost = normalizedCost as OpenClawModelCost;
+    }
+  }
+  return model;
+};
 
 const OpenClawPage: React.FC = () => {
   const { t } = useTranslation();
@@ -815,6 +867,22 @@ const OpenClawPage: React.FC = () => {
       else delete providerConfig.apiKey;
       if (values.api) providerConfig.api = values.api;
       else delete providerConfig.api;
+
+      // A newly added provider seeded from a built-in channel preset gets its
+      // initial model list from that preset when it has no models yet. Edits and
+      // copies keep whatever models the source provider already carries.
+      if (!editingProvider && values.presetModels?.length) {
+        const currentModels = Array.isArray(providerConfig.models) ? providerConfig.models : [];
+        if (currentModels.length === 0) {
+          const providerNpm = openClawApiToNpm(providerConfig.api, providerConfig.baseUrl);
+          const seededModels = values.presetModels
+            .map((seed) => buildPresetOpenClawModel(seed, providerNpm))
+            .filter((model): model is OpenClawModel => model !== null);
+          if (seededModels.length > 0) {
+            providerConfig.models = seededModels;
+          }
+        }
+      }
 
       providers[values.providerId] = applyOpenClawUserAgent(
         providerConfig,
