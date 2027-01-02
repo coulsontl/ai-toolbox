@@ -23,6 +23,7 @@ import {
   Gauge,
   GripVertical,
   KeyRound,
+  Loader2,
   MoreHorizontal,
   Pencil,
   Play,
@@ -95,6 +96,7 @@ import {
   type PluginListSortMode,
   type PluginListSortState,
   type PluginProviderRow,
+  type ProxySelection,
   type ModelRateLimitStatus,
   type RegisteredPluginAction,
   type RegisteredPluginPanel,
@@ -156,6 +158,13 @@ import {
   loadPluginProvidersShared,
   refreshPluginProvidersShared,
 } from '../utils/providerCache';
+import {
+  buildLoadingPluginPlaceholderRows,
+  buildProviderPreviewSnapshots,
+  loadProviderPreviewSnapshots,
+  saveProviderPreviewSnapshots,
+  type PluginProviderPreviewSnapshot,
+} from '../utils/providerPreviewCache';
 import {
   countActivePluginAccounts,
   pruneDisabledPluginProviders,
@@ -230,6 +239,12 @@ interface PluginAccountsViewProps {
   channelSortMode?: PluginListSortMode;
   /** Persisted custom channel order (channel ids). */
   channelOrder?: string[];
+  /** Persisted per-channel tags keyed by provider id for instant placeholders. */
+  providerTags?: Readonly<Record<string, string[]>>;
+  /** Persisted per-channel proxy selections keyed by provider id. */
+  providerProxies?: Readonly<Record<string, ProxySelection>>;
+  /** Persisted per-channel rate limit configs keyed by provider id. */
+  providerRateLimits?: Readonly<Record<string, ChannelRateLimitConfig>>;
   /** Optimistically sync parent settings after a sort or drag reorder. */
   onChannelSortChange?: (next: PluginListSortState) => void;
 }
@@ -237,6 +252,7 @@ interface PluginAccountsViewProps {
 interface SortableChannelRowProps {
   rowId: string;
   draggable: boolean;
+  loading?: boolean;
   dragHandleLabel: string;
   gridStyle: React.CSSProperties;
   onClick: (event: React.MouseEvent<HTMLDivElement>) => void;
@@ -247,6 +263,7 @@ interface SortableChannelRowProps {
 const SortableChannelRow: React.FC<SortableChannelRowProps> = ({
   rowId,
   draggable,
+  loading = false,
   dragHandleLabel,
   gridStyle,
   onClick,
@@ -268,7 +285,10 @@ const SortableChannelRow: React.FC<SortableChannelRowProps> = ({
   return (
     <div
       ref={setNodeRef}
-      className={`${styles.tableRow}${isDragging ? ` ${styles.tableRowDragging}` : ''}`}
+      className={`${styles.tableRow}${isDragging ? ` ${styles.tableRowDragging}` : ''}${
+        loading ? ` ${styles.tableRowLoading}` : ''
+      }`}
+      aria-busy={loading ? 'true' : undefined}
       style={{
         ...gridStyle,
         transform: CSS.Transform.toString(transform),
@@ -282,10 +302,11 @@ const SortableChannelRow: React.FC<SortableChannelRowProps> = ({
           type="button"
           className={styles.rowDragHandle}
           aria-label={dragHandleLabel}
-          disabled={!draggable}
-          onClick={(event) => event.stopPropagation()}
           {...attributes}
           {...listeners}
+          disabled={!draggable}
+          tabIndex={draggable ? attributes.tabIndex : -1}
+          onClick={(event) => event.stopPropagation()}
         >
           <GripVertical size={14} aria-hidden="true" />
         </button>,
@@ -364,6 +385,9 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
   onOpenRuntime,
   channelSortMode,
   channelOrder,
+  providerTags,
+  providerProxies,
+  providerRateLimits,
   onChannelSortChange,
 }) => {
   const { t, i18n } = useTranslation();
@@ -371,6 +395,9 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
   const [searchParams, setSearchParams] = useSearchParams();
 
   const [pluginProviders, setPluginProviders] = React.useState<PluginProviderRow[]>([]);
+  const [previewSnapshots, setPreviewSnapshots] = React.useState<PluginProviderPreviewSnapshot[]>(
+    () => loadProviderPreviewSnapshots(),
+  );
   const [customChannels, setCustomChannels] = React.useState<CustomChannelView[]>([]);
   const [accounts, setAccounts] = React.useState<PluginAccountSummary[]>([]);
   const [loading, setLoading] = React.useState(true);
@@ -476,6 +503,17 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
   React.useEffect(() => {
     pluginProvidersRef.current = pluginProviders;
   }, [pluginProviders]);
+
+  // Keep the preview cache aligned with real provider rows. Gated on
+  // `providersLoaded` so a failed cold-start probe keeps the previous cache
+  // available for retry placeholders instead of wiping it with `[]`.
+  React.useEffect(() => {
+    if (!providersLoaded) {
+      return;
+    }
+    setPreviewSnapshots(buildProviderPreviewSnapshots(pluginProviders));
+    saveProviderPreviewSnapshots(pluginProviders);
+  }, [pluginProviders, providersLoaded]);
 
   React.useLayoutEffect(() => {
     installedPluginsRef.current = installedPlugins;
@@ -733,15 +771,17 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
 
     if (!manual) {
       // Reveal the page as soon as local data lands when there is already
-      // something to show (custom channels or cached providers). A cold
-      // plugin-only start keeps the spinner until the provider probe returns
-      // so the empty state does not flash.
+      // something to show (custom channels, cached providers, or installed
+      // plugin manifests ready to render loading placeholder rows). A cold
+      // plugin-only start without manifests keeps the spinner until the slow
+      // probe returns so the empty state does not flash.
       const hasCustomChannels =
         customResult.status === 'fulfilled' && customResult.value.length > 0;
       if (
         !hasProviderPlugins
         || hasCustomChannels
         || pluginProvidersRef.current.length > 0
+        || (installedPluginsLoadedRef.current && hasProviderPlugins)
       ) {
         setLoading(false);
       }
@@ -1166,6 +1206,37 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
     return summaries;
   }, [accountsByProvider, t]);
 
+  const showPluginPlaceholders = hasProviderPlugins
+    && !providersLoaded
+    && (providersSyncing || !pluginLoadError);
+
+  const placeholderPluginRows = React.useMemo<ChannelListRow[]>(() => (
+    showPluginPlaceholders
+      ? buildLoadingPluginPlaceholderRows({
+        installedPlugins,
+        installedPluginsLoaded,
+        loadedProviders: pluginProviders,
+        previewSnapshots,
+        accountCountByProvider,
+        providerTags,
+        providerProxies,
+        providerRateLimits,
+        rateLimitStatuses,
+      })
+      : []
+  ), [
+    accountCountByProvider,
+    installedPlugins,
+    installedPluginsLoaded,
+    pluginProviders,
+    previewSnapshots,
+    providerRateLimits,
+    providerProxies,
+    providerTags,
+    rateLimitStatuses,
+    showPluginPlaceholders,
+  ]);
+
   const rows = React.useMemo<ChannelListRow[]>(() => {
     const pluginRows: ChannelListRow[] = pluginProviders.map((provider) => ({
       provider,
@@ -1177,8 +1248,8 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
       customChannel: channel,
       accountCount: 1,
     }));
-    return [...pluginRows, ...customRows];
-  }, [accountCountByProvider, customChannels, pluginProviders]);
+    return [...pluginRows, ...placeholderPluginRows, ...customRows];
+  }, [accountCountByProvider, customChannels, placeholderPluginRows, pluginProviders]);
 
   const sortedRows = React.useMemo(
     () => sortChannelRows(
@@ -1619,13 +1690,19 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
   };
 
   const selectedRows = React.useMemo(
-    () => rows.filter((row) => selectedChannelIds.has(row.provider.id)),
+    () => rows.filter((row) => (
+      !row.loadingPlaceholder && selectedChannelIds.has(row.provider.id)
+    )),
     [rows, selectedChannelIds],
   );
-  const allPageSelected = paginated.pageItems.length > 0
-    && paginated.pageItems.every((row) => selectedChannelIds.has(row.provider.id));
+  const selectablePageItems = React.useMemo(
+    () => paginated.pageItems.filter((row) => !row.loadingPlaceholder),
+    [paginated.pageItems],
+  );
+  const allPageSelected = selectablePageItems.length > 0
+    && selectablePageItems.every((row) => selectedChannelIds.has(row.provider.id));
   const somePageSelected = !allPageSelected
-    && paginated.pageItems.some((row) => selectedChannelIds.has(row.provider.id));
+    && selectablePageItems.some((row) => selectedChannelIds.has(row.provider.id));
 
   React.useEffect(() => {
     if (bulkTagsOpen && selectedRows.length === 0) {
@@ -2180,6 +2257,9 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
     setSelectedChannelIds((current) => {
       const next = new Set(current);
       for (const row of paginated.pageItems) {
+        if (row.loadingPlaceholder) {
+          continue;
+        }
         if (checked) {
           next.add(row.provider.id);
         } else {
@@ -2726,6 +2806,7 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
   const renderRow = (row: ChannelListRow) => {
     const { provider, customChannel, accountCount } = row;
     const isCustom = Boolean(customChannel);
+    const isLoadingPlaceholder = Boolean(row.loadingPlaceholder);
     const rowTags = getChannelRowTags(row);
     const sourceLabel = isCustom
       ? t('plugins.accounts.source.custom')
@@ -2735,7 +2816,7 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
       : provider.spec || provider.npm;
     const supportedProtocols = customChannel
       ? resolveCustomChannelSupportedProtocols(customChannel)
-      : resolvePluginProviderSupportedProtocols(provider);
+      : (row.placeholderProtocols ?? resolvePluginProviderSupportedProtocols(provider));
     const rowLabel = t('plugins.accounts.openRow', {
       name: provider.name || provider.id,
     });
@@ -2755,6 +2836,9 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
       )
       : 0;
     const activateRow = () => {
+      if (isLoadingPlaceholder) {
+        return;
+      }
       if (bulkMode) {
         handleToggleChannelSelected(
           provider.id,
@@ -2916,11 +3000,16 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
                 ? styles.rateLimitBadgeWarning
                 : ''
           }`}
+          disabled={isLoadingPlaceholder}
+          tabIndex={isLoadingPlaceholder ? -1 : undefined}
           aria-label={t('plugins.accounts.rateLimit.badgeAria', {
             name: provider.name || provider.id,
           })}
           onClick={(event) => {
             event.stopPropagation();
+            if (isLoadingPlaceholder) {
+              return;
+            }
             openRateLimitModal({
               channelId: provider.id,
               channelName: provider.name || provider.id,
@@ -2953,12 +3042,18 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
             onClick={(event) => event.stopPropagation()}
           >
             <Checkbox
-              checked={selectedChannelIds.has(provider.id)}
+              checked={!isLoadingPlaceholder && selectedChannelIds.has(provider.id)}
+              disabled={isLoadingPlaceholder}
+              tabIndex={isLoadingPlaceholder ? -1 : undefined}
               aria-label={t('plugins.accounts.tags.bulk.selectRow', {
                 name: provider.name || provider.id,
               })}
-              onChange={(event) =>
-                handleToggleChannelSelected(provider.id, event.target.checked)}
+              onChange={(event) => {
+                if (isLoadingPlaceholder) {
+                  return;
+                }
+                handleToggleChannelSelected(provider.id, event.target.checked);
+              }}
             />
           </div>
         ) : null}
@@ -2967,6 +3062,8 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
             type="button"
             className={styles.channelOpenButton}
             aria-label={rowLabel}
+            disabled={isLoadingPlaceholder}
+            tabIndex={isLoadingPlaceholder ? -1 : undefined}
             onClick={activateRow}
           >
             <PluginIcon
@@ -3015,8 +3112,13 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
                       }`}
                       title={tag}
                       aria-pressed={isActive}
+                      disabled={isLoadingPlaceholder}
+                      tabIndex={isLoadingPlaceholder ? -1 : undefined}
                       onClick={(event) => {
                         event.stopPropagation();
+                        if (isLoadingPlaceholder) {
+                          return;
+                        }
                         setTagFilter((current) => (current === tag ? '' : tag));
                       }}
                     >
@@ -3040,7 +3142,10 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
         ) : null}
 
         {columnVisibility.endpoints ? (
-          <div className={styles.endpointCell}>
+          <div
+            className={styles.endpointCell}
+            inert={isLoadingPlaceholder ? true : undefined}
+          >
             <EndpointProtocolBadges
               protocols={supportedProtocols}
               primaryProtocol={customChannel ? customChannel.protocol : undefined}
@@ -3147,7 +3252,9 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
           className={styles.actionsCell}
           onClick={(event) => event.stopPropagation()}
         >
-          {customChannel ? (
+          {isLoadingPlaceholder ? (
+            <span className={styles.actionsPlaceholder} aria-hidden="true" />
+          ) : customChannel ? (
             <>
               <Tooltip title={t('plugins.accounts.custom.manageModels')}>
                 <button
@@ -3219,20 +3326,39 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
             </>
           )}
         </div>
+        {isLoadingPlaceholder ? (
+          <div
+            className={styles.rowLoadingOverlay}
+            onClick={(event) => event.stopPropagation()}
+          >
+            <span className={styles.rowLoadingBadge}>
+              <Loader2 size={12} className={styles.spin} aria-hidden="true" />
+              <span>{t('plugins.accounts.pluginRowLoading')}</span>
+            </span>
+          </div>
+        ) : null}
       </>
     );
+
+    const handleRowContainerClick = (event: React.MouseEvent<HTMLDivElement>) => {
+      if (isLoadingPlaceholder) {
+        return;
+      }
+      handleRowClick(event, activateRow);
+    };
 
     if (showDragColumn) {
       return (
         <SortableChannelRow
           key={provider.id}
           rowId={provider.id}
-          draggable={canDragCurrentPage}
+          draggable={canDragCurrentPage && !isLoadingPlaceholder}
+          loading={isLoadingPlaceholder}
           dragHandleLabel={t('plugins.accounts.sort.dragHandle', {
             name: provider.name || provider.id,
           })}
           gridStyle={tableGridStyle}
-          onClick={(event) => handleRowClick(event, activateRow)}
+          onClick={handleRowContainerClick}
         >
           {(dragHandle) => (
             <>
@@ -3247,9 +3373,12 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
     return (
       <div
         key={provider.id}
-        className={styles.tableRow}
+        className={`${styles.tableRow}${
+          isLoadingPlaceholder ? ` ${styles.tableRowLoading}` : ''
+        }`}
+        aria-busy={isLoadingPlaceholder ? 'true' : undefined}
         style={tableGridStyle}
-        onClick={(event) => handleRowClick(event, activateRow)}
+        onClick={handleRowContainerClick}
       >
         {cells}
       </div>

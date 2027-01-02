@@ -361,6 +361,54 @@ test('filterChannelRows hides accountless plugin rows but keeps custom channels'
   );
 });
 
+test('filterChannelRows keeps dynamic loading placeholders visible until a status filter narrows them', () => {
+  const rows: ChannelListRow[] = [
+    {
+      ...channelRow({
+        provider: {
+          id: '__loading_plugin__:dyn',
+          name: 'Dynamic Plugin',
+          spec: 'magpie:dyn',
+        },
+        accountCount: 0,
+      }),
+      loadingPlaceholder: true,
+      loadingPlaceholderDynamic: true,
+    },
+    {
+      ...channelRow({
+        provider: { id: 'p-placeholder', name: 'Static placeholder' },
+        accountCount: 0,
+      }),
+      loadingPlaceholder: true,
+    },
+    channelRow({ provider: { id: 'p-empty', name: 'Empty plugin' }, accountCount: 0 }),
+    channelRow({ provider: { id: 'p-signed', name: 'Signed plugin' }, accountCount: 2 }),
+    channelRow({ channel: channelFixture() }),
+  ];
+
+  assert.deepEqual(
+    filterChannelRows(rows).map((row) => row.provider.id),
+    ['__loading_plugin__:dyn', 'p-signed', 'custom-deepseek'],
+  );
+  assert.deepEqual(
+    filterChannelRows(rows, { source: 'plugin' }).map((row) => row.provider.id),
+    ['__loading_plugin__:dyn', 'p-signed'],
+  );
+  assert.deepEqual(
+    filterChannelRows(rows, { statuses: ['active'] }).map((row) => row.provider.id),
+    ['p-signed', 'custom-deepseek'],
+  );
+  assert.deepEqual(
+    filterChannelRows(rows, { statuses: ['unsigned'] }).map((row) => row.provider.id),
+    ['__loading_plugin__:dyn', 'p-placeholder', 'p-empty'],
+  );
+  assert.deepEqual(
+    filterChannelRows(rows, { search: 'dynamic' }).map((row) => row.provider.id),
+    ['__loading_plugin__:dyn'],
+  );
+});
+
 test('filterChannelRows applies the source segment', () => {
   const rows = [
     channelRow({ provider: { id: 'p-signed', name: 'Signed plugin' }, accountCount: 2 }),

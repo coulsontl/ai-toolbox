@@ -18,8 +18,8 @@ import {
   buildResizableGridLayout,
   type ColumnWidthsMap,
   type ResizableGridColumnDef,
-} from '../../../../components/common/TableColumnResize/columnWidths';
-import { NON_CHAT_PRESET_MODELS } from './nonChatPresetModels';
+} from '../../../../components/common/TableColumnResize/columnWidths.ts';
+import { NON_CHAT_PRESET_MODELS } from './nonChatPresetModels.ts';
 import type {
   ChannelKeyQuotaSnapshot,
   ChannelQuotaItem,
@@ -55,7 +55,7 @@ export {
   sortChannelRows,
   sortItemsByCustomOrder,
   sortPluginPages,
-} from './listSortHelpers';
+} from './listSortHelpers.ts';
 
 /** Scheduling strategies in display order, shared by channels and plugin accounts. */
 export const CHANNEL_SCHEDULE_STRATEGIES: readonly ChannelScheduleStrategy[] = [
@@ -943,6 +943,12 @@ export interface ChannelListRow {
   /** Present only for user-defined channels. */
   customChannel: CustomChannelView | null;
   accountCount: number;
+  /** True while a plugin row is a preview placeholder awaiting the slow provider probe. */
+  loadingPlaceholder?: boolean;
+  /** True for an uncached dynamic-provider plugin placeholder (no declared provider ids yet). */
+  loadingPlaceholderDynamic?: boolean;
+  /** Protocols carried by a cached preview snapshot for a loading placeholder row. */
+  placeholderProtocols?: CustomChannelProtocol[];
 }
 
 /** Trim, drop empty tags and dedupe while keeping first-seen order. */
@@ -1181,7 +1187,14 @@ export function filterChannelRows(
       return false;
     }
     if (!customChannel && !allowEmptyPlugins && row.accountCount === 0) {
-      return false;
+      // Dynamic-provider placeholders have no provider id yet, so accounts
+      // cannot be matched while loading; keep them visible unless a status
+      // filter explicitly narrows the list.
+      const keepDynamicPlaceholder = row.loadingPlaceholderDynamic === true
+        && statusSet.size === 0;
+      if (!keepDynamicPlaceholder) {
+        return false;
+      }
     }
     if (statusSet.size > 0 && !statusSet.has(getChannelRowStatus(row))) {
       return false;

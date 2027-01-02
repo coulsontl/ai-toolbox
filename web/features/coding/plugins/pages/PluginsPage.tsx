@@ -1480,6 +1480,9 @@ const PluginsPage: React.FC = () => {
                   onOpenRuntime={() => handleSelectTab('runtime')}
                   channelSortMode={pluginSettings?.channelSortMode}
                   channelOrder={pluginSettings?.channelOrder}
+                  providerTags={pluginSettings?.providerTags}
+                  providerProxies={pluginSettings?.providerProxies}
+                  providerRateLimits={pluginSettings?.providerRateLimits}
                   onChannelSortChange={handleChannelSortChange}
                 />
               </KeepAliveScope>
