@@ -6,8 +6,10 @@
 //! command name to that companion without pulling in Tauri or any GUI crate.
 //!
 //! The dispatcher is split into `#[inline(never)]` per-domain match functions
-//! so unoptimized debug builds do not allocate one huge stack frame for the
-//! whole command table (the same reason the desktop invoke handler is split).
+//! that return heap-boxed [`RpcFuture`] values through [`call_rpc`], so
+//! unoptimized debug builds never build the whole command table's state
+//! machines on the caller's stack (the same reason the desktop invoke handler
+//! is split).
 
 use serde_json::Value;
 
@@ -60,9 +62,34 @@ fn unknown_command(command: &str) -> RpcError {
     RpcError::new("unknown_command", format!("unknown command `{command}`"))
 }
 
+/// Heap-allocated future returned by every RPC handler bridge.
+///
+/// Boxing each command future keeps the per-domain dispatchers and
+/// [`dispatch`] itself to a single fat pointer. Without it, unoptimized debug
+/// builds inline the command state machines into the caller's frame and
+/// overflow the default 2 MiB tokio worker stack on Windows.
+type RpcFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, RpcError>> + Send + 'a>>;
+
+/// Bridges a generated `__rpc_*` handler into a heap-pinned [`RpcFuture`].
+///
+/// `#[inline(never)]` keeps each handler's future construction in its own
+/// stack frame instead of merging every command into the domain dispatcher.
+#[inline(never)]
+fn call_rpc<'a, Fut>(
+    app: &'a AppHandle,
+    args: Value,
+    handler: fn(&'a AppHandle, Value) -> Fut,
+) -> RpcFuture<'a>
+where
+    Fut: std::future::Future<Output = Result<Value, String>> + Send + 'a,
+{
+    Box::pin(async move { handler(app, args).await.map_err(map_command_error) })
+}
+
 macro_rules! invoke_rpc {
     ($handler:path, $app:expr, $args:expr) => {
-        $handler($app, $args).await.map_err(map_command_error)
+        call_rpc($app, $args, $handler)
     };
 }
 
@@ -305,36 +332,44 @@ pub async fn dispatch(
     command: &str,
     args: Value,
 ) -> Result<Value, RpcError> {
+    dispatch_boxed(app, command, args).await
+}
+
+/// Route a command to its boxed handler future.
+///
+/// Kept synchronous so [`dispatch`]'s future only stores one [`RpcFuture`] fat
+/// pointer instead of the state machines of every registered command.
+fn dispatch_boxed<'a>(app: &'a AppHandle, command: &str, args: Value) -> RpcFuture<'a> {
     let command = command.trim();
     if command.is_empty() {
-        return Err(unknown_command(command));
+        return Box::pin(std::future::ready(Err(unknown_command(command))));
     }
     if is_desktop_only_command(command) {
-        return Err(RpcError::new(
+        return Box::pin(std::future::ready(Err(RpcError::new(
             "unsupported_in_headless",
             format!("command `{command}` is not available in headless mode"),
-        ));
+        ))));
     }
     match classify_command(command) {
-        Some(RpcDomain::HostSettings) => host_settings(app, command, args).await,
-        Some(RpcDomain::Gateway) => gateway(app, command, args).await,
-        Some(RpcDomain::Plugins) => plugins(app, command, args).await,
-        Some(RpcDomain::ControlApi) => control_api(app, command, args).await,
-        Some(RpcDomain::SkillsMcp) => skills_mcp(app, command, args).await,
-        Some(RpcDomain::ImageSsh) => image_ssh(app, command, args).await,
-        Some(RpcDomain::CodingDbClis) => coding_db_clis(app, command, args).await,
-        Some(RpcDomain::CodingFileClisA) => coding_file_clis_a(app, command, args).await,
-        Some(RpcDomain::CodingFileClisB) => coding_file_clis_b(app, command, args).await,
-        None => Err(unknown_command(command)),
+        Some(RpcDomain::HostSettings) => host_settings(app, command, args),
+        Some(RpcDomain::Gateway) => gateway(app, command, args),
+        Some(RpcDomain::Plugins) => plugins(app, command, args),
+        Some(RpcDomain::ControlApi) => control_api(app, command, args),
+        Some(RpcDomain::SkillsMcp) => skills_mcp(app, command, args),
+        Some(RpcDomain::ImageSsh) => image_ssh(app, command, args),
+        Some(RpcDomain::CodingDbClis) => coding_db_clis(app, command, args),
+        Some(RpcDomain::CodingFileClisA) => coding_file_clis_a(app, command, args),
+        Some(RpcDomain::CodingFileClisB) => coding_file_clis_b(app, command, args),
+        None => Box::pin(std::future::ready(Err(unknown_command(command)))),
     }
 }
 
 #[inline(never)]
-async fn host_settings(
-    app: &AppHandle,
+fn host_settings<'a>(
+    app: &'a AppHandle,
     command: &str,
     args: Value,
-) -> Result<Value, RpcError> {
+) -> RpcFuture<'a> {
     match command {
         "get_runtime_capabilities" => invoke_rpc!(crate::host::__rpc_get_runtime_capabilities, app, args),
         "get_startup_recovery" => invoke_rpc!(crate::startup_recovery::__rpc_get_startup_recovery, app, args),
@@ -392,16 +427,16 @@ async fn host_settings(
         "restore_from_webdav" => invoke_rpc!(crate::settings::backup::__rpc_restore_from_webdav, app, args),
         "test_webdav_connection" => invoke_rpc!(crate::settings::backup::__rpc_test_webdav_connection, app, args),
         "delete_webdav_backup" => invoke_rpc!(crate::settings::backup::__rpc_delete_webdav_backup, app, args),
-        _ => Err(unknown_command(command)),
+        _ => Box::pin(std::future::ready(Err(unknown_command(command)))),
     }
 }
 
 #[inline(never)]
-async fn gateway(
-    app: &AppHandle,
+fn gateway<'a>(
+    app: &'a AppHandle,
     command: &str,
     args: Value,
-) -> Result<Value, RpcError> {
+) -> RpcFuture<'a> {
     match command {
         "proxy_gateway_get_settings" => invoke_rpc!(crate::coding::proxy_gateway::__rpc_proxy_gateway_get_settings, app, args),
         "proxy_gateway_get_privacy_settings" => invoke_rpc!(crate::coding::proxy_gateway::__rpc_proxy_gateway_get_privacy_settings, app, args),
@@ -459,16 +494,16 @@ async fn gateway(
         "proxy_gateway_model_health_entries" => invoke_rpc!(crate::coding::proxy_gateway::__rpc_proxy_gateway_model_health_entries, app, args),
         "fetch_remote_gateway_provider_profiles" => invoke_rpc!(crate::coding::proxy_gateway::provider_profiles::__rpc_fetch_remote_gateway_provider_profiles, app, args),
         "load_cached_gateway_provider_profiles" => invoke_rpc!(crate::coding::proxy_gateway::provider_profiles::__rpc_load_cached_gateway_provider_profiles, app, args),
-        _ => Err(unknown_command(command)),
+        _ => Box::pin(std::future::ready(Err(unknown_command(command)))),
     }
 }
 
 #[inline(never)]
-async fn plugins(
-    app: &AppHandle,
+fn plugins<'a>(
+    app: &'a AppHandle,
     command: &str,
     args: Value,
-) -> Result<Value, RpcError> {
+) -> RpcFuture<'a> {
     match command {
         "plugins_list_installed" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_list_installed, app, args),
         "plugins_list_security_audit_logs" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_list_security_audit_logs, app, args),
@@ -760,16 +795,16 @@ async fn plugins(
         "plugins_bridge_tasks_stop" => invoke_rpc!(crate::plugins::tasks::commands::__rpc_plugins_bridge_tasks_stop, app, args),
         "plugins_bridge_tasks_runs" => invoke_rpc!(crate::plugins::tasks::commands::__rpc_plugins_bridge_tasks_runs, app, args),
         "plugins_bridge_tasks_complete_event" => invoke_rpc!(crate::plugins::tasks::commands::__rpc_plugins_bridge_tasks_complete_event, app, args),
-        _ => Err(unknown_command(command)),
+        _ => Box::pin(std::future::ready(Err(unknown_command(command)))),
     }
 }
 
 #[inline(never)]
-async fn control_api(
-    app: &AppHandle,
+fn control_api<'a>(
+    app: &'a AppHandle,
     command: &str,
     args: Value,
-) -> Result<Value, RpcError> {
+) -> RpcFuture<'a> {
     match command {
         "control_api_get_settings" => invoke_rpc!(crate::control_api::commands::__rpc_control_api_get_settings, app, args),
         "control_api_save_settings" => invoke_rpc!(crate::control_api::commands::__rpc_control_api_save_settings, app, args),
@@ -780,16 +815,16 @@ async fn control_api(
         "control_api_cli_status" => invoke_rpc!(crate::control_api::commands::__rpc_control_api_cli_status, app, args),
         "control_api_install_cli" => invoke_rpc!(crate::control_api::commands::__rpc_control_api_install_cli, app, args),
         "control_api_uninstall_cli" => invoke_rpc!(crate::control_api::commands::__rpc_control_api_uninstall_cli, app, args),
-        _ => Err(unknown_command(command)),
+        _ => Box::pin(std::future::ready(Err(unknown_command(command)))),
     }
 }
 
 #[inline(never)]
-async fn skills_mcp(
-    app: &AppHandle,
+fn skills_mcp<'a>(
+    app: &'a AppHandle,
     command: &str,
     args: Value,
-) -> Result<Value, RpcError> {
+) -> RpcFuture<'a> {
     match command {
         "skills_get_tool_status" => invoke_rpc!(crate::coding::skills::__rpc_skills_get_tool_status, app, args),
         "skills_get_central_repo_path" => invoke_rpc!(crate::coding::skills::__rpc_skills_get_central_repo_path, app, args),
@@ -898,16 +933,16 @@ async fn skills_mcp(
         "mcp_upsert_favorite" => invoke_rpc!(crate::coding::mcp::__rpc_mcp_upsert_favorite, app, args),
         "mcp_delete_favorite" => invoke_rpc!(crate::coding::mcp::__rpc_mcp_delete_favorite, app, args),
         "mcp_init_default_favorites" => invoke_rpc!(crate::coding::mcp::__rpc_mcp_init_default_favorites, app, args),
-        _ => Err(unknown_command(command)),
+        _ => Box::pin(std::future::ready(Err(unknown_command(command)))),
     }
 }
 
 #[inline(never)]
-async fn image_ssh(
-    app: &AppHandle,
+fn image_ssh<'a>(
+    app: &'a AppHandle,
     command: &str,
     args: Value,
-) -> Result<Value, RpcError> {
+) -> RpcFuture<'a> {
     match command {
         "ssh_test_connection" => invoke_rpc!(crate::coding::ssh::__rpc_ssh_test_connection, app, args),
         "ssh_get_config" => invoke_rpc!(crate::coding::ssh::__rpc_ssh_get_config, app, args),
@@ -938,16 +973,16 @@ async fn image_ssh(
         "image_list_jobs" => invoke_rpc!(crate::coding::image::__rpc_image_list_jobs, app, args),
         "image_create_job" => invoke_rpc!(crate::coding::image::__rpc_image_create_job, app, args),
         "image_reveal_assets_dir" => invoke_rpc!(crate::coding::image::__rpc_image_reveal_assets_dir, app, args),
-        _ => Err(unknown_command(command)),
+        _ => Box::pin(std::future::ready(Err(unknown_command(command)))),
     }
 }
 
 #[inline(never)]
-async fn coding_db_clis(
-    app: &AppHandle,
+fn coding_db_clis<'a>(
+    app: &'a AppHandle,
     command: &str,
     args: Value,
-) -> Result<Value, RpcError> {
+) -> RpcFuture<'a> {
     match command {
         "list_claude_providers" => invoke_rpc!(crate::coding::claude_code::__rpc_list_claude_providers, app, args),
         "create_claude_provider" => invoke_rpc!(crate::coding::claude_code::__rpc_create_claude_provider, app, args),
@@ -1170,16 +1205,16 @@ async fn coding_db_clis(
         "delete_gemini_cli_official_account" => invoke_rpc!(crate::coding::gemini_cli::__rpc_delete_gemini_cli_official_account, app, args),
         "refresh_gemini_cli_official_account_limits" => invoke_rpc!(crate::coding::gemini_cli::__rpc_refresh_gemini_cli_official_account_limits, app, args),
         "copy_gemini_cli_official_account_token" => invoke_rpc!(crate::coding::gemini_cli::__rpc_copy_gemini_cli_official_account_token, app, args),
-        _ => Err(unknown_command(command)),
+        _ => Box::pin(std::future::ready(Err(unknown_command(command)))),
     }
 }
 
 #[inline(never)]
-async fn coding_file_clis_a(
-    app: &AppHandle,
+fn coding_file_clis_a<'a>(
+    app: &'a AppHandle,
     command: &str,
     args: Value,
-) -> Result<Value, RpcError> {
+) -> RpcFuture<'a> {
     match command {
         "get_hermes_root_path_info" => invoke_rpc!(crate::coding::hermes::__rpc_get_hermes_root_path_info, app, args),
         "get_hermes_settings_config" => invoke_rpc!(crate::coding::hermes::__rpc_get_hermes_settings_config, app, args),
@@ -1398,16 +1433,16 @@ async fn coding_file_clis_a(
         "save_oh_my_opencode_slim_global_config" => invoke_rpc!(crate::coding::oh_my_opencode_slim::__rpc_save_oh_my_opencode_slim_global_config, app, args),
         "check_oh_my_opencode_slim_config_exists" => invoke_rpc!(crate::coding::oh_my_opencode_slim::__rpc_check_oh_my_opencode_slim_config_exists, app, args),
         "save_oh_my_opencode_slim_local_config" => invoke_rpc!(crate::coding::oh_my_opencode_slim::__rpc_save_oh_my_opencode_slim_local_config, app, args),
-        _ => Err(unknown_command(command)),
+        _ => Box::pin(std::future::ready(Err(unknown_command(command)))),
     }
 }
 
 #[inline(never)]
-async fn coding_file_clis_b(
-    app: &AppHandle,
+fn coding_file_clis_b<'a>(
+    app: &'a AppHandle,
     command: &str,
     args: Value,
-) -> Result<Value, RpcError> {
+) -> RpcFuture<'a> {
     match command {
         "fetch_remote_preset_models" => invoke_rpc!(crate::coding::preset_models::__rpc_fetch_remote_preset_models, app, args),
         "load_cached_preset_models" => invoke_rpc!(crate::coding::preset_models::__rpc_load_cached_preset_models, app, args),
@@ -1583,7 +1618,7 @@ async fn coding_file_clis_b(
         "wsl_get_default_mappings" => invoke_rpc!(crate::coding::wsl::__rpc_wsl_get_default_mappings, app, args),
         "wsl_open_terminal" => invoke_rpc!(crate::coding::wsl::__rpc_wsl_open_terminal, app, args),
         "wsl_open_folder" => invoke_rpc!(crate::coding::wsl::__rpc_wsl_open_folder, app, args),
-        _ => Err(unknown_command(command)),
+        _ => Box::pin(std::future::ready(Err(unknown_command(command)))),
     }
 }
 
@@ -1645,6 +1680,28 @@ mod tests {
                 .expect_err("unknown command must fail");
             assert_eq!(error.code, "unknown_command", "{command}");
         }
+    }
+
+    #[test]
+    fn dispatch_future_stays_small() {
+        let app = test_app();
+        let future = dispatch(&app, "plugins_install", Value::Null);
+        let size = std::mem::size_of_val(&future);
+        println!("dispatch future size: {size} bytes");
+        assert!(
+            size <= 2048,
+            "dispatch future grew to {size} bytes; keep RPC handlers behind call_rpc/RpcFuture"
+        );
+    }
+
+    #[tokio::test]
+    async fn plugins_install_routes_into_its_handler() {
+        let app = test_app();
+        let error = dispatch(&app, "plugins_install", Value::Null)
+            .await
+            .expect_err("missing required argument must fail inside the handler");
+        assert_eq!(error.code, "command_failed");
+        assert!(error.message.contains("spec"), "{}", error.message);
     }
 
     #[test]

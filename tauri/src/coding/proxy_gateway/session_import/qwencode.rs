@@ -24,7 +24,7 @@ pub(super) fn root() -> PathBuf {
     if let Some(configured) = std::env::var_os("QWEN_RUNTIME_DIR") {
         return PathBuf::from(configured);
     }
-    let home = dirs::home_dir().unwrap_or_default();
+    let home = super::home_dir().unwrap_or_default();
     if let Ok(text) = std::fs::read_to_string(home.join(".qwen/settings.json")) {
         if let Ok(value) = serde_json::from_str::<Value>(&text) {
             if let Some(configured) = value

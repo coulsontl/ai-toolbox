@@ -150,7 +150,7 @@ pub(super) fn main_database_paths(tool: GatewayUsageTool) -> Vec<PathBuf> {
                 paths.push(path);
             }
         }
-        if let Some(home) = dirs::home_dir() {
+        if let Some(home) = super::home_dir() {
             for candidate in [
                 home.join("Library/Application Support")
                     .join(profile)

@@ -1465,6 +1465,14 @@ fn import_cli_keys(selection: GatewaySessionImportCli) -> Vec<GatewayUsageTool> 
     }
 }
 
+/// Home directory for default session roots.
+///
+/// Defers to [`crate::coding::env_home_dir`] so an isolated launcher can
+/// override the Windows Known Folder profile via `USERPROFILE`/`HOME`.
+fn home_dir() -> Option<PathBuf> {
+    crate::coding::env_home_dir().ok()
+}
+
 fn default_session_roots(db: &SqliteDbState, cli_key: GatewayUsageTool) -> Vec<PathBuf> {
     use crate::coding::runtime_location::*;
     let location = match cli_key {
@@ -1496,7 +1504,7 @@ fn default_session_roots(db: &SqliteDbState, cli_key: GatewayUsageTool) -> Vec<P
             if let Some(location) = &location {
                 roots.push(location.host_path.clone());
             }
-            if let Some(home) = dirs::home_dir() {
+            if let Some(home) = home_dir() {
                 for profile in ["antigravity-cli", "antigravity", "antigravity-ide"] {
                     let root = home.join(".gemini").join(profile);
                     if !roots.contains(&root) {
@@ -1545,7 +1553,7 @@ fn default_session_roots(db: &SqliteDbState, cli_key: GatewayUsageTool) -> Vec<P
         GatewayUsageTool::KimiCli => {
             if let Some(root) = std::env::var_os("KIMI_SHARE_DIR") {
                 roots.push(PathBuf::from(root).join("sessions"));
-            } else if let Some(home) = dirs::home_dir() {
+            } else if let Some(home) = home_dir() {
                 roots.push(home.join(".kimi/sessions"));
             }
             return roots;
@@ -1592,13 +1600,13 @@ fn default_session_roots(db: &SqliteDbState, cli_key: GatewayUsageTool) -> Vec<P
             return roots;
         }
         GatewayUsageTool::PrimeAgent => {
-            if let Some(home) = dirs::home_dir() {
+            if let Some(home) = home_dir() {
                 roots.push(home.join(".prime/agent"));
             }
             return roots;
         }
         GatewayUsageTool::Devin => {
-            if let Some(home) = dirs::home_dir() {
+            if let Some(home) = home_dir() {
                 let path = home.join(".local/share/devin/cli/sessions.db");
                 if path.is_file() {
                     roots.push(path);
@@ -1607,13 +1615,13 @@ fn default_session_roots(db: &SqliteDbState, cli_key: GatewayUsageTool) -> Vec<P
             return roots;
         }
         GatewayUsageTool::Musecode => {
-            if let Some(home) = dirs::home_dir() {
+            if let Some(home) = home_dir() {
                 roots.push(home.join(".local/share/muse/sessions"));
             }
             return roots;
         }
         GatewayUsageTool::Cmdcode => {
-            if let Some(home) = dirs::home_dir() {
+            if let Some(home) = home_dir() {
                 roots.push(home.join(".commandcode/projects"));
             }
             return roots;
@@ -1623,25 +1631,25 @@ fn default_session_roots(db: &SqliteDbState, cli_key: GatewayUsageTool) -> Vec<P
             return roots;
         }
         GatewayUsageTool::Workbuddy => {
-            if let Some(home) = dirs::home_dir() {
+            if let Some(home) = home_dir() {
                 roots.push(home.join(".workbuddy/projects"));
             }
             return roots;
         }
         GatewayUsageTool::WorkbuddyAi => {
-            if let Some(home) = dirs::home_dir() {
+            if let Some(home) = home_dir() {
                 roots.push(home.join(".workbuddy-ai/projects"));
             }
             return roots;
         }
         GatewayUsageTool::Codebuddy => {
-            if let Some(home) = dirs::home_dir() {
+            if let Some(home) = home_dir() {
                 roots.push(home.join(".codebuddy/projects"));
             }
             return roots;
         }
         GatewayUsageTool::Minimax => {
-            if let Some(home) = dirs::home_dir() {
+            if let Some(home) = home_dir() {
                 let path = home.join(".minimax/v2/sqlite/runtime-state.sqlite");
                 if path.is_file() {
                     roots.push(path);
@@ -1684,7 +1692,7 @@ fn default_session_roots(db: &SqliteDbState, cli_key: GatewayUsageTool) -> Vec<P
             }
         }
     }
-    if let Some(home) = dirs::home_dir() {
+    if let Some(home) = home_dir() {
         let default = home.join(home_name).join(suffix);
         if !roots.contains(&default) {
             roots.push(default);
@@ -1727,7 +1735,7 @@ fn qoder_cli_config_dir(variable: &str, default: &str) -> PathBuf {
     if let Some(root) = std::env::var_os(variable) {
         return PathBuf::from(root);
     }
-    dirs::home_dir().unwrap_or_default().join(default)
+    home_dir().unwrap_or_default().join(default)
 }
 
 fn qoder_cli_root(variable: &str, default: &str) -> PathBuf {
@@ -1896,7 +1904,7 @@ fn mimocode_db_paths() -> Vec<PathBuf> {
         if let Some(roaming) = std::env::var_os("APPDATA") {
             dirs.push(PathBuf::from(roaming).join("mimocode"));
         }
-        if let Some(home) = dirs::home_dir() {
+        if let Some(home) = home_dir() {
             dirs.push(home.join(".local/share/mimocode"));
         }
     }

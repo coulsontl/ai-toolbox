@@ -37,7 +37,7 @@ const DSH_OTHER_SETTINGS_PROTECTED_KEYS: [&str; 2] =
     [DSH_LLM_PI_AI_SECTION, DSH_DEFAULT_MODEL_SECTION];
 
 fn get_home_dir() -> Result<PathBuf, String> {
-    dirs::home_dir().ok_or_else(|| "Failed to get home directory".to_string())
+    crate::coding::env_home_dir()
 }
 
 /// Platform-default dsh config directory: `~/.dsh` (Windows `%USERPROFILE%\.dsh`).

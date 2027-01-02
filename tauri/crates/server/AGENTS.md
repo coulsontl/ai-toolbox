@@ -80,6 +80,7 @@ sequenceDiagram
 - Rust 工作区成员（`ai-toolbox`、`ai-toolbox-server`、`ai-toolbox-rpc-macros`）与 `cli/aitoolbox` 的版本由 `scripts/sync-tauri-version.mjs` / `scripts/set-tauri-version.mjs` 同步；漏同步 `Cargo.lock` 会让 Dockerfile 的 `cargo build --locked` 失败。发布工作流用 `scripts/check-versions.mjs` 校验全部清单（含根 `package.json`）。
 - 桌面端自动更新能力在 server 模式为 `supportsDesktopUpdater=false`；Docker 升级必须重建/拉取镜像并重启容器。
 - 不要给 `ai-toolbox-server` 添加桌面 feature 依赖（tauri/webkit/gtk 会把镜像拖成巨大且需要 X11 库）；headless feature 必须保持零 GUI 依赖。
+- `ai_toolbox_lib::rpc::dispatch` 必须保持“同步域分发 + `call_rpc`/`RpcFuture` 堆装箱”结构：每个 `__rpc_*` 处理函数都经 `#[inline(never)] call_rpc` 包成 `Pin<Box<dyn Future>>`，`dispatch` 的 Future 只保存一个胖指针（单测 `dispatch_future_stays_small` 断言 ≤ 2 KiB）。若改回在 `async fn` 中直接 `.await`，未优化的 debug 构建会把全部命令状态机内联进同一栈帧，Windows 默认 2 MiB 的 tokio worker 栈在 `POST /_rpc/invoke/plugins_install` 等命令上直接栈溢出崩溃，禁止用 `RUST_MIN_STACK` 规避。
 
 ## 跨模块依赖
 

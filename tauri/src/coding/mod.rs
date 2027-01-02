@@ -124,10 +124,84 @@ pub(crate) fn mask_token_preview(value: &str) -> Option<String> {
     Some(format!("{head}...{tail}"))
 }
 
-/// Resolves the user's home directory from `USERPROFILE` (Windows) or `HOME`.
+/// Resolves the user's home directory, preferring `USERPROFILE` then `HOME`
+/// (skipping empty values) before falling back to `dirs::home_dir()`.
+///
+/// `dirs::home_dir()` resolves the Windows profile through the Known Folder
+/// API, which ignores `USERPROFILE`/`HOME`; honoring those variables first lets
+/// an isolated launcher keep the app away from the real user profile.
 pub(crate) fn env_home_dir() -> Result<std::path::PathBuf, String> {
-    std::env::var("USERPROFILE")
-        .or_else(|_| std::env::var("HOME"))
+    resolve_home_dir(|key| std::env::var_os(key), dirs::home_dir)
+        .ok_or_else(|| "Failed to get home directory".to_string())
+}
+
+fn resolve_home_dir(
+    get_env: impl Fn(&str) -> Option<std::ffi::OsString>,
+    fallback: impl FnOnce() -> Option<std::path::PathBuf>,
+) -> Option<std::path::PathBuf> {
+    ["USERPROFILE", "HOME"]
+        .into_iter()
+        .filter_map(get_env)
+        .filter(|value| !value.is_empty())
         .map(std::path::PathBuf::from)
-        .map_err(|_| "Failed to get home directory".to_string())
+        .next()
+        .or_else(fallback)
+}
+
+#[cfg(test)]
+mod env_home_dir_tests {
+    use super::resolve_home_dir;
+    use std::collections::HashMap;
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    fn lookup(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> {
+        let map: HashMap<String, OsString> = pairs
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), OsString::from(value)))
+            .collect();
+        move |key| map.get(key).cloned()
+    }
+
+    #[test]
+    fn non_empty_env_vars_take_priority_over_fallback() {
+        assert_eq!(
+            resolve_home_dir(
+                lookup(&[("USERPROFILE", r"C:\Users\alice"), ("HOME", "/home/alice")]),
+                || Some(PathBuf::from("/fallback")),
+            ),
+            Some(PathBuf::from(r"C:\Users\alice"))
+        );
+        assert_eq!(
+            resolve_home_dir(lookup(&[("HOME", "/home/alice")]), || Some(
+                PathBuf::from("/fallback")
+            )),
+            Some(PathBuf::from("/home/alice"))
+        );
+    }
+
+    #[test]
+    fn empty_env_vars_are_skipped() {
+        assert_eq!(
+            resolve_home_dir(lookup(&[("USERPROFILE", ""), ("HOME", "/home/alice")]), || Some(
+                PathBuf::from("/fallback")
+            )),
+            Some(PathBuf::from("/home/alice"))
+        );
+        assert_eq!(
+            resolve_home_dir(lookup(&[("USERPROFILE", ""), ("HOME", "")]), || Some(
+                PathBuf::from("/fallback")
+            )),
+            Some(PathBuf::from("/fallback"))
+        );
+    }
+
+    #[test]
+    fn missing_env_vars_use_fallback_and_report_none_without_one() {
+        assert_eq!(
+            resolve_home_dir(lookup(&[]), || Some(PathBuf::from("/fallback"))),
+            Some(PathBuf::from("/fallback"))
+        );
+        assert_eq!(resolve_home_dir(lookup(&[]), || None), None);
+    }
 }

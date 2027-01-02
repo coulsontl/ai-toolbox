@@ -151,7 +151,7 @@ fn read_records(tool: GatewayUsageTool, path: &Path) -> Result<ReadResult, Strin
         std::env::var_os(env_key)
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
-            .or_else(|| dirs::home_dir().map(|home| home.join(default_dir)))
+            .or_else(|| super::home_dir().map(|home| home.join(default_dir)))
             .map(|dir| super::qoder_cli::load_dynamic_model_labels(&dir))
             .unwrap_or_default()
     };
@@ -319,7 +319,7 @@ pub(super) fn database_paths(tool: GatewayUsageTool) -> Vec<PathBuf> {
     }
     // macOS keeps the profile under `Application Support` rather than AppData;
     // probing it on Windows is harmless because the file never exists there.
-    if let Some(home) = dirs::home_dir() {
+    if let Some(home) = super::home_dir() {
         let path = home
             .join("Library/Application Support")
             .join(profile)

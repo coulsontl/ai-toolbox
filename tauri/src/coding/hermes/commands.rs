@@ -38,7 +38,7 @@ const HERMES_OTHER_SETTINGS_PROTECTED_KEYS: [&str; 5] = [
 ];
 
 fn get_home_dir() -> Result<PathBuf, String> {
-    dirs::home_dir().ok_or_else(|| "Failed to get home directory".to_string())
+    crate::coding::env_home_dir()
 }
 
 /// Platform-default Hermes config directory.
