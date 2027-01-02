@@ -658,6 +658,16 @@ pub struct BunHost {
     notified_sign_in_ending: StdMutex<HashSet<(String, String, i64)>>,
     /// Whether the idle sleep monitor task has been spawned.
     idle_monitor_started: AtomicBool,
+    /// Test-only override for `list_tools` / `run_tool`, so the MCP server can
+    /// be exercised without starting a Bun process.
+    #[cfg(test)]
+    test_tools: StdMutex<Option<TestToolOverride>>,
+}
+
+#[cfg(test)]
+struct TestToolOverride {
+    tools: Vec<PluginToolSet>,
+    result: Result<Value, String>,
 }
 
 impl BunHost {
@@ -673,7 +683,31 @@ impl BunHost {
             gateway_hooks_enabled,
             notified_sign_in_ending: StdMutex::new(HashSet::new()),
             idle_monitor_started: AtomicBool::new(false),
+            #[cfg(test)]
+            test_tools: StdMutex::new(None),
         }
+    }
+
+    /// Test-only: make `list_tools` and `run_tool` answer without a Bun
+    /// process. Passing `None` clears the override.
+    #[cfg(test)]
+    pub(crate) fn set_test_tools(
+        &self,
+        tools: Vec<PluginToolSet>,
+        result: Result<Value, String>,
+    ) {
+        *self
+            .test_tools
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(TestToolOverride { tools, result });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_test_tools(&self) {
+        *self
+            .test_tools
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
 
     /// Every pushed model tag, by provider id and lowercase model id.
@@ -1916,6 +1950,15 @@ impl BunHost {
     /// `init` reply. Returns an empty list without starting Bun when no
     /// provider plugin is enabled.
     pub async fn list_tools(&self) -> Result<Vec<PluginToolSet>, String> {
+        #[cfg(test)]
+        if let Some(override_tools) = self
+            .test_tools
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+        {
+            return Ok(override_tools.tools.clone());
+        }
         if !self.has_enabled_provider_plugin()? {
             return Ok(Vec::new());
         }
@@ -1942,6 +1985,15 @@ impl BunHost {
         timeout_ms: u64,
         agent: Option<&str>,
     ) -> Result<Value, String> {
+        #[cfg(test)]
+        if let Some(override_tools) = self
+            .test_tools
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+        {
+            return override_tools.result.clone();
+        }
         let reads_skills = {
             let inner = self.inner.lock().await;
             inner

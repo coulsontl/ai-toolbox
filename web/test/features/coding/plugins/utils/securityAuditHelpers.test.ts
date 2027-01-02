@@ -8,12 +8,15 @@ import {
   SECURITY_AUDIT_EVENT_LABEL_KEYS,
   SECURITY_AUDIT_OUTCOME_LABEL_KEYS,
   SECURITY_AUDIT_OUTCOME_TONE,
+  SECURITY_AUDIT_SUBJECT_COLLAPSE_MAX_ENTRIES,
   formatSecurityAuditCopyLine,
   formatSecurityAuditDetailSummary,
   formatSecurityAuditTime,
   getSecurityAuditEventLabelKey,
   getSecurityAuditOutcomeLabelKey,
   getSecurityAuditOutcomeTone,
+  parseSecurityAuditDetailEntries,
+  shouldCollapseSecurityAuditSubject,
 } from '../../../../../features/coding/plugins/utils/securityAuditHelpers.ts';
 
 const EXPECTED_EVENT_TYPES = [
@@ -145,6 +148,96 @@ test('formatSecurityAuditDetailSummary redacts secret-looking values again', () 
   assert.equal(
     formatSecurityAuditDetailSummary(JSON.stringify({ note: 'Bearer abcdef123456' })),
     'note=Bearer ***',
+  );
+});
+
+test('parseSecurityAuditDetailEntries parses ordered redacted key/value pairs', () => {
+  assert.deepEqual(
+    parseSecurityAuditDetailEntries(JSON.stringify({
+      name: 'demo',
+      enabled: true,
+      count: 3,
+      empty: '',
+      nested: { a: 1 },
+    })),
+    [
+      { key: 'name', value: 'demo' },
+      { key: 'enabled', value: 'true' },
+      { key: 'count', value: '3' },
+      { key: 'nested', value: '{"a":1}' },
+    ],
+  );
+  assert.deepEqual(
+    parseSecurityAuditDetailEntries(JSON.stringify({
+      apiKey: 'sk-1234567890abcdef',
+      password: 'hunter2',
+      note: 'Bearer abcdef123456',
+    })),
+    [
+      { key: 'apiKey', value: '***' },
+      { key: 'password', value: '***' },
+      { key: 'note', value: 'Bearer ***' },
+    ],
+  );
+  assert.equal(
+    parseSecurityAuditDetailEntries(JSON.stringify({ name: 'demo', enabled: true, count: 3 }))
+      .map((entry) => `${entry.key}=${entry.value}`)
+      .join(' · '),
+    formatSecurityAuditDetailSummary(
+      JSON.stringify({ name: 'demo', enabled: true, count: 3 }),
+    ),
+  );
+});
+
+test('parseSecurityAuditDetailEntries returns empty for empty, invalid or non-object input', () => {
+  assert.deepEqual(parseSecurityAuditDetailEntries(null), []);
+  assert.deepEqual(parseSecurityAuditDetailEntries(undefined), []);
+  assert.deepEqual(parseSecurityAuditDetailEntries(''), []);
+  assert.deepEqual(parseSecurityAuditDetailEntries('   '), []);
+  assert.deepEqual(parseSecurityAuditDetailEntries('{bad json'), []);
+  assert.deepEqual(parseSecurityAuditDetailEntries('{}'), []);
+  assert.deepEqual(parseSecurityAuditDetailEntries('[1,2]'), []);
+  assert.deepEqual(parseSecurityAuditDetailEntries('42'), []);
+  assert.deepEqual(parseSecurityAuditDetailEntries('"text"'), []);
+});
+
+test('shouldCollapseSecurityAuditSubject collapses long, multi-line or entry-heavy subjects', () => {
+  const shortEntries = [
+    { key: 'name', value: 'demo' },
+    { key: 'enabled', value: 'true' },
+  ];
+  assert.equal(shouldCollapseSecurityAuditSubject('admin', 'key-1', shortEntries), false);
+  assert.equal(shouldCollapseSecurityAuditSubject('', '', []), false);
+
+  // Embedded newlines always collapse.
+  assert.equal(
+    shouldCollapseSecurityAuditSubject('admin', 'key-1', [{ key: 'summary', value: 'a\nb' }]),
+    true,
+  );
+  assert.equal(shouldCollapseSecurityAuditSubject('ad\nmin', 'key-1', shortEntries), true);
+  assert.equal(shouldCollapseSecurityAuditSubject('admin', 'key\n1', shortEntries), true);
+
+  // Too many entries collapses even when each is short.
+  const manyEntries = Array.from(
+    { length: SECURITY_AUDIT_SUBJECT_COLLAPSE_MAX_ENTRIES + 1 },
+    (_, index) => ({ key: `k${index}`, value: 'v' }),
+  );
+  assert.equal(shouldCollapseSecurityAuditSubject('', '', manyEntries), true);
+  assert.equal(
+    shouldCollapseSecurityAuditSubject(
+      '',
+      '',
+      manyEntries.slice(0, SECURITY_AUDIT_SUBJECT_COLLAPSE_MAX_ENTRIES),
+    ),
+    false,
+  );
+
+  // Long combined content collapses; the threshold can be overridden.
+  const longEntries = [{ key: 'summary', value: 'x'.repeat(80) }];
+  assert.equal(shouldCollapseSecurityAuditSubject('', '', longEntries), false);
+  assert.equal(
+    shouldCollapseSecurityAuditSubject('admin', 'target', longEntries, 40),
+    true,
   );
 });
 

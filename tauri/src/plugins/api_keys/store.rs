@@ -471,7 +471,12 @@ pub fn rotate_api_key(
 }
 
 pub fn delete_api_key(db: &SqliteDbState, id: &str) -> Result<bool, String> {
-    db.with_conn(|conn| db_delete(conn, table(), id.trim()))
+    let id = id.trim();
+    db.with_conn(|conn| {
+        let deleted = db_delete(conn, table(), id)?;
+        super::usage::delete_api_key_tool_usage(conn, id)?;
+        Ok(deleted)
+    })
 }
 
 #[cfg(test)]
@@ -1460,5 +1465,50 @@ mod tests {
         assert!(error.contains("RFC3339"), "{error}");
         let stored = get_api_key(&db, &record.id).unwrap().unwrap();
         assert_eq!(stored.expires_at.as_deref(), Some("2027-01-01T00:00:00Z"));
+    }
+
+    #[test]
+    fn delete_cleans_tool_usage_rows_for_the_deleted_key_only() {
+        let db = test_db();
+        let (deleted, _) = create_api_key(
+            &db,
+            CreatePluginApiKeyInput {
+                name: "Delete tools".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (kept, _) = create_api_key(
+            &db,
+            CreatePluginApiKeyInput {
+                name: "Keep tools".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        super::super::usage::record_api_key_tool_call(&db, &deleted.id, "web_search", true)
+            .unwrap();
+        super::super::usage::record_api_key_tool_call(&db, &kept.id, "web_search", true).unwrap();
+
+        assert!(delete_api_key(&db, &deleted.id).unwrap());
+        assert!(get_api_key(&db, &deleted.id).unwrap().is_none());
+        let remaining: Vec<String> = db
+            .with_conn(|conn| {
+                let mut stmt = conn
+                    .prepare("SELECT id FROM plugin_entity WHERE kind = 'tool_usage_daily'")
+                    .map_err(|error| error.to_string())?;
+                let rows = stmt
+                    .query_map([], |row| row.get::<_, String>(0))
+                    .map_err(|error| error.to_string())?;
+                rows.collect::<Result<Vec<_>, _>>()
+                    .map_err(|error| error.to_string())
+            })
+            .unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert!(remaining[0].starts_with(&format!("{}|", kept.id)));
+        assert!(super::super::usage::api_key_usage_summary(&db, &deleted.id)
+            .unwrap()
+            .last_used_at
+            .is_none());
     }
 }

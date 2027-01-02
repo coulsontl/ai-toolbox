@@ -537,6 +537,8 @@ fn plugins<'a>(
         "plugins_host_restart" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_host_restart, app, args),
         "plugins_runtime_logs" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_runtime_logs, app, args),
         "plugins_clear_runtime_logs" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_clear_runtime_logs, app, args),
+        "plugins_tool_call_logs" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_tool_call_logs, app, args),
+        "plugins_clear_tool_call_logs" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_clear_tool_call_logs, app, args),
         "plugins_middleware_states" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_middleware_states, app, args),
         "plugins_gateway_hook_states" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_gateway_hook_states, app, args),
         "plugins_list_providers" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_list_providers, app, args),

@@ -34,7 +34,7 @@ pub use runtime::{ApiKeyAuthError, ApiKeyQuotaRejection, ApiKeyRuntime, Authenti
 pub use types::{
     format_api_key_preview, ApiKeyRateLimitConfig, CreatePluginApiKeyInput,
     PluginApiKeyCreatedView, PluginApiKeyLimitStatus, PluginApiKeyListResponse,
-    PluginApiKeyRecord, PluginApiKeyUsageBreakdownRow, PluginApiKeyUsageDetail,
-    PluginApiKeyUsageSummary, PluginApiKeyView, SetPluginApiKeyNetworkAccessInput,
-    UpdatePluginApiKeyInput,
+    PluginApiKeyRecord, PluginApiKeyToolUsageRow, PluginApiKeyUsageBreakdownRow,
+    PluginApiKeyUsageDetail, PluginApiKeyUsageSummary, PluginApiKeyView,
+    SetPluginApiKeyNetworkAccessInput, UpdatePluginApiKeyInput,
 };

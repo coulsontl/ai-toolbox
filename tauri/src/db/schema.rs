@@ -304,6 +304,8 @@ pub enum PluginEntityKind {
     CheckinSchedule,
     /// One asynchronous video generation task routed through a custom channel.
     VideoTask,
+    /// Per-key daily MCP tool call counters (`{api_key_id}|{YYYY-MM-DD}`).
+    ToolUsageDaily,
 }
 
 impl PluginEntityKind {
@@ -326,6 +328,7 @@ impl PluginEntityKind {
             Self::ApiKey => "api_key",
             Self::CheckinSchedule => "checkin_schedule",
             Self::VideoTask => "video_task",
+            Self::ToolUsageDaily => "tool_usage_daily",
         }
     }
 }

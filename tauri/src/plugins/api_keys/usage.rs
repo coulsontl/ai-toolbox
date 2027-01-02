@@ -5,19 +5,28 @@
 //! (written once detail rows age out). A key's totals must therefore merge both
 //! sources. Costs are summed as `Decimal` strings instead of SQLite `SUM`,
 //! which would convert the text columns to floats and lose precision.
+//!
+//! MCP tool calls are counted separately in `plugin_entity` /
+//! `tool_usage_daily` (one row per key and local day, zero schema migration)
+//! and merged into display summaries only; quota enforcement reads
+//! [`api_key_model_usage_summary`] so tool calls never consume model quotas.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::str::FromStr;
 
 use chrono::{DateTime, Duration, Local, NaiveDate, TimeZone};
 use rusqlite::Connection;
 use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
 
+use crate::db::helpers::{db_get, db_put};
+use crate::db::schema::{DbTable, PluginEntityKind};
 use crate::db::SqliteDbState;
 
 use super::store;
 use super::types::{
-    PluginApiKeyUsageBreakdownRow, PluginApiKeyUsageDetail, PluginApiKeyUsageSummary,
+    PluginApiKeyToolUsageRow, PluginApiKeyUsageBreakdownRow, PluginApiKeyUsageDetail,
+    PluginApiKeyUsageSummary,
 };
 
 /// One selectable usage window.
@@ -177,9 +186,228 @@ fn timestamp_to_rfc3339(timestamp: i64) -> Option<String> {
         .map(|value| value.to_rfc3339())
 }
 
-fn date_to_rfc3339(date: &str) -> Option<String> {
+fn date_to_local_midnight_seconds(date: &str) -> Option<i64> {
     let date = NaiveDate::parse_from_str(date.trim(), "%Y-%m-%d").ok()?;
-    timestamp_to_rfc3339(local_midnight_seconds(date))
+    Some(local_midnight_seconds(date))
+}
+
+#[cfg(test)]
+fn date_to_rfc3339(date: &str) -> Option<String> {
+    date_to_local_midnight_seconds(date).and_then(timestamp_to_rfc3339)
+}
+
+/// Stored per-key daily MCP tool call counters (`plugin_entity` /
+/// `tool_usage_daily`, id `{api_key_id}|{YYYY-MM-DD}`). Reusing `plugin_entity`
+/// keeps this feature zero-migration.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ToolUsageDailyRecord {
+    api_key_id: String,
+    date: String,
+    /// Unix seconds.
+    last_used_at: i64,
+    #[serde(default)]
+    tools: BTreeMap<String, ToolUsageDailyBucket>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ToolUsageDailyBucket {
+    request_count: u64,
+    success_count: u64,
+    /// Unix seconds.
+    last_used_at: i64,
+}
+
+fn tool_usage_table() -> DbTable {
+    DbTable::PluginEntity(PluginEntityKind::ToolUsageDaily)
+}
+
+/// Record one MCP `tools/call` for an API key in its local-day bucket.
+pub fn record_api_key_tool_call(
+    db: &SqliteDbState,
+    api_key_id: &str,
+    tool_name: &str,
+    success: bool,
+) -> Result<(), String> {
+    record_api_key_tool_call_at(db, api_key_id, tool_name, success, Local::now())
+}
+
+pub(crate) fn record_api_key_tool_call_at(
+    db: &SqliteDbState,
+    api_key_id: &str,
+    tool_name: &str,
+    success: bool,
+    now: DateTime<Local>,
+) -> Result<(), String> {
+    let api_key_id = api_key_id.trim();
+    let tool_name = tool_name.trim();
+    if api_key_id.is_empty() || tool_name.is_empty() {
+        return Ok(());
+    }
+    let date = now.format("%Y-%m-%d").to_string();
+    let now_ts = now.timestamp();
+    let id = format!("{api_key_id}|{date}");
+    db.with_conn(|conn| {
+        let mut record = match db_get(conn, tool_usage_table(), &id)? {
+            Some(value) => serde_json::from_value::<ToolUsageDailyRecord>(value).map_err(|error| {
+                format!("Failed to decode tool usage record '{id}': {error}")
+            })?,
+            None => ToolUsageDailyRecord {
+                api_key_id: api_key_id.to_string(),
+                date: date.clone(),
+                last_used_at: now_ts,
+                tools: BTreeMap::new(),
+            },
+        };
+        record.api_key_id = api_key_id.to_string();
+        record.date = date.clone();
+        record.last_used_at = record.last_used_at.max(now_ts);
+        let bucket = record.tools.entry(tool_name.to_string()).or_default();
+        bucket.request_count = bucket.request_count.saturating_add(1);
+        if success {
+            bucket.success_count = bucket.success_count.saturating_add(1);
+        }
+        bucket.last_used_at = bucket.last_used_at.max(now_ts);
+        let value = serde_json::to_value(&record)
+            .map_err(|error| format!("Failed to encode tool usage record '{id}': {error}"))?;
+        db_put(conn, tool_usage_table(), &id, &value)
+    })
+}
+
+/// Delete every daily tool-usage row belonging to one API key.
+pub fn delete_api_key_tool_usage(conn: &Connection, api_key_id: &str) -> Result<(), String> {
+    let api_key_id = api_key_id.trim();
+    if api_key_id.is_empty() {
+        return Ok(());
+    }
+    let lower = format!("{api_key_id}|");
+    let upper = format!("{api_key_id}|~");
+    conn.execute(
+        "DELETE FROM plugin_entity WHERE kind = ?1 AND id >= ?2 AND id <= ?3",
+        rusqlite::params![PluginEntityKind::ToolUsageDaily.as_str(), lower, upper],
+    )
+    .map(|_| ())
+    .map_err(|error| format!("Failed to delete tool usage for API key '{api_key_id}': {error}"))
+}
+
+fn tool_usage_id_bounds(api_key_id: &str, bounds: &RangeBounds) -> (String, String) {
+    let lower = match bounds.rollup_start.as_deref() {
+        Some(start) => format!("{api_key_id}|{start}"),
+        None => format!("{api_key_id}|"),
+    };
+    let upper = match bounds.rollup_end.as_deref() {
+        Some(end) => format!("{api_key_id}|{end}"),
+        None => format!("{api_key_id}|~"),
+    };
+    (lower, upper)
+}
+
+fn load_tool_usage_records(
+    conn: &Connection,
+    api_key_id: &str,
+    bounds: &RangeBounds,
+) -> Result<Vec<ToolUsageDailyRecord>, String> {
+    let (lower, upper) = tool_usage_id_bounds(api_key_id, bounds);
+    let mut stmt = conn
+        .prepare(
+            "SELECT json(data) FROM plugin_entity
+             WHERE kind = ?1 AND id >= ?2 AND id <= ?3
+             ORDER BY id ASC",
+        )
+        .map_err(|error| format!("Failed to prepare API key tool usage query: {error}"))?;
+    let rows = stmt
+        .query_map(
+            rusqlite::params![PluginEntityKind::ToolUsageDaily.as_str(), lower, upper],
+            |row| row.get::<_, String>(0),
+        )
+        .map_err(|error| format!("Failed to query API key tool usage: {error}"))?;
+    let mut records = Vec::new();
+    for row in rows {
+        let data =
+            row.map_err(|error| format!("Failed to read API key tool usage row: {error}"))?;
+        let record: ToolUsageDailyRecord = serde_json::from_str(&data)
+            .map_err(|error| format!("Failed to decode API key tool usage record: {error}"))?;
+        if record.api_key_id.trim().is_empty() || record.api_key_id != api_key_id {
+            continue;
+        }
+        records.push(record);
+    }
+    Ok(records)
+}
+
+#[derive(Default)]
+struct ToolUsageTotals {
+    request_count: u64,
+    success_count: u64,
+    last_used_at: Option<i64>,
+}
+
+fn max_timestamp(current: Option<i64>, candidate: i64) -> Option<i64> {
+    Some(current.map_or(candidate, |value| value.max(candidate)))
+}
+
+fn tool_usage_totals(records: &[ToolUsageDailyRecord]) -> ToolUsageTotals {
+    let mut totals = ToolUsageTotals::default();
+    for record in records {
+        totals.last_used_at = max_timestamp(totals.last_used_at, record.last_used_at);
+        for bucket in record.tools.values() {
+            totals.request_count = totals.request_count.saturating_add(bucket.request_count);
+            totals.success_count = totals.success_count.saturating_add(bucket.success_count);
+            totals.last_used_at = max_timestamp(totals.last_used_at, bucket.last_used_at);
+        }
+    }
+    totals
+}
+
+#[derive(Default)]
+struct ToolUsageAccumulator {
+    request_count: u64,
+    success_count: u64,
+    last_used_at: i64,
+}
+
+fn tool_usage_rows(records: &[ToolUsageDailyRecord]) -> Vec<PluginApiKeyToolUsageRow> {
+    let mut by_tool: HashMap<String, ToolUsageAccumulator> = HashMap::new();
+    for record in records {
+        for (tool_name, bucket) in &record.tools {
+            let accumulator = by_tool.entry(tool_name.clone()).or_default();
+            accumulator.request_count =
+                accumulator.request_count.saturating_add(bucket.request_count);
+            accumulator.success_count =
+                accumulator.success_count.saturating_add(bucket.success_count);
+            accumulator.last_used_at = accumulator.last_used_at.max(bucket.last_used_at);
+        }
+    }
+    let mut rows = by_tool
+        .into_iter()
+        .map(|(tool_name, accumulator)| PluginApiKeyToolUsageRow {
+            tool_name,
+            request_count: accumulator.request_count,
+            success_count: accumulator.success_count,
+            last_used_at: (accumulator.last_used_at > 0)
+                .then(|| timestamp_to_rfc3339(accumulator.last_used_at))
+                .flatten(),
+        })
+        .collect::<Vec<_>>();
+    rows.sort_by(|left, right| {
+        right
+            .request_count
+            .cmp(&left.request_count)
+            .then_with(|| left.tool_name.cmp(&right.tool_name))
+    });
+    rows
+}
+
+/// Pick the later of the model-usage and tool-usage timestamps (Unix seconds).
+fn merge_last_used_at(model_seconds: Option<i64>, tool_seconds: Option<i64>) -> Option<String> {
+    let seconds = match (model_seconds, tool_seconds) {
+        (Some(model), Some(tool)) => Some(model.max(tool)),
+        (Some(model), None) => Some(model),
+        (None, Some(tool)) => Some(tool),
+        (None, None) => None,
+    };
+    seconds.and_then(timestamp_to_rfc3339)
 }
 
 /// Grouped detail rows. `bucket_expression` always selects a string id; `''`
@@ -329,11 +557,11 @@ fn merge_buckets(
     merged
 }
 
-fn last_used_at(
+fn model_last_used_at_seconds(
     conn: &Connection,
     api_key_id: &str,
     bounds: &RangeBounds,
-) -> Result<Option<String>, String> {
+) -> Result<Option<i64>, String> {
     let detail: Option<i64> = conn
         .query_row(
             "SELECT MAX(l.created_at) FROM proxy_request_logs l
@@ -344,8 +572,8 @@ fn last_used_at(
             |row| row.get(0),
         )
         .map_err(|error| format!("Failed to read the API key last-used detail time: {error}"))?;
-    if let Some(timestamp) = detail {
-        return Ok(timestamp_to_rfc3339(timestamp));
+    if detail.is_some() {
+        return Ok(detail);
     }
     let rollup: Option<String> = conn
         .query_row(
@@ -357,7 +585,7 @@ fn last_used_at(
             |row| row.get(0),
         )
         .map_err(|error| format!("Failed to read the API key last-used rollup date: {error}"))?;
-    Ok(rollup.as_deref().and_then(date_to_rfc3339))
+    Ok(rollup.as_deref().and_then(date_to_local_midnight_seconds))
 }
 
 /// Provider id -> display name, read from the same database only.
@@ -441,8 +669,11 @@ fn breakdown_rows(
     rows
 }
 
-/// All-time summary used by list rows.
-pub fn api_key_usage_summary(
+/// All-time model-usage summary (proxy detail rows + daily rollups only).
+///
+/// Quota enforcement and limit-status reporting use this so MCP tool calls
+/// never count against `maxTotalRequests` or change the quota baseline.
+pub fn api_key_model_usage_summary(
     db: &SqliteDbState,
     api_key_id: &str,
 ) -> Result<PluginApiKeyUsageSummary, String> {
@@ -453,7 +684,34 @@ pub fn api_key_usage_summary(
             query_rollup_buckets(conn, api_key_id, &bounds, "''")?,
         );
         let accumulator = merged.remove("").unwrap_or_default();
-        Ok(accumulator.summary(last_used_at(conn, api_key_id, &bounds)?))
+        let last_used_at =
+            model_last_used_at_seconds(conn, api_key_id, &bounds)?.and_then(timestamp_to_rfc3339);
+        Ok(accumulator.summary(last_used_at))
+    })
+}
+
+/// All-time summary used by list rows: model usage merged with MCP tool calls.
+pub fn api_key_usage_summary(
+    db: &SqliteDbState,
+    api_key_id: &str,
+) -> Result<PluginApiKeyUsageSummary, String> {
+    let bounds = RangeBounds::default();
+    db.with_conn(|conn| {
+        let mut merged = merge_buckets(
+            query_detail_buckets(conn, api_key_id, &bounds, "''")?,
+            query_rollup_buckets(conn, api_key_id, &bounds, "''")?,
+        );
+        let mut accumulator = merged.remove("").unwrap_or_default();
+        let tool_totals = tool_usage_totals(&load_tool_usage_records(conn, api_key_id, &bounds)?);
+        accumulator.request_count = accumulator
+            .request_count
+            .saturating_add(tool_totals.request_count);
+        accumulator.success_count = accumulator
+            .success_count
+            .saturating_add(tool_totals.success_count);
+        let model_seconds = model_last_used_at_seconds(conn, api_key_id, &bounds)?;
+        let last_used_at = merge_last_used_at(model_seconds, tool_totals.last_used_at);
+        Ok(accumulator.summary(last_used_at))
     })
 }
 
@@ -462,6 +720,7 @@ struct BatchUsageEntry {
     total: Accumulator,
     detail_last_used_at: Option<i64>,
     rollup_last_used_at: Option<String>,
+    tool_last_used_at: Option<i64>,
 }
 
 /// All-time summaries for every key that has usage rows, grouped in two
@@ -600,16 +859,56 @@ pub fn api_key_usage_summaries_batch(
                 entry.rollup_last_used_at = rollup_last_used_at;
             }
         }
+        {
+            let mut stmt = conn
+                .prepare("SELECT json(data) FROM plugin_entity WHERE kind = ?1")
+                .map_err(|error| {
+                    format!("Failed to prepare API key tool usage batch query: {error}")
+                })?;
+            let rows = stmt
+                .query_map([PluginEntityKind::ToolUsageDaily.as_str()], |row| {
+                    row.get::<_, String>(0)
+                })
+                .map_err(|error| format!("Failed to query API key tool usage batch: {error}"))?;
+            for row in rows {
+                let data = row.map_err(|error| {
+                    format!("Failed to read API key tool usage batch row: {error}")
+                })?;
+                let record: ToolUsageDailyRecord = serde_json::from_str(&data).map_err(|error| {
+                    format!("Failed to decode API key tool usage batch record: {error}")
+                })?;
+                let api_key_id = record.api_key_id.trim();
+                if api_key_id.is_empty() {
+                    continue;
+                }
+                let totals = tool_usage_totals(std::slice::from_ref(&record));
+                let entry = entries.entry(api_key_id.to_string()).or_default();
+                entry.total.add(
+                    totals.request_count,
+                    totals.success_count,
+                    0,
+                    0,
+                    0,
+                    0,
+                    "",
+                );
+                if let Some(timestamp) = totals.last_used_at {
+                    entry.tool_last_used_at =
+                        max_timestamp(entry.tool_last_used_at, timestamp);
+                }
+            }
+        }
         Ok(entries
             .into_iter()
             .map(|(api_key_id, entry)| {
-                let last_used_at = match entry.detail_last_used_at {
-                    Some(timestamp) => timestamp_to_rfc3339(timestamp),
+                let model_seconds = match entry.detail_last_used_at {
+                    Some(timestamp) => Some(timestamp),
                     None => entry
                         .rollup_last_used_at
                         .as_deref()
-                        .and_then(date_to_rfc3339),
+                        .and_then(date_to_local_midnight_seconds),
                 };
+                let last_used_at = merge_last_used_at(model_seconds, entry.tool_last_used_at);
                 (api_key_id, entry.total.summary(last_used_at))
             })
             .collect())
@@ -654,23 +953,30 @@ pub fn api_key_usage_detail(
             )?,
         );
         let labels = load_channel_labels(conn)?;
-        let summary_buckets = merge_buckets(
+        let tool_records = load_tool_usage_records(conn, api_key_id, &bounds)?;
+        let tool_totals = tool_usage_totals(&tool_records);
+        let by_tool = tool_usage_rows(&tool_records);
+        let mut summary_buckets = merge_buckets(
             query_detail_buckets(conn, api_key_id, &bounds, "''")?,
             query_rollup_buckets(conn, api_key_id, &bounds, "''")?,
         );
-        let summary = match summary_buckets.get("") {
-            Some(accumulator) => accumulator.summary(last_used_at(conn, api_key_id, &bounds)?),
-            None => PluginApiKeyUsageSummary {
-                last_used_at: last_used_at(conn, api_key_id, &bounds)?,
-                ..PluginApiKeyUsageSummary::default()
-            },
-        };
+        let mut accumulator = summary_buckets.remove("").unwrap_or_default();
+        accumulator.request_count = accumulator
+            .request_count
+            .saturating_add(tool_totals.request_count);
+        accumulator.success_count = accumulator
+            .success_count
+            .saturating_add(tool_totals.success_count);
+        let model_seconds = model_last_used_at_seconds(conn, api_key_id, &bounds)?;
+        let summary = accumulator
+            .summary(merge_last_used_at(model_seconds, tool_totals.last_used_at));
         Ok(PluginApiKeyUsageDetail {
             api_key_id: api_key_id.to_string(),
             range: range.as_str().to_string(),
             summary,
             by_model: breakdown_rows(by_model, None),
             by_channel: breakdown_rows(by_channel, Some(&labels)),
+            by_tool,
         })
     })
 }
@@ -1299,5 +1605,331 @@ mod tests {
         let through_day =
             api_key_total_cost_usd_in_date_range(&db, "key-1", None, Some(day)).expect("through");
         assert_eq!(through_day, Decimal::from_str("1.00").unwrap());
+    }
+
+    fn local_at(year: i32, month: u32, day: u32, hour: u32, minute: u32) -> DateTime<Local> {
+        Local
+            .with_ymd_and_hms(year, month, day, hour, minute, 0)
+            .earliest()
+            .expect("valid local time")
+    }
+
+    #[test]
+    fn tool_calls_accumulate_per_day_and_split_across_days() {
+        let db = test_db();
+        let day1 = local_at(2026, 1, 2, 10, 0);
+        let day1_later = local_at(2026, 1, 2, 11, 30);
+        let day1_earlier = local_at(2026, 1, 2, 9, 0);
+        let day2 = local_at(2026, 1, 3, 9, 0);
+
+        record_api_key_tool_call_at(&db, "key-1", "web_search", true, day1).unwrap();
+        record_api_key_tool_call_at(&db, "key-1", "web_search", false, day1_later).unwrap();
+        record_api_key_tool_call_at(&db, "key-1", "web_fetch", true, day1_later).unwrap();
+        record_api_key_tool_call_at(&db, "key-1", "web_search", true, day1_earlier).unwrap();
+        record_api_key_tool_call_at(&db, "key-1", "web_search", true, day2).unwrap();
+        // Blank key ids and tool names are ignored.
+        record_api_key_tool_call_at(&db, "  ", "web_search", true, day1).unwrap();
+        record_api_key_tool_call_at(&db, "key-1", "  ", true, day1).unwrap();
+
+        let bounds = RangeBounds::default();
+        let records = db
+            .with_conn(|conn| load_tool_usage_records(conn, "key-1", &bounds))
+            .unwrap();
+        assert_eq!(records.len(), 2);
+
+        let first = &records[0];
+        assert_eq!(first.api_key_id, "key-1");
+        assert_eq!(first.date, "2026-01-02");
+        assert_eq!(first.last_used_at, day1_later.timestamp());
+        let search = &first.tools["web_search"];
+        assert_eq!(search.request_count, 3);
+        assert_eq!(search.success_count, 2);
+        assert_eq!(search.last_used_at, day1_later.timestamp());
+        let fetch = &first.tools["web_fetch"];
+        assert_eq!(fetch.request_count, 1);
+        assert_eq!(fetch.success_count, 1);
+        assert_eq!(fetch.last_used_at, day1_later.timestamp());
+
+        let second = &records[1];
+        assert_eq!(second.date, "2026-01-03");
+        assert_eq!(second.last_used_at, day2.timestamp());
+        assert_eq!(second.tools["web_search"].request_count, 1);
+        assert_eq!(second.tools["web_search"].success_count, 1);
+
+        let stored_json: String = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT json(data) FROM plugin_entity
+                     WHERE kind = 'tool_usage_daily' AND id = 'key-1|2026-01-02'",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(|error| error.to_string())
+            })
+            .unwrap();
+        let stored: serde_json::Value = serde_json::from_str(&stored_json).unwrap();
+        assert_eq!(stored["apiKeyId"], "key-1");
+        assert_eq!(stored["date"], "2026-01-02");
+        assert_eq!(stored["lastUsedAt"], day1_later.timestamp());
+        assert_eq!(stored["tools"]["web_search"]["requestCount"], 3);
+        assert_eq!(stored["tools"]["web_search"]["successCount"], 2);
+        assert_eq!(
+            stored["tools"]["web_search"]["lastUsedAt"],
+            day1_later.timestamp()
+        );
+    }
+
+    #[test]
+    fn usage_summaries_merge_tool_calls_and_respect_ranges() {
+        let db = test_db();
+        let now = Local::now();
+        let now_ts = now.timestamp();
+        let today = now.date_naive();
+        let ten_days_ago = now - Duration::days(10);
+        let forty_days_ago = now - Duration::days(40);
+        let detail_at = now_ts - 5;
+
+        insert_detail(
+            &db,
+            "req-today",
+            "key-1",
+            "provider-a",
+            "model-a",
+            detail_at,
+            100,
+            20,
+            10,
+            5,
+            "0.100000",
+            200,
+        );
+        insert_rollup(
+            &db,
+            &(today - Duration::days(40)).format("%Y-%m-%d").to_string(),
+            "key-1",
+            "provider-a",
+            "model-a",
+            3,
+            300,
+            "0.300000",
+        );
+        record_api_key_tool_call_at(&db, "key-1", "web_search", true, now).unwrap();
+        record_api_key_tool_call_at(&db, "key-1", "web_search", true, now).unwrap();
+        record_api_key_tool_call_at(&db, "key-1", "web_fetch", false, now).unwrap();
+        record_api_key_tool_call_at(&db, "key-1", "web_search", true, ten_days_ago).unwrap();
+        record_api_key_tool_call_at(&db, "key-1", "alpha_tool", true, forty_days_ago).unwrap();
+        record_api_key_tool_call_at(&db, "key-tools-only", "web_search", true, now).unwrap();
+        record_api_key_tool_call_at(&db, "key-other", "web_search", true, now).unwrap();
+
+        let today_detail = api_key_usage_detail(&db, "key-1", Some("today")).expect("today");
+        assert_eq!(today_detail.range, "today");
+        assert_eq!(today_detail.summary.request_count, 5);
+        assert_eq!(today_detail.summary.success_count, 4);
+        assert_eq!(today_detail.summary.input_tokens, 100);
+        assert_eq!(today_detail.summary.output_tokens, 20);
+        assert_eq!(today_detail.summary.cache_read_tokens, 10);
+        assert_eq!(today_detail.summary.cache_creation_tokens, 5);
+        assert_eq!(today_detail.summary.total_tokens, 135);
+        assert_eq!(today_detail.summary.total_cost_usd, "0.100000");
+        assert_eq!(
+            today_detail.summary.last_used_at,
+            timestamp_to_rfc3339(now_ts)
+        );
+        assert_eq!(
+            today_detail.by_tool,
+            vec![
+                PluginApiKeyToolUsageRow {
+                    tool_name: "web_search".to_string(),
+                    request_count: 2,
+                    success_count: 2,
+                    last_used_at: timestamp_to_rfc3339(now_ts),
+                },
+                PluginApiKeyToolUsageRow {
+                    tool_name: "web_fetch".to_string(),
+                    request_count: 1,
+                    success_count: 0,
+                    last_used_at: timestamp_to_rfc3339(now_ts),
+                },
+            ]
+        );
+        assert_eq!(today_detail.by_model.len(), 1);
+        assert_eq!(today_detail.by_model[0].request_count, 2);
+
+        let week = api_key_usage_detail(&db, "key-1", Some("last_7_days")).expect("7d");
+        assert_eq!(week.summary.request_count, 5);
+        assert_eq!(week.by_tool.len(), 2);
+
+        let month = api_key_usage_detail(&db, "key-1", Some("last_30_days")).expect("30d");
+        assert_eq!(month.summary.request_count, 6);
+        assert_eq!(month.summary.success_count, 5);
+        assert_eq!(month.summary.input_tokens, 100);
+        assert_eq!(month.summary.total_cost_usd, "0.100000");
+        assert_eq!(
+            month.by_tool,
+            vec![
+                PluginApiKeyToolUsageRow {
+                    tool_name: "web_search".to_string(),
+                    request_count: 3,
+                    success_count: 3,
+                    last_used_at: timestamp_to_rfc3339(now_ts),
+                },
+                PluginApiKeyToolUsageRow {
+                    tool_name: "web_fetch".to_string(),
+                    request_count: 1,
+                    success_count: 0,
+                    last_used_at: timestamp_to_rfc3339(now_ts),
+                },
+            ]
+        );
+
+        let all = api_key_usage_detail(&db, "key-1", Some("all")).expect("all");
+        assert_eq!(all.summary.request_count, 10);
+        assert_eq!(all.summary.success_count, 9);
+        assert_eq!(all.summary.input_tokens, 400);
+        assert_eq!(all.summary.output_tokens, 23);
+        assert_eq!(all.summary.total_tokens, 438);
+        assert_eq!(all.summary.total_cost_usd, "0.400000");
+        assert_eq!(all.summary.last_used_at, timestamp_to_rfc3339(now_ts));
+        assert_eq!(
+            all.by_tool
+                .iter()
+                .map(|row| (
+                    row.tool_name.as_str(),
+                    row.request_count,
+                    row.success_count
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                ("web_search", 3, 3),
+                ("alpha_tool", 1, 1),
+                ("web_fetch", 1, 0),
+            ]
+        );
+        assert_eq!(
+            all.by_tool[1].last_used_at,
+            timestamp_to_rfc3339(forty_days_ago.timestamp())
+        );
+
+        let summary = api_key_usage_summary(&db, "key-1").expect("summary");
+        assert_eq!(summary, all.summary);
+
+        let model_only = api_key_model_usage_summary(&db, "key-1").expect("model summary");
+        assert_eq!(model_only.request_count, 5);
+        assert_eq!(model_only.success_count, 5);
+        assert_eq!(model_only.input_tokens, 400);
+        assert_eq!(model_only.total_tokens, 438);
+        assert_eq!(model_only.total_cost_usd, "0.400000");
+        assert_eq!(model_only.last_used_at, timestamp_to_rfc3339(detail_at));
+
+        let batch = api_key_usage_summaries_batch(&db).expect("batch");
+        assert!(batch.contains_key("key-tools-only"));
+        assert!(batch.contains_key("key-other"));
+        for key_id in ["key-1", "key-tools-only", "key-other", "key-missing"] {
+            let single = api_key_usage_summary(&db, key_id).expect("single");
+            match batch.get(key_id) {
+                Some(batched) => assert_eq!(batched, &single, "{key_id}"),
+                None => assert_eq!(single, empty_api_key_usage_summary(), "{key_id}"),
+            }
+        }
+        let tools_only = batch.get("key-tools-only").unwrap();
+        assert_eq!(tools_only.request_count, 1);
+        assert_eq!(tools_only.success_count, 1);
+        assert_eq!(tools_only.total_tokens, 0);
+        assert_eq!(tools_only.total_cost_usd, "0.000000");
+        assert_eq!(tools_only.last_used_at, timestamp_to_rfc3339(now_ts));
+    }
+
+    #[test]
+    fn last_used_at_prefers_the_later_of_rollup_date_and_tool_timestamp() {
+        let db = test_db();
+        let now = Local::now();
+        let now_ts = now.timestamp();
+        let today = now.date_naive();
+        let yesterday = today - Duration::days(1);
+
+        // Rollup yesterday + tool call today: the precise tool timestamp wins.
+        insert_rollup(
+            &db,
+            &yesterday.format("%Y-%m-%d").to_string(),
+            "key-rollup-tool",
+            "provider-a",
+            "model-a",
+            1,
+            10,
+            "0.010000",
+        );
+        record_api_key_tool_call_at(&db, "key-rollup-tool", "web_search", true, now).unwrap();
+        let summary = api_key_usage_summary(&db, "key-rollup-tool").expect("summary");
+        assert_eq!(summary.last_used_at, timestamp_to_rfc3339(now_ts));
+        let model_only =
+            api_key_model_usage_summary(&db, "key-rollup-tool").expect("model summary");
+        assert_eq!(
+            model_only.last_used_at,
+            timestamp_to_rfc3339(local_midnight_seconds(yesterday))
+        );
+        let detail =
+            api_key_usage_detail(&db, "key-rollup-tool", Some("all")).expect("detail");
+        assert_eq!(detail.summary.last_used_at, timestamp_to_rfc3339(now_ts));
+        assert_eq!(detail.by_tool[0].last_used_at, timestamp_to_rfc3339(now_ts));
+
+        // Rollup today + tool call yesterday: today's local midnight is later
+        // than yesterday's tool timestamp.
+        insert_rollup(
+            &db,
+            &today.format("%Y-%m-%d").to_string(),
+            "key-rollup-later",
+            "provider-a",
+            "model-a",
+            1,
+            10,
+            "0.010000",
+        );
+        let yesterday_at = now - Duration::days(1);
+        record_api_key_tool_call_at(&db, "key-rollup-later", "web_search", true, yesterday_at)
+            .unwrap();
+        let summary = api_key_usage_summary(&db, "key-rollup-later").expect("summary");
+        assert_eq!(
+            summary.last_used_at,
+            timestamp_to_rfc3339(local_midnight_seconds(today))
+        );
+
+        // A later model detail timestamp beats an older tool call.
+        let detail_at = now_ts;
+        insert_detail(
+            &db,
+            "req-latest",
+            "key-detail-tool",
+            "provider-a",
+            "model-a",
+            detail_at,
+            10,
+            5,
+            0,
+            0,
+            "0.010000",
+            200,
+        );
+        let two_days_ago = now - Duration::days(2);
+        record_api_key_tool_call_at(&db, "key-detail-tool", "web_search", true, two_days_ago)
+            .unwrap();
+        let summary = api_key_usage_summary(&db, "key-detail-tool").expect("summary");
+        assert_eq!(summary.last_used_at, timestamp_to_rfc3339(detail_at));
+    }
+
+    #[test]
+    fn model_usage_summary_excludes_tool_calls() {
+        let db = test_db();
+        for _ in 0..3 {
+            record_api_key_tool_call(&db, "key-tools", "web_search", true).unwrap();
+        }
+        let model_only = api_key_model_usage_summary(&db, "key-tools").expect("model summary");
+        assert_eq!(model_only, empty_api_key_usage_summary());
+
+        let combined = api_key_usage_summary(&db, "key-tools").expect("summary");
+        assert_eq!(combined.request_count, 3);
+        assert_eq!(combined.success_count, 3);
+        assert_eq!(combined.total_tokens, 0);
+        assert_eq!(combined.total_cost_usd, "0.000000");
+        assert!(combined.last_used_at.is_some());
     }
 }

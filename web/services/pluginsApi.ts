@@ -1840,6 +1840,14 @@ export interface PluginApiKeyUsageBreakdownRow {
   totalCostUsd: string;
 }
 
+/** One per-tool usage row of an API key's usage detail. */
+export interface PluginApiKeyToolUsageRow {
+  toolName: string;
+  requestCount: number;
+  successCount: number;
+  lastUsedAt?: string | null;
+}
+
 /** `plugins_get_api_key_usage` payload. */
 export interface PluginApiKeyUsageDetail {
   apiKeyId: string;
@@ -1847,6 +1855,8 @@ export interface PluginApiKeyUsageDetail {
   summary: PluginApiKeyUsageSummary;
   byModel: PluginApiKeyUsageBreakdownRow[];
   byChannel: PluginApiKeyUsageBreakdownRow[];
+  /** MCP tool calls made with this key; omitted or empty for model-only keys. */
+  byTool?: PluginApiKeyToolUsageRow[];
 }
 
 export interface CreatePluginApiKeyInput {
@@ -2178,6 +2188,37 @@ export const getPluginRuntimeLogs = (limit = 200): Promise<PluginRuntimeLogEntry
 
 export const clearPluginRuntimeLogs = (): Promise<void> =>
   invoke<void>('plugins_clear_runtime_logs');
+
+// ---- tool call logs (local disk, latest 100 per tool) ----------------------
+
+/** One MCP tool call record returned by `plugins_tool_call_logs`. */
+export interface PluginToolCallLogEntry {
+  /** Stable cross-restart unique id. */
+  id: string;
+  at: string;
+  toolName: string;
+  outcome: 'success' | 'error' | string;
+  durationMs: number;
+  apiKeyId?: string | null;
+  apiKeyName?: string | null;
+  callerAgent?: string | null;
+  summary?: string | null;
+  errorMessage?: string | null;
+}
+
+export const getPluginToolCallLogs = async (
+  limit = 500,
+  toolName?: string,
+): Promise<PluginToolCallLogEntry[]> =>
+  invoke<PluginToolCallLogEntry[]>('plugins_tool_call_logs', {
+    limit,
+    toolName: toolName ?? null,
+  });
+
+export const clearPluginToolCallLogs = async (toolName?: string): Promise<void> =>
+  invoke<void>('plugins_clear_tool_call_logs', {
+    toolName: toolName ?? null,
+  });
 
 // ---- security audit logs ---------------------------------------------------
 

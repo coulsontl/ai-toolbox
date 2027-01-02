@@ -11,12 +11,20 @@
 //! is reported inside a normal result with `isError: true`, as MCP expects.
 
 use std::collections::HashSet;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::api_keys::runtime::AuthenticatedApiKey;
 use super::api_keys::types::ApiKeyAccessScope;
 use super::bun_host::PluginToolSet;
+use super::paths::PluginPaths;
 use super::search_hub::budget::{cap_fetch_response, cap_search_response, serialized_chars};
 use super::search_hub::router::{
     execute_fetch, execute_search, SearchBackend, MAX_FETCH_URLS,
@@ -43,6 +51,451 @@ const SERVER_NAME: &str = "ai-toolbox-plugin-tools";
 const TOOL_TIMEOUT_MS: u64 = 600_000;
 const MAX_TOOL_NAME_BYTES: usize = 64;
 const MAX_PREFIX_BYTES: usize = 24;
+/// Maximum number of MCP tool call summaries kept on disk per tool.
+pub const MAX_TOOL_CALL_LOGS_PER_TOOL: usize = 100;
+/// Default number of log entries returned by a query.
+pub const DEFAULT_TOOL_CALL_LOG_QUERY_LIMIT: usize = 500;
+/// Upper bound accepted for a log query's `limit`.
+pub const MAX_TOOL_CALL_LOG_QUERY_LIMIT: usize = 1_000;
+const MAX_TOOL_CALL_SUMMARY_CHARS: usize = 240;
+const MAX_TOOL_CALL_ERROR_CHARS: usize = 300;
+const MAX_ARGUMENT_VALUE_CHARS: usize = 60;
+
+/// One recorded MCP `tools/call` summary. Entries are persisted as JSONL lines
+/// under `<app_data>/logs/tool-call-logs/`, one file per tool, so nothing
+/// stays resident in memory and the newest 100 calls survive a restart.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginToolCallLogEntry {
+    /// Cross-restart unique, lexicographically ordered id
+    /// (`{unix_ms:013}-{seq:06}`).
+    pub id: String,
+    /// UTC RFC3339 timestamp.
+    pub at: String,
+    pub tool_name: String,
+    /// `"success"` or `"error"`.
+    pub outcome: String,
+    pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+}
+
+static TOOL_CALL_LOG_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+static TOOL_LOG_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+/// Serializes tool-log file writes, trims and clears. No log data is cached
+/// in memory; this lock only guards the read-modify-replace cycle.
+static TOOL_CALL_LOG_WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+fn next_tool_call_log_id() -> String {
+    let unix_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or(0);
+    let sequence = TOOL_CALL_LOG_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    format!("{unix_ms:013}-{sequence:06}")
+}
+
+fn lock_tool_call_logs() -> std::sync::MutexGuard<'static, ()> {
+    TOOL_CALL_LOG_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Valid, non-empty lines currently stored in `path`; a missing file is empty
+/// and a single corrupted line is skipped instead of failing the whole read.
+fn read_valid_tool_log_lines(path: &Path) -> Result<Vec<String>, String> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("Failed to read {}: {error}", path.display())),
+    };
+    Ok(text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .filter(|line| serde_json::from_str::<PluginToolCallLogEntry>(line).is_ok())
+        .map(str::to_string)
+        .collect())
+}
+
+/// Replace `target` with the fully written `temporary` file.
+fn replace_tool_log_file(temporary: &Path, target: &Path) -> std::io::Result<()> {
+    match fs::rename(temporary, target) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            // Windows refuses to replace a file another handle has open
+            // (sharing violation 32); retry briefly before falling back.
+            if cfg!(windows) && error.raw_os_error() == Some(32) {
+                for _ in 0..2 {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    if fs::rename(temporary, target).is_ok() {
+                        return Ok(());
+                    }
+                }
+            }
+            // Some Windows filesystems refuse to rename over an existing
+            // target; remove it first and retry the rename.
+            if target.exists() {
+                fs::remove_file(target)?;
+                fs::rename(temporary, target)
+            } else {
+                Err(error)
+            }
+        }
+    }
+}
+
+fn write_tool_log_atomic(path: &Path, contents: &str) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("'{}' has no parent folder", path.display()))?;
+    fs::create_dir_all(parent)
+        .map_err(|error| format!("Failed to create {}: {error}", parent.display()))?;
+    let sequence = TOOL_LOG_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let temporary = parent.join(format!(".tool-log-{}-{sequence}.tmp", std::process::id()));
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = fs::File::create(&temporary)?;
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()
+    })();
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&temporary);
+        return Err(format!("Failed to write {}: {error}", temporary.display()));
+    }
+    if let Err(error) = replace_tool_log_file(&temporary, path) {
+        let _ = fs::remove_file(&temporary);
+        return Err(format!("Failed to replace {}: {error}", path.display()));
+    }
+    Ok(())
+}
+
+/// Append one MCP tool call summary to its per-tool JSONL file, keeping only
+/// the newest [`MAX_TOOL_CALL_LOGS_PER_TOOL`] valid lines on disk.
+pub fn append_tool_call_log(
+    paths: &PluginPaths,
+    mut entry: PluginToolCallLogEntry,
+) -> Result<(), String> {
+    let tool_name = entry.tool_name.trim().to_string();
+    if tool_name.is_empty() {
+        return Ok(());
+    }
+    entry.tool_name = tool_name;
+    if entry.id.trim().is_empty() {
+        entry.id = next_tool_call_log_id();
+    }
+
+    let _guard = lock_tool_call_logs();
+    let dir = paths.tool_call_logs_dir();
+    fs::create_dir_all(&dir)
+        .map_err(|error| format!("Failed to create {}: {error}", dir.display()))?;
+    let path = paths.tool_call_log_path(&entry.tool_name);
+    let mut lines = read_valid_tool_log_lines(&path)?;
+    let line = serde_json::to_string(&entry)
+        .map_err(|error| format!("Failed to encode a tool call log: {error}"))?;
+    lines.push(line);
+    if lines.len() > MAX_TOOL_CALL_LOGS_PER_TOOL {
+        let excess = lines.len() - MAX_TOOL_CALL_LOGS_PER_TOOL;
+        lines.drain(..excess);
+    }
+    let mut contents = lines.join("\n");
+    contents.push('\n');
+    write_tool_log_atomic(&path, &contents)
+}
+
+fn tool_call_log_jsonl_files(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file())
+        .filter(|path| path.extension().and_then(|value| value.to_str()) == Some("jsonl"))
+        .collect()
+}
+
+fn read_tool_call_log_file(path: &Path, output: &mut Vec<PluginToolCallLogEntry>) {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(error) => {
+            log::warn!("Failed to read tool call log {}: {error}", path.display());
+            return;
+        }
+    };
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Ok(entry) = serde_json::from_str::<PluginToolCallLogEntry>(line) {
+            output.push(entry);
+        }
+    }
+}
+
+/// Read persisted MCP tool call summaries newest-first, optionally restricted
+/// to one tool. `limit == 0` returns nothing; larger limits are capped at
+/// [`MAX_TOOL_CALL_LOG_QUERY_LIMIT`].
+pub fn list_tool_call_logs(
+    paths: &PluginPaths,
+    limit: usize,
+    tool_name: Option<&str>,
+) -> Result<Vec<PluginToolCallLogEntry>, String> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let limit = limit.min(MAX_TOOL_CALL_LOG_QUERY_LIMIT);
+    let mut entries = Vec::new();
+    let tool_name = tool_name.map(str::trim).filter(|name| !name.is_empty());
+    match tool_name {
+        Some(name) => read_tool_call_log_file(&paths.tool_call_log_path(name), &mut entries),
+        None => {
+            for path in tool_call_log_jsonl_files(&paths.tool_call_logs_dir()) {
+                read_tool_call_log_file(&path, &mut entries);
+            }
+        }
+    }
+    entries.sort_by(|left, right| right.at.cmp(&left.at).then_with(|| right.id.cmp(&left.id)));
+    entries.truncate(limit);
+    Ok(entries)
+}
+
+/// Delete persisted MCP tool call logs: one tool's file, or every `.jsonl`
+/// and leftover `.tmp` file in the log directory.
+pub fn clear_tool_call_logs(paths: &PluginPaths, tool_name: Option<&str>) -> Result<(), String> {
+    let _guard = lock_tool_call_logs();
+    let tool_name = tool_name.map(str::trim).filter(|name| !name.is_empty());
+    if let Some(name) = tool_name {
+        let path = paths.tool_call_log_path(name);
+        return match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!("Failed to remove {}: {error}", path.display())),
+        };
+    }
+    let dir = paths.tool_call_logs_dir();
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("Failed to read {}: {error}", dir.display())),
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let extension = path.extension().and_then(|value| value.to_str());
+        if !matches!(extension, Some("jsonl") | Some("tmp")) {
+            continue;
+        }
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("Failed to remove {}: {error}", path.display())),
+        }
+    }
+    Ok(())
+}
+
+fn collapse_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut truncated: String = text.chars().take(max_chars - 1).collect();
+    truncated.push('…');
+    truncated
+}
+
+fn redact_and_collapse(text: &str, max_chars: usize) -> String {
+    let redacted = super::bun_host::redact_secrets(text);
+    let collapsed = collapse_whitespace(&redacted);
+    truncate_chars(&collapsed, max_chars)
+}
+
+fn is_sensitive_query_key(key: &str) -> bool {
+    let normalized = key
+        .chars()
+        .filter(|ch| !matches!(ch, '_' | '-' | ' ' | '.'))
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if normalized.is_empty() {
+        return false;
+    }
+    matches!(
+        normalized.as_str(),
+        "authorization" | "proxyauthorization" | "cookie" | "setcookie" | "auth"
+    ) || (normalized.ends_with("key") && normalized != "idempotencykey")
+        || normalized.ends_with("token")
+        || normalized.ends_with("secret")
+        || normalized.ends_with("password")
+        || normalized.ends_with("signature")
+}
+
+/// Mask URL userinfo and sensitive query parameters before a URL lands in a
+/// tool call summary.
+fn redact_url_for_summary(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let Ok(mut parsed) = url::Url::parse(trimmed) else {
+        return trimmed.to_string();
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        let _ = parsed.set_username("***");
+        let _ = parsed.set_password(None);
+    }
+    let has_sensitive = parsed
+        .query_pairs()
+        .any(|(key, _)| is_sensitive_query_key(&key));
+    if has_sensitive {
+        let pairs: Vec<(String, String)> = parsed
+            .query_pairs()
+            .map(|(key, value)| {
+                if is_sensitive_query_key(&key) {
+                    (key.into_owned(), "***".to_string())
+                } else {
+                    (key.into_owned(), value.into_owned())
+                }
+            })
+            .collect();
+        parsed.query_pairs_mut().clear().extend_pairs(pairs);
+    }
+    parsed.to_string()
+}
+
+fn summarize_channel_list(arguments: &Value) -> Option<String> {
+    let items = arguments.get("channels")?.as_array()?;
+    let channels: Vec<&str> = items
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .collect();
+    (!channels.is_empty()).then(|| channels.join(", "))
+}
+
+fn summarize_web_search_arguments(arguments: &Value) -> String {
+    let mut parts = Vec::new();
+    let queries: Vec<&str> = arguments
+        .get("queries")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|query| !query.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    if !queries.is_empty() {
+        parts.push(format!("queries: {}", queries.join(" | ")));
+    }
+    if let Some(mode) = arguments
+        .get("mode")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|mode| !mode.is_empty())
+    {
+        parts.push(format!("mode: {mode}"));
+    }
+    if let Some(channels) = summarize_channel_list(arguments) {
+        parts.push(format!("channels: {channels}"));
+    }
+    parts.join(" · ")
+}
+
+fn summarize_web_fetch_arguments(arguments: &Value) -> String {
+    let mut parts = Vec::new();
+    let urls: Vec<String> = arguments
+        .get("urls")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(redact_url_for_summary)
+                .filter(|url| !url.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    if !urls.is_empty() {
+        parts.push(format!("urls: {}", urls.join(" | ")));
+    }
+    if let Some(channels) = summarize_channel_list(arguments) {
+        parts.push(format!("channels: {channels}"));
+    }
+    parts.join(" · ")
+}
+
+fn summarize_generic_arguments(arguments: &Value) -> String {
+    let Some(object) = arguments.as_object() else {
+        return String::new();
+    };
+    object
+        .iter()
+        .map(|(key, value)| {
+            if is_sensitive_query_key(key) {
+                return format!("{key}: ***");
+            }
+            match value {
+                Value::String(text) => {
+                    let trimmed = text.trim();
+                    let safe = if trimmed.starts_with("http://") || trimmed.starts_with("https://")
+                    {
+                        redact_url_for_summary(trimmed)
+                    } else {
+                        collapse_whitespace(text)
+                    };
+                    if safe.is_empty() {
+                        format!("{key}: \"\"")
+                    } else {
+                        format!("{key}: {}", truncate_chars(&safe, MAX_ARGUMENT_VALUE_CHARS))
+                    }
+                }
+                Value::Number(number) => format!("{key}: {number}"),
+                Value::Bool(flag) => format!("{key}: {flag}"),
+                Value::Null => format!("{key}: null"),
+                Value::Array(items) => format!("{key}: [{} items]", items.len()),
+                Value::Object(map) => format!("{key}: {{{} keys}}", map.len()),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn build_tool_call_summary(raw: &str) -> Option<String> {
+    let summary = redact_and_collapse(raw, MAX_TOOL_CALL_SUMMARY_CHARS);
+    (!summary.is_empty()).then_some(summary)
+}
+
+fn extract_tool_error_message(reply: &Value) -> Option<String> {
+    let raw = reply
+        .pointer("/error/message")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            reply
+                .pointer("/result/content/0/text")
+                .and_then(Value::as_str)
+        })
+        .unwrap_or_default();
+    let message = redact_and_collapse(raw, MAX_TOOL_CALL_ERROR_CHARS);
+    (!message.is_empty()).then_some(message)
+}
 
 /// One named tool: `<plugin>_<tool>` plus where it came from.
 #[derive(Clone, Debug, PartialEq)]
@@ -514,21 +967,27 @@ fn error_tool_result(id: &Value, message: &str) -> Value {
     jsonrpc_result(id, tool_result(message, true))
 }
 
+/// Run one built-in search tool call. The boolean is `true` when the tool was
+/// actually registered (an enabled source backs it) and therefore should be
+/// counted and logged; `false` means it fell through to the unknown-tool path.
 async fn handle_search_tool_call(
     manager: &PluginManagerState,
     id: &Value,
     name: &str,
     arguments: &Value,
-) -> Value {
+) -> (Value, bool) {
     let config = match store::get_search_config(manager.db()) {
         Ok(config) => config,
         Err(error) => {
-            return error_tool_result(id, &format!("Couldn't load the web search config: {error}"))
+            return (
+                error_tool_result(id, &format!("Couldn't load the web search config: {error}")),
+                true,
+            )
         }
     };
     let sources = match super::search_hub::discover_sources(manager, &config).await {
         Ok(sources) => sources,
-        Err(error) => return error_tool_result(id, &error),
+        Err(error) => return (error_tool_result(id, &error), true),
     };
     let backend = super::search_hub::HostSearchBackend::new(manager.clone());
     let cache = manager.search_hub().cache();
@@ -537,10 +996,13 @@ async fn handle_search_tool_call(
             .iter()
             .any(|source| source.enabled && source.searches)
         {
-            return jsonrpc_error(
-                id,
-                -32602,
-                "unknown tool web_search: no enabled plugin search source gives it",
+            return (
+                jsonrpc_error(
+                    id,
+                    -32602,
+                    "unknown tool web_search: no enabled plugin search source gives it",
+                ),
+                false,
             );
         }
         run_web_search_tool(&config, &sources, &backend, cache, arguments)
@@ -551,10 +1013,13 @@ async fn handle_search_tool_call(
             .iter()
             .any(|source| source.enabled && source.reads)
         {
-            return jsonrpc_error(
-                id,
-                -32602,
-                "unknown tool web_fetch: no enabled plugin search source reads pages",
+            return (
+                jsonrpc_error(
+                    id,
+                    -32602,
+                    "unknown tool web_fetch: no enabled plugin search source reads pages",
+                ),
+                false,
             );
         }
         run_web_fetch_tool(&config, &sources, &backend, arguments)
@@ -562,8 +1027,8 @@ async fn handle_search_tool_call(
             .map(|response| serde_json::to_string(&response).unwrap_or_default())
     };
     match result {
-        Ok(payload) => jsonrpc_result(id, tool_result(&payload, false)),
-        Err(error) => error_tool_result(id, &error),
+        Ok(payload) => (jsonrpc_result(id, tool_result(&payload, false)), true),
+        Err(error) => (error_tool_result(id, &error), true),
     }
 }
 
@@ -714,12 +1179,13 @@ async fn handle_tools_call(
         .into_iter()
         .find(|tool| tool.mcp_name == name)
     {
-        return match manager
+        let started = Instant::now();
+        let reply = match manager
             .host()
             .run_tool(
                 &tool.spec,
                 &tool.tool_name,
-                arguments,
+                arguments.clone(),
                 TOOL_TIMEOUT_MS,
                 caller_agent(headers),
             )
@@ -728,15 +1194,94 @@ async fn handle_tools_call(
             Ok(value) => jsonrpc_result(id, tool_result_from_value(&value, false)),
             Err(error) => jsonrpc_result(id, tool_result(&error, true)),
         };
+        record_tool_call(
+            manager,
+            name,
+            &reply,
+            started.elapsed(),
+            headers,
+            auth_key,
+            summarize_generic_arguments(&arguments),
+        );
+        return reply;
     }
     if name == "web_search" || name == "web_fetch" {
-        return handle_search_tool_call(manager, id, name, &arguments).await;
+        let started = Instant::now();
+        let (reply, executed) = handle_search_tool_call(manager, id, name, &arguments).await;
+        if executed {
+            let raw_summary = if name == "web_search" {
+                summarize_web_search_arguments(&arguments)
+            } else {
+                summarize_web_fetch_arguments(&arguments)
+            };
+            record_tool_call(
+                manager,
+                name,
+                &reply,
+                started.elapsed(),
+                headers,
+                auth_key,
+                raw_summary,
+            );
+        }
+        return reply;
     }
     jsonrpc_error(
         id,
         -32602,
         &format!("unknown tool {name}: no enabled plugin gives it"),
     )
+}
+
+/// Record one executed `tools/call` in the per-tool on-disk log and, when the
+/// call carried an authenticated API key, in the per-key daily tool counters.
+/// Counting is best-effort and never changes the MCP reply.
+fn record_tool_call(
+    manager: &PluginManagerState,
+    tool_name: &str,
+    reply: &Value,
+    duration: std::time::Duration,
+    headers: &[(String, String)],
+    auth_key: Option<&AuthenticatedApiKey>,
+    raw_summary: String,
+) {
+    let success = reply.get("error").is_none()
+        && reply.pointer("/result/isError").and_then(Value::as_bool) != Some(true);
+    let duration_ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+    let entry = PluginToolCallLogEntry {
+        id: String::new(),
+        // Fixed-width milliseconds keep lexical `at` ordering identical to
+        // chronological ordering for the newest-first query sort.
+        at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        tool_name: tool_name.to_string(),
+        outcome: if success { "success" } else { "error" }.to_string(),
+        duration_ms,
+        api_key_id: auth_key.map(|key| key.id.clone()),
+        api_key_name: auth_key.map(|key| key.name.clone()),
+        caller_agent: caller_agent(headers).map(str::to_string),
+        summary: build_tool_call_summary(&raw_summary),
+        error_message: if success {
+            None
+        } else {
+            extract_tool_error_message(reply)
+        },
+    };
+    if let Err(error) = append_tool_call_log(manager.paths(), entry) {
+        log::warn!("Failed to record MCP tool call log: {error}");
+    }
+    if let Some(key) = auth_key {
+        if let Err(error) = super::api_keys::usage::record_api_key_tool_call(
+            manager.db(),
+            &key.id,
+            tool_name,
+            success,
+        ) {
+            log::warn!(
+                "Failed to record MCP tool usage for API key '{}': {error}",
+                key.id
+            );
+        }
+    }
 }
 
 /// `host.js::runTool` answers `{ text, content? }`: `content` carries the
@@ -1854,5 +2399,478 @@ mod tests {
             "{reply}"
         );
         assert!(!manager.host().status().await.running);
+    }
+
+    // ---- tool call usage counters + on-disk per-tool call log ----------------
+
+    use crate::plugins::api_keys::usage;
+
+    fn tool_usage_row_count(db: &SqliteDbState) -> i64 {
+        db.with_conn(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM plugin_entity WHERE kind = 'tool_usage_daily'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())
+        })
+        .unwrap()
+    }
+
+    fn tool_log_entry(tool_name: &str, index: u64) -> PluginToolCallLogEntry {
+        PluginToolCallLogEntry {
+            id: String::new(),
+            at: format!("2026-01-02T00:00:00.{index:06}Z"),
+            tool_name: tool_name.to_string(),
+            outcome: "success".to_string(),
+            duration_ms: index,
+            api_key_id: None,
+            api_key_name: None,
+            caller_agent: None,
+            summary: Some(format!("call {index}")),
+            error_message: None,
+        }
+    }
+
+    #[test]
+    fn tool_call_logs_keep_latest_100_per_tool_on_disk() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(temp.path());
+        for index in 1..=115 {
+            append_tool_call_log(&paths, tool_log_entry("demo_echo", index)).unwrap();
+        }
+
+        let file = paths.tool_call_log_path("demo_echo");
+        let disk_lines: Vec<String> = fs::read_to_string(&file)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(str::to_string)
+            .collect();
+        assert_eq!(disk_lines.len(), MAX_TOOL_CALL_LOGS_PER_TOOL);
+        let last_line: PluginToolCallLogEntry =
+            serde_json::from_str(disk_lines.last().unwrap()).unwrap();
+        assert_eq!(last_line.duration_ms, 115);
+
+        let entries = list_tool_call_logs(&paths, MAX_TOOL_CALL_LOG_QUERY_LIMIT, None).unwrap();
+        assert_eq!(entries.len(), MAX_TOOL_CALL_LOGS_PER_TOOL);
+        assert_eq!(entries[0].duration_ms, 115);
+        assert_eq!(entries[99].duration_ms, 16);
+        assert!(entries
+            .windows(2)
+            .all(|pair| pair[0].duration_ms > pair[1].duration_ms));
+        assert!(entries.windows(2).all(|pair| pair[0].id > pair[1].id));
+        assert!(entries.iter().all(|entry| entry.tool_name == "demo_echo"));
+
+        let latest = list_tool_call_logs(&paths, 3, Some("demo_echo")).unwrap();
+        assert_eq!(
+            latest
+                .iter()
+                .map(|entry| entry.duration_ms)
+                .collect::<Vec<_>>(),
+            vec![115, 114, 113]
+        );
+        assert!(list_tool_call_logs(&paths, 0, None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn tool_call_logs_are_partitioned_per_tool() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(temp.path());
+        for index in 1..=105 {
+            append_tool_call_log(&paths, tool_log_entry("tool_a", index)).unwrap();
+            append_tool_call_log(&paths, tool_log_entry("tool_b", index)).unwrap();
+        }
+        assert_ne!(
+            paths.tool_call_log_path("tool_a"),
+            paths.tool_call_log_path("tool_b")
+        );
+
+        let all = list_tool_call_logs(&paths, MAX_TOOL_CALL_LOG_QUERY_LIMIT, None).unwrap();
+        assert_eq!(all.len(), 2 * MAX_TOOL_CALL_LOGS_PER_TOOL);
+        for tool_name in ["tool_a", "tool_b"] {
+            let file = paths.tool_call_log_path(tool_name);
+            let line_count = fs::read_to_string(&file).unwrap().lines().count();
+            assert_eq!(line_count, MAX_TOOL_CALL_LOGS_PER_TOOL);
+            let entries = list_tool_call_logs(&paths, MAX_TOOL_CALL_LOG_QUERY_LIMIT, Some(tool_name))
+                .unwrap();
+            assert_eq!(entries.len(), MAX_TOOL_CALL_LOGS_PER_TOOL);
+            assert!(entries.iter().all(|entry| entry.tool_name == tool_name));
+            assert_eq!(entries[0].duration_ms, 105);
+            assert_eq!(entries[99].duration_ms, 6);
+        }
+    }
+
+    #[test]
+    fn tool_call_logs_survive_a_restart() {
+        let root = tempfile::tempdir().unwrap();
+        {
+            let db = SqliteDbState::in_memory_for_test().unwrap();
+            let manager = PluginManager::new(db, root.path().to_path_buf());
+            append_tool_call_log(manager.paths(), tool_log_entry("demo_echo", 1)).unwrap();
+            append_tool_call_log(manager.paths(), tool_log_entry("demo_echo", 2)).unwrap();
+            let entries =
+                list_tool_call_logs(manager.paths(), DEFAULT_TOOL_CALL_LOG_QUERY_LIMIT, None)
+                    .unwrap();
+            assert_eq!(entries.len(), 2);
+        }
+
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let restarted = PluginManager::new(db, root.path().to_path_buf());
+        let entries =
+            list_tool_call_logs(restarted.paths(), DEFAULT_TOOL_CALL_LOG_QUERY_LIMIT, None)
+                .unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].tool_name, "demo_echo");
+        assert_eq!(entries[0].duration_ms, 2);
+        assert_eq!(entries[1].duration_ms, 1);
+        assert!(entries.iter().all(|entry| !entry.id.is_empty()));
+        assert!(entries[0].id > entries[1].id);
+    }
+
+    #[test]
+    fn tool_call_logs_skip_corrupted_lines() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(temp.path());
+        for index in 1..=3 {
+            append_tool_call_log(&paths, tool_log_entry("demo_echo", index)).unwrap();
+        }
+        let file = paths.tool_call_log_path("demo_echo");
+        {
+            use std::io::Write as _;
+            let mut handle = fs::OpenOptions::new().append(true).open(&file).unwrap();
+            writeln!(handle, "{{not valid json").unwrap();
+            writeln!(handle).unwrap();
+            writeln!(handle, "{{\"id\":\"broken\"}}").unwrap();
+        }
+
+        let entries = list_tool_call_logs(&paths, 100, Some("demo_echo")).unwrap();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.duration_ms)
+                .collect::<Vec<_>>(),
+            vec![3, 2, 1]
+        );
+
+        // The next append rewrites the file from valid lines only, dropping
+        // the corrupted entries instead of letting them accumulate.
+        append_tool_call_log(&paths, tool_log_entry("demo_echo", 4)).unwrap();
+        let entries = list_tool_call_logs(&paths, 100, None).unwrap();
+        assert_eq!(entries.len(), 4);
+        let contents = fs::read_to_string(&file).unwrap();
+        assert!(!contents.contains("not valid json"), "{contents}");
+        assert!(!contents.contains("broken"), "{contents}");
+    }
+
+    #[test]
+    fn tool_call_logs_clear_single_tool_and_all() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(temp.path());
+        append_tool_call_log(&paths, tool_log_entry("tool_a", 1)).unwrap();
+        append_tool_call_log(&paths, tool_log_entry("tool_b", 1)).unwrap();
+        append_tool_call_log(&paths, tool_log_entry("tool_b", 2)).unwrap();
+
+        clear_tool_call_logs(&paths, Some("tool_a")).unwrap();
+        assert!(!paths.tool_call_log_path("tool_a").exists());
+        assert!(paths.tool_call_log_path("tool_b").exists());
+        assert!(list_tool_call_logs(&paths, 100, Some("tool_a"))
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            list_tool_call_logs(&paths, 100, Some("tool_b"))
+                .unwrap()
+                .len(),
+            2
+        );
+        // Clearing a tool with no log file is a no-op.
+        clear_tool_call_logs(&paths, Some("tool_a")).unwrap();
+
+        let leftover_temp = paths.tool_call_logs_dir().join(".tool-log-999-0.tmp");
+        fs::write(&leftover_temp, "partial").unwrap();
+        clear_tool_call_logs(&paths, None).unwrap();
+        assert!(!paths.tool_call_log_path("tool_b").exists());
+        assert!(!leftover_temp.exists());
+        assert!(list_tool_call_logs(&paths, 100, None).unwrap().is_empty());
+
+        // Clearing a directory that never existed still succeeds.
+        let empty = tempfile::tempdir().unwrap();
+        let empty_paths = PluginPaths::new(empty.path());
+        clear_tool_call_logs(&empty_paths, None).unwrap();
+        clear_tool_call_logs(&empty_paths, Some("demo")).unwrap();
+        assert!(list_tool_call_logs(&empty_paths, 100, None)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn tool_call_log_ids_are_unique_ordered_and_blank_tools_are_ignored() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(temp.path());
+        append_tool_call_log(&paths, tool_log_entry("   ", 1)).unwrap();
+        assert!(!paths.tool_call_logs_dir().exists());
+
+        append_tool_call_log(&paths, tool_log_entry("demo_echo", 1)).unwrap();
+        append_tool_call_log(&paths, tool_log_entry("demo_echo", 2)).unwrap();
+        let mut explicit = tool_log_entry("demo_echo", 3);
+        explicit.id = "0000000000001-000001".to_string();
+        append_tool_call_log(&paths, explicit).unwrap();
+
+        let entries = list_tool_call_logs(&paths, 10, Some("demo_echo")).unwrap();
+        assert_eq!(entries.len(), 3);
+        let ids: Vec<&str> = entries.iter().map(|entry| entry.id.as_str()).collect();
+        assert!(ids.iter().all(|id| !id.is_empty()));
+        assert_eq!(ids.iter().collect::<HashSet<_>>().len(), 3);
+        for id in ids.iter().filter(|id| **id != "0000000000001-000001") {
+            assert_eq!(id.len(), 20, "{id}");
+            assert_eq!(id.as_bytes()[13], b'-', "{id}");
+        }
+        // Newest `at` first: the explicit-id entry carries index 3.
+        assert_eq!(entries[0].id, "0000000000001-000001");
+        assert_eq!(entries[0].duration_ms, 3);
+        // Generated ids are lexicographically ordered across the sequence.
+        assert!(entries[1].id > entries[2].id);
+
+        // Equal timestamps fall back to descending id order.
+        let mut tie = tool_log_entry("demo_echo", 2);
+        tie.id = "0000000000000-999999".to_string();
+        append_tool_call_log(&paths, tie).unwrap();
+        let entries = list_tool_call_logs(&paths, 10, Some("demo_echo")).unwrap();
+        assert_eq!(entries.len(), 4);
+        let same_at: Vec<&str> = entries
+            .iter()
+            .filter(|entry| entry.at == "2026-01-02T00:00:00.000002Z")
+            .map(|entry| entry.id.as_str())
+            .collect();
+        assert_eq!(same_at.len(), 2);
+        assert!(same_at[0] > same_at[1]);
+    }
+
+    #[test]
+    fn tool_call_summaries_redact_collapse_and_truncate() {
+        assert_eq!(
+            summarize_web_search_arguments(&json!({
+                "queries": ["rust", " tokio "],
+                "mode": "balanced",
+                "channels": ["demo:web", "x:y"]
+            })),
+            "queries: rust | tokio · mode: balanced · channels: demo:web, x:y"
+        );
+        assert_eq!(
+            summarize_web_search_arguments(&json!({ "queries": ["rust"] })),
+            "queries: rust"
+        );
+
+        let fetch_summary = build_tool_call_summary(&summarize_web_fetch_arguments(&json!({
+            "urls": [
+                "https://example.com/page?token=secret123&q=rust",
+                "https://user:pass@example.com/private"
+            ],
+            "channels": ["demo:reader"]
+        })))
+        .expect("fetch summary");
+        assert!(fetch_summary.contains("token=***"), "{fetch_summary}");
+        assert!(fetch_summary.contains("q=rust"), "{fetch_summary}");
+        assert!(
+            fetch_summary.contains("channels: demo:reader"),
+            "{fetch_summary}"
+        );
+        assert!(!fetch_summary.contains("secret123"), "{fetch_summary}");
+        assert!(!fetch_summary.contains("pass"), "{fetch_summary}");
+        assert!(
+            fetch_summary.contains("example.com/private"),
+            "{fetch_summary}"
+        );
+
+        let generic = build_tool_call_summary(&summarize_generic_arguments(&json!({
+            "query": "hello   world",
+            "limit": 5,
+            "flag": true,
+            "items": [1, 2],
+            "nested": { "a": 1 },
+            "secret": "sk-1234567890abcdef",
+            "token": "plain_custom_token_value",
+            "url": "https://example.com/private?token=url_secret_xyz&ok=1"
+        })))
+        .expect("generic summary");
+        assert!(generic.contains("query: hello world"), "{generic}");
+        assert!(generic.contains("limit: 5"), "{generic}");
+        assert!(generic.contains("token: ***"), "{generic}");
+        assert!(!generic.contains("plain_custom_token_value"), "{generic}");
+        assert!(!generic.contains("url_secret_xyz"), "{generic}");
+        assert!(generic.contains("token=***"), "{generic}");
+        assert!(generic.contains("flag: true"), "{generic}");
+        assert!(generic.contains("items: [2 items]"), "{generic}");
+        assert!(generic.contains("nested: {1 keys}"), "{generic}");
+        assert!(!generic.contains("sk-1234567890abcdef"), "{generic}");
+        assert!(generic.contains("secret=***"), "{generic}");
+
+        let long = "a".repeat(400);
+        let truncated = build_tool_call_summary(&long).expect("truncated summary");
+        assert_eq!(truncated.chars().count(), MAX_TOOL_CALL_SUMMARY_CHARS);
+        assert!(truncated.ends_with('…'));
+
+        let collapsed = build_tool_call_summary("first\n\tsecond   third").unwrap();
+        assert_eq!(collapsed, "first second third");
+
+        assert_eq!(
+            extract_tool_error_message(&json!({
+                "error": { "code": -32602, "message": "boom api_key=top-secret" }
+            })),
+            Some("boom api_key=***".to_string())
+        );
+        assert_eq!(
+            extract_tool_error_message(&json!({
+                "result": {
+                    "content": [{ "type": "text", "text": "tool failed\n  badly" }],
+                    "isError": true
+                }
+            })),
+            Some("tool failed badly".to_string())
+        );
+        let long_error = "e".repeat(400);
+        let truncated_error =
+            extract_tool_error_message(&json!({ "error": { "message": long_error } })).unwrap();
+        assert_eq!(truncated_error.chars().count(), MAX_TOOL_CALL_ERROR_CHARS);
+        assert!(truncated_error.ends_with('…'));
+    }
+
+    #[tokio::test]
+    async fn mcp_http_records_only_executed_tool_calls() {
+        let (_root, manager) = test_manager();
+        let db = manager.db().clone();
+        let key = test_auth_key(ApiKeyAccessScope::All, &[]);
+        let restricted = test_auth_key(ApiKeyAccessScope::Selected, &["web_search"]);
+
+        // initialize / tools/list / unknown tool / unregistered built-in write
+        // neither a log entry nor a usage counter.
+        for body in [
+            br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#.as_slice(),
+            br#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#.as_slice(),
+            br#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"missing","arguments":{}}}"#.as_slice(),
+            br#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"web_search","arguments":{"queries":["rust"]}}}"#.as_slice(),
+        ] {
+            let _ = handle_mcp_http_request_with_key(&manager, "POST", &[], body, Some(&key)).await;
+        }
+        // An unauthorized tool call is rejected before any execution.
+        let (status, _headers, body) = handle_mcp_http_request_with_key(
+            &manager,
+            "POST",
+            &[],
+            br#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"demo_echo","arguments":{}}}"#,
+            Some(&restricted),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let reply: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(reply["error"]["code"], -32602);
+
+        assert!(list_tool_call_logs(manager.paths(), MAX_TOOL_CALL_LOG_QUERY_LIMIT, None)
+            .unwrap()
+            .is_empty());
+        assert_eq!(tool_usage_row_count(&db), 0);
+        assert_eq!(
+            usage::api_key_usage_summary(&db, &key.id)
+                .unwrap()
+                .request_count,
+            0
+        );
+
+        // Successful plugin tool call.
+        manager
+            .host()
+            .set_test_tools(vec![tool_set("demo", &["echo"])], Ok(json!({ "text": "ok" })));
+        let headers = vec![(
+            "x-magpie-caller-agent".to_string(),
+            "claude-code".to_string(),
+        )];
+        let (status, _headers, body) = handle_mcp_http_request_with_key(
+            &manager,
+            "POST",
+            &headers,
+            br#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"demo_echo","arguments":{"query":"rust","api_key":"sk-secret-1234567890"}}}"#,
+            Some(&key),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let reply: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(reply["result"]["isError"], false);
+
+        let logs = list_tool_call_logs(manager.paths(), MAX_TOOL_CALL_LOG_QUERY_LIMIT, None)
+            .unwrap();
+        assert_eq!(logs.len(), 1);
+        assert!(!logs[0].id.is_empty());
+        assert_eq!(logs[0].tool_name, "demo_echo");
+        assert_eq!(logs[0].outcome, "success");
+        assert_eq!(logs[0].api_key_id.as_deref(), Some("key-1"));
+        assert_eq!(logs[0].api_key_name.as_deref(), Some("Scoped"));
+        assert_eq!(logs[0].caller_agent.as_deref(), Some("claude-code"));
+        assert_eq!(logs[0].error_message, None);
+        let summary = logs[0].summary.as_deref().expect("summary");
+        assert!(summary.contains("query: rust"), "{summary}");
+        assert!(summary.contains("api_key=***"), "{summary}");
+        assert!(!summary.contains("sk-secret-1234567890"), "{summary}");
+
+        // Failing plugin tool call.
+        manager.host().set_test_tools(
+            vec![tool_set("demo", &["echo"])],
+            Err("upstream exploded".to_string()),
+        );
+        let (status, _headers, body) = handle_mcp_http_request_with_key(
+            &manager,
+            "POST",
+            &[],
+            br#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"demo_echo","arguments":{"query":"boom"}}}"#,
+            Some(&key),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let reply: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(reply["result"]["isError"], true);
+
+        let logs = list_tool_call_logs(manager.paths(), MAX_TOOL_CALL_LOG_QUERY_LIMIT, None)
+            .unwrap();
+        assert_eq!(logs.len(), 2);
+        assert_eq!(logs[0].tool_name, "demo_echo");
+        assert_eq!(logs[0].outcome, "error");
+        assert_eq!(logs[0].error_message.as_deref(), Some("upstream exploded"));
+        assert_eq!(logs[1].outcome, "success");
+        assert!(logs[0].id > logs[1].id);
+
+        let detail = usage::api_key_usage_detail(&db, "key-1", Some("today")).expect("detail");
+        assert_eq!(detail.summary.request_count, 2);
+        assert_eq!(detail.summary.success_count, 1);
+        assert_eq!(detail.by_tool.len(), 1);
+        assert_eq!(detail.by_tool[0].tool_name, "demo_echo");
+        assert_eq!(detail.by_tool[0].request_count, 2);
+        assert_eq!(detail.by_tool[0].success_count, 1);
+        assert!(detail.by_tool[0].last_used_at.is_some());
+
+        // Calls without an API key are still logged on disk but never counted.
+        manager
+            .host()
+            .set_test_tools(vec![tool_set("demo", &["echo"])], Ok(json!({ "text": "ok" })));
+        let (status, _headers, body) = handle_mcp_http_request(
+            &manager,
+            "POST",
+            &[],
+            br#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"demo_echo","arguments":{"query":"anon"}}}"#,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let reply: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(reply["result"]["isError"], false);
+        let logs = list_tool_call_logs(manager.paths(), MAX_TOOL_CALL_LOG_QUERY_LIMIT, None)
+            .unwrap();
+        assert_eq!(logs.len(), 3);
+        assert_eq!(logs[0].api_key_id, None);
+        assert_eq!(
+            usage::api_key_usage_summary(&db, "key-1")
+                .unwrap()
+                .request_count,
+            2
+        );
+        manager.host().clear_test_tools();
     }
 }

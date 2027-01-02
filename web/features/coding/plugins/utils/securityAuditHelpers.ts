@@ -105,6 +105,54 @@ const stringifyDetailValue = (value: unknown): string => {
   }
 };
 
+/** One redacted key/value pair parsed from a stored `detailJson` object. */
+export interface SecurityAuditDetailEntry {
+  key: string;
+  value: string;
+}
+
+/**
+ * Parse a stored `detailJson` object into ordered, redacted key/value entries.
+ *
+ * Parsing failures, non-objects and empty objects return `[]`. Each pair is
+ * redacted as `key=value` so the key name still gives the redactor context
+ * (for example `password=hunter2` becomes `password=***`).
+ */
+export const parseSecurityAuditDetailEntries = (
+  detailJson: string | null | undefined,
+): SecurityAuditDetailEntry[] => {
+  if (typeof detailJson !== 'string') {
+    return [];
+  }
+  const trimmed = detailJson.trim();
+  if (!trimmed) {
+    return [];
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return [];
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return [];
+  }
+  const entries: SecurityAuditDetailEntry[] = [];
+  for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+    const text = stringifyDetailValue(value);
+    if (!text) {
+      continue;
+    }
+    const redactedPair = redactPluginLog(`${key}=${text}`);
+    const prefix = `${key}=`;
+    const redactedValue = redactedPair.startsWith(prefix)
+      ? redactedPair.slice(prefix.length)
+      : redactPluginLog(text);
+    entries.push({ key, value: redactedValue });
+  }
+  return entries;
+};
+
 /**
  * Turn a stored `detailJson` object into a compact `key=value · key=value`
  * summary. Parsing failures and empty objects return `''`. The summary is
@@ -112,35 +160,43 @@ const stringifyDetailValue = (value: unknown): string => {
  */
 export const formatSecurityAuditDetailSummary = (
   detailJson: string | null | undefined,
-): string => {
-  if (typeof detailJson !== 'string') {
-    return '';
+): string => parseSecurityAuditDetailEntries(detailJson)
+  .map((entry) => `${entry.key}=${entry.value}`)
+  .join(' · ');
+
+/** Maximum characters shown before the audit subject collapses by default. */
+export const SECURITY_AUDIT_SUBJECT_COLLAPSE_MAX_CHARS = 140;
+
+/** Maximum detail entries shown before the audit subject collapses by default. */
+export const SECURITY_AUDIT_SUBJECT_COLLAPSE_MAX_ENTRIES = 5;
+
+/**
+ * Whether an audit row's subject (actor, target and detail entries) is long
+ * enough to start collapsed at roughly three lines. Any embedded newline also
+ * triggers collapse so multi-line values never blow up the table row.
+ */
+export const shouldCollapseSecurityAuditSubject = (
+  actor: string | null | undefined,
+  target: string | null | undefined,
+  entries: readonly SecurityAuditDetailEntry[],
+  maxChars: number = SECURITY_AUDIT_SUBJECT_COLLAPSE_MAX_CHARS,
+): boolean => {
+  const actorText = actor ?? '';
+  const targetText = target ?? '';
+  if (/[\r\n]/.test(actorText) || /[\r\n]/.test(targetText)) {
+    return true;
   }
-  const trimmed = detailJson.trim();
-  if (!trimmed) {
-    return '';
+  if (entries.length > SECURITY_AUDIT_SUBJECT_COLLAPSE_MAX_ENTRIES) {
+    return true;
   }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(trimmed);
-  } catch {
-    return '';
-  }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    return '';
-  }
-  const parts: string[] = [];
-  for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
-    const text = stringifyDetailValue(value);
-    if (!text) {
-      continue;
+  let totalLength = actorText.length + targetText.length;
+  for (const entry of entries) {
+    if (/[\r\n]/.test(entry.key) || /[\r\n]/.test(entry.value)) {
+      return true;
     }
-    parts.push(`${key}=${text}`);
+    totalLength += entry.key.length + entry.value.length + 2;
   }
-  if (parts.length === 0) {
-    return '';
-  }
-  return redactPluginLog(parts.join(' · '));
+  return totalLength > maxChars;
 };
 
 /** One compact plain-text audit line for one-click copying (redacted again). */

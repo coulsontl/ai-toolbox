@@ -486,7 +486,7 @@ impl ApiKeyRuntime {
         if lock_quota_usage(&self.quota_usage).contains_key(api_key_id) {
             return Ok(());
         }
-        let summary = usage::api_key_usage_summary(db, api_key_id)?;
+        let summary = usage::api_key_model_usage_summary(db, api_key_id)?;
         let baseline_cost = summary
             .total_cost_usd
             .trim()
@@ -1415,6 +1415,33 @@ mod tests {
                 .request_count,
             2,
             "a rejected reservation must not modify the counter"
+        );
+    }
+
+    #[test]
+    fn reserve_quota_ignores_tool_call_counts() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        for _ in 0..3 {
+            crate::plugins::api_keys::usage::record_api_key_tool_call(
+                &db,
+                "key-tools",
+                "web_search",
+                true,
+            )
+            .unwrap();
+        }
+        let runtime = ApiKeyRuntime::new();
+        let key = quota_key("key-tools", None, Some(1));
+
+        // Tool calls must not count toward the model request quota baseline:
+        // the first reservation succeeds and only the second exhausts it.
+        assert_eq!(runtime.reserve_quota(&db, &key), Ok(true));
+        assert_eq!(
+            runtime.reserve_quota(&db, &key),
+            Err(ApiKeyQuotaRejection::RequestQuotaExceeded {
+                current: 1,
+                limit: 1,
+            })
         );
     }
 

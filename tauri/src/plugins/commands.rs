@@ -2410,6 +2410,27 @@ pub fn plugins_clear_runtime_logs(manager: State<'_, PluginManagerState>) -> Res
 }
 
 #[ai_toolbox_rpc_macros::command]
+pub fn plugins_tool_call_logs(
+    manager: State<'_, PluginManagerState>,
+    limit: Option<usize>,
+    tool_name: Option<String>,
+) -> Result<Vec<tools_mcp::PluginToolCallLogEntry>, String> {
+    tools_mcp::list_tool_call_logs(
+        manager.paths(),
+        limit.unwrap_or(tools_mcp::DEFAULT_TOOL_CALL_LOG_QUERY_LIMIT),
+        tool_name.as_deref(),
+    )
+}
+
+#[ai_toolbox_rpc_macros::command]
+pub fn plugins_clear_tool_call_logs(
+    manager: State<'_, PluginManagerState>,
+    tool_name: Option<String>,
+) -> Result<(), String> {
+    tools_mcp::clear_tool_call_logs(manager.paths(), tool_name.as_deref())
+}
+
+#[ai_toolbox_rpc_macros::command]
 pub fn plugins_middleware_states(
     manager: State<'_, PluginManagerState>,
 ) -> Result<Vec<MiddlewareStateView>, String> {

@@ -19,6 +19,7 @@ import {
   formatUsagePercent,
   formatUsdCost,
 } from '../utils/apiKeyHelpers';
+import { formatIsoToLocalDisplay } from '../utils/apiKeyAccessHelpers';
 import {
   apiKeyRateLimitToChannelConfig,
   formatApiKeyCostLimit,
@@ -230,10 +231,13 @@ const ApiKeyUsageModal: React.FC<ApiKeyUsageModalProps> = ({
     }
     return styles.quotaChip;
   };
+  const byTool = detail?.byTool ?? [];
+  const totalToolRequests = byTool.reduce((sum, row) => sum + row.requestCount, 0);
   const isEmpty = detail !== null
     && detail.summary.requestCount === 0
     && detail.byModel.length === 0
-    && detail.byChannel.length === 0;
+    && detail.byChannel.length === 0
+    && byTool.length === 0;
 
   const summaryMetrics = summary
     ? [
@@ -453,103 +457,151 @@ const ApiKeyUsageModal: React.FC<ApiKeyUsageModalProps> = ({
               </div>
             </section>
 
-            <section className={styles.usageSection}>
-              <h3 className={modalStyles.sectionTitle}>
-                {t('plugins.apiKeys.usage.byModel')}
-              </h3>
-              {detail.byModel.length === 0 ? (
-                <div className={styles.inlineEmpty}>
-                  {t('plugins.apiKeys.usage.breakdownEmpty')}
-                </div>
-              ) : (
+            {detail.byModel.length > 0 || detail.byChannel.length > 0 || byTool.length === 0 ? (
+              <>
+                <section className={styles.usageSection}>
+                  <h3 className={modalStyles.sectionTitle}>
+                    {t('plugins.apiKeys.usage.byModel')}
+                  </h3>
+                  {detail.byModel.length === 0 ? (
+                    <div className={styles.inlineEmpty}>
+                      {t('plugins.apiKeys.usage.breakdownEmpty')}
+                    </div>
+                  ) : (
+                    <div className={styles.breakdownTable}>
+                      <div className={`${styles.breakdownHeader} ${styles.modelTableGrid}`}>
+                        <span>{t('plugins.apiKeys.usage.model')}</span>
+                        <span>{t('plugins.apiKeys.usage.requests')}</span>
+                        <span>{t('plugins.apiKeys.usage.inputTokens')}</span>
+                        <span>{t('plugins.apiKeys.usage.outputTokens')}</span>
+                        <span>{t('plugins.apiKeys.usage.cacheTokens')}</span>
+                        <span>{t('plugins.apiKeys.usage.share')}</span>
+                        <span>{t('plugins.apiKeys.usage.cost')}</span>
+                      </div>
+                      {detail.byModel.map((row) => (
+                        <div
+                          key={row.id}
+                          className={`${styles.breakdownRow} ${styles.modelTableGrid}`}
+                        >
+                          {renderBreakdownName(row)}
+                          <span className={styles.breakdownNumber}>
+                            {row.requestCount.toLocaleString()}
+                          </span>
+                          <span className={styles.breakdownNumber}>
+                            {formatCompactTokenCount(row.inputTokens)}
+                          </span>
+                          <span className={styles.breakdownNumber}>
+                            {formatCompactTokenCount(row.outputTokens)}
+                          </span>
+                          <span
+                            className={styles.breakdownNumber}
+                            title={t('plugins.apiKeys.usage.cacheBreakdown', {
+                              read: formatCompactTokenCount(row.cacheReadTokens),
+                              write: formatCompactTokenCount(row.cacheCreationTokens),
+                            })}
+                          >
+                            {formatCompactTokenCount(
+                              row.cacheReadTokens + row.cacheCreationTokens,
+                            )}
+                          </span>
+                          <span className={styles.breakdownNumber}>
+                            {formatUsagePercent(row.totalTokens, detail.summary.totalTokens)}
+                          </span>
+                          <span className={styles.breakdownNumber}>
+                            {formatUsdCost(row.totalCostUsd)}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </section>
+
+                <section className={styles.usageSection}>
+                  <h3 className={modalStyles.sectionTitle}>
+                    {t('plugins.apiKeys.usage.byChannel')}
+                  </h3>
+                  {detail.byChannel.length === 0 ? (
+                    <div className={styles.inlineEmpty}>
+                      {t('plugins.apiKeys.usage.breakdownEmpty')}
+                    </div>
+                  ) : (
+                    <div className={styles.breakdownTable}>
+                      <div className={`${styles.breakdownHeader} ${styles.channelTableGrid}`}>
+                        <span>{t('plugins.apiKeys.usage.channel')}</span>
+                        <span>{t('plugins.apiKeys.usage.requests')}</span>
+                        <span>{t('plugins.apiKeys.usage.totalTokens')}</span>
+                        <span>{t('plugins.apiKeys.usage.share')}</span>
+                        <span>{t('plugins.apiKeys.usage.cost')}</span>
+                      </div>
+                      {detail.byChannel.map((row) => (
+                        <div
+                          key={row.id}
+                          className={`${styles.breakdownRow} ${styles.channelTableGrid}`}
+                        >
+                          {renderBreakdownName(row)}
+                          <span className={styles.breakdownNumber}>
+                            {row.requestCount.toLocaleString()}
+                          </span>
+                          <span className={styles.breakdownNumber}>
+                            {formatCompactTokenCount(row.totalTokens)}
+                          </span>
+                          <span className={styles.breakdownNumber}>
+                            {formatUsagePercent(row.totalTokens, detail.summary.totalTokens)}
+                          </span>
+                          <span className={styles.breakdownNumber}>
+                            {formatUsdCost(row.totalCostUsd)}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </section>
+              </>
+            ) : null}
+
+            {byTool.length > 0 ? (
+              <section className={styles.usageSection}>
+                <h3 className={modalStyles.sectionTitle}>
+                  {t('plugins.apiKeys.usage.byTool')}
+                </h3>
                 <div className={styles.breakdownTable}>
-                  <div className={`${styles.breakdownHeader} ${styles.modelTableGrid}`}>
-                    <span>{t('plugins.apiKeys.usage.model')}</span>
+                  <div className={`${styles.breakdownHeader} ${styles.toolTableGrid}`}>
+                    <span>{t('plugins.apiKeys.usage.tool')}</span>
                     <span>{t('plugins.apiKeys.usage.requests')}</span>
-                    <span>{t('plugins.apiKeys.usage.inputTokens')}</span>
-                    <span>{t('plugins.apiKeys.usage.outputTokens')}</span>
-                    <span>{t('plugins.apiKeys.usage.cacheTokens')}</span>
+                    <span>{t('plugins.apiKeys.usage.successRate')}</span>
                     <span>{t('plugins.apiKeys.usage.share')}</span>
-                    <span>{t('plugins.apiKeys.usage.cost')}</span>
+                    <span>{t('plugins.apiKeys.usage.lastUsed')}</span>
                   </div>
-                  {detail.byModel.map((row) => (
+                  {byTool.map((row) => (
                     <div
-                      key={row.id}
-                      className={`${styles.breakdownRow} ${styles.modelTableGrid}`}
+                      key={row.toolName}
+                      className={`${styles.breakdownRow} ${styles.toolTableGrid}`}
                     >
-                      {renderBreakdownName(row)}
+                      <code className={styles.breakdownToolName} title={row.toolName}>
+                        {row.toolName || '-'}
+                      </code>
                       <span className={styles.breakdownNumber}>
                         {row.requestCount.toLocaleString()}
                       </span>
                       <span className={styles.breakdownNumber}>
-                        {formatCompactTokenCount(row.inputTokens)}
+                        {formatSuccessRate(row.successCount, row.requestCount)}
                       </span>
                       <span className={styles.breakdownNumber}>
-                        {formatCompactTokenCount(row.outputTokens)}
+                        {formatUsagePercent(row.requestCount, totalToolRequests)}
                       </span>
                       <span
-                        className={styles.breakdownNumber}
-                        title={t('plugins.apiKeys.usage.cacheBreakdown', {
-                          read: formatCompactTokenCount(row.cacheReadTokens),
-                          write: formatCompactTokenCount(row.cacheCreationTokens),
-                        })}
+                        className={styles.breakdownTime}
+                        title={row.lastUsedAt ?? undefined}
                       >
-                        {formatCompactTokenCount(
-                          row.cacheReadTokens + row.cacheCreationTokens,
-                        )}
-                      </span>
-                      <span className={styles.breakdownNumber}>
-                        {formatUsagePercent(row.totalTokens, detail.summary.totalTokens)}
-                      </span>
-                      <span className={styles.breakdownNumber}>
-                        {formatUsdCost(row.totalCostUsd)}
+                        {row.lastUsedAt
+                          ? formatIsoToLocalDisplay(row.lastUsedAt) || '-'
+                          : '-'}
                       </span>
                     </div>
                   ))}
                 </div>
-              )}
-            </section>
-
-            <section className={styles.usageSection}>
-              <h3 className={modalStyles.sectionTitle}>
-                {t('plugins.apiKeys.usage.byChannel')}
-              </h3>
-              {detail.byChannel.length === 0 ? (
-                <div className={styles.inlineEmpty}>
-                  {t('plugins.apiKeys.usage.breakdownEmpty')}
-                </div>
-              ) : (
-                <div className={styles.breakdownTable}>
-                  <div className={`${styles.breakdownHeader} ${styles.channelTableGrid}`}>
-                    <span>{t('plugins.apiKeys.usage.channel')}</span>
-                    <span>{t('plugins.apiKeys.usage.requests')}</span>
-                    <span>{t('plugins.apiKeys.usage.totalTokens')}</span>
-                    <span>{t('plugins.apiKeys.usage.share')}</span>
-                    <span>{t('plugins.apiKeys.usage.cost')}</span>
-                  </div>
-                  {detail.byChannel.map((row) => (
-                    <div
-                      key={row.id}
-                      className={`${styles.breakdownRow} ${styles.channelTableGrid}`}
-                    >
-                      {renderBreakdownName(row)}
-                      <span className={styles.breakdownNumber}>
-                        {row.requestCount.toLocaleString()}
-                      </span>
-                      <span className={styles.breakdownNumber}>
-                        {formatCompactTokenCount(row.totalTokens)}
-                      </span>
-                      <span className={styles.breakdownNumber}>
-                        {formatUsagePercent(row.totalTokens, detail.summary.totalTokens)}
-                      </span>
-                      <span className={styles.breakdownNumber}>
-                        {formatUsdCost(row.totalCostUsd)}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </section>
+              </section>
+            ) : null}
           </>
         ) : null}
 

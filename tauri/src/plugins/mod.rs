@@ -466,6 +466,8 @@ pub fn invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
         commands::plugins_host_restart,
         commands::plugins_runtime_logs,
         commands::plugins_clear_runtime_logs,
+        commands::plugins_tool_call_logs,
+        commands::plugins_clear_tool_call_logs,
         commands::plugins_middleware_states,
         commands::plugins_gateway_hook_states,
         commands::plugins_list_providers,

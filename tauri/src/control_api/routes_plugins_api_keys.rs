@@ -1862,6 +1862,7 @@ mod tests {
             summary: PluginApiKeyUsageSummary::default(),
             by_model: vec![row("claude-3-5-haiku-20241022")],
             by_channel: vec![row("custom-1234567890abcdef1234")],
+            by_tool: Vec::new(),
         };
 
         // The usage response goes through the same `redacted()` boundary as

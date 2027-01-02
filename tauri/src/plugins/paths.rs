@@ -147,6 +147,24 @@ impl PluginPaths {
         self.root().join("checkin-runs")
     }
 
+    /// `<app_data>/logs/tool-call-logs` — per-tool JSONL traces of MCP
+    /// `tools/call` summaries. Like `test-runs/` and `checkin-runs/`, this is
+    /// disposable local diagnostics and stays out of backups; each tool keeps
+    /// only its newest 100 records on disk and nothing is held in memory.
+    pub fn tool_call_logs_dir(&self) -> PathBuf {
+        self.app_data_dir.join("logs").join("tool-call-logs")
+    }
+
+    /// `<app_data>/logs/tool-call-logs/<slug>-<hash8>.jsonl`.
+    ///
+    /// Reuses the plugin data directory naming scheme so a tool name can never
+    /// escape the log directory, collide with a Windows reserved device name,
+    /// or collide case-insensitively with another tool.
+    pub fn tool_call_log_path(&self, tool_name: &str) -> PathBuf {
+        self.tool_call_logs_dir()
+            .join(format!("{}.jsonl", plugin_data_dir_name(tool_name)))
+    }
+
     /// `<app_data>/plugins/extension-grants.json` — approved file/directory
     /// grants of host extensions.
     pub fn extension_grants_path(&self) -> PathBuf {
@@ -395,6 +413,18 @@ mod tests {
         );
         assert_eq!(paths.task_runs_dir(), root.join("task-runs"));
         assert_eq!(paths.checkin_runs_dir(), root.join("checkin-runs"));
+        assert_eq!(
+            paths.tool_call_logs_dir(),
+            paths.app_data_dir().join("logs").join("tool-call-logs")
+        );
+        assert_eq!(
+            paths.tool_call_log_path("demo_echo"),
+            paths
+                .app_data_dir()
+                .join("logs")
+                .join("tool-call-logs")
+                .join(format!("{}.jsonl", plugin_data_dir_name("demo_echo")))
+        );
         assert_eq!(paths.task_storage_dir(), root.join("task-storage"));
         assert_eq!(
             paths.task_browser_profiles_dir(),
@@ -468,6 +498,35 @@ mod tests {
             paths
                 .task_runs_dir()
                 .join(format!("{}.jsonl", task_hash_prefix("demo")))
+        );
+    }
+
+    #[test]
+    fn tool_call_log_paths_cannot_escape_the_logs_dir() {
+        let paths = PluginPaths::new(PathBuf::from("/data/app"));
+        for tool_name in [
+            "../../evil",
+            "..\\..\\evil",
+            "C:/Windows",
+            "CON",
+            "",
+            "   ",
+            "demo_echo",
+            "Demo_Echo",
+        ] {
+            let path = paths.tool_call_log_path(tool_name);
+            assert_eq!(path.parent(), Some(paths.tool_call_logs_dir().as_path()));
+            let name = path.file_name().unwrap().to_string_lossy().to_string();
+            assert!(!name.contains(".."), "{name}");
+            assert!(!name.contains('/'), "{name}");
+            assert!(!name.contains('\\'), "{name}");
+            assert!(!name.contains(':'), "{name}");
+            assert!(name.ends_with(".jsonl"), "{name}");
+            assert!(!is_reserved_windows_name(&name), "{name}");
+        }
+        assert_ne!(
+            paths.tool_call_log_path("Demo_Echo"),
+            paths.tool_call_log_path("demo_echo")
         );
     }
 

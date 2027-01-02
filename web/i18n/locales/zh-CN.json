@@ -9209,7 +9209,8 @@
       "tabs": {
         "ariaLabel": "诊断日志视图",
         "runtime": "运行日志",
-        "security": "安全审计"
+        "security": "安全审计",
+        "tools": "工具调用"
       },
       "security": {
         "count": "{{count}} 条",
@@ -9285,6 +9286,54 @@
           "denied": "拒绝",
           "locked": "锁定",
           "timeout": "超时"
+        },
+        "fields": {
+          "actor": "操作者",
+          "target": "目标"
+        }
+      },
+      "expand": "展开完整内容",
+      "collapse": "收起",
+      "expandLines": "展开完整日志（{{count}} 行）",
+      "columns": {
+        "time": "时间",
+        "level": "级别",
+        "source": "来源",
+        "message": "日志内容"
+      },
+      "tools": {
+        "count": "{{count}} 条",
+        "memoryHint": "每个工具保留最近 100 条摘要并写入本地日志（不进备份），按需读取、不常驻内存",
+        "searchPlaceholder": "搜索工具名 / 密钥 / 来源 / 摘要 / 错误",
+        "filterAriaLabel": "工具调用结果筛选",
+        "filter": {
+          "all": "全部",
+          "success": "成功",
+          "error": "失败"
+        },
+        "refresh": "刷新工具调用日志",
+        "copy": "复制工具调用日志",
+        "clear": "清空工具调用日志",
+        "copied": "工具调用日志已复制",
+        "cleared": "工具调用日志已清空",
+        "copyFailed": "复制工具调用日志失败：{{error}}",
+        "loadFailed": "加载工具调用日志失败：{{error}}",
+        "clearConfirmTitle": "清空工具调用日志",
+        "clearConfirmContent": "将清空本地已保存的工具调用日志，不影响 API 密钥累计调用次数统计。",
+        "empty": "暂无工具调用记录",
+        "emptyFiltered": "没有符合筛选条件的工具调用记录",
+        "autoRefreshHint": "工具调用日志按工具保存在本地，页面可见时每 5 秒静默刷新",
+        "columns": {
+          "time": "时间",
+          "outcome": "结果",
+          "tool": "工具",
+          "duration": "耗时",
+          "credential": "密钥 / 来源",
+          "details": "摘要与详情"
+        },
+        "outcomes": {
+          "success": "成功",
+          "error": "失败"
         }
       }
     },
@@ -9672,7 +9721,10 @@
         "cacheBreakdown": "读取 {{read}} · 写入 {{write}}",
         "share": "占比",
         "cost": "费用",
-        "close": "关闭"
+        "close": "关闭",
+        "byTool": "按工具分布",
+        "tool": "工具",
+        "lastUsed": "最近使用"
       },
       "ipBans": {
         "button": "封禁 IP",

@@ -185,7 +185,7 @@ fn api_key_limit_status(
     let id = id.trim();
     let record = store::get_api_key(manager.db(), id)?
         .ok_or_else(|| format!("API key '{id}' was not found"))?;
-    let summary = usage::api_key_usage_summary(manager.db(), id)?;
+    let summary = usage::api_key_model_usage_summary(manager.db(), id)?;
     let total_cost = Decimal::from_str(summary.total_cost_usd.trim()).unwrap_or(Decimal::ZERO);
     let max_total_cost_usd =
         normalize_max_total_cost_usd(record.max_total_cost_usd.as_deref()).unwrap_or(None);
@@ -974,6 +974,39 @@ mod tests {
         assert_eq!(status.total_requests, 3);
         assert!(!status.request_quota_exhausted);
         assert!(!status.exhausted);
+    }
+
+    #[test]
+    fn limit_status_ignores_tool_call_counts() {
+        let (_dir, db, manager) = test_manager();
+        let (record, _) = store::create_api_key(
+            &db,
+            CreatePluginApiKeyInput {
+                name: "Tools only".to_string(),
+                max_total_requests: Some(1),
+                ..Default::default()
+            },
+        )
+        .expect("create key");
+        refresh_runtime(&manager).expect("refresh runtime");
+        for _ in 0..3 {
+            usage::record_api_key_tool_call(&db, &record.id, "web_search", true).unwrap();
+        }
+
+        let status = api_key_limit_status(&manager, &record.id).expect("status");
+        assert_eq!(status.total_requests, 0);
+        assert_eq!(status.total_cost_usd, "0.000000");
+        assert!(!status.request_quota_exhausted);
+        assert!(!status.cost_quota_exhausted);
+        assert!(!status.exhausted);
+
+        // Display summaries still include tool calls; model-only summaries do not.
+        let combined = usage::api_key_usage_summary(&db, &record.id).expect("summary");
+        assert_eq!(combined.request_count, 3);
+        assert_eq!(combined.success_count, 3);
+        let model_only = usage::api_key_model_usage_summary(&db, &record.id).expect("model");
+        assert_eq!(model_only.request_count, 0);
+        assert!(model_only.last_used_at.is_none());
     }
 
     #[test]

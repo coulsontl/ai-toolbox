@@ -9212,7 +9212,8 @@
       "tabs": {
         "ariaLabel": "Diagnostic log views",
         "runtime": "Runtime logs",
-        "security": "Security audit"
+        "security": "Security audit",
+        "tools": "Tool calls"
       },
       "security": {
         "count": "{{count}} entries",
@@ -9288,6 +9289,54 @@
           "denied": "Denied",
           "locked": "Locked",
           "timeout": "Timeout"
+        },
+        "fields": {
+          "actor": "Actor",
+          "target": "Target"
+        }
+      },
+      "expand": "Show full details",
+      "collapse": "Collapse",
+      "expandLines": "Show full log ({{count}} lines)",
+      "columns": {
+        "time": "Time",
+        "level": "Level",
+        "source": "Source",
+        "message": "Message"
+      },
+      "tools": {
+        "count": "{{count}} entries",
+        "memoryHint": "Keeps the latest 100 summaries per tool in local logs (excluded from backups), read on demand without staying in memory",
+        "searchPlaceholder": "Search tool, key, source, summary or error",
+        "filterAriaLabel": "Filter tool call outcome",
+        "filter": {
+          "all": "All",
+          "success": "Success",
+          "error": "Failed"
+        },
+        "refresh": "Refresh tool call logs",
+        "copy": "Copy tool call logs",
+        "clear": "Clear tool call logs",
+        "copied": "Tool call logs copied",
+        "cleared": "Tool call logs cleared",
+        "copyFailed": "Failed to copy tool call logs: {{error}}",
+        "loadFailed": "Failed to load tool call logs: {{error}}",
+        "clearConfirmTitle": "Clear tool call logs",
+        "clearConfirmContent": "Clears locally stored tool call logs. API key total call counts are not affected.",
+        "empty": "No tool call records yet",
+        "emptyFiltered": "No tool call records match the current filters",
+        "autoRefreshHint": "Tool call logs are stored locally per tool and refresh silently every 5 seconds while visible",
+        "columns": {
+          "time": "Time",
+          "outcome": "Result",
+          "tool": "Tool",
+          "duration": "Duration",
+          "credential": "Key / Source",
+          "details": "Summary & details"
+        },
+        "outcomes": {
+          "success": "Success",
+          "error": "Failed"
         }
       }
     },
@@ -9675,7 +9724,10 @@
         "cacheBreakdown": "Read {{read}} · write {{write}}",
         "share": "Share",
         "cost": "Cost",
-        "close": "Close"
+        "close": "Close",
+        "byTool": "By tool",
+        "tool": "Tool",
+        "lastUsed": "Last used"
       },
       "ipBans": {
         "button": "Banned IPs",

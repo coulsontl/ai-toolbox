@@ -379,6 +379,17 @@ pub struct PluginApiKeyUsageBreakdownRow {
     pub total_cost_usd: String,
 }
 
+/// One MCP tool call counter row for an API key.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginApiKeyToolUsageRow {
+    pub tool_name: String,
+    pub request_count: u64,
+    pub success_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<String>,
+}
+
 /// `plugins_get_api_key_usage` payload.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -389,6 +400,8 @@ pub struct PluginApiKeyUsageDetail {
     pub summary: PluginApiKeyUsageSummary,
     pub by_model: Vec<PluginApiKeyUsageBreakdownRow>,
     pub by_channel: Vec<PluginApiKeyUsageBreakdownRow>,
+    #[serde(default)]
+    pub by_tool: Vec<PluginApiKeyToolUsageRow>,
 }
 
 /// Live limit status of one API key (`plugins_get_api_key_limit_status`).
