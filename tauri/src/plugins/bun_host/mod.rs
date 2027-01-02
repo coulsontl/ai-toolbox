@@ -38,7 +38,7 @@ use super::bun_runtime::BunRuntime;
 use super::installer;
 use super::paths::PluginPaths;
 use super::store;
-use super::types::InstalledPluginRecord;
+use super::types::{normalize_host_idle_sleep_minutes, InstalledPluginRecord};
 
 use protocol::{
     encode_abort, encode_request, parse_host_line, CapturedWireRequest, FetchHead, HostEvent,
@@ -78,6 +78,11 @@ const GRACEFUL_RESTART_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a stopped host may take to exit (and release its file handles)
 /// before termination is reported as failed.
 const HOST_PROCESS_EXIT_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a two-step browser OAuth sign-in keeps the idle monitor away
+/// after `authorize` succeeded, until `callback` or `abort_signin` finishes.
+const OAUTH_SIGN_IN_GRACE: Duration = Duration::from_secs(15 * 60);
+/// How often the idle sleep monitor checks whether the host should stop.
+const IDLE_SLEEP_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 /// Unique suffix source for the plugin host's models.dev snapshot files.
 static MODELS_DEV_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// File name the host's `modelsDevPath` points at under the plugin cache dir.
@@ -423,6 +428,12 @@ struct HostInner {
     /// provider id → lowercase model id → tag. Cleared when the host starts
     /// again or stops, as the plugin's pushed tags last only while it runs.
     model_tags: HashMap<String, HashMap<String, String>>,
+    /// When the host last handled work (started, enqueued or finished an RPC,
+    /// enqueued a fetch, or received a host frame). Read by the idle monitor.
+    last_activity: Option<Instant>,
+    /// While set, the idle monitor must not stop the host: a two-step browser
+    /// OAuth sign-in can wait for the user between `authorize` and `callback`.
+    oauth_grace_until: Option<Instant>,
 }
 
 impl HostInner {
@@ -442,7 +453,13 @@ impl HostInner {
             loaded_signature: None,
             loaded_gateway_addr: None,
             model_tags: HashMap::new(),
+            last_activity: None,
+            oauth_grace_until: None,
         }
+    }
+
+    fn note_activity(&mut self) {
+        self.last_activity = Some(Instant::now());
     }
 
     /// Keep the tags a `tag` event named, as Magpie's `noteTags` does: a
@@ -494,6 +511,17 @@ impl HostInner {
             .filter(|process| process.alive.load(Ordering::SeqCst))
             .map(|process| process.stdin_tx.clone())
             .ok_or_else(|| "The plugin host is not running".to_string())
+    }
+}
+
+/// Whether the host child is still alive. `try_wait` reaps an exited child.
+fn host_process_running(inner: &mut HostInner) -> bool {
+    match inner.process.as_mut() {
+        Some(process) => {
+            process.child.try_wait().ok().flatten().is_none()
+                && process.alive.load(Ordering::SeqCst)
+        }
+        None => false,
     }
 }
 
@@ -628,6 +656,8 @@ pub struct BunHost {
     /// `ending` sign-in to gateway hooks, so a failed renewal does not spawn
     /// a notice on every background pass.
     notified_sign_in_ending: StdMutex<HashSet<(String, String, i64)>>,
+    /// Whether the idle sleep monitor task has been spawned.
+    idle_monitor_started: AtomicBool,
 }
 
 impl BunHost {
@@ -642,6 +672,7 @@ impl BunHost {
             logs: Arc::new(RuntimeLogRing::new()),
             gateway_hooks_enabled,
             notified_sign_in_ending: StdMutex::new(HashSet::new()),
+            idle_monitor_started: AtomicBool::new(false),
         }
     }
 
@@ -697,13 +728,122 @@ impl BunHost {
 
     async fn is_process_running(&self) -> bool {
         let mut inner = self.inner.lock().await;
-        match inner.process.as_mut() {
-            Some(process) => {
-                process.child.try_wait().ok().flatten().is_none()
-                    && process.alive.load(Ordering::SeqCst)
-            }
-            None => false,
+        host_process_running(&mut inner)
+    }
+
+    /// Stop the Bun host when it has been idle past the configured threshold.
+    ///
+    /// Returns `true` only when this call actually stopped the process. The
+    /// next plugin request starts the host again on demand.
+    pub async fn maybe_stop_if_idle(&self) -> bool {
+        self.maybe_stop_if_idle_at(Instant::now()).await
+    }
+
+    /// Idle check against an explicit clock, so tests can exercise the
+    /// threshold without sleeping.
+    pub(crate) async fn maybe_stop_if_idle_at(&self, now: Instant) -> bool {
+        // Fast path before any SQLite read: a host that is not running must
+        // never touch the database on the idle monitor's 30-second tick.
+        if !self.is_process_running().await {
+            return false;
         }
+        let Some((_, threshold)) = self.idle_sleep_threshold().await else {
+            return false;
+        };
+        if self.has_enabled_gateway_hooks() || self.has_enabled_page_service().unwrap_or(true) {
+            return false;
+        }
+        if !self.idle_stop_ready(now, threshold).await {
+            return false;
+        }
+
+        let _guard = self.start_lock.lock().await;
+        // Re-check every gate under `start_lock`: a request, sign-in, hook
+        // plugin or page service that appeared while this task waited for the
+        // lock must cancel the stop.
+        let Some((idle_minutes, threshold)) = self.idle_sleep_threshold().await else {
+            return false;
+        };
+        if self.has_enabled_gateway_hooks() || self.has_enabled_page_service().unwrap_or(true) {
+            return false;
+        }
+        let process = {
+            let mut inner = self.inner.lock().await;
+            if !host_process_running(&mut inner)
+                || !inner.pending.is_empty()
+                || inner.oauth_grace_until.is_some_and(|until| now < until)
+                || !inner
+                    .last_activity
+                    .is_some_and(|at| now.saturating_duration_since(at) >= threshold)
+            {
+                return false;
+            }
+            inner.generation = inner.generation.wrapping_add(1);
+            let process = inner.process.take();
+            if let Some(process) = process.as_ref() {
+                process.alive.store(false, Ordering::SeqCst);
+            }
+            inner.loaded_signature = None;
+            inner.loaded_gateway_addr = None;
+            inner.model_tags.clear();
+            inner.started_at = None;
+            inner.last_activity = None;
+            inner.oauth_grace_until = None;
+            process
+        };
+        if let Some(process) = process {
+            process.terminate(HOST_PROCESS_EXIT_TIMEOUT).await;
+        }
+        log::info!("Plugin host stopped after {} min idle", idle_minutes);
+        true
+    }
+
+    /// Read the idle sleep switch and threshold from the plugin settings.
+    /// `None` means idle sleep is disabled or the settings could not be read.
+    async fn idle_sleep_threshold(&self) -> Option<(u64, Duration)> {
+        match store::get_plugin_settings(&self.db) {
+            Ok(settings) if settings.host_idle_sleep_enabled => {
+                let minutes =
+                    normalize_host_idle_sleep_minutes(settings.host_idle_sleep_minutes);
+                Some((minutes, Duration::from_secs(minutes.saturating_mul(60))))
+            }
+            Ok(_) => None,
+            Err(error) => {
+                log::warn!("Failed to read plugin settings for host idle sleep: {error}");
+                None
+            }
+        }
+    }
+
+    async fn idle_stop_ready(&self, now: Instant, threshold: Duration) -> bool {
+        let mut inner = self.inner.lock().await;
+        host_process_running(&mut inner)
+            && inner.pending.is_empty()
+            && !inner.oauth_grace_until.is_some_and(|until| now < until)
+            && inner
+                .last_activity
+                .is_some_and(|at| now.saturating_duration_since(at) >= threshold)
+    }
+
+    /// Start the background idle sleep monitor once per host.
+    ///
+    /// The loop checks every 30 seconds; `MissedTickBehavior::Skip` keeps a
+    /// suspended machine from firing a burst of catch-up ticks, and the first
+    /// immediate tick is skipped so the first check runs one interval later.
+    pub fn start_idle_sleep_monitor(self: &Arc<Self>) {
+        if self.idle_monitor_started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let host = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(IDLE_SLEEP_CHECK_INTERVAL);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                host.maybe_stop_if_idle().await;
+            }
+        });
     }
 
     /// The `MAGPIE_ADDR` a host process should be started with.
@@ -934,11 +1074,19 @@ impl BunHost {
     async fn start_locked(&self) -> Result<(), String> {
         {
             let mut inner = self.inner.lock().await;
-            if let Some(process) = inner.process.as_mut() {
-                let exited = process.child.try_wait().ok().flatten();
-                if exited.is_none() && process.alive.load(Ordering::SeqCst) {
-                    return Ok(());
+            let running = match inner.process.as_mut() {
+                Some(process) => {
+                    process.child.try_wait().ok().flatten().is_none()
+                        && process.alive.load(Ordering::SeqCst)
                 }
+                None => false,
+            };
+            if running {
+                // A request that found the host already running is activity
+                // too; the idle monitor re-checks this timestamp under
+                // `start_lock` before it may stop the process.
+                inner.note_activity();
+                return Ok(());
             }
             if inner.circuit_open {
                 return Err(format!(
@@ -962,6 +1110,8 @@ impl BunHost {
             inner.loaded_gateway_addr = None;
             inner.model_tags.clear();
             inner.backoff_until = None;
+            inner.last_activity = None;
+            inner.oauth_grace_until = None;
         }
 
         let bun = self.bun.ensure().await?;
@@ -1152,6 +1302,7 @@ impl BunHost {
                 inner.searches = search_sets;
                 inner.loaded_signature = Some(signature);
                 inner.crashes = 0;
+                inner.note_activity();
                 Ok(())
             }
             Err(error) => {
@@ -1313,6 +1464,8 @@ impl BunHost {
             inner.loaded_signature = None;
             inner.loaded_gateway_addr = None;
             inner.model_tags.clear();
+            inner.last_activity = None;
+            inner.oauth_grace_until = None;
             inner.last_error = Some(error.to_string());
             // A start that fails during `init` is as unusable as a crash; count
             // it so an always-failing plugin set cannot retry forever.
@@ -1354,6 +1507,8 @@ impl BunHost {
             inner.backoff_until = None;
             inner.last_error = None;
             inner.started_at = None;
+            inner.last_activity = None;
+            inner.oauth_grace_until = None;
             old_process
         };
         // Wait for the old process tree to exit and let go of its files and
@@ -1435,6 +1590,8 @@ impl BunHost {
             inner.loaded_gateway_addr = None;
             inner.model_tags.clear();
             inner.started_at = None;
+            inner.last_activity = None;
+            inner.oauth_grace_until = None;
             for (_, pending) in inner.pending.drain() {
                 pending.fail("The plugin host was stopped");
             }
@@ -1611,11 +1768,14 @@ impl BunHost {
                     tx,
                 },
             );
+            inner.note_activity();
             (id, rx, stdin_tx)
         };
 
         if stdin_tx.send(encode_request(id, method, &params)).is_err() {
-            self.inner.lock().await.pending.remove(&id);
+            let mut inner = self.inner.lock().await;
+            inner.pending.remove(&id);
+            inner.note_activity();
             return Err("The plugin host stopped before the request was sent".to_string());
         }
 
@@ -1625,7 +1785,10 @@ impl BunHost {
             None => wait.await,
             Some((flag, notify)) => loop {
                 if flag.load(Ordering::SeqCst) {
-                    self.inner.lock().await.pending.remove(&id);
+                    let mut inner = self.inner.lock().await;
+                    inner.pending.remove(&id);
+                    inner.note_activity();
+                    drop(inner);
                     let _ = stdin_tx.send(encode_abort(id));
                     return Err("The task was stopped".to_string());
                 }
@@ -1636,11 +1799,14 @@ impl BunHost {
                 }
             },
         };
-        match result {
+        let outcome = match result {
             Ok(Ok(value)) => value,
             Ok(Err(_)) => Err(format!("The plugin host dropped the '{method}' request")),
             Err(_) => {
-                self.inner.lock().await.pending.remove(&id);
+                let mut inner = self.inner.lock().await;
+                inner.pending.remove(&id);
+                inner.note_activity();
+                drop(inner);
                 let _ = stdin_tx.send(encode_abort(id));
                 if abort
                     .as_ref()
@@ -1654,7 +1820,9 @@ impl BunHost {
                     ))
                 }
             }
-        }
+        };
+        self.inner.lock().await.note_activity();
+        outcome
     }
 
     // ---- streaming fetch ---------------------------------------------------
@@ -1679,6 +1847,7 @@ impl BunHost {
                     wire_request: None,
                 },
             );
+            inner.note_activity();
             (id, head_rx, chunk_rx, chunk_tx, stdin_tx, finished)
         };
         drop(chunk_tx);
@@ -1688,7 +1857,9 @@ impl BunHost {
             object.insert("window".to_string(), json!(STREAM_WINDOW));
         }
         if stdin_tx.send(encode_request(id, "fetch", &params)).is_err() {
-            self.inner.lock().await.pending.remove(&id);
+            let mut inner = self.inner.lock().await;
+            inner.pending.remove(&id);
+            inner.note_activity();
             return Err("The plugin host stopped before the fetch was sent".to_string());
         }
 
@@ -1980,11 +2151,17 @@ impl BunHost {
     }
 
     pub async fn authorize(&self, params: Value) -> Result<Value, String> {
-        self.call("authorize", params).await
+        let result = self.call("authorize", params).await?;
+        // A browser sign-in can pause between `authorize` and `callback` while
+        // the user finishes the vendor page; keep the idle monitor away.
+        self.inner.lock().await.oauth_grace_until = Some(Instant::now() + OAUTH_SIGN_IN_GRACE);
+        Ok(result)
     }
 
     pub async fn callback(&self, params: Value) -> Result<Value, String> {
-        self.call("callback", params).await
+        let result = self.call("callback", params).await;
+        self.inner.lock().await.oauth_grace_until = None;
+        result
     }
 
     pub async fn api_key(&self, params: Value) -> Result<Value, String> {
@@ -2153,6 +2330,7 @@ impl BunHost {
     /// cancelled.
     pub async fn abort_signin(&self) -> usize {
         let mut inner = self.inner.lock().await;
+        inner.oauth_grace_until = None;
         let ids: Vec<u64> = inner
             .pending
             .iter()
@@ -2716,7 +2894,11 @@ async fn read_bounded_line(
 async fn handle_host_line(line: &str, state: &Arc<Mutex<HostInner>>, logs: &Arc<RuntimeLogRing>) {
     match parse_host_line(line) {
         HostMessage::Response { id, result } => {
-            let pending = state.lock().await.pending.remove(&id);
+            let pending = {
+                let mut inner = state.lock().await;
+                inner.note_activity();
+                inner.pending.remove(&id)
+            };
             match pending {
                 Some(Pending::Call { tx, .. }) => {
                     let _ = tx.send(Ok(result));
@@ -2736,13 +2918,18 @@ async fn handle_host_line(line: &str, state: &Arc<Mutex<HostInner>>, logs: &Arc<
             }
         }
         HostMessage::Failure { id, message } => {
-            let pending = state.lock().await.pending.remove(&id);
+            let pending = {
+                let mut inner = state.lock().await;
+                inner.note_activity();
+                inner.pending.remove(&id)
+            };
             if let Some(pending) = pending {
                 pending.fail(&message);
             }
         }
         HostMessage::WireRequest { id, request } => {
             let mut inner = state.lock().await;
+            inner.note_activity();
             // The frame is only useful between the fetch request and its
             // head; anything else (an aborted request, a late frame) is
             // dropped rather than failing the fetch.
@@ -2752,6 +2939,7 @@ async fn handle_host_line(line: &str, state: &Arc<Mutex<HostInner>>, logs: &Arc<
         }
         HostMessage::Head { id, head } => {
             let mut inner = state.lock().await;
+            inner.note_activity();
             let pending = inner.pending.remove(&id);
             match pending {
                 Some(Pending::Head {
@@ -2781,6 +2969,7 @@ async fn handle_host_line(line: &str, state: &Arc<Mutex<HostInner>>, logs: &Arc<
         }
         HostMessage::Chunk { id, data } => {
             let mut inner = state.lock().await;
+            inner.note_activity();
             if let Some(Pending::Stream { chunk_tx, .. }) = inner.pending.get(&id) {
                 if chunk_tx.try_send(Ok(Bytes::from(data))).is_err() {
                     // Should be impossible: the credit window bounds the host
@@ -2793,13 +2982,16 @@ async fn handle_host_line(line: &str, state: &Arc<Mutex<HostInner>>, logs: &Arc<
             }
         }
         HostMessage::Event(event) => {
+            let mut inner = state.lock().await;
+            inner.note_activity();
             if let HostEvent::Other { kind } = &event {
                 if kind == "tag" {
                     if let Some((provider, tags)) = parse_model_tag_event(line) {
-                        state.lock().await.note_model_tags(&provider, &tags);
+                        inner.note_model_tags(&provider, &tags);
                     }
                 }
             }
+            drop(inner);
             handle_host_event(event, logs);
         }
         HostMessage::Invalid(message) => {
@@ -3520,6 +3712,285 @@ mod tests {
         let inner = host.inner.lock().await;
         assert!(inner.process.is_none());
         assert!(inner.pending.is_empty());
+    }
+
+    fn save_idle_sleep_settings(db: &SqliteDbState, enabled: bool, minutes: u64) {
+        let settings = crate::plugins::types::PluginSettings {
+            host_idle_sleep_enabled: enabled,
+            host_idle_sleep_minutes: minutes,
+            ..crate::plugins::types::PluginSettings::default()
+        };
+        store::save_plugin_settings(db, &settings).unwrap();
+    }
+
+    async fn start_fake_host_with_activity(host: &BunHost, activity: Instant) -> bool {
+        if !start_fake_host(host, json!({ "plugins": [], "options": {} })).await {
+            return false;
+        }
+        host.inner.lock().await.last_activity = Some(activity);
+        true
+    }
+
+    #[tokio::test]
+    async fn idle_sleep_does_nothing_when_the_host_is_not_running() {
+        let (_root, host) = test_host();
+        save_idle_sleep_settings(&host.db, true, 1);
+        let now = Instant::now();
+        assert!(
+            !host
+                .maybe_stop_if_idle_at(now + Duration::from_secs(3600))
+                .await
+        );
+        assert!(!host.is_running().await);
+    }
+
+    #[tokio::test]
+    async fn idle_sleep_does_nothing_when_disabled() {
+        let (_root, host) = test_host();
+        let now = Instant::now();
+        if !start_fake_host_with_activity(&host, now).await {
+            return;
+        }
+        save_idle_sleep_settings(&host.db, false, 1);
+        assert!(
+            !host
+                .maybe_stop_if_idle_at(now + Duration::from_secs(3600))
+                .await
+        );
+        assert!(host.is_running().await);
+        host.stop_idle().await;
+    }
+
+    #[tokio::test]
+    async fn idle_sleep_waits_for_the_threshold() {
+        let (_root, host) = test_host();
+        save_idle_sleep_settings(&host.db, true, 10);
+        let now = Instant::now();
+        if !start_fake_host_with_activity(&host, now).await {
+            return;
+        }
+        assert!(
+            !host
+                .maybe_stop_if_idle_at(now + Duration::from_secs(9 * 60))
+                .await
+        );
+        assert!(host.is_running().await);
+        host.stop_idle().await;
+    }
+
+    #[tokio::test]
+    async fn idle_sleep_skips_hosts_with_pending_requests() {
+        let (_root, host) = test_host();
+        save_idle_sleep_settings(&host.db, true, 1);
+        let now = Instant::now();
+        if !start_fake_host_with_activity(&host, now).await {
+            return;
+        }
+        let (tx, _receiver) = oneshot::channel();
+        host.inner.lock().await.pending.insert(
+            7,
+            Pending::Call {
+                method: "providers".to_string(),
+                tx,
+            },
+        );
+        assert!(
+            !host
+                .maybe_stop_if_idle_at(now + Duration::from_secs(120))
+                .await
+        );
+        assert!(host.is_running().await);
+        host.inner.lock().await.pending.remove(&7);
+        host.stop_idle().await;
+    }
+
+    #[tokio::test]
+    async fn ensure_running_refreshes_idle_activity_so_a_waking_request_is_not_stopped() {
+        let (_root, host) = test_host();
+        save_idle_sleep_settings(&host.db, true, 1);
+        let now = Instant::now();
+        if !start_fake_host_with_activity(&host, now - Duration::from_secs(120)).await {
+            return;
+        }
+        // `ensure_running` is the first step of every RPC. It must refresh the
+        // idle clock under `start_lock`; otherwise the monitor can pass its
+        // re-check between `ensure_running` returning and the RPC enqueueing
+        // its pending entry, and stop the host out from under the request.
+        host.ensure_running().await.unwrap();
+        assert!(!host.maybe_stop_if_idle_at(now).await);
+        assert!(host.is_running().await);
+        host.stop_idle().await;
+    }
+
+    #[tokio::test]
+    async fn idle_sleep_respects_the_oauth_sign_in_grace() {
+        let (_root, host) = test_host();
+        save_idle_sleep_settings(&host.db, true, 1);
+        let now = Instant::now();
+        if !start_fake_host_with_activity(&host, now).await {
+            return;
+        }
+        {
+            let mut inner = host.inner.lock().await;
+            inner.oauth_grace_until = Some(now + Duration::from_secs(10 * 60));
+        }
+        assert!(
+            !host
+                .maybe_stop_if_idle_at(now + Duration::from_secs(120))
+                .await
+        );
+        assert!(host.is_running().await);
+
+        // Aborting sign-in clears the grace window; the host can then sleep.
+        assert_eq!(host.abort_signin().await, 0);
+        assert!(host.inner.lock().await.oauth_grace_until.is_none());
+        assert!(
+            host.maybe_stop_if_idle_at(now + Duration::from_secs(120))
+                .await
+        );
+        assert!(!host.is_running().await);
+    }
+
+    #[tokio::test]
+    async fn idle_sleep_skips_hosts_with_enabled_gateway_hooks() {
+        let (root, host) = test_host();
+        save_idle_sleep_settings(&host.db, true, 1);
+        let now = Instant::now();
+        if !start_fake_host_with_activity(&host, now).await {
+            return;
+        }
+        store::upsert_installed_plugin(&host.db, &hooks_record(&root, "hooks-only")).unwrap();
+        host.refresh_gateway_hooks_flag();
+        assert!(host.has_enabled_gateway_hooks());
+        assert!(
+            !host
+                .maybe_stop_if_idle_at(now + Duration::from_secs(120))
+                .await
+        );
+        assert!(host.is_running().await);
+        host.stop_idle().await;
+    }
+
+    #[tokio::test]
+    async fn idle_sleep_skips_hosts_with_an_enabled_page_service() {
+        let (_root, host) = test_host();
+        save_idle_sleep_settings(&host.db, true, 1);
+        let now = Instant::now();
+        if !start_fake_host_with_activity(&host, now).await {
+            return;
+        }
+        let record = InstalledPluginRecord {
+            id: "page-service".to_string(),
+            spec: "page-service".to_string(),
+            package_name: "page-service".to_string(),
+            display_name: "Page Service".to_string(),
+            version: "1.0.0".to_string(),
+            kind: crate::plugins::types::PluginKind::Provider,
+            enabled: true,
+            source_type: "npm".to_string(),
+            has_provider_entry: true,
+            pages: vec![crate::plugins::types::PluginPageManifest {
+                id: "main".to_string(),
+                title: "Main".to_string(),
+                entry_file: "index.html".to_string(),
+                service_port: Some(3477),
+                ..crate::plugins::types::PluginPageManifest::default()
+            }],
+            ..InstalledPluginRecord::default()
+        };
+        store::upsert_installed_plugin(&host.db, &record).unwrap();
+        assert!(
+            !host
+                .maybe_stop_if_idle_at(now + Duration::from_secs(120))
+                .await
+        );
+        assert!(host.is_running().await);
+        host.stop_idle().await;
+    }
+
+    #[tokio::test]
+    async fn idle_sleep_stops_the_host_when_every_gate_passes() {
+        let (_root, host) = test_host();
+        save_idle_sleep_settings(&host.db, true, 1);
+        let now = Instant::now();
+        if !start_fake_host_with_activity(&host, now).await {
+            return;
+        }
+        {
+            let mut inner = host.inner.lock().await;
+            inner.loaded_gateway_addr = Some("127.0.0.1:37123".to_string());
+            inner.started_at = Some("2026-01-01T00:00:00Z".to_string());
+            inner
+                .model_tags
+                .insert("demo".to_string(), HashMap::new());
+        }
+        let generation_before = host.inner.lock().await.generation;
+
+        assert!(
+            !host
+                .maybe_stop_if_idle_at(now + Duration::from_secs(30))
+                .await
+        );
+        assert!(host.is_running().await);
+
+        assert!(
+            host.maybe_stop_if_idle_at(now + Duration::from_secs(60))
+                .await
+        );
+
+        let inner = host.inner.lock().await;
+        assert!(inner.process.is_none());
+        assert!(inner.loaded_signature.is_none());
+        assert!(inner.loaded_gateway_addr.is_none());
+        assert!(inner.model_tags.is_empty());
+        assert!(inner.started_at.is_none());
+        assert!(inner.last_activity.is_none());
+        assert!(inner.oauth_grace_until.is_none());
+        assert_ne!(inner.generation, generation_before);
+        drop(inner);
+        assert!(!host.is_running().await);
+        // A second pass is a no-op once the process is gone.
+        assert!(
+            !host
+                .maybe_stop_if_idle_at(now + Duration::from_secs(120))
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_idle_clears_idle_tracking_state() {
+        let (_root, host) = test_host();
+        if !start_fake_host(&host, json!({ "plugins": [], "options": {} })).await {
+            return;
+        }
+        {
+            let mut inner = host.inner.lock().await;
+            inner.last_activity = Some(Instant::now());
+            inner.oauth_grace_until = Some(Instant::now() + OAUTH_SIGN_IN_GRACE);
+        }
+        host.stop_idle().await;
+        let inner = host.inner.lock().await;
+        assert!(inner.last_activity.is_none());
+        assert!(inner.oauth_grace_until.is_none());
+    }
+
+    #[tokio::test]
+    async fn host_frames_refresh_the_idle_activity_timestamp() {
+        let state = Arc::new(Mutex::new(HostInner::new()));
+        let logs = Arc::new(RuntimeLogRing::new());
+        assert!(state.lock().await.last_activity.is_none());
+
+        handle_host_line(r#"{"id":1,"result":null}"#, &state, &logs).await;
+        assert!(state.lock().await.last_activity.is_some());
+
+        state.lock().await.last_activity = None;
+        handle_host_line(
+            r#"{"event":"toast","level":"info","message":"hi"}"#,
+            &state,
+            &logs,
+        )
+        .await;
+        assert!(state.lock().await.last_activity.is_some());
     }
 
     #[tokio::test]

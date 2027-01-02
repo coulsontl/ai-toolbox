@@ -206,7 +206,7 @@
   display: flex;
   min-width: 0;
   flex-direction: column;
-  gap: 4px;
+  gap: 2px;
   padding: 16px;
   border: 1px solid var(--pl-border);
   border-radius: var(--pl-radius-card);
@@ -235,7 +235,8 @@
 
 .settingsHint {
   color: var(--pl-text-muted);
-  font-size: 12px;
+  font-size: 11px;
+  line-height: 16px;
 }
 
 .settingRows {
@@ -245,11 +246,12 @@
 }
 
 .settingRow {
-  display: flex;
+  display: grid;
   min-width: 0;
-  align-items: center;
-  gap: 16px;
-  padding: 14px 0;
+  grid-template-columns: minmax(190px, 240px) minmax(0, 1fr);
+  align-items: start;
+  column-gap: 16px;
+  padding: 9px 0;
   border-bottom: 1px solid var(--pl-divider);
 
   &:last-child {
@@ -260,59 +262,75 @@
 .settingInfo {
   display: flex;
   min-width: 0;
-  flex: 1;
   flex-direction: column;
   gap: 2px;
+  // Optical alignment: the title baseline lines up with a 28px control row.
+  padding-top: 5px;
 }
 
-.settingInfoNarrow {
-  display: flex;
-  width: 220px;
-  min-width: 0;
-  flex: 0 0 auto;
-  flex-direction: column;
-  gap: 2px;
+// Rows whose right column starts with a small field label instead of a 28px
+// control keep the title flush with that label.
+.settingInfoFlush {
+  padding-top: 0;
 }
 
 .settingTitle {
+  display: inline-flex;
+  min-width: 0;
+  align-items: center;
+  gap: 2px;
   color: var(--pl-text-primary);
   font-size: 13px;
-  font-weight: 500;
-  line-height: 1.4;
+  font-weight: 600;
+  line-height: 1.35;
 }
 
 .settingDesc {
+  min-width: 0;
   overflow: hidden;
   color: var(--pl-text-muted);
-  font-size: 12px;
-  line-height: 1.5;
+  font-size: 11px;
+  line-height: 16px;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-// Descriptions that explain a concrete path/format must stay readable at the
-// default 1200px window instead of truncating to a single line.
-.settingDescWrap {
-  overflow: visible;
-  line-height: 1.45;
-  text-overflow: clip;
-  white-space: normal;
+.settingControlRow {
+  display: flex;
+  min-width: 0;
+  min-height: 28px;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
-.settingControl {
-  display: flex;
+.settingInlineGroup {
+  display: inline-flex;
+  min-height: 28px;
   flex: 0 0 auto;
   align-items: center;
-  justify-content: flex-end;
-  min-width: 90px;
-  padding-left: 16px;
+  gap: 6px;
+}
+
+.settingInlineLabel {
+  color: var(--pl-text-primary);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.settingInlineNote {
+  color: var(--pl-text-muted);
+  font-size: 11px;
+  line-height: 16px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .settingField {
   display: flex;
   min-width: 0;
-  max-width: 520px;
-  flex: 1;
   flex-direction: column;
   gap: 6px;
 }
@@ -326,25 +344,33 @@
 
 .settingInput {
   min-width: 0;
-  flex: 1;
+  max-width: 380px;
+  flex: 1 1 240px;
 }
 
 .settingSelect {
-  width: 160px;
+  width: auto;
+  min-width: 136px;
   max-width: 100%;
+}
+
+.settingNumberInput {
+  width: 96px;
+  font-variant-numeric: tabular-nums;
 }
 
 .settingNote {
   color: var(--pl-text-muted);
-  font-size: 11.5px;
-  line-height: 1.45;
+  font-size: 11px;
+  line-height: 16px;
 }
 
 // Reader limits are three compact number fields on one row; they stay inside
-// the 520px setting column at the default window and stack below 760px.
+// a 520px cap at the default window and stack below 760px.
 .readerLimitGrid {
   display: grid;
   width: 100%;
+  max-width: 520px;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 12px;
 }
@@ -882,12 +908,13 @@
 
 .actionButton {
   display: inline-flex;
-  min-height: 32px;
+  min-height: 28px;
+  height: 28px;
   flex: 0 0 auto;
   align-items: center;
   justify-content: center;
   gap: 6px;
-  padding: 0 12px;
+  padding: 0 10px;
   border: 1px solid var(--pl-border);
   border-radius: var(--pl-radius-control);
   background: var(--pl-surface);
@@ -896,6 +923,7 @@
   font: inherit;
   font-size: 12px;
   font-weight: 500;
+  line-height: 20px;
   white-space: nowrap;
   transition:
     background-color 150ms var(--pl-ease),
@@ -921,7 +949,7 @@
 .actionButtonPrimary {
   border-color: var(--pl-accent);
   background: var(--pl-accent);
-  color: #ffffff;
+  color: var(--ant-color-text-light-solid);
 
   &:hover:not(:disabled) {
     border-color: var(--pl-accent-hover);
@@ -941,13 +969,12 @@
 
 @media (max-width: 760px) {
   .settingRow {
-    flex-direction: column;
-    align-items: stretch;
-    gap: 6px;
+    grid-template-columns: minmax(0, 1fr);
+    row-gap: 6px;
   }
 
-  .settingInfoNarrow {
-    width: 100%;
+  .settingInfo {
+    padding-top: 0;
   }
 
   .settingDesc {
@@ -955,13 +982,8 @@
     white-space: normal;
   }
 
-  .settingControl {
-    justify-content: flex-start;
-    padding-left: 0;
-  }
-
-  .settingField {
-    max-width: none;
+  .settingInlineNote {
+    white-space: normal;
   }
 
   .readerLimitGrid {

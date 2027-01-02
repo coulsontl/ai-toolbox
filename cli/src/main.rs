@@ -6676,6 +6676,12 @@ fn settings_patch(fields: &PluginSettingsFields) -> Result<Value, Failure> {
     if let Some(secs) = fields.reader_idle_timeout_secs {
         patch["readerIdleTimeoutSecs"] = json!(secs);
     }
+    if let Some(host_idle_sleep) = fields.host_idle_sleep {
+        patch["hostIdleSleepEnabled"] = json!(host_idle_sleep);
+    }
+    if let Some(minutes) = fields.host_idle_sleep_minutes {
+        patch["hostIdleSleepMinutes"] = json!(minutes);
+    }
     Ok(patch)
 }
 
@@ -8801,6 +8807,20 @@ fn format_plugin_settings(object: &Map<String, Value>) -> Vec<String> {
         .and_then(Value::as_u64)
         .map(|hours| hours.to_string())
         .unwrap_or_else(|| "-".to_string());
+    let host_idle_sleep = if object
+        .get("hostIdleSleepEnabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        "on"
+    } else {
+        "off"
+    };
+    let host_idle_minutes = object
+        .get("hostIdleSleepMinutes")
+        .and_then(Value::as_u64)
+        .map(|minutes| minutes.to_string())
+        .unwrap_or_else(|| "-".to_string());
     vec![
         format!("bun path:       {}", path_or_auto("bunManualPath")),
         format!("node path:      {node_path}"),
@@ -8823,6 +8843,7 @@ fn format_plugin_settings(object: &Map<String, Value>) -> Vec<String> {
             "reader idle:    {}",
             limit_text("readerIdleTimeoutSecs", "s")
         ),
+        format!("host idle:      {host_idle_sleep} ({host_idle_minutes} min)"),
     ]
 }
 
@@ -11748,6 +11769,8 @@ mod tests {
             reader_max_file_mb: None,
             reader_job_timeout_secs: None,
             reader_idle_timeout_secs: None,
+            host_idle_sleep: None,
+            host_idle_sleep_minutes: None,
             json_body: None,
         }
     }
@@ -11957,6 +11980,49 @@ mod tests {
         assert_eq!(patch["readerMaxFileSizeMb"], 0);
         assert_eq!(patch["readerJobTimeoutSecs"], 3600);
         assert_eq!(patch["readerIdleTimeoutSecs"], 30);
+    }
+
+    #[test]
+    fn settings_patch_maps_host_idle_sleep_fields() {
+        let fields = PluginSettingsFields {
+            host_idle_sleep: Some(true),
+            host_idle_sleep_minutes: Some(15),
+            ..settings_fields()
+        };
+        let patch = settings_patch(&fields).unwrap();
+        assert_eq!(patch["hostIdleSleepEnabled"], true);
+        assert_eq!(patch["hostIdleSleepMinutes"], 15);
+
+        let fields = PluginSettingsFields {
+            host_idle_sleep: Some(false),
+            ..settings_fields()
+        };
+        let patch = settings_patch(&fields).unwrap();
+        assert_eq!(patch["hostIdleSleepEnabled"], false);
+        assert!(patch.get("hostIdleSleepMinutes").is_none());
+    }
+
+    #[test]
+    fn settings_human_output_shows_host_idle_sleep() {
+        let off = json!({
+            "hostIdleSleepEnabled": false,
+            "hostIdleSleepMinutes": 10
+        });
+        let lines = format_plugin_settings(off.as_object().unwrap());
+        assert!(
+            lines.contains(&"host idle:      off (10 min)".to_string()),
+            "{lines:?}"
+        );
+
+        let on = json!({
+            "hostIdleSleepEnabled": true,
+            "hostIdleSleepMinutes": 30
+        });
+        let lines = format_plugin_settings(on.as_object().unwrap());
+        assert!(
+            lines.contains(&"host idle:      on (30 min)".to_string()),
+            "{lines:?}"
+        );
     }
 
     #[test]

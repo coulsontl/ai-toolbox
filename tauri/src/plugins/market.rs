@@ -727,6 +727,35 @@ fn local_market_metadata_cache(
     LOCAL_MARKET_METADATA_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Drop every cached local market metadata index so a memory trim can reclaim
+/// the parsed listings. The mutex stays in place; the next read rebuilds the
+/// index from the cache files.
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+pub(crate) fn clear_local_metadata_cache() {
+    local_market_metadata_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
+}
+
+/// Serialize tests that inspect or clear the process-wide metadata cache.
+#[cfg(test)]
+pub(crate) fn lock_local_metadata_cache_for_test() -> std::sync::MutexGuard<'static, ()> {
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+    TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Whether the cache currently holds an entry for `paths` (tests only).
+#[cfg(test)]
+pub(crate) fn has_local_metadata_cache_entry_for_test(paths: &PluginPaths) -> bool {
+    local_market_metadata_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains_key(&paths.market_cache_dir())
+}
+
 fn read_local_market_metadata(paths: &PluginPaths) -> HashMap<String, MarketListing> {
     let mut cache_paths: Vec<PathBuf> = std::fs::read_dir(paths.market_cache_dir())
         .into_iter()
@@ -1787,6 +1816,7 @@ mod tests {
 
     #[test]
     fn shared_local_market_metadata_reuses_the_index_until_cache_files_change() {
+        let _cache_guard = lock_local_metadata_cache_for_test();
         let root = tempfile::tempdir().unwrap();
         let paths = PluginPaths::new(root.path());
         assert!(local_market_metadata_fingerprint(&paths).is_empty());

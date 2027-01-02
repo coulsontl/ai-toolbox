@@ -1479,6 +1479,18 @@ pub fn normalize_reader_idle_timeout_secs(value: u64) -> u64 {
     value.clamp(READER_IDLE_TIMEOUT_SECS_MIN, READER_IDLE_TIMEOUT_SECS_MAX)
 }
 
+/// Default idle minutes before the Bun host sleeps when idle sleep is enabled.
+pub const HOST_IDLE_SLEEP_MINUTES_DEFAULT: u64 = 10;
+/// Smallest configurable host idle sleep threshold, in minutes.
+pub const HOST_IDLE_SLEEP_MINUTES_MIN: u64 = 1;
+/// Largest configurable host idle sleep threshold, in minutes (24 hours).
+pub const HOST_IDLE_SLEEP_MINUTES_MAX: u64 = 1440;
+
+/// Normalize a persisted host idle sleep threshold into the documented range.
+pub fn normalize_host_idle_sleep_minutes(value: u64) -> u64 {
+    value.clamp(HOST_IDLE_SLEEP_MINUTES_MIN, HOST_IDLE_SLEEP_MINUTES_MAX)
+}
+
 /// Maximum number of tags one channel may carry.
 pub const MAX_CHANNEL_TAGS: usize = 32;
 /// Maximum number of characters in one channel tag.
@@ -1623,6 +1635,14 @@ pub struct PluginSettings {
     /// Maximum silence between worker frames, in seconds. Never zero.
     #[serde(default = "default_reader_idle_timeout_secs")]
     pub reader_idle_timeout_secs: u64,
+    /// Whether the Bun host stops itself after being idle for
+    /// [`Self::host_idle_sleep_minutes`]. Off by default; any later plugin
+    /// request wakes the host on demand.
+    #[serde(default)]
+    pub host_idle_sleep_enabled: bool,
+    /// Idle threshold in minutes before the Bun host sleeps; clamped on save.
+    #[serde(default = "default_host_idle_sleep_minutes")]
+    pub host_idle_sleep_minutes: u64,
     #[serde(default = "default_npm_registry")]
     pub npm_registry: String,
     /// Whether market/npm requests and the plugin host's vendor calls go
@@ -1775,6 +1795,8 @@ impl Default for PluginSettings {
             reader_max_file_size_mb: default_reader_max_file_size_mb(),
             reader_job_timeout_secs: default_reader_job_timeout_secs(),
             reader_idle_timeout_secs: default_reader_idle_timeout_secs(),
+            host_idle_sleep_enabled: false,
+            host_idle_sleep_minutes: default_host_idle_sleep_minutes(),
             npm_registry: default_npm_registry(),
             follow_app_proxy: true,
             provider_auto_checkin: HashMap::new(),
@@ -1951,6 +1973,10 @@ fn default_reader_job_timeout_secs() -> u64 {
 
 fn default_reader_idle_timeout_secs() -> u64 {
     READER_IDLE_TIMEOUT_SECS_DEFAULT
+}
+
+fn default_host_idle_sleep_minutes() -> u64 {
+    HOST_IDLE_SLEEP_MINUTES_DEFAULT
 }
 
 fn default_model_router_load_balancer_strategy() -> String {
@@ -2463,6 +2489,45 @@ mod tests {
         let explicit_false: PluginSettings =
             serde_json::from_value(json!({"autoUpdateEnabled": false})).unwrap();
         assert!(!explicit_false.auto_update_enabled);
+    }
+
+    #[test]
+    fn host_idle_sleep_defaults_to_off_with_ten_minutes() {
+        let settings = PluginSettings::default();
+        assert!(!settings.host_idle_sleep_enabled);
+        assert_eq!(
+            settings.host_idle_sleep_minutes,
+            HOST_IDLE_SLEEP_MINUTES_DEFAULT
+        );
+        assert_eq!(HOST_IDLE_SLEEP_MINUTES_DEFAULT, 10);
+        assert_eq!(HOST_IDLE_SLEEP_MINUTES_MIN, 1);
+        assert_eq!(HOST_IDLE_SLEEP_MINUTES_MAX, 1440);
+        assert_eq!(normalize_host_idle_sleep_minutes(0), 1);
+        assert_eq!(normalize_host_idle_sleep_minutes(1), 1);
+        assert_eq!(normalize_host_idle_sleep_minutes(1440), 1440);
+        assert_eq!(normalize_host_idle_sleep_minutes(9999), 1440);
+
+        let value = serde_json::to_value(PluginSettings::default()).unwrap();
+        assert_eq!(value["hostIdleSleepEnabled"], false);
+        assert_eq!(value["hostIdleSleepMinutes"], 10);
+
+        // Older records without the new fields keep the defaults.
+        let legacy: PluginSettings = serde_json::from_value(json!({
+            "bunManualPath": "/opt/bun",
+            "npmRegistry": "https://registry.npmjs.org",
+            "readerMaxFileSizeMb": 256
+        }))
+        .unwrap();
+        assert!(!legacy.host_idle_sleep_enabled);
+        assert_eq!(legacy.host_idle_sleep_minutes, 10);
+
+        let explicit: PluginSettings = serde_json::from_value(json!({
+            "hostIdleSleepEnabled": true,
+            "hostIdleSleepMinutes": 45
+        }))
+        .unwrap();
+        assert!(explicit.host_idle_sleep_enabled);
+        assert_eq!(explicit.host_idle_sleep_minutes, 45);
     }
 
     #[test]

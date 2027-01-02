@@ -247,6 +247,9 @@ pub async fn run(config: ServerConfig) -> Result<(), String> {
     plugin_manager
         .checkin()
         .start(app.clone(), plugin_manager.clone());
+    // Plugin host idle sleep: 30-second check that stops Bun only when the
+    // opt-in setting allows and nothing depends on it.
+    plugin_manager.host().start_idle_sleep_monitor();
     coding::skills::auto_update::start(app.clone());
     coding::skills::auto_discover::start(app.clone());
     coding::proxy_gateway::session_import::start(app.clone());

@@ -1682,6 +1682,12 @@ pub struct PluginSettingsFields {
     /// Reader inter-frame silence timeout in seconds (10..=600)
     #[arg(long, value_name = "SECS")]
     pub reader_idle_timeout_secs: Option<u64>,
+    /// Stop the Bun plugin host after it has been idle for the configured minutes
+    #[arg(long, value_name = "true|false")]
+    pub host_idle_sleep: Option<bool>,
+    /// Idle minutes before the Bun plugin host sleeps (1..=1440)
+    #[arg(long, value_name = "MINUTES")]
+    pub host_idle_sleep_minutes: Option<u64>,
     /// Full settings patch JSON (file path or - for stdin)
     #[arg(long, value_name = "PATH|-")]
     pub json_body: Option<String>,
@@ -2939,6 +2945,10 @@ mod tests {
             "0",
             "--reader-idle-timeout-secs",
             "30",
+            "--host-idle-sleep",
+            "true",
+            "--host-idle-sleep-minutes",
+            "15",
         ])
         .unwrap();
         let Command::Plugin {
@@ -2957,6 +2967,8 @@ mod tests {
                             reader_max_file_mb,
                             reader_job_timeout_secs,
                             reader_idle_timeout_secs,
+                            host_idle_sleep,
+                            host_idle_sleep_minutes,
                             ..
                         },
                 },
@@ -2975,6 +2987,8 @@ mod tests {
         assert_eq!(reader_max_file_mb, Some(512));
         assert_eq!(reader_job_timeout_secs, Some(0));
         assert_eq!(reader_idle_timeout_secs, Some(30));
+        assert_eq!(host_idle_sleep, Some(true));
+        assert_eq!(host_idle_sleep_minutes, Some(15));
 
         let parsed = Cli::try_parse_from(["aitoolbox", "plugin", "settings"]).unwrap();
         assert!(matches!(

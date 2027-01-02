@@ -8445,7 +8445,8 @@
       },
       "website": "官网",
       "localFolderBadge": "仅限本机直连",
-      "localFolderHint": "仅限本机直连：远程或经代理转发的请求将自动跳过或拒绝。"
+      "localFolderHint": "仅限本机直连：远程或经代理转发的请求将自动跳过或拒绝。",
+      "pluginRowLoading": "加载中..."
     },
     "routes": {
       "title": "模型路由",
@@ -9076,6 +9077,11 @@
       "bunManualPath": "Bun 路径",
       "bunManualHint": "留空则依次查找应用托管与系统 PATH",
       "bunManualPlaceholder": "留空则依次查找应用托管与系统 PATH",
+      "hostIdleSleep": "插件宿主空闲自动休眠",
+      "hostIdleSleepHint": "开启后，Bun 插件宿主连续空闲达到设定时长，且没有活跃的网关 Hook、页面常驻服务或进行中请求时会自动退出以释放内存；进入插件页或触发插件请求时会自动按需唤醒。默认关闭。",
+      "hostIdleSleepMinutes": "空闲休眠时长（分钟）",
+      "hostIdleSleepMinutesHint": "连续空闲达到该时长后自动退出插件宿主；关闭上方开关时不生效。",
+      "hostIdleSleepMinutesRange": "范围 1–1440 分钟，默认 10 分钟",
       "readerNodePath": "Node.js 路径",
       "readerNodeHint": "数据源读取器 worker 使用的 Node.js；留空则自动探测",
       "readerNodePlaceholder": "留空则自动探测系统 Node.js",

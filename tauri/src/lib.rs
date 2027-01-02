@@ -1599,6 +1599,10 @@ pub fn run() {
                     .checkin()
                     .start(app_handle.clone(), tools_manager_for_startup.clone());
 
+                // Plugin host idle sleep: 30-second check that stops Bun only
+                // when the opt-in setting allows and nothing depends on it.
+                tools_manager_for_startup.host().start_idle_sleep_monitor();
+
                 // Local CLI usage is independent of gateway startup/takeover.
                 coding::proxy_gateway::session_import::start(app_handle.clone());
 

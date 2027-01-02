@@ -25,9 +25,9 @@ use crate::plugins::store;
 use crate::settings::proxy_pool::{normalize_proxy_selection, ProxySelection};
 use crate::plugins::test_runs::{self, ListTestRunsFilter};
 use crate::plugins::types::{
-    PluginPagePolicyPatch, PluginSettings, READER_IDLE_TIMEOUT_SECS_MAX,
-    READER_IDLE_TIMEOUT_SECS_MIN, READER_JOB_TIMEOUT_SECS_MAX, READER_JOB_TIMEOUT_SECS_MIN,
-    READER_MAX_FILE_SIZE_MB_MAX, READER_MAX_FILE_SIZE_MB_MIN,
+    PluginPagePolicyPatch, PluginSettings, HOST_IDLE_SLEEP_MINUTES_MAX, HOST_IDLE_SLEEP_MINUTES_MIN,
+    READER_IDLE_TIMEOUT_SECS_MAX, READER_IDLE_TIMEOUT_SECS_MIN, READER_JOB_TIMEOUT_SECS_MAX,
+    READER_JOB_TIMEOUT_SECS_MIN, READER_MAX_FILE_SIZE_MB_MAX, READER_MAX_FILE_SIZE_MB_MIN,
 };
 use crate::plugins::{commands as plugin_commands, PluginManagerState};
 
@@ -852,7 +852,7 @@ async fn save_settings(context: &ServerContext, body: &Value) -> ApiResult<Value
         plugin_commands::plugins_get_settings(manager_state(context)).map_err(ApiError::from)?;
     if !apply_settings_patch(&mut settings, body)? {
         return Err(ApiError::bad_request(
-            "Provide at least one of 'bunManualPath', 'npmRegistry', 'followAppProxy', 'providerAutoCheckin', 'autoUpdateEnabled', 'autoUpdateIntervalHours', 'readerRuntimes', 'readerMaxFileSizeMb', 'readerJobTimeoutSecs' or 'readerIdleTimeoutSecs'",
+            "Provide at least one of 'bunManualPath', 'npmRegistry', 'followAppProxy', 'providerAutoCheckin', 'autoUpdateEnabled', 'autoUpdateIntervalHours', 'readerRuntimes', 'readerMaxFileSizeMb', 'readerJobTimeoutSecs', 'readerIdleTimeoutSecs', 'hostIdleSleepEnabled' or 'hostIdleSleepMinutes'",
         ));
     }
     approve_write(
@@ -998,6 +998,24 @@ fn apply_settings_patch(settings: &mut PluginSettings, body: &Value) -> ApiResul
             )));
         }
         settings.reader_idle_timeout_secs = secs;
+        changed = true;
+    }
+    if let Some(value) = body.get("hostIdleSleepEnabled") {
+        settings.host_idle_sleep_enabled = value
+            .as_bool()
+            .ok_or_else(|| ApiError::bad_request("'hostIdleSleepEnabled' must be a boolean"))?;
+        changed = true;
+    }
+    if let Some(value) = body.get("hostIdleSleepMinutes") {
+        let minutes = value.as_u64().ok_or_else(|| {
+            ApiError::bad_request("'hostIdleSleepMinutes' must be a non-negative integer")
+        })?;
+        if !(HOST_IDLE_SLEEP_MINUTES_MIN..=HOST_IDLE_SLEEP_MINUTES_MAX).contains(&minutes) {
+            return Err(ApiError::bad_request(format!(
+                "'hostIdleSleepMinutes' must be between {HOST_IDLE_SLEEP_MINUTES_MIN} and {HOST_IDLE_SLEEP_MINUTES_MAX}"
+            )));
+        }
+        settings.host_idle_sleep_minutes = minutes;
         changed = true;
     }
     Ok(changed)
@@ -2194,6 +2212,8 @@ mod tests {
             "readerMaxFileSizeMb",
             "readerJobTimeoutSecs",
             "readerIdleTimeoutSecs",
+            "hostIdleSleepEnabled",
+            "hostIdleSleepMinutes",
             "autoUpdateEnabled",
             "autoUpdateIntervalHours",
             "lastAutoUpdateCheckAt",
@@ -2254,6 +2274,58 @@ mod tests {
             let error = apply_settings_patch(&mut settings, &body).unwrap_err();
             assert_eq!(error.status, 400, "{body}");
         }
+    }
+
+    #[test]
+    fn settings_patch_maps_host_idle_sleep_fields() {
+        let mut settings = PluginSettings::default();
+
+        let changed = apply_settings_patch(
+            &mut settings,
+            &json!({
+                "hostIdleSleepEnabled": true,
+                "hostIdleSleepMinutes": 15,
+            }),
+        )
+        .unwrap();
+        assert!(changed);
+        assert!(settings.host_idle_sleep_enabled);
+        assert_eq!(settings.host_idle_sleep_minutes, 15);
+
+        // A patch that only toggles the switch keeps the stored minutes.
+        let changed =
+            apply_settings_patch(&mut settings, &json!({"hostIdleSleepEnabled": false}))
+                .unwrap();
+        assert!(changed);
+        assert!(!settings.host_idle_sleep_enabled);
+        assert_eq!(settings.host_idle_sleep_minutes, 15);
+    }
+
+    #[test]
+    fn settings_patch_validates_host_idle_sleep_minutes_strictly() {
+        let mut settings = PluginSettings::default();
+
+        for body in [
+            json!({"hostIdleSleepEnabled": "yes"}),
+            json!({"hostIdleSleepEnabled": 1}),
+            json!({"hostIdleSleepEnabled": null}),
+            json!({"hostIdleSleepMinutes": 0}),
+            json!({"hostIdleSleepMinutes": 1441}),
+            json!({"hostIdleSleepMinutes": -1}),
+            json!({"hostIdleSleepMinutes": 1.5}),
+            json!({"hostIdleSleepMinutes": "10"}),
+            json!({"hostIdleSleepMinutes": null}),
+        ] {
+            let error = apply_settings_patch(&mut settings, &body).unwrap_err();
+            assert_eq!(error.status, 400, "{body}");
+        }
+
+        // Both ends of the documented range pass.
+        assert!(apply_settings_patch(&mut settings, &json!({"hostIdleSleepMinutes": 1})).unwrap());
+        assert!(
+            apply_settings_patch(&mut settings, &json!({"hostIdleSleepMinutes": 1440})).unwrap()
+        );
+        assert_eq!(settings.host_idle_sleep_minutes, 1440);
     }
 
     #[test]

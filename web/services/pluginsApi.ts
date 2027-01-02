@@ -585,6 +585,10 @@ export interface PluginListSortState {
 export interface PluginSettings {
   /** Explicit Bun executable; empty means “find `bun` on PATH”. */
   bunManualPath: string;
+  /** Automatically stop the Bun plugin host after continuous inactivity; defaults to false. */
+  hostIdleSleepEnabled?: boolean;
+  /** Idle duration in minutes before stopping the Bun host (1..=1440, default 10). */
+  hostIdleSleepMinutes?: number;
   /** Manual reader runtime overrides keyed by runtime (`node`, `bun`, `binary`). */
   readerRuntimes?: Record<string, string>;
   /** Largest file a reader may read, in MiB. `0` means unlimited. */
@@ -597,6 +601,12 @@ export interface PluginSettings {
   followAppProxy: boolean;
   /** Explicit per-channel auto check-in switches keyed by provider id. */
   providerAutoCheckin?: Record<string, boolean>;
+  /** Explicit per-channel tags keyed by provider id; backend-owned snapshot. */
+  readonly providerTags?: Record<string, string[]>;
+  /** Explicit per-channel proxy selections keyed by provider id; backend-owned snapshot. */
+  readonly providerProxies?: Record<string, ProxySelection>;
+  /** Explicit per-channel rate limit configurations keyed by provider id; backend-owned snapshot. */
+  readonly providerRateLimits?: Record<string, ChannelRateLimitConfig>;
   /** Background auto-update; defaults to true. */
   autoUpdateEnabled?: boolean;
   /** Hours between automatic checks; the backend clamps to 1..=720. */
@@ -2079,14 +2089,20 @@ export const getPluginSettings = (): Promise<PluginSettings> =>
  */
 export const savePluginSettings = (settings: PluginSettings): Promise<PluginSettings> => {
   const payload: PluginSettings = { ...settings, lastAutoUpdateCheckAt: null };
-  delete payload.channelSortMode;
-  delete payload.channelOrder;
-  delete payload.pageSortMode;
-  delete payload.pageOrder;
-  delete payload.taskSortMode;
-  delete payload.taskOrder;
-  delete payload.taskTemplateSortMode;
-  delete payload.taskTemplateOrder;
+  const mutablePayload = payload as {
+    -readonly [K in keyof PluginSettings]: PluginSettings[K];
+  };
+  delete mutablePayload.channelSortMode;
+  delete mutablePayload.channelOrder;
+  delete mutablePayload.pageSortMode;
+  delete mutablePayload.pageOrder;
+  delete mutablePayload.taskSortMode;
+  delete mutablePayload.taskOrder;
+  delete mutablePayload.taskTemplateSortMode;
+  delete mutablePayload.taskTemplateOrder;
+  delete mutablePayload.providerTags;
+  delete mutablePayload.providerProxies;
+  delete mutablePayload.providerRateLimits;
   return invoke<PluginSettings>('plugins_save_settings', { settings: payload });
 };
 

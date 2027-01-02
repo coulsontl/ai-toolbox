@@ -113,6 +113,17 @@ impl SqliteDbState {
         operation(&mut conn)
     }
 
+    /// Release SQLite's page cache without closing the connection.
+    ///
+    /// Used by lightweight mode to give memory back to the OS while the
+    /// database stays open for background tasks.
+    pub fn shrink_memory(&self) -> Result<(), String> {
+        self.with_conn(|conn| {
+            conn.execute_batch("PRAGMA shrink_memory;")
+                .map_err(|error| format!("Failed to shrink SQLite memory: {error}"))
+        })
+    }
+
     /// Reclaim SQLite free pages in bounded batches, releasing the connection
     /// lock between batches so queued business queries can interleave.
     pub fn incremental_vacuum_in_batches(

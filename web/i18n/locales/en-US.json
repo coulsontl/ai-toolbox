@@ -8448,7 +8448,8 @@
       },
       "website": "Website",
       "localFolderBadge": "Local only",
-      "localFolderHint": "Direct local connection only: remote or proxied requests are skipped or rejected automatically."
+      "localFolderHint": "Direct local connection only: remote or proxied requests are skipped or rejected automatically.",
+      "pluginRowLoading": "Loading..."
     },
     "routes": {
       "title": "Model Routing",
@@ -9079,6 +9080,11 @@
       "bunManualPath": "Bun path",
       "bunManualHint": "Leave empty to use the managed copy or PATH",
       "bunManualPlaceholder": "Leave empty to search managed and PATH",
+      "hostIdleSleep": "Auto-sleep idle plugin host",
+      "hostIdleSleepHint": "When on, the Bun plugin host exits to free memory after being idle for the set duration with no active gateway hooks, resident page services, or in-flight requests. It wakes on demand when you open the plugins page or send a plugin request. Off by default.",
+      "hostIdleSleepMinutes": "Idle sleep duration (minutes)",
+      "hostIdleSleepMinutesHint": "Stop the plugin host after this much continuous inactivity; ignored while the switch above is off.",
+      "hostIdleSleepMinutesRange": "Range 1–1440 minutes; default 10 minutes",
       "readerNodePath": "Node.js path",
       "readerNodeHint": "Node.js used by source reader workers; leave empty to auto-detect",
       "readerNodePlaceholder": "Leave empty to auto-detect Node.js",

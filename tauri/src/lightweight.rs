@@ -146,6 +146,72 @@ pub fn enter_lightweight_mode_at_startup<R: Runtime>(app: &tauri::AppHandle<R>) 
     log::info!("Entered lightweight mode (startup)");
 }
 
+/// Release rebuildable in-process caches and trim the OS working set.
+///
+/// Never closes the SQLite connection or touches gateway routing caches:
+/// background tasks and the proxy gateway keep running unchanged.
+pub(crate) fn trim_process_memory(
+    db: Option<&crate::db::SqliteDbState>,
+    plugin_manager: Option<&crate::plugins::PluginManagerState>,
+) {
+    if let Some(db) = db {
+        if let Err(error) = db.shrink_memory() {
+            log::warn!("SQLite shrink_memory failed during lightweight trim: {error}");
+        }
+    }
+    crate::plugins::market::clear_local_metadata_cache();
+    if let Some(plugin_manager) = plugin_manager {
+        plugin_manager.gateway().clear_raw_provider_listing();
+    }
+    trim_os_working_set();
+}
+
+#[cfg(target_os = "windows")]
+fn trim_os_working_set() {
+    use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapCompact};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+
+    unsafe {
+        let heap = GetProcessHeap();
+        if !heap.is_null() {
+            let _ = HeapCompact(heap, 0);
+        }
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn trim_os_working_set() {}
+
+/// Schedule a deferred memory trim after lightweight mode has been entered.
+///
+/// The delay lets the destroyed WebView2 finish its native teardown and lets
+/// queued events settle before the backend trims its caches and working set.
+pub fn schedule_lightweight_memory_trim<R: Runtime>(app: &tauri::AppHandle<R>) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        // A quick wake-up must cancel the trim: the window is alive again.
+        if !is_lightweight_mode() {
+            return;
+        }
+        let db = app
+            .try_state::<crate::db::SqliteDbState>()
+            .map(|state| state.inner().clone());
+        let plugin_manager = app
+            .try_state::<crate::plugins::PluginManagerState>()
+            .map(|state| state.inner().clone());
+        let trimmed = tokio::task::spawn_blocking(move || {
+            trim_process_memory(db.as_ref(), plugin_manager.as_ref());
+        })
+        .await;
+        match trimmed {
+            Ok(()) => log::debug!("Lightweight memory trim complete"),
+            Err(error) => log::warn!("Lightweight memory trim task failed: {error}"),
+        }
+    });
+}
+
 /// Destroy the main window to release WebView memory while keeping the backend
 /// (tray, gateway, schedulers) running. Idempotent: entering again while the
 /// window is already absent just re-asserts the flag.
@@ -187,6 +253,7 @@ pub fn enter_lightweight_mode<R: Runtime>(app: &tauri::AppHandle<R>) -> Result<(
 
     refresh_tray_menus_async(app);
     log::info!("Entered lightweight mode");
+    schedule_lightweight_memory_trim(app);
     Ok(())
 }
 
@@ -385,5 +452,55 @@ mod tests {
         assert!(!NEEDS_TEARDOWN_SETTLE.swap(false, Ordering::AcqRel));
 
         NEEDS_TEARDOWN_SETTLE.store(false, Ordering::Release);
+    }
+
+    #[test]
+    fn trim_process_memory_releases_caches_without_touching_provider_cache() {
+        let root = tempfile::tempdir().unwrap();
+        let db = crate::db::SqliteDbState::in_memory_for_test().unwrap();
+        assert!(
+            db.shrink_memory().is_ok(),
+            "PRAGMA shrink_memory must succeed on an open connection"
+        );
+
+        let manager =
+            crate::plugins::PluginManager::new(db.clone(), root.path().to_path_buf());
+        let gateway = manager.gateway();
+        let listing = serde_json::json!([
+            {
+                "id": "demo",
+                "spec": "demo-plugin@1.0.0",
+                "name": "Demo Provider",
+                "models": []
+            }
+        ]);
+        let generation = gateway.provider_listing_generation();
+        assert!(gateway.store_raw_provider_listing_if_current(listing, generation));
+        assert!(gateway.cached_raw_provider_listing().is_some());
+        assert_eq!(gateway.cached_provider_rows().len(), 1);
+
+        let paths = crate::plugins::paths::PluginPaths::new(root.path());
+        let cache_guard = crate::plugins::market::lock_local_metadata_cache_for_test();
+        let _ = crate::plugins::market::local_market_metadata_shared(&paths);
+        assert!(
+            crate::plugins::market::has_local_metadata_cache_entry_for_test(&paths),
+            "the local market metadata cache must be populated before the trim"
+        );
+
+        trim_process_memory(Some(&db), Some(&manager));
+
+        assert!(
+            !crate::plugins::market::has_local_metadata_cache_entry_for_test(&paths),
+            "the local market metadata cache must be cleared by the trim"
+        );
+        drop(cache_guard);
+
+        // Only the raw listing is dropped; provider_cache keeps serving gateway
+        // routing and /v1/models.
+        assert!(gateway.cached_raw_provider_listing().is_none());
+        assert_eq!(gateway.cached_provider_rows().len(), 1);
+
+        // Missing state handles must not panic.
+        trim_process_memory(None, None);
     }
 }

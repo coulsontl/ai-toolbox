@@ -740,6 +740,19 @@ impl PluginGatewayState {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
 
+    /// Drop only the raw host `providers` listing kept for workspace tabs.
+    ///
+    /// `provider_cache` is deliberately left untouched: gateway routing and
+    /// `/v1/models` read it, so clearing it here would force a host round trip
+    /// (or a Bun start) after every memory trim.
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+    pub(crate) fn clear_raw_provider_listing(&self) {
+        *self
+            .raw_provider_listing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+
     /// The current cache generation, captured before a host probe starts.
     pub(crate) fn provider_listing_generation(&self) -> u64 {
         self.provider_listing_generation.load(Ordering::SeqCst)

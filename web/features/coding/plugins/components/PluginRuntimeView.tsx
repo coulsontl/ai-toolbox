@@ -17,6 +17,7 @@ import {
 import { useTranslation } from 'react-i18next';
 import { useKeepAlive } from '@/components/layout/KeepAliveOutlet';
 import { AppSwitch } from '@/components/common/AppSwitch';
+import FieldHelp from '@/components/common/FieldHelp';
 import {
   computeResizableTableScrollX,
   ResizableTableHeaderCell,
@@ -207,8 +208,17 @@ const READER_LIMIT_DEFAULTS = {
   idleTimeoutSecs: 60,
 } as const;
 
+const HOST_IDLE_SLEEP_DEFAULTS = {
+  enabled: false,
+  minutes: 10,
+  minMinutes: 1,
+  maxMinutes: 1440,
+} as const;
+
 const DEFAULT_PLUGIN_SETTINGS: PluginSettings = {
   bunManualPath: '',
+  hostIdleSleepEnabled: HOST_IDLE_SLEEP_DEFAULTS.enabled,
+  hostIdleSleepMinutes: HOST_IDLE_SLEEP_DEFAULTS.minutes,
   readerRuntimes: {},
   readerMaxFileSizeMb: READER_LIMIT_DEFAULTS.maxFileSizeMb,
   readerJobTimeoutSecs: READER_LIMIT_DEFAULTS.jobTimeoutSecs,
@@ -238,6 +248,25 @@ const readerLimitOrDefault = (
   value: number | undefined,
   fallback: number,
 ): number => (typeof value === 'number' && Number.isFinite(value) ? value : fallback);
+
+/** Draft display value for the host idle-sleep minutes; cleared input shows the default. */
+const hostIdleSleepMinutesOrDefault = (value: number | undefined): number => (
+  typeof value === 'number' && Number.isFinite(value)
+    ? value
+    : HOST_IDLE_SLEEP_DEFAULTS.minutes
+);
+
+/** Saved payload value for the host idle-sleep minutes: clamp to 1..=1440 integer, default 10. */
+const normalizeHostIdleSleepMinutes = (value: number | null | undefined): number => {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return HOST_IDLE_SLEEP_DEFAULTS.minutes;
+  }
+  const minutes = Math.trunc(value);
+  return Math.min(
+    HOST_IDLE_SLEEP_DEFAULTS.maxMinutes,
+    Math.max(HOST_IDLE_SLEEP_DEFAULTS.minMinutes, minutes),
+  );
+};
 
 /** The presets offered by the interval picker; a custom backend value is added on top. */
 const UPDATE_INTERVAL_PRESETS = [6, 12, 24, 72, 168];
@@ -429,6 +458,19 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
         changed = true;
       }
       if (!settingsDirtyRef.current) {
+        const hostIdleSleepEnabled = pluginSettings.hostIdleSleepEnabled
+          ?? HOST_IDLE_SLEEP_DEFAULTS.enabled;
+        const hostIdleSleepMinutes = hostIdleSleepMinutesOrDefault(
+          pluginSettings.hostIdleSleepMinutes,
+        );
+        if (current.hostIdleSleepEnabled !== hostIdleSleepEnabled) {
+          next.hostIdleSleepEnabled = hostIdleSleepEnabled;
+          changed = true;
+        }
+        if (current.hostIdleSleepMinutes !== hostIdleSleepMinutes) {
+          next.hostIdleSleepMinutes = hostIdleSleepMinutes;
+          changed = true;
+        }
         const autoUpdateEnabled = pluginSettings.autoUpdateEnabled ?? true;
         const autoUpdateIntervalHours = pluginSettings.autoUpdateIntervalHours ?? 24;
         if (current.autoUpdateEnabled !== autoUpdateEnabled) {
@@ -493,6 +535,11 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
         lastAutoUpdateCheckAt: pluginSettings.lastAutoUpdateCheckAt,
       };
       if (!settingsDirtyRef.current) {
+        next.hostIdleSleepEnabled = pluginSettings.hostIdleSleepEnabled
+          ?? HOST_IDLE_SLEEP_DEFAULTS.enabled;
+        next.hostIdleSleepMinutes = hostIdleSleepMinutesOrDefault(
+          pluginSettings.hostIdleSleepMinutes,
+        );
         next.autoUpdateEnabled = pluginSettings.autoUpdateEnabled ?? true;
         next.autoUpdateIntervalHours = pluginSettings.autoUpdateIntervalHours ?? 24;
         next.readerRuntimes = { ...(pluginSettings.readerRuntimes ?? {}) };
@@ -555,6 +602,10 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
       draft.bunManualPath !== settings.bunManualPath
       || draft.npmRegistry !== settings.npmRegistry
       || draft.followAppProxy !== settings.followAppProxy
+      || (draft.hostIdleSleepEnabled ?? HOST_IDLE_SLEEP_DEFAULTS.enabled)
+        !== (settings.hostIdleSleepEnabled ?? HOST_IDLE_SLEEP_DEFAULTS.enabled)
+      || hostIdleSleepMinutesOrDefault(draft.hostIdleSleepMinutes)
+        !== hostIdleSleepMinutesOrDefault(settings.hostIdleSleepMinutes)
       || (draft.autoUpdateEnabled ?? true) !== (settings.autoUpdateEnabled ?? true)
       || (draft.autoUpdateIntervalHours ?? 24) !== (settings.autoUpdateIntervalHours ?? 24)
       || (draft.readerRuntimes?.node ?? '').trim()
@@ -683,6 +734,8 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
       // the documented default instead of an accidental 0 ("unlimited").
       const payload: PluginSettings = {
         ...draft,
+        hostIdleSleepEnabled: draft.hostIdleSleepEnabled ?? HOST_IDLE_SLEEP_DEFAULTS.enabled,
+        hostIdleSleepMinutes: normalizeHostIdleSleepMinutes(draft.hostIdleSleepMinutes),
         readerMaxFileSizeMb: normalizeReaderLimit(
           draft.readerMaxFileSizeMb,
           READER_LIMIT_DEFAULTS.maxFileSizeMb,
@@ -1357,63 +1410,58 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
         <div className={styles.settingRows}>
           <div className={styles.settingRow}>
             <div className={styles.settingInfo}>
-              <span className={styles.settingTitle}>{t('plugins.runtime.chinaMirror')}</span>
-              <span className={styles.settingDesc}>
-                {t('plugins.runtime.chinaMirrorHint')}
-              </span>
-            </div>
-            <div className={styles.settingControl}>
-              <AppSwitch
-                size="sm"
-                checked={isChinaMirrorRegistry(draft.npmRegistry)}
-                loading={chinaMirrorBusy}
-                disabled={chinaMirrorBusy || !pluginSettings}
-                ariaLabel={t('plugins.runtime.chinaMirror')}
-                onChange={onToggleChinaMirror}
-              />
-            </div>
-          </div>
-
-          <div className={styles.settingRow}>
-            <div className={styles.settingInfoNarrow}>
               <span className={styles.settingTitle}>{t('plugins.runtime.npmRegistry')}</span>
-              <span className={styles.settingDesc}>
+              <span
+                className={styles.settingDesc}
+                title={t('plugins.runtime.npmRegistryHint')}
+              >
                 {t('plugins.runtime.npmRegistryHint')}
               </span>
             </div>
-            <div className={styles.settingField}>
+            <div className={styles.settingControlRow}>
               <Input
                 value={draft.npmRegistry}
                 onChange={(event) => updateDraft({ npmRegistry: event.target.value })}
                 placeholder="https://registry.npmjs.org"
                 className={styles.settingInput}
               />
+              <span className={styles.settingInlineGroup}>
+                <span className={styles.settingInlineLabel}>
+                  {t('plugins.runtime.chinaMirror')}
+                </span>
+                <AppSwitch
+                  size="sm"
+                  checked={isChinaMirrorRegistry(draft.npmRegistry)}
+                  loading={chinaMirrorBusy}
+                  disabled={chinaMirrorBusy || !pluginSettings}
+                  ariaLabel={t('plugins.runtime.chinaMirror')}
+                  onChange={onToggleChinaMirror}
+                />
+                <FieldHelp text={t('plugins.runtime.chinaMirrorHint')} />
+              </span>
             </div>
           </div>
 
           <div className={styles.settingRow}>
             <div className={styles.settingInfo}>
-              <span className={styles.settingTitle}>{t('plugins.runtime.autoUpdate')}</span>
-              <span className={styles.settingDesc}>{t('plugins.runtime.autoUpdateHint')}</span>
+              <span className={styles.settingTitle}>
+                {t('plugins.runtime.autoUpdate')}
+                <FieldHelp text={t('plugins.runtime.autoUpdateHint')} />
+              </span>
+              <span
+                className={styles.settingDesc}
+                title={t('plugins.runtime.updateIntervalHint')}
+              >
+                {t('plugins.runtime.updateIntervalHint')}
+              </span>
             </div>
-            <div className={styles.settingControl}>
+            <div className={styles.settingControlRow}>
               <AppSwitch
                 size="sm"
                 checked={draft.autoUpdateEnabled ?? true}
                 ariaLabel={t('plugins.runtime.autoUpdate')}
                 onChange={(checked) => updateDraft({ autoUpdateEnabled: checked })}
               />
-            </div>
-          </div>
-
-          <div className={styles.settingRow}>
-            <div className={styles.settingInfoNarrow}>
-              <span className={styles.settingTitle}>{t('plugins.runtime.updateInterval')}</span>
-              <span className={styles.settingDesc}>
-                {t('plugins.runtime.updateIntervalHint')}
-              </span>
-            </div>
-            <div className={styles.settingField}>
               <Select
                 value={draft.autoUpdateIntervalHours ?? 24}
                 disabled={!(draft.autoUpdateEnabled ?? true)}
@@ -1425,16 +1473,19 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
                 }))}
                 onChange={(hours) => updateDraft({ autoUpdateIntervalHours: hours })}
               />
-              <span className={styles.settingNote}>
+              <span className={styles.settingInlineNote}>
                 {t('plugins.runtime.lastAutoUpdateCheck')}: {lastAutoUpdateCheckLabel}
               </span>
             </div>
           </div>
 
           <div className={styles.settingRow}>
-            <div className={styles.settingInfoNarrow}>
+            <div className={styles.settingInfo}>
               <span className={styles.settingTitle}>{t('plugins.runtime.bunManualPath')}</span>
-              <span className={styles.settingDesc}>
+              <span
+                className={styles.settingDesc}
+                title={t('plugins.runtime.bunManualHint')}
+              >
                 {t('plugins.runtime.bunManualHint')}
               </span>
             </div>
@@ -1477,13 +1528,52 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
             </div>
           </div>
 
+          <div className={styles.settingRow}>
+            <div className={styles.settingInfo}>
+              <span className={styles.settingTitle}>
+                {t('plugins.runtime.hostIdleSleep')}
+                <FieldHelp text={t('plugins.runtime.hostIdleSleepHint')} />
+              </span>
+              <span
+                className={styles.settingDesc}
+                title={t('plugins.runtime.hostIdleSleepMinutes')}
+              >
+                {t('plugins.runtime.hostIdleSleepMinutes')}
+              </span>
+            </div>
+            <div className={styles.settingControlRow}>
+              <AppSwitch
+                size="sm"
+                checked={draft.hostIdleSleepEnabled ?? HOST_IDLE_SLEEP_DEFAULTS.enabled}
+                ariaLabel={t('plugins.runtime.hostIdleSleep')}
+                onChange={(checked) => updateDraft({ hostIdleSleepEnabled: checked })}
+              />
+              <InputNumber
+                min={HOST_IDLE_SLEEP_DEFAULTS.minMinutes}
+                max={HOST_IDLE_SLEEP_DEFAULTS.maxMinutes}
+                step={5}
+                precision={0}
+                disabled={!(draft.hostIdleSleepEnabled ?? HOST_IDLE_SLEEP_DEFAULTS.enabled)}
+                value={hostIdleSleepMinutesOrDefault(draft.hostIdleSleepMinutes)}
+                onChange={(value) => updateDraft({
+                  hostIdleSleepMinutes: typeof value === 'number' ? value : undefined,
+                })}
+                className={styles.settingNumberInput}
+                aria-label={t('plugins.runtime.hostIdleSleepMinutes')}
+              />
+              <span className={styles.settingInlineNote}>
+                {t('plugins.runtime.hostIdleSleepMinutesRange')}
+              </span>
+            </div>
+          </div>
+
           {showReaderSection ? (
             <>
           <div className={styles.settingRow}>
-            <div className={styles.settingInfoNarrow}>
+            <div className={styles.settingInfo}>
               <span className={styles.settingTitle}>{t('plugins.runtime.readerNodePath')}</span>
               <span
-                className={`${styles.settingDesc} ${styles.settingDescWrap}`}
+                className={styles.settingDesc}
                 title={t('plugins.runtime.readerNodeHint')}
               >
                 {t('plugins.runtime.readerNodeHint')}
@@ -1534,10 +1624,10 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
           </div>
 
           <div className={styles.settingRow}>
-            <div className={styles.settingInfoNarrow}>
+            <div className={`${styles.settingInfo} ${styles.settingInfoFlush}`}>
               <span className={styles.settingTitle}>{t('plugins.runtime.readerLimitsTitle')}</span>
               <span
-                className={`${styles.settingDesc} ${styles.settingDescWrap}`}
+                className={styles.settingDesc}
                 title={t('plugins.runtime.readerLimitsHint')}
               >
                 {t('plugins.runtime.readerLimitsHint')}
@@ -1625,11 +1715,14 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
               <span className={styles.settingTitle}>
                 {t('plugins.runtime.followAppProxy')}
               </span>
-              <span className={styles.settingDesc}>
+              <span
+                className={styles.settingDesc}
+                title={t('plugins.runtime.followAppProxyHint')}
+              >
                 {t('plugins.runtime.followAppProxyHint')}
               </span>
             </div>
-            <div className={styles.settingControl}>
+            <div className={styles.settingControlRow}>
               <AppSwitch
                 size="sm"
                 checked={draft.followAppProxy}

@@ -35,10 +35,10 @@ use super::custom_channels::{
 use super::paths::PluginPaths;
 use super::search_hub::types::{normalize_search_config, PluginSearchConfig};
 use super::types::{
-    normalize_channel_tags, normalize_channel_tags_lenient, normalize_list_sort_mode,
-    normalize_order_ids, normalize_reader_idle_timeout_secs, normalize_reader_job_timeout_secs,
-    normalize_reader_max_file_size_mb, InstalledPluginRecord, MarketSourceRecord,
-    PluginAccountMetaRecord, PluginListSortState, PluginProviderOptionValue,
+    normalize_channel_tags, normalize_channel_tags_lenient, normalize_host_idle_sleep_minutes,
+    normalize_list_sort_mode, normalize_order_ids, normalize_reader_idle_timeout_secs,
+    normalize_reader_job_timeout_secs, normalize_reader_max_file_size_mb, InstalledPluginRecord,
+    MarketSourceRecord, PluginAccountMetaRecord, PluginListSortState, PluginProviderOptionValue,
     PluginProviderOverrides, PluginProviderRequestOverlays, PluginSettings,
 };
 
@@ -450,6 +450,10 @@ pub fn save_plugin_settings(
             normalize_reader_job_timeout_secs(next.reader_job_timeout_secs);
         next.reader_idle_timeout_secs =
             normalize_reader_idle_timeout_secs(next.reader_idle_timeout_secs);
+        // Host idle sleep is part of the runtime settings form; clamp the
+        // minutes here so every writer persists the documented range.
+        next.host_idle_sleep_minutes =
+            normalize_host_idle_sleep_minutes(next.host_idle_sleep_minutes);
         // Reader runtime overrides are owned by the runtime settings form;
         // normalize them so stale or misspelled keys never reach the worker
         // launcher.
@@ -1885,6 +1889,30 @@ mod tests {
         assert!(!saved.reader_runtimes.contains_key("bun"));
         assert!(!saved.reader_runtimes.contains_key("python"));
         assert!(saved.reader_runtimes.get("NODE").is_none());
+    }
+
+    #[test]
+    fn plugin_settings_clamp_host_idle_sleep_minutes() {
+        let db = test_db();
+        let mut settings = PluginSettings {
+            host_idle_sleep_enabled: true,
+            host_idle_sleep_minutes: 0,
+            ..PluginSettings::default()
+        };
+        let saved = save_plugin_settings(&db, &settings).unwrap();
+        assert!(saved.host_idle_sleep_enabled);
+        assert_eq!(saved.host_idle_sleep_minutes, 1);
+        assert_eq!(get_plugin_settings(&db).unwrap().host_idle_sleep_minutes, 1);
+
+        settings.host_idle_sleep_minutes = 9999;
+        let saved = save_plugin_settings(&db, &settings).unwrap();
+        assert_eq!(saved.host_idle_sleep_minutes, 1440);
+        assert_eq!(get_plugin_settings(&db).unwrap().host_idle_sleep_minutes, 1440);
+
+        // The enabled switch comes from the saved form, not the old record.
+        settings.host_idle_sleep_enabled = false;
+        let saved = save_plugin_settings(&db, &settings).unwrap();
+        assert!(!saved.host_idle_sleep_enabled);
     }
 
     #[test]
